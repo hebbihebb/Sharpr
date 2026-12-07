@@ -130,7 +130,7 @@ impl LibraryIndex {
         Self::open_at(&dir.join("library-index.sqlite"))
     }
 
-    fn open_at(path: &Path) -> rusqlite::Result<(Self, usize)> {
+    pub(crate) fn open_at(path: &Path) -> rusqlite::Result<(Self, usize)> {
         let started = std::time::Instant::now();
         crate::db_version::ensure_not_newer(path, USER_VERSION, "library index")?;
         let manager = SqliteConnectionManager::file(path).with_init(|conn| {

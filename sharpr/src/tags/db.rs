@@ -39,7 +39,7 @@ impl TagDatabase {
         Self::open_at(&dir.join("tags.sqlite3"))
     }
 
-    fn open_at(path: &Path) -> rusqlite::Result<Self> {
+    pub(crate) fn open_at(path: &Path) -> rusqlite::Result<Self> {
         crate::db_version::ensure_not_newer(path, SCHEMA_VERSION, "tags database")?;
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -235,7 +235,10 @@ impl TagDatabase {
             .prepare("SELECT tag, COUNT(*) FROM file_tags GROUP BY tag ORDER BY tag COLLATE NOCASE")
             .map_err(|e| e.to_string())?;
         let choices = all
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, usize>(1)?)))
+            .query_map([], |r| {
+                // A row count is never negative.
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
+            })
             .map_err(|e| e.to_string())?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|e| e.to_string())?;
