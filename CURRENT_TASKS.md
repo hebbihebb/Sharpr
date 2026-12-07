@@ -9,6 +9,8 @@
 **Next:**
 1. Item 41 (baselines), then 42 and 43 so `./check.sh` is green; item 45 (canvas spike) can start after 41.
 
+`feature/remote-build` moves compilation, functional checks and native release builds to gigabyte. See [Remote builds on gigabyte](docs/reference/development.md#remote-builds-on-gigabyte). Item 41 and the canvas performance gates still run on petabyte.
+
 ## Recently accepted and merged
 
 November 25: Real detail (D48, item 39) and Replace with upgrade (D49, item 40), with review fixes (`1e92746`..`e1aa973`); merged, pushed to `origin/main`, deployed natively; Wallslæd `Relink` merged and installed. Details in `docs/archive/history.md`.

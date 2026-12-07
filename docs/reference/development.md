@@ -5,7 +5,7 @@ Commands for building, running, testing, and packaging Sharpr. Run them from `sh
 ## Setup
 
 - **Fedora packages:** `gtk4-devel`, `libadwaita-devel` (Libadwaita ≥ 1.8 for the shortcuts sheet), `pkg-config`, `gcc`. Pango ≥ 1.56 is required for application-font loading (already supplied by current Fedora and GNOME 50).
-- **Rust:** stable, minimum version 1.94 (pinned in `rust-toolchain.toml`).
+- **Rust:** `rust-toolchain.toml` selects stable. The package declares 1.94 as its minimum.
 - **Cargo tools:** `cargo-nextest`, `cargo-deny`, `cargo-machete`.
 - **Flatpak builds:** `flatpak-builder` and `flatpak-cargo-generator` (in `~/.local/bin`).
 
@@ -18,6 +18,41 @@ GSETTINGS_SCHEMA_DIR=data cargo run           # native run; the variable is need
 ```
 
 Debug builds are unoptimized, so image decoding and filmstrip speed look much slower than in a release build. Judge performance only with `cargo build --release`.
+
+## Remote builds on gigabyte
+
+Run the commands below from the repository root on `petabyte`. Use gigabyte for compilation, checks and off-screen GTK tests. Run the Work Order item 41 baselines and canvas performance gates on `petabyte` with a remote-built release so the timings describe the everyday machine.
+
+```bash
+tools/gigabyte.sh -- cargo build --locked
+tools/gigabyte.sh -- cargo nextest run <name-filter>
+mkdir -p .tmp/remote-build
+(set -o pipefail; tools/gigabyte.sh -- ./check.sh 2>&1 | tee .tmp/remote-build/check.log)
+```
+
+The server builds and tests on Ubuntu 26.04.1 with GTK 4.22, Libadwaita 1.9 and glibc 2.43. The x86-64 binary also runs against Fedora 45's GTK 4.24, Libadwaita 1.10 and glibc 2.44. The native installer checks the linked libraries before activation. The Fedora smoke test covers application startup with the compiled schema on the target machine. Use the GNOME 50 Flatpak for packaging checks and distributable bundles. This setup needs no Fedora image or Docker changes.
+
+The runner streams the current worktree over SSH as a tar file for checks. Git selects tracked and non-ignored untracked files, including uncommitted edits. For `--release` and `--flatpak`, it requires a clean worktree and sends `git archive` of the exact commit. It uses rsync on gigabyte to update a source mirror and remove stale files. Each worktree gets its own `~/build/sharpr-remote/<worktree-id>/target/` on gigabyte and shares the server's `~/.cargo` registry cache. Nothing needs to be pushed to GitHub to build.
+
+The runner holds one server-wide Sharpr job lock. It refuses to start while Cargo or rustc is active or under 16 GiB of available RAM. Every run uses a user systemd scope with 12 GiB of memory, zero swap, an eight-core CPU quota, CPU weight 25, and nice 10. Cargo and CMake get eight jobs. The runner compiles the GSettings schema in the remote source mirror for tests, then runs the command from `sharpr/`. Exit status and logs return over SSH. Save logs under `.tmp/` with `tee` and Bash `pipefail` as above.
+
+For a GTK workflow check, give the app a private display, in-memory settings and disposable data:
+
+```bash
+tools/gigabyte.sh -- bash -ec '
+  test_dir=$(mktemp -d)
+  trap '\''rm -rf -- "$test_dir"'\'' EXIT
+  export GSETTINGS_SCHEMA_DIR="$PWD/data"
+  export XDG_DATA_HOME="$test_dir/data" XDG_CONFIG_HOME="$test_dir/config"
+  export XDG_CACHE_HOME="$test_dir/cache" SHARPR_GTK_FIXTURE="$test_dir/fixtures"
+  python3 ../tools/gtk-offscreen.py -- cargo nextest run --run-ignored ignored-only \
+    -E "test(preferences_and_shortcuts_share_the_main_window)"
+'
+```
+
+Deploy from a clean, committed checkout on `petabyte` using `python3 tools/install-native-launcher.py --remote gigabyte`. Follow the native launcher instructions below for closing the app and rollback. The locked release build happens on gigabyte and streams the executable back. The installer pairs it with the schema from the same commit, compiles the schema locally, and switches `current` to the versioned installation. Launch Sharpr from the laptop's application menu to test it. For a disposable installation, add `--prefix "$PWD/.tmp/sharpr-test"` and run its `current/sharpr` with `GSETTINGS_SCHEMA_DIR` pointing to `current/schemas` and isolated XDG directories. A release binary without an install is also available via `tools/gigabyte.sh --release .tmp/remote-build/sharpr`.
+
+For Flatpak packaging, provision the GNOME 50 Platform and SDK and the SDK's matching `rust-stable` extension on gigabyte, then run `tools/gigabyte.sh --flatpak .tmp/remote-build/Sharpr.flatpak` from a clean tree. The existing Flatpak wrapper keeps its four jobs and uses a 4 GiB free-memory floor on gigabyte. The runner uses passwordless sudo to mask the user systemd private socket in a private mount namespace, then drops back to the SSH user before building. Flatpak's build subprocesses stay in the capped scope. The wrapper retains its cache, installs the app for the server user and exports a bundle over SSH. GNOME Remote Desktop on port 3391 is available for optional Ubuntu or Flatpak UI triage against a disposable library. Normal desktop acceptance and performance checks belong on `petabyte`, where Sharpr is used.
 
 ## Tests
 
@@ -111,16 +146,18 @@ To inspect the live databases, open them read-only. Python example: `sqlite3.con
 
 ## Native Launcher (What The User Runs)
 
-The user launches an installed release build, not the checkout. To deploy, with the user's approval only:
+The desktop launcher uses a versioned release install. Check `pgrep -x sharpr` before deploying. If Sharpr is running, ask before replacing the launcher target.
 
 ```bash
-python3 tools/install-native-launcher.py     # from the repository root
+# From the repository root:
+python3 tools/install-native-launcher.py --remote gigabyte
+python3 tools/install-native-launcher.py     # local release build when needed
 ```
 
 The script:
 1. Refuses to run on an uncommitted tree.
-2. Runs `cargo build --release --locked`.
-3. Copies the binary and a freshly compiled GSettings schema to `~/.local/opt/sharpr/<commit>/`, together with a `COMMIT` file.
+2. Builds with `cargo build --release --locked`, or reuses the version already installed for that commit in the chosen prefix.
+3. Stages the binary and a freshly compiled GSettings schema in `~/.local/opt/sharpr/<commit>/`, using the short commit ID for the directory and the full commit ID in the `COMMIT` file.
 4. Switches the link `~/.local/opt/sharpr/current` to the new install.
 5. Rewrites `~/.local/share/applications/sharpr-dev.desktop` to run `current/sharpr` with `GSETTINGS_SCHEMA_DIR=current/schemas`.
 
