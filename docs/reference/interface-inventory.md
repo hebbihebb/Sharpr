@@ -1,7 +1,8 @@
 # Interface inventory and control dispositions
 
 Phase 9's durable control map. The private Claude map originally counted 83
-controls in ten areas; its user marks are preserved in `ROADMAP.md`. This map
+controls in ten areas; its user marks are preserved in the Phase 9 section of
+`ROADMAP.md` as of `ceee664` (`git show ceee664:ROADMAP.md`). This map
 uses the tracked marks, the pre-review source at `b7241f7`, and the current GTK
 surfaces. The rows below group controls that share one action or disposition;
 they are not the private artifact's control IDs. Newly added controls are

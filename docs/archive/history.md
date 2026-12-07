@@ -155,3 +155,14 @@ Preferences root switches and sorted good search matches. The latest accepted
 native candidate was `ba0ff78`; acceptance was recorded at `bed0278`.
 Previous detailed task checkpoints remain in the history of `CURRENT_TASKS.md`
 through `bed0278`; `ROADMAP.md` retains the Work Order and product decisions.
+
+## November 25: real detail and Replace with upgrade
+
+Work Order items 39 (D48) and 40 (D49) were accepted, merged, pushed and deployed natively, followed the same day by a review-fix round (`1e92746`..`e1aa973`, acceptance recorded at `ceee664`).
+- **Real detail (D48):** a deterministic estimate of how much detail an image really holds, shown as a resolution in Info, with an `upscaled` filter word and a sort. Proven first by a standalone gate: 5% of camera originals flagged (2/40), 96% of synthetic fakes flagged (692/720), 95% within one ladder step. It is measured in the background and yields to visible thumbnails; the desktop trial measured 359 images in 231 s while browsing.
+- **Replace with upgrade (D49):** pair external upgrades with their originals through the stored vectors, review each pair in a Compare replace mode, and swap on confirmation with Undo; buckets follow the file, and Wallslæd favourites follow through its new `Relink` call.
+- **Left open:** four glycin-sandbox AVIF/HEIC encode tests fail on this machine (on `main` too), and `cargo deny` reports RUSTSEC-2026-0459 for the bundled SQLite; both are in the Backlog.
+
+## December 7: roadmap tidy and the Workbench planning session
+
+Phases 0–10 and Work Order items 1–40 were removed from `ROADMAP.md` after their summaries here; the finished D35 (edit buckets), D36/D38 (16:9 guide) and D37 (source-format crops) sections went with them. The Work Order now describes the T3 Code workflow (a lead agent delegating across Claude, Codex and Gemini). Planning began for the next evolution, Workbenches and a zoomable sorting canvas, with research from Gemini 4 Neon and GPT-6.2 Sol.

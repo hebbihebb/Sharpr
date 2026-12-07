@@ -232,4 +232,4 @@ tools/benchmark-parity.py --manifest .tmp/search-manifest.json \
 
 Both benchmark scripts record provenance in every new report: model and runtime hashes, versions, threads, preprocessing, and the query prompt.
 
-The method and gate are in `ROADMAP.md` Phase 3.
+The method and gate are in `ROADMAP.md` Phase 3 as of `ceee664` (`git show ceee664:ROADMAP.md`).
