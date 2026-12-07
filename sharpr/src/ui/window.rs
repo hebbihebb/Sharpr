@@ -153,7 +153,7 @@ fn flatten_collection_paths(collections: &[Collection]) -> Vec<(i64, String)> {
             .push(collection.clone());
     }
     for children in by_parent.values_mut() {
-        children.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        children.sort_by_cached_key(|c| c.name.to_lowercase());
     }
 
     fn walk(
