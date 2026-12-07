@@ -43,6 +43,8 @@ mod imp {
 
             let window = SharprWindow::new(app.upcast_ref::<libadwaita::Application>());
             window.present();
+            #[cfg(feature = "bench-script")]
+            crate::ui::window::bench_script::start(&window);
         }
 
         fn startup(&self) {

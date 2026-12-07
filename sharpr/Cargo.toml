@@ -10,6 +10,11 @@ license = "GPL-3.0-or-later"
 name = "sharpr"
 path = "src/main.rs"
 
+[features]
+# Scripted baseline sessions for tools/baseline.py (Work Order item 41).
+# Never enabled in a shipped build.
+bench-script = []
+
 [dependencies]
 # GTK4 + Libadwaita UI stack
 glycin = { version = "3", features = ["gdk4"] }
