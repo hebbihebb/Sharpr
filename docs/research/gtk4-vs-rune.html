@@ -1,0 +1,1120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Sharpr UI Research: Rust + GTK4 vs. Rust + Rune</title>
+<style>
+  :root {
+    --background: #141416;
+    --foreground: #ececf1;
+    --muted-foreground: #a1a1aa;
+    --card: #1c1c20;
+    --card-foreground: #ececf1;
+    --secondary: #24242a;
+    --secondary-foreground: #e4e4e7;
+    --border: #303038;
+    --primary: #6ea8fe;
+    --primary-foreground: #0d1117;
+    --accent-surface: rgba(110, 168, 254, 0.12);
+    --warning: #f0a83a;
+    --warning-surface: rgba(240, 168, 58, 0.14);
+    --success: #4ade80;
+    --destructive: #f87171;
+    --destructive-surface: rgba(248, 113, 113, 0.14);
+    --info: #38bdf8;
+    --code-background: #27272e;
+    --chart-1: #6ea8fe;
+    --chart-2: #4ade80;
+    --chart-3: #f0a83a;
+    --chart-4: #c084fc;
+    --radius: 8px;
+    --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+
+  :root[data-theme="light"] {
+    --background: #f6f7f9;
+    --foreground: #18181b;
+    --muted-foreground: #52525b;
+    --card: #ffffff;
+    --card-foreground: #18181b;
+    --secondary: #eef0f4;
+    --secondary-foreground: #27272a;
+    --border: #d4d4d8;
+    --primary: #2563eb;
+    --primary-foreground: #ffffff;
+    --accent-surface: rgba(37, 99, 235, 0.08);
+    --warning: #b45309;
+    --warning-surface: rgba(245, 158, 11, 0.14);
+    --success: #15803d;
+    --destructive: #dc2626;
+    --destructive-surface: rgba(220, 38, 38, 0.10);
+    --info: #0284c7;
+    --code-background: #e9ecf2;
+    --chart-1: #2563eb;
+    --chart-2: #16a34a;
+    --chart-3: #d97706;
+    --chart-4: #9333ea;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--background);
+    font-family: var(--font-sans);
+    color: var(--foreground);
+    line-height: 1.55;
+    font-size: 14px;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .wrap {
+    max-width: 860px;
+    margin: 0 auto;
+    padding: 28px 20px 56px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .meta-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .meta-title h1 {
+    margin: 0 0 4px 0;
+    font-size: 21px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--foreground);
+  }
+  .meta-sub {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--muted-foreground);
+  }
+  .pill-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    border: 1px solid var(--border);
+    background: var(--secondary);
+    color: var(--secondary-foreground);
+    font-family: var(--font-mono);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .pill.accent {
+    background: var(--primary);
+    color: var(--primary-foreground);
+    border-color: var(--primary);
+  }
+  .pill.warn {
+    background: var(--warning-surface);
+    color: var(--warning);
+    border-color: var(--warning);
+  }
+  .pill.good {
+    background: var(--secondary);
+    color: var(--success);
+    border-color: var(--success);
+  }
+  .pill.risk {
+    background: var(--destructive-surface);
+    color: var(--destructive);
+    border-color: var(--destructive);
+  }
+
+  .tabs-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    background: var(--secondary);
+    padding: 4px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+  }
+  .tab-btn {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--muted-foreground);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 5px 10px;
+    border-radius: calc(var(--radius) - 2px);
+    cursor: pointer;
+    transition: background 140ms ease, color 140ms ease;
+    white-space: nowrap;
+  }
+  .tab-btn:hover { color: var(--foreground); }
+  .tab-btn[aria-selected="true"] {
+    background: var(--card);
+    color: var(--foreground);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+  }
+  .controls-right {
+    display: flex;
+    gap: 6px;
+  }
+  .mode-btn {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--card);
+    color: var(--muted-foreground);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 5px 10px;
+    border-radius: var(--radius);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .mode-btn:hover, .mode-btn.active {
+    color: var(--foreground);
+    border-color: var(--primary);
+  }
+
+  .section {
+    display: none;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .section.active, .wrap.show-all .section { display: flex; }
+  .section-heading {
+    display: none;
+    margin: 10px 0 0 0;
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--primary);
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+  }
+  .wrap.show-all .section-heading { display: block; }
+
+  .card {
+    background: var(--card);
+    color: var(--card-foreground);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px;
+  }
+  .card.verdict { border-left: 3px solid var(--primary); }
+  .card.caution { border-left: 3px solid var(--warning); }
+  .card h2 {
+    margin: 0 0 8px 0;
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .card p { margin: 0 0 8px 0; }
+  .card p:last-child { margin-bottom: 0; }
+  .muted { color: var(--muted-foreground); font-size: 12.5px; }
+
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 640px) {
+    .grid-2, .grid-3 { grid-template-columns: 1fr; }
+  }
+
+  .stat-tile {
+    background: var(--secondary);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 12px;
+  }
+  .stat-num {
+    font-family: var(--font-mono);
+    font-size: 20px;
+    font-weight: 700;
+    line-height: 1.15;
+    color: var(--foreground);
+  }
+  .stat-label {
+    font-size: 11.5px;
+    color: var(--muted-foreground);
+    margin-top: 3px;
+  }
+
+  .stack-bar {
+    display: flex;
+    height: 22px;
+    border-radius: calc(var(--radius) - 2px);
+    overflow: hidden;
+    border: 1px solid var(--border);
+    margin: 10px 0 8px 0;
+  }
+  .seg-core { background: var(--chart-2); }
+  .seg-ui { background: var(--chart-1); }
+  .seg-tests { background: var(--chart-4); }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    font-size: 12px;
+    color: var(--muted-foreground);
+  }
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 3px;
+    display: inline-block;
+    flex-shrink: 0;
+  }
+
+  .score-list {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    margin-top: 6px;
+  }
+  .score-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .score-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .score-note {
+    font-size: 11.5px;
+    font-weight: 400;
+    color: var(--muted-foreground);
+  }
+  .dual-bars {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .bar-line {
+    display: grid;
+    grid-template-columns: 52px 1fr 34px;
+    align-items: center;
+    gap: 8px;
+    font-size: 11.5px;
+    font-family: var(--font-mono);
+    color: var(--muted-foreground);
+  }
+  .track {
+    height: 9px;
+    border-radius: 999px;
+    background: var(--secondary);
+    overflow: hidden;
+  }
+  .fill-gtk { height: 100%; border-radius: 999px; background: var(--chart-3); }
+  .fill-rune { height: 100%; border-radius: 999px; background: var(--chart-1); }
+
+  ul.clean {
+    margin: 4px 0 0 0;
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  ul.clean li { margin: 0; }
+
+  .tbl-wrap { overflow-x: auto; margin-top: 6px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td {
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  th {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted-foreground);
+    background: var(--secondary);
+    font-weight: 700;
+  }
+  tr:last-child td { border-bottom: none; }
+
+  .filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 6px 0 8px 0;
+  }
+  .f-chip {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--secondary);
+    color: var(--muted-foreground);
+    font-family: inherit;
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 4px 9px;
+    border-radius: 999px;
+    cursor: pointer;
+  }
+  .f-chip.active {
+    background: var(--primary);
+    color: var(--primary-foreground);
+    border-color: var(--primary);
+  }
+
+  .opt-card {
+    background: var(--secondary);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .opt-card.rec {
+    border-color: var(--primary);
+    background: var(--accent-surface);
+  }
+  .opt-title {
+    font-size: 13.5px;
+    font-weight: 700;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+
+  details.jargon {
+    background: var(--secondary);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 9px 12px;
+  }
+  details.jargon summary {
+    cursor: pointer;
+    font-weight: 600;
+    font-size: 13px;
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  details.jargon summary::-webkit-details-marker { display: none; }
+  details.jargon summary::after {
+    content: "+";
+    font-family: var(--font-mono);
+    color: var(--muted-foreground);
+    font-size: 15px;
+  }
+  details.jargon[open] summary::after { content: "−"; }
+  .jargon-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+    font-size: 12.5px;
+  }
+  @media (max-width: 600px) { .jargon-grid { grid-template-columns: 1fr; } }
+  .j-term { font-weight: 700; color: var(--foreground); margin-bottom: 2px; }
+
+  code {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    background: var(--code-background);
+    padding: 1px 5px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+  }
+
+  .svg-box { width: 100%; overflow-x: auto; margin-top: 8px; }
+  .svg-box svg { display: block; width: 100%; height: auto; }
+
+  footer.footnote {
+    font-size: 11.5px;
+    color: var(--muted-foreground);
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+  }
+</style>
+</head>
+<body>
+<div class="wrap" id="reportRoot">
+
+  <div class="meta-row">
+    <div class="meta-title">
+      <h1>Should Sharpr Leave GTK4 for Rune?</h1>
+      <p class="meta-sub">Plain-English research report comparing Rust + GTK4 vs. Rust + Rune (<code>anomalyco/rune</code>) for Sharpr — rewrite effort treated as non-blocking. Research only; nothing here is planned.</p>
+    </div>
+    <div class="pill-row">
+      <span class="pill accent">Dec 2026</span>
+      <span class="pill">Case study: Strata PR #2788</span>
+    </div>
+  </div>
+
+  <div class="tabs-bar">
+    <div class="tabs" role="tablist" aria-label="Report sections">
+      <button class="tab-btn" role="tab" aria-selected="true" data-tab="overview">Overview</button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="gtk-vs-rune">GTK4 vs. Rune</button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="agents">AI Agents</button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="perf">Performance</button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="plumbing">Plumbing &amp; Risks</button>
+    </div>
+    <div class="controls-right">
+      <button class="mode-btn" id="toggleAllBtn" type="button">Show all</button>
+      <button class="mode-btn" id="themeBtn" type="button">Light theme</button>
+    </div>
+  </div>
+
+  <!-- ==================== TAB 1: OVERVIEW ==================== -->
+  <section class="section active" id="tab-overview">
+    <h2 class="section-heading">1. Overview &amp; Verdict</h2>
+
+    <div class="card verdict">
+      <h2>
+        The Short Verdict
+        <span class="pill warn">Promising — Test Before Committing</span>
+      </h2>
+      <p>
+        Even if rewriting Sharpr's interface were instant and free, moving to <strong>Rune</strong> is a <strong>real long-term upgrade in architecture—but a premature bet to go all-in on today</strong>.
+      </p>
+      <p>
+        Rune directly solves Sharpr's biggest GTK4 frustrations: messy Rust/GTK plumbing, fighting GNOME styling, fragile off-screen UI tests, and building custom zoomable surfaces like the upcoming <strong>Table Mode sorting canvas</strong>. At the same time, Rune only gained traction in late 2026: it is pre-release, changes APIs frequently, still has rough Linux Wayland edges (drag-and-drop and clipboard), and packs images into shared GPU atlases whose memory behavior on 4K/8K wallpapers has not yet been proven.
+      </p>
+      <p class="muted">
+        <strong>Best move:</strong> Follow Sharpr's own standing rule (D56) and run a <strong>1–2 day Rune proving spike</strong> (500 real thumbnails + 4K/8K zoom + Wayland clipboard/drag-drop) right alongside your planned GTK4 canvas spike (Work Order item 45). Let real measurements on your laptop decide.
+      </p>
+    </div>
+
+    <div class="card">
+      <h2>
+        Good News: Nearly Half of Sharpr Has Zero GTK Code
+        <span class="pill">55,408 lines of Rust</span>
+      </h2>
+      <p class="muted">
+        If you ever build a Rune-based "Sharpr Next", your core engine—SQLite databases, fingerprint buckets, visual search, real-detail estimator, duplicate finder, and PNG/WebP/JXL export—carries over untouched.
+      </p>
+      <div class="stack-bar" role="img" aria-label="Sharpr codebase split: 46% pure Rust backend, 41% GTK4 UI, 13% GTK tests">
+        <div class="seg-core" style="width: 46.4%;" title="Pure Rust Backend: 25,722 lines (46.4%)"></div>
+        <div class="seg-ui" style="width: 41.1%;" title="GTK4 UI Code: 22,757 lines (41.1%)"></div>
+        <div class="seg-tests" style="width: 12.5%;" title="GTK Integration Tests: 6,929 lines (12.5%)"></div>
+      </div>
+      <div class="legend">
+        <span class="legend-item"><span class="dot seg-core"></span><strong>46% Pure Rust Core</strong> (25.7k lines — reusable as-is)</span>
+        <span class="legend-item"><span class="dot seg-ui"></span><strong>41% GTK4 UI</strong> (22.8k lines — would be rebuilt)</span>
+        <span class="legend-item"><span class="dot seg-tests"></span><strong>13% GTK Tests</strong> (6.9k lines — replaced by headless tests)</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>
+        Head-to-Head Scorecard for Sharpr (Dec 2026)
+        <span class="legend" style="gap:10px; font-weight:500;">
+          <span class="legend-item"><span class="dot" style="background:var(--chart-3);"></span>Plain GTK4</span>
+          <span class="legend-item"><span class="dot" style="background:var(--chart-1);"></span>Rune</span>
+        </span>
+      </h2>
+      <div class="score-list">
+        <div class="score-row">
+          <div class="score-head">
+            <span>Custom dark UI &amp; design freedom</span>
+            <span class="score-note">Rune never fights desktop themes or GNOME widget rules</span>
+          </div>
+          <div class="dual-bars">
+            <div class="bar-line"><span>GTK4</span><div class="track"><div class="fill-gtk" style="width:68%"></div></div><span>6.8</span></div>
+            <div class="bar-line"><span>Rune</span><div class="track"><div class="fill-rune" style="width:94%"></div></div><span>9.4</span></div>
+          </div>
+        </div>
+
+        <div class="score-row">
+          <div class="score-head">
+            <span>AI agent coding &amp; automated testing</span>
+            <span class="score-note">Rune's declarative Rust + built-in headless PNG/tree runner wins big</span>
+          </div>
+          <div class="dual-bars">
+            <div class="bar-line"><span>GTK4</span><div class="track"><div class="fill-gtk" style="width:55%"></div></div><span>5.5</span></div>
+            <div class="bar-line"><span>Rune</span><div class="track"><div class="fill-rune" style="width:86%"></div></div><span>8.6</span></div>
+          </div>
+        </div>
+
+        <div class="score-row">
+          <div class="score-head">
+            <span>Workbench Table Mode canvas (zoom/pan/piles)</span>
+            <span class="score-note">Rune ships ZoomPan, 120 Hz GPU motion &amp; crisp zoomed text</span>
+          </div>
+          <div class="dual-bars">
+            <div class="bar-line"><span>GTK4</span><div class="track"><div class="fill-gtk" style="width:58%"></div></div><span>5.8</span></div>
+            <div class="bar-line"><span>Rune</span><div class="track"><div class="fill-rune" style="width:92%"></div></div><span>9.2</span></div>
+          </div>
+        </div>
+
+        <div class="score-row">
+          <div class="score-head">
+            <span>4K/8K wallpaper memory &amp; filmstrip certainty</span>
+            <span class="score-note">GTK4 is proven; Rune's GPU image atlas needs real-library testing</span>
+          </div>
+          <div class="dual-bars">
+            <div class="bar-line"><span>GTK4</span><div class="track"><div class="fill-gtk" style="width:88%"></div></div><span>8.8</span></div>
+            <div class="bar-line"><span>Rune</span><div class="track"><div class="fill-rune" style="width:62%"></div></div><span>6.2</span></div>
+          </div>
+        </div>
+
+        <div class="score-row">
+          <div class="score-head">
+            <span>Linux Wayland, clipboard, drag-drop &amp; Trash</span>
+            <span class="score-note">GTK4 is native Linux plumbing; Rune has active Wayland bugfixes</span>
+          </div>
+          <div class="dual-bars">
+            <div class="bar-line"><span>GTK4</span><div class="track"><div class="fill-gtk" style="width:92%"></div></div><span>9.2</span></div>
+            <div class="bar-line"><span>Rune</span><div class="track"><div class="fill-rune" style="width:56%"></div></div><span>5.6</span></div>
+          </div>
+        </div>
+
+        <div class="score-row">
+          <div class="score-head">
+            <span>Build speed, Flatpak packaging &amp; stability</span>
+            <span class="score-note">GTK4 is pre-built in GNOME runtime; Rune is pre-release &amp; slow to full-build</span>
+          </div>
+          <div class="dual-bars">
+            <div class="bar-line"><span>GTK4</span><div class="track"><div class="fill-gtk" style="width:90%"></div></div><span>9.0</span></div>
+            <div class="bar-line"><span>Rune</span><div class="track"><div class="fill-rune" style="width:45%"></div></div><span>4.5</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Three Practical Paths Forward</h2>
+      <div class="grid-3" style="margin-top:8px;">
+        <div class="opt-card rec">
+          <div class="opt-title">
+            <span class="pill accent">Recommended</span>
+            <span>A. Run a 1–2 Day Spike</span>
+          </div>
+          <p class="muted">
+            Build a tiny throwaway Rune board alongside GTK4 Item 45: 500 real thumbnails, an 8K zoom test, Wayland drag-drop, and clipboard copy. Compare real RAM, FPS, and agent feel before deciding.
+          </p>
+        </div>
+        <div class="opt-card">
+          <div class="opt-title">
+            <span class="pill good">Safest</span>
+            <span>B. Plain GTK4 + Wait</span>
+          </div>
+          <p class="muted">
+            Finish leaving Libadwaita and build Workbenches in plain GTK4 while keeping all new logic GTK-free. Check back on Strata and Rune in 6–12 months once Rune's Linux edge cases mature.
+          </p>
+        </div>
+        <div class="opt-card">
+          <div class="opt-title">
+            <span class="pill warn">Early Adopter</span>
+            <span>C. Start "Sharpr Next"</span>
+          </div>
+          <p class="muted">
+            Reuse Sharpr's 25.7k-line pure-Rust core and build a fresh Rune frontend now. Only choose this if you enjoy tracking a fast-moving pre-release toolkit and helping report Linux quirks.
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <details class="jargon">
+      <summary>Plain-English Glossary (click to expand technical terms used in this report)</summary>
+      <div class="jargon-grid">
+        <div>
+          <div class="j-term">Native Toolkit Bindings (gtk4-rs)</div>
+          <div class="muted">A translator layer letting Rust code call GTK4, which is a huge C library already installed on Linux.</div>
+        </div>
+        <div>
+          <div class="j-term">GPU-Rendered UI (Rune / wgpu)</div>
+          <div class="muted">Instead of using Linux's built-in buttons, the app draws every rectangle, letter, and photo straight on your graphics card like a game engine.</div>
+        </div>
+        <div>
+          <div class="j-term">Rc&lt;RefCell&lt;...&gt;&gt; &amp; Callbacks</div>
+          <div class="muted">Rust workarounds needed so GTK buttons can share and edit app data. They move bug-catching from compile-time to runtime crashes.</div>
+        </div>
+        <div>
+          <div class="j-term">Declarative UI (view(state))</div>
+          <div class="muted">You describe what the screen should look like for the current state, and the framework updates the screen automatically—fewer stale-UI bugs.</div>
+        </div>
+        <div>
+          <div class="j-term">GPU Texture Atlas</div>
+          <div class="muted">Packing many small images onto one large graphics-card sheet so the GPU can draw hundreds of items in one fast pass.</div>
+        </div>
+        <div>
+          <div class="j-term">XDG Desktop Portals</div>
+          <div class="muted">A standard Linux bridge letting sandboxed apps (like Flatpaks) safely open your system's native folder chooser or system Trash.</div>
+        </div>
+      </div>
+    </details>
+  </section>
+
+  <!-- ==================== TAB 2: GTK4 VS RUNE ==================== -->
+  <section class="section" id="tab-gtk-vs-rune">
+    <h2 class="section-heading">2. What Strata Did &amp; The Rust + GTK4 Reality</h2>
+
+    <div class="card">
+      <h2>Why Strata Left GTK4 for Rune</h2>
+      <p>
+        Like Sharpr, <strong>Strata</strong> (<code>lgse/strata</code>) started as a Rust + GTK4 app and stripped out GNOME defaults to build a tight, keyboard-first custom look. Eventually, Strata hit a wall: external desktop GTK themes bled into its spacing, GTK CI tests flaked on real-world timing, Wayland drag-and-drop behaved oddly, and upstream GTK moves slowly because it serves the entire GNOME desktop.
+      </p>
+      <p>
+        In <strong>PR #2788</strong>, Strata removed GTK4, Cairo, and GtkSourceView completely and rebuilt its UI on <strong>Rune</strong> (<code>anomalyco/rune</code>)—a brand-new MIT-licensed, GPU-rendered Rust framework created by Kit Langton and the Anomaly team (behind OpenCode). Because Rune is young and active (~9.8k GitHub stars), Strata's PRs for Wayland drag-and-drop and portal dialogs could be discussed and merged quickly instead of waiting years.
+      </p>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h2>Why Rust + GTK4 Hurts <span class="pill risk">Pain Points</span></h2>
+        <div class="grid-3" style="margin:8px 0 10px 0;">
+          <div class="stat-tile">
+            <div class="stat-num">294</div>
+            <div class="stat-label"><code>RefCell</code> wrappers in Sharpr</div>
+          </div>
+          <div class="stat-tile">
+            <div class="stat-num">254</div>
+            <div class="stat-label"><code>connect_*</code> callbacks</div>
+          </div>
+          <div class="stat-tile">
+            <div class="stat-num">27</div>
+            <div class="stat-label">Custom <code>ObjectSubclass</code>es</div>
+          </div>
+        </div>
+        <ul class="clean">
+          <li><strong>Two worlds colliding:</strong> Rust wants strict compile-time ownership; GTK's 1990s C design shares widgets everywhere. Bridging them creates boilerplate and runtime panic traps.</li>
+          <li><strong>Manual screen sync:</strong> Every state change must manually show/hide widgets, update labels, and check generation counters—which is why <code>window.rs</code> grew to 3,473 lines.</li>
+          <li><strong>Subtle widget traps:</strong> Example from Sharpr's own rules: removing a focused list row makes GTK silently jump focus to the sidebar and open a random folder.</li>
+          <li><strong>Fighting GNOME styling:</strong> Even without Libadwaita, customizing GTK widgets means maintaining a large CSS stylesheet and guarding against desktop theme overrides.</li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <h2>What Rust + GTK4 Gets Right <span class="pill good">Strengths</span></h2>
+        <ul class="clean" style="margin-top:8px;">
+          <li><strong>25+ years of Linux plumbing:</strong> Wayland, X11, HiDPI fractional scaling, copy/paste, drag-and-drop, input methods (IME), and screen readers just work on Fedora/GNOME.</li>
+          <li><strong>Proven list virtualization:</strong> Sharpr's filmstrip splices 6,000 rows in ~11 ms (even in debug builds) and holds ~90 battle-tested performance &amp; race-condition fixes.</li>
+          <li><strong>Fast builds &amp; clean Flatpaks:</strong> Because GTK4 lives pre-compiled in the OS and GNOME Flatpak runtime, Cargo only compiles thin Rust bindings—not an entire graphics engine.</li>
+          <li><strong>Boring stability:</strong> GTK4 won't rename its core layout API next Tuesday or abandon Linux edge cases.</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>How Rune Works Under the Hood (Plain English)</h2>
+      <p>
+        Instead of wrapping OS widgets (GTK) or shipping a web browser (Electron), Rune owns its entire drawing pipeline in pure Rust:
+      </p>
+      <div class="grid-3" style="margin-top:8px;">
+        <div class="stat-tile">
+          <div style="font-weight:700; margin-bottom:3px;">GPU Rendering</div>
+          <div class="muted">Draws straight to Vulkan on Linux (<code>wgpu</code>) and native Metal on macOS, with built-in 120 Hz spring physics.</div>
+        </div>
+        <div class="stat-tile">
+          <div style="font-weight:700; margin-bottom:3px;">Dual Text Engine</div>
+          <div class="muted">Crisp pixel text for normal UI, automatically switching to GPU vector outlines (<strong>Slug</strong>) when zooming so text never blurs.</div>
+        </div>
+        <div class="stat-tile">
+          <div style="font-weight:700; margin-bottom:3px;">Token-First Kit</div>
+          <div class="muted"><code>rune-kit</code> uses semantic color, spacing, and typography tokens—almost identical to Sharpr's own <code>design.md</code>.</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== TAB 3: AI AGENTS ==================== -->
+  <section class="section" id="tab-agents">
+    <h2 class="section-heading">3. Development Ease with AI Coding Agents</h2>
+
+    <div class="card">
+      <h2>The Agent Feedback Loop: GTK4 vs. Rune</h2>
+      <p class="muted">
+        Rune was literally designed by the OpenCode AI-agent team so coding agents can write, drive, and visually inspect UIs without a live display server.
+      </p>
+      <div class="svg-box">
+        <svg viewBox="0 0 680 218" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Comparison of AI agent verification loops in GTK4 versus Rune">
+          <rect x="2" y="8" width="676" height="94" rx="8" fill="var(--secondary)" stroke="var(--border)" stroke-width="1"/>
+          <text x="16" y="29" fill="var(--chart-3)" font-size="11.5" font-weight="700" font-family="var(--font-mono)">TODAY · RUST + GTK4 (tools/gtk-offscreen.py)</text>
+
+          <rect x="16" y="42" width="122" height="46" rx="6" fill="var(--card)" stroke="var(--border)"/>
+          <text x="77" y="61" text-anchor="middle" fill="var(--foreground)" font-size="11" font-weight="600">Edit Rust + CSS</text>
+          <text x="77" y="76" text-anchor="middle" fill="var(--muted-foreground)" font-size="9.5">RefCell + callbacks</text>
+
+          <path d="M140 65 L162 65" stroke="var(--muted-foreground)" stroke-width="1.5" marker-end="url(#arr)"/>
+
+          <rect x="164" y="42" width="150" height="46" rx="6" fill="var(--card)" stroke="var(--border)"/>
+          <text x="239" y="61" text-anchor="middle" fill="var(--foreground)" font-size="11" font-weight="600">Boot Mutter + D-Bus</text>
+          <text x="239" y="76" text-anchor="middle" fill="var(--muted-foreground)" font-size="9.5">Headless Wayland + Cairo</text>
+
+          <path d="M316 65 L338 65" stroke="var(--muted-foreground)" stroke-width="1.5" marker-end="url(#arr)"/>
+
+          <rect x="340" y="42" width="148" height="46" rx="6" fill="var(--card)" stroke="var(--border)"/>
+          <text x="414" y="61" text-anchor="middle" fill="var(--foreground)" font-size="11" font-weight="600">Real-Time Event Loop</text>
+          <text x="414" y="76" text-anchor="middle" fill="var(--warning)" font-size="9.5">Wall-clock timing flakes</text>
+
+          <path d="M490 65 L512 65" stroke="var(--muted-foreground)" stroke-width="1.5" marker-end="url(#arr)"/>
+
+          <rect x="514" y="42" width="150" height="46" rx="6" fill="var(--card)" stroke="var(--border)"/>
+          <text x="589" y="61" text-anchor="middle" fill="var(--foreground)" font-size="11" font-weight="600">Screenshot / Assert</text>
+          <text x="589" y="76" text-anchor="middle" fill="var(--muted-foreground)" font-size="9.5">Software render, not GPU</text>
+
+          <rect x="2" y="114" width="676" height="96" rx="8" fill="var(--accent-surface)" stroke="var(--primary)" stroke-width="1"/>
+          <text x="16" y="135" fill="var(--foreground)" font-size="11.5" font-weight="700" font-family="var(--font-mono)">WITH RUNE · AGENT-NATIVE HEADLESS LOOP</text>
+
+          <rect x="16" y="148" width="122" height="46" rx="6" fill="var(--card)" stroke="var(--border)"/>
+          <text x="77" y="167" text-anchor="middle" fill="var(--foreground)" font-size="11" font-weight="600">Pure Rust view()</text>
+          <text x="77" y="182" text-anchor="middle" fill="var(--muted-foreground)" font-size="9.5">Typed tokens, no CSS</text>
+
+          <path d="M140 171 L162 171" stroke="var(--primary)" stroke-width="1.5" marker-end="url(#arrP)"/>
+
+          <rect x="164" y="148" width="150" height="46" rx="6" fill="var(--card)" stroke="var(--border)"/>
+          <text x="239" y="167" text-anchor="middle" fill="var(--foreground)" font-size="11" font-weight="600">Run In-Process</text>
+          <text x="239" y="182" text-anchor="middle" fill="var(--muted-foreground)" font-size="9.5">No display server needed</text>
+
+          <path d="M316 171 L338 171" stroke="var(--primary)" stroke-width="1.5" marker-end="url(#arrP)"/>
+
+          <rect x="340" y="148" width="148" height="46" rx="6" fill="var(--card)" stroke="var(--border)"/>
+          <text x="414" y="167" text-anchor="middle" fill="var(--foreground)" font-size="11" font-weight="600">Virtual Clock + Script</text>
+          <text x="414" y="182" text-anchor="middle" fill="var(--success)" font-size="9.5">100% deterministic steps</text>
+
+          <path d="M490 171 L512 171" stroke="var(--primary)" stroke-width="1.5" marker-end="url(#arrP)"/>
+
+          <rect x="514" y="148" width="150" height="46" rx="6" fill="var(--card)" stroke="var(--border)"/>
+          <text x="589" y="167" text-anchor="middle" fill="var(--foreground)" font-size="11" font-weight="600">Diff Tree + Exact PNG</text>
+          <text x="589" y="182" text-anchor="middle" fill="var(--success)" font-size="9.5">--tree &amp; --snap built in</text>
+
+          <defs>
+            <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted-foreground)"/>
+            </marker>
+            <marker id="arrP" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--primary)"/>
+            </marker>
+          </defs>
+        </svg>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h2>Why Agents Love Rune <span class="pill good">Big Wins</span></h2>
+        <ul class="clean">
+          <li><strong>No <code>RefCell</code>/borrow-checker fights:</strong> Agents write a clean <code>fn view(state) -&gt; El</code> instead of wiring dozens of mutable widget handles across closures.</li>
+          <li><strong>Compiler-checked styling:</strong> No separate 524-line CSS file where a typo silently fails. Colors, spacing, and radii are checked by Rust.</li>
+          <li><strong>Inspectable UI tree:</strong> Agents can dump a clean text map of every control's key, label, role, and checked state—much faster and more accurate than guessing from screenshots alone.</li>
+          <li><strong>Zero-flake animations &amp; timers:</strong> A virtual clock lets tests step forward by exact milliseconds instead of sleeping and hoping GTK settled.</li>
+          <li><strong>Transparent source code:</strong> Every Rune widget is plain Rust in Cargo's cache that an agent can read directly—unlike GTK's compiled C internals.</li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <h2>Where Agents Struggle with Rune <span class="pill warn">Real Catches</span></h2>
+        <ul class="clean">
+          <li><strong>Low built-in model memory:</strong> Frontier LLMs already know GTK4 deeply from years of training data. Rune is brand-new (late 2026), so agents must read Rune's docs and source files on disk first.</li>
+          <li><strong>Pre-release API churn:</strong> Updating your pinned Rune Git commit can break method names across UI files, creating recurring agent fix-up chores.</li>
+          <li><strong>Heavier fresh-worktree builds:</strong> T3 Code runs delegated agents in separate git worktrees. Compiling Rune's full <code>wgpu</code> + text stack from scratch in a cold worktree takes far longer than compiling thin GTK4 bindings (unless build caches are shared via <code>sccache</code> or a shared target dir).</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== TAB 4: PERFORMANCE ==================== -->
+  <section class="section" id="tab-perf">
+    <h2 class="section-heading">4. Performance &amp; Fitness for Sharpr's Features</h2>
+
+    <div class="card verdict">
+      <h2>The Biggest Match: Sharpr's Upcoming Workbench Sorting Canvas</h2>
+      <p>
+        You just approved <strong>Workbenches and Table Mode</strong> (decisions D50–D56): a full-window dark sorting canvas with smooth 5%–400% pointer-anchored zoom, up to 500 image cards, framed piles, crisp labels, lasso selection, and thumbnails that sharpen as you zoom in.
+      </p>
+      <p>
+        In <strong>GTK4</strong>, that requires building a custom low-level <code>GtkSnapshot</code> widget from scratch—hand-coding hit-testing, camera transforms, drag-and-drop feedback, keyboard navigation, and accessibility. In <strong>Rune</strong>, almost every piece of Table Mode is already a first-class primitive:
+      </p>
+      <div class="grid-3" style="margin-top:8px;">
+        <div class="stat-tile">
+          <div style="font-weight:700; margin-bottom:3px;">Built-in <code>ZoomPan</code></div>
+          <div class="muted">Cursor-anchored zoom, drag-pan, pinch gestures, and fit-to-bounds already exist in <code>rune-kit</code>.</div>
+        </div>
+        <div class="stat-tile">
+          <div style="font-weight:700; margin-bottom:3px;">120 Hz <code>Live&lt;f32&gt;</code></div>
+          <div class="muted">Pan and zoom offsets update directly on the GPU every frame without rebuilding the UI tree.</div>
+        </div>
+        <div class="stat-tile">
+          <div style="font-weight:700; margin-bottom:3px;">Slug Vector Text</div>
+          <div class="muted">Card badges (<code>ORIG</code>, <code>4K</code>, <code>upscaled</code>) stay razor-sharp at any zoom level—no blurry bitmaps.</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Surface-by-Surface Performance Comparison</h2>
+      <div class="tbl-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Sharpr Surface</th>
+              <th>Plain GTK4 Today</th>
+              <th>Rune (GPU-Rendered)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Filmstrip (1,000s of thumbs)</strong></td>
+              <td>Proven fast (<code>GtkListView</code> + custom visible-first scheduler; ~11 ms splice for 6,000 rows).</td>
+              <td>Supports virtualized lists and linear-light mipmaps (cleaner downscaling), but Sharpr's visible-first thumbnail scheduler would need careful re-wiring.</td>
+            </tr>
+            <tr>
+              <td><strong>4K / 8K / 270 MP Viewer &amp; Compare</strong></td>
+              <td>Proven safe: worker scales to screen size first, uploads full pixels only when zooming in.</td>
+              <td><strong>Needs testing!</strong> Rune's image atlas is great for thumbnails, but large wallpaper textures and CPU+GPU copy behavior (Issue #163) must be benchmarked on real 4K/8K files.</td>
+            </tr>
+            <tr>
+              <td><strong>Table Mode Sorting Canvas</strong></td>
+              <td>Doable via custom <code>GtkSnapshot</code> widget (Work Order item 45), but lots of custom geometry &amp; a11y code.</td>
+              <td><strong>Natural home:</strong> built-in <code>ZoomPan</code>, GPU transforms, Slug crisp text, smooth spring motion.</td>
+            </tr>
+            <tr>
+              <td><strong>Startup Time &amp; Idle RAM</strong></td>
+              <td>Very light on GNOME/Fedora because GTK4 system libraries are already resident in memory.</td>
+              <td>Way lighter than Electron (3–4× less RAM), but <strong>not automatically lighter than GTK4</strong> on Linux due to Vulkan/<code>wgpu</code> device &amp; memory pool startup.</td>
+            </tr>
+            <tr>
+              <td><strong>Color Accuracy &amp; Dark UI</strong></td>
+              <td>Solid sRGB &amp; PNG color metadata handling; zero-tinting dark canvas works well.</td>
+              <td>Oklab color math + anti-banding dithering; HDR/wide-gamut is most mature on macOS Metal, while Linux Wayland HDR is still evolving.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card caution">
+      <h2>The #1 Technical Question to Test Before Switching: Wallpaper Memory</h2>
+      <p>
+        Strata is a file manager—it mostly renders text rows, icons, and one small preview at a time. <strong>Sharpr is a high-resolution image workbench</strong> that holds hundreds of thumbnails plus 4K/8K/JXL/AVIF wallpapers simultaneously.
+      </p>
+      <p>
+        Rune recently tracked an important issue (<code>#163</code>) where image atlas pages kept a duplicate CPU copy in RAM alongside the GPU texture, and rapid scrolling could spike upload buffers. Although Rune is actively fixing this and offers <code>GpuMemoryPolicy</code> tuning, <strong>you should never switch an image app without benchmarking 500 real thumbnails + 8K zoom memory directly on your Fedora laptop.</strong>
+      </p>
+    </div>
+  </section>
+
+  <!-- ==================== TAB 5: PLUMBING & RISKS ==================== -->
+  <section class="section" id="tab-plumbing">
+    <h2 class="section-heading">5. Hidden Linux Plumbing &amp; Ecosystem Risks</h2>
+
+    <div class="card">
+      <h2>What Else GTK/GNOME Does for Sharpr (Outside Drawing Buttons)</h2>
+      <p class="muted">
+        Dropping GTK4 also means replacing several quiet Linux helper services from GLib/GIO/GDK. Filter by risk below:
+      </p>
+      <div class="filter-bar" id="plumbingFilters">
+        <button class="f-chip active" data-filter="all" type="button">All (10)</button>
+        <button class="f-chip" data-filter="high" type="button">Needs Testing (2)</button>
+        <button class="f-chip" data-filter="med" type="button">Medium Effort (4)</button>
+        <button class="f-chip" data-filter="low" type="button">Easy / Clean (4)</button>
+      </div>
+      <div class="tbl-wrap">
+        <table id="plumbingTable">
+          <thead>
+            <tr>
+              <th>Feature</th>
+              <th>GTK/GNOME Today</th>
+              <th>Pure-Rune Replacement</th>
+              <th>Risk</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr data-risk="high">
+              <td><strong>Copy Image to Clipboard</strong></td>
+              <td><code>gdk4::Clipboard</code></td>
+              <td>Rune clipboard API (must test large RGBA images on Wayland; Rune has had persistent clipboard thread quirks)</td>
+              <td><span class="pill risk">Test First</span></td>
+            </tr>
+            <tr data-risk="high">
+              <td><strong>Drag &amp; Drop Files</strong></td>
+              <td><code>gtk4::DragSource</code> / <code>DropTarget</code></td>
+              <td>Rune DnD (open Wayland native file-drop issues actively being fixed with Strata)</td>
+              <td><span class="pill risk">Test First</span></td>
+            </tr>
+            <tr data-risk="med">
+              <td><strong>System Trash + Undo</strong></td>
+              <td><code>gio::File::trash</code></td>
+              <td>Rust <code>trash</code> crate or <code>ashpd</code> portal (must preserve Flatpak host-trash Undo)</td>
+              <td><span class="pill warn">Medium</span></td>
+            </tr>
+            <tr data-risk="med">
+              <td><strong>Flatpak Packaging</strong></td>
+              <td>GNOME 50 runtime (GTK4 pre-built)</td>
+              <td>Freedesktop runtime + bundled Vulkan/<code>wgpu</code> crates &amp; larger <code>cargo-sources.json</code></td>
+              <td><span class="pill warn">Medium</span></td>
+            </tr>
+            <tr data-risk="med">
+              <td><strong>Accessibility &amp; High Contrast</strong></td>
+              <td>GTK4 native AT-SPI</td>
+              <td>Rune AccessKit + patched <code>accesskit_unix</code> (good progress, younger than GTK)</td>
+              <td><span class="pill warn">Medium</span></td>
+            </tr>
+            <tr data-risk="med">
+              <td><strong>Folder Watchers</strong></td>
+              <td><code>gio::FileMonitor</code></td>
+              <td>Rust <code>notify</code> crate (inotify on Linux; mature and reliable)</td>
+              <td><span class="pill warn">Medium</span></td>
+            </tr>
+            <tr data-risk="low">
+              <td><strong>Settings Storage</strong></td>
+              <td><code>gio::Settings</code> (dconf)</td>
+              <td>Simple JSON/TOML file + one-time import from existing dconf keys</td>
+              <td><span class="pill good">Easy</span></td>
+            </tr>
+            <tr data-risk="low">
+              <td><strong>Folder Picker Dialogs</strong></td>
+              <td><code>gtk4::FileDialog</code></td>
+              <td>Rune's built-in XDG Desktop Portal dialogs (already wires Wayland parent handles)</td>
+              <td><span class="pill good">Easy</span></td>
+            </tr>
+            <tr data-risk="low">
+              <td><strong>AVIF &amp; HEIC Decoding</strong></td>
+              <td><code>glycin</code> (with <code>gdk4</code> feature)</td>
+              <td>Keep <code>glycin</code> in headless raw-pixel mode (no GTK needed) or swap to Rust/C decoders</td>
+              <td><span class="pill good">Easy</span></td>
+            </tr>
+            <tr data-risk="low">
+              <td><strong>Wallslæd IPC (Relink)</strong></td>
+              <td><code>gio::DBusConnection</code></td>
+              <td>Pure Rust <code>zbus</code> crate (cleaner than GIO D-Bus)</td>
+              <td><span class="pill good">Easy</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h2>Why Upstream Responsiveness Cuts Both Ways</h2>
+        <ul class="clean">
+          <li><strong>The upside:</strong> Anomaly's team is active, modern, and open to external PRs (as Strata experienced). Getting a bug fixed can take days, not years.</li>
+          <li><strong>The catch:</strong> Rune's primary showcase is macOS (hand-tuned native Metal backend), while Linux runs on <code>wgpu</code>/Wayland. Early Linux adopters effectively help uncover and patch Linux edge cases.</li>
+          <li><strong>Stability trade-off:</strong> Rune is pre-release and pinned by Git commit. Every pull to pick up a bug fix can introduce breaking API changes—a maintenance tax GTK4 doesn't have.</li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <h2>Build Time Reality Check</h2>
+        <ul class="clean">
+          <li><strong>Cold full release builds are heavy:</strong> Rune documentation notes full LTO release builds can take <strong>25–60 minutes</strong> and ~10 GB RAM for a single build.</li>
+          <li><strong>Day-to-day coding is much faster:</strong> Using dev/quick release profiles (<code>release-quick</code> / <code>release-thin</code>) and Rune's hot-reload keeps normal iteration fast—once the build cache is warm.</li>
+          <li><strong>Tip for T3 Code:</strong> If you ever test Rune with delegated agents in parallel worktrees, share a Rust build cache (like <code>sccache</code>) so every agent doesn't rebuild <code>wgpu</code> from scratch.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <footer class="footnote">
+    Saved in <code>docs/research/gtk4-vs-rune.html</code> alongside <code>docs/research/gtk4-vs-rune.md</code> · Research snapshot from December 7, 2026.
+  </footer>
+
+</div>
+
+<script>
+(function() {
+  const root = document.getElementById('reportRoot');
+  const tabs = Array.from(document.querySelectorAll('.tab-btn'));
+  const sections = Array.from(document.querySelectorAll('.section'));
+  const toggleAllBtn = document.getElementById('toggleAllBtn');
+  const themeBtn = document.getElementById('themeBtn');
+
+  function selectTab(name) {
+    root.classList.remove('show-all');
+    toggleAllBtn.classList.remove('active');
+    toggleAllBtn.textContent = 'Show all';
+    tabs.forEach(btn => {
+      btn.setAttribute('aria-selected', btn.dataset.tab === name ? 'true' : 'false');
+    });
+    sections.forEach(sec => {
+      sec.classList.toggle('active', sec.id === 'tab-' + name);
+    });
+  }
+
+  tabs.forEach(btn => {
+    btn.addEventListener('click', () => selectTab(btn.dataset.tab));
+  });
+
+  toggleAllBtn.addEventListener('click', () => {
+    const showingAll = root.classList.toggle('show-all');
+    toggleAllBtn.classList.toggle('active', showingAll);
+    toggleAllBtn.textContent = showingAll ? 'Back to tabs' : 'Show all';
+    if (showingAll) {
+      tabs.forEach(btn => btn.setAttribute('aria-selected', 'false'));
+    } else {
+      selectTab('overview');
+    }
+  });
+
+  themeBtn.addEventListener('click', () => {
+    const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+    if (isLight) {
+      document.documentElement.removeAttribute('data-theme');
+      themeBtn.textContent = 'Light theme';
+    } else {
+      document.documentElement.setAttribute('data-theme', 'light');
+      themeBtn.textContent = 'Dark theme';
+    }
+  });
+
+  const fChips = Array.from(document.querySelectorAll('#plumbingFilters .f-chip'));
+  const pRows = Array.from(document.querySelectorAll('#plumbingTable tbody tr'));
+  fChips.forEach(chip => {
+    chip.addEventListener('click', () => {
+      const f = chip.dataset.filter;
+      fChips.forEach(c => c.classList.toggle('active', c === chip));
+      pRows.forEach(row => {
+        row.style.display = (f === 'all' || row.dataset.risk === f) ? '' : 'none';
+      });
+    });
+  });
+})();
+</script>
+</body>
+</html>
