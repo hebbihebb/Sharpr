@@ -29,6 +29,9 @@ use crate::ui::state::{AppState, ViewScope};
 use crate::ui::viewer::{ViewerPane, ZoomMode};
 
 mod background_indexing;
+/// Scripted sessions for `tools/baseline.py`; never in a shipped build.
+#[cfg(feature = "bench-script")]
+pub(crate) mod bench_script;
 mod bucket_repeat;
 mod bucket_sidebar;
 mod bucket_startup;
