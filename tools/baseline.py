@@ -35,8 +35,11 @@ IMAGE_TYPES = {'jpg', 'jpeg', 'jxl', 'png', 'gif', 'webp', 'tiff', 'tif', 'bmp',
 # As in bench_script.rs.
 BLANK_AFTER_MS = 3000
 VARIANTS = ('warm-idle', 'cold-idle', 'warm-active', 'cold-active')
+# The laptop has 15 GB and a desktop in use: a 9 GB cap once let the machine
+# run out of memory (December 7, 2026).
 MEMORY_SCOPE = ['systemd-run', '--user', '--scope', '--quiet',
-                '-p', 'MemoryMax=9G', '-p', 'MemorySwapMax=0']
+                '-p', 'MemoryMax=6G', '-p', 'MemorySwapMax=0']
+MEMORY_NEEDED_MB = 6000
 VISUAL_QUERIES = ['mountain lake at sunset', 'city street at night with neon lights',
                   'foggy forest in the morning', 'portrait painting of a woman']
 CHIP_QUERIES = [('chips-resolution', '4k png ', True), ('chips-aspect', '16:9 jpg ', True),
@@ -346,6 +349,39 @@ def tree_rss_kb(root):
     return total
 
 
+def available_mb():
+    for line in Path('/proc/meminfo').read_text().splitlines():
+        if line.startswith('MemAvailable:'):
+            return int(line.split()[1]) // 1024
+    return 0
+
+
+def wait_for_memory():
+    """Starts nothing heavy until enough memory is free."""
+    waited = 0
+    while available_mb() < MEMORY_NEEDED_MB:
+        if waited == 0:
+            print(f'waiting: {available_mb()} MB available, need {MEMORY_NEEDED_MB}', flush=True)
+        if waited >= 3600:
+            raise SystemExit('Not enough free memory for an hour; stopping.')
+        time.sleep(10)
+        waited += 10
+
+
+def cgroup_memory(pid):
+    """The run scope's peak, and how often it hit its cap or was OOM-killed."""
+    try:
+        group = Path(f'/proc/{pid}/cgroup').read_text().strip().split('::')[1]
+        if not group.endswith('.scope'):
+            return None
+        base = Path('/sys/fs/cgroup') / group.lstrip('/')
+        events = dict(line.split() for line in (base / 'memory.events').read_text().splitlines())
+        return {'peak_mb': int((base / 'memory.peak').read_text()) // (1 << 20),
+                'cap_hits': int(events['max']), 'oom_kills': int(events['oom_kill'])}
+    except (OSError, IndexError, KeyError, ValueError):
+        return None
+
+
 def run_app(binary, schemas, state, steps, plan, run_dir, timeout):
     run_dir.mkdir(parents=True, exist_ok=True)
     script = run_dir / 'script.json'
@@ -371,13 +407,19 @@ def run_app(binary, schemas, state, steps, plan, run_dir, timeout):
     command = [*MEMORY_SCOPE, sys.executable, str(REPO / 'tools/gtk-offscreen.py'), '--',
                'env', *[f'{k}={v}' for k, v in environment.items()],
                'sh', '-c', 'date +%s%3N > "$1"; exec "$2"', 'sh', str(stamp), str(binary)]
-    peak = 0
+    peak, group = 0, None
+    wait_for_memory()
+    # Flush the copy just made: the keyfile settings are written with fsync on
+    # the main thread, which would otherwise wait for it.
+    os.sync()
+    time.sleep(3)
     with (run_dir / 'output.log').open('w') as output:
         process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT,
                                    start_new_session=True)
         deadline = time.monotonic() + timeout
         while process.poll() is None:
             peak = max(peak, tree_rss_kb(process.pid))
+            group = cgroup_memory(process.pid) or group
             if time.monotonic() > deadline:
                 os.killpg(process.pid, signal.SIGKILL)
                 process.wait()
@@ -386,7 +428,8 @@ def run_app(binary, schemas, state, steps, plan, run_dir, timeout):
     events = load(log)
     if process.returncode != 0 or not any(e['event'] == 'script.done' for e in events):
         raise SystemExit(f'{run_dir}: the session did not finish (see output.log, bench.jsonl)')
-    meta = {'exec_unix_ms': int(stamp.read_text()), 'peak_tree_rss_kb': peak}
+    meta = {'exec_unix_ms': int(stamp.read_text()), 'peak_tree_rss_kb': peak,
+            'memory_scope': group}
     (run_dir / 'meta.json').write_text(json.dumps(meta))
     return events, meta
 
@@ -554,6 +597,7 @@ def metrics(events, meta):
         result[f'stalls_{name}_count'] = len(late)
         result[f'stalls_{name}_worst_ms'] = max(late, default=0)
 
+    notes['memory_scope'] = meta.get('memory_scope')
     done = named('script.done')[-1]['fields']
     result['peak_rss_mb'] = round(done['peak_rss_kb'] / 1024)
     result['peak_rss_with_children_mb'] = round(meta['peak_tree_rss_kb'] / 1024)
@@ -585,6 +629,15 @@ def limit(name, summary):
     return round(summary['median'] + allowance, 1)
 
 
+def spread(values):
+    """Maximum minus minimum; from five runs, without the one furthest from
+    the median, so a single stray run does not set the limit."""
+    if len(values) >= 5:
+        middle = statistics.median(values)
+        values = sorted(values, key=lambda v: abs(v - middle))[:-1]
+    return round(max(values) - min(values), 1)
+
+
 def summarize(runs):
     names = sorted({k for run in runs for k in run})
     table = {}
@@ -592,9 +645,42 @@ def summarize(runs):
         values = [run[name] for run in runs if name in run]
         table[name] = {'median': round(statistics.median(values), 1),
                        'min': min(values), 'max': max(values),
-                       'spread': round(max(values) - min(values), 1), 'n': len(values)}
+                       'spread': spread(values), 'n': len(values)}
         table[name]['limit'] = limit(name, table[name])
     return table
+
+
+def pool(directories, out):
+    """One report from the runs of several batches of the same plan."""
+    collected, problems, scopes = {}, {}, []
+    for directory in directories:
+        for path in sorted(directory.glob('*/metrics.json')):
+            label, cache, indexing, rep = path.parent.name.rsplit('-', 3)
+            data = json.loads(path.read_text())
+            key = (label, f'{cache}-{indexing}')
+            collected.setdefault(key, []).append(data['metrics'])
+            problems.setdefault(key, []).extend(
+                f'{directory.name} run {rep}: {p}' for p in data['problems'])
+            if data['notes'].get('memory_scope'):
+                scopes.append(data['notes']['memory_scope'])
+    if not collected:
+        raise SystemExit('No runs found')
+    builds = {}
+    for (label, variant), runs in collected.items():
+        builds.setdefault(label, {})[variant] = {
+            'runs': len(runs), 'metrics': summarize(runs),
+            'problems': problems[(label, variant)]}
+    environment_info = {'batches': ', '.join(d.name for d in directories)}
+    if scopes:
+        environment_info['memory scope, over the runs that recorded it'] = (
+            f'peak {max(s["peak_mb"] for s in scopes)} MB, '
+            f'cap hits {sum(s["cap_hits"] for s in scopes)}, '
+            f'OOM kills {sum(s["oom_kills"] for s in scopes)}, {len(scopes)} runs')
+    results = {'when': 'pooled', 'environment': environment_info, 'builds': builds}
+    out.mkdir(parents=True, exist_ok=True)
+    (out / 'results.json').write_text(json.dumps(results, indent=1))
+    (out / 'report.md').write_text(report_text(results))
+    print(f'report: {out / "report.md"}\nresults: {out / "results.json"}')
 
 
 def report_text(results):
@@ -636,8 +722,10 @@ def compare(base, new):
 
 def build_binary(out):
     print('Building the release binary with the bench-script feature...')
+    wait_for_memory()
     subprocess.run([*MEMORY_SCOPE, 'cargo', 'build', '--release', '--locked',
-                    '--features', 'bench-script'], cwd=CRATE, check=True)
+                    '--features', 'bench-script'], cwd=CRATE, check=True,
+                   env=dict(os.environ, CARGO_BUILD_JOBS='4'))
     target = out / 'sharpr'
     out.mkdir(parents=True, exist_ok=True)
     # The process name must stay `sharpr`.
@@ -686,6 +774,8 @@ def main():
     parser.add_argument('--reprepare', action='store_true',
                         help='copy the library data and fixtures again')
     parser.add_argument('--prepare-only', action='store_true')
+    parser.add_argument('--pool', nargs='+', type=Path, metavar='RUNS_DIR',
+                        help='report several finished batches together')
     parser.add_argument('--compare', nargs=2, type=Path, metavar=('BASE', 'NEW'),
                         help='check one results.json against another’s limits')
     args = parser.parse_args()
@@ -697,6 +787,9 @@ def main():
     out = args.out.resolve()
     if '.tmp' not in out.parts:
         raise SystemExit('--out must lie under a .tmp directory')
+    if args.pool:
+        pool([d.resolve() for d in args.pool], out / 'pooled')
+        return 0
     variants = [v for v in args.variants.split(',') if v]
     if set(variants) - set(VARIANTS):
         raise SystemExit(f'Variants are {", ".join(VARIANTS)}')

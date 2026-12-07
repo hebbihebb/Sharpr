@@ -200,6 +200,46 @@ To summarize a log, run `python3 tools/bench-summary.py [LOG.jsonl]`; without an
 
 To check filmstrip performance, do the same steps in the same folders before and after a change, using release builds, and compare the two summaries. The Phase 0 baseline is in `CURRENT_TASKS.md`.
 
+## Performance Baselines
+
+`tools/baseline.py` makes D56 checkable (Work Order item 41). It drives a release build through one fixed browse-and-search session, off screen, and reports medians, run-to-run spread and a regression limit for each metric.
+
+```bash
+python3 tools/baseline.py                      # build this checkout; 3 runs of each variant, about 30 minutes
+python3 tools/baseline.py --reps 5 --variants warm-idle,cold-idle
+# Paired comparison, the right check for a change: build each side, keep each binary, then
+python3 tools/baseline.py --binary before=PATH --binary after=PATH
+python3 tools/baseline.py --compare OLD/results.json NEW/results.json
+python3 tools/baseline.py --pool RUNS_DIR RUNS_DIR   # one report from several batches
+```
+
+- **Build:** the session is driven from inside the app by `src/ui/window/bench_script.rs`, compiled only with `--features bench-script` and idle unless `SHARPR_BENCH_SCRIPT` is set; shipped builds do not contain it. For `--binary`, build with `cargo build --release --locked --features bench-script` and copy `target/release/sharpr` aside. A build of a commit older than this tool cannot be measured.
+- **Data:** the first run copies the live data, cache and settings into `.tmp/baselines/template/` (databases opened read-only; the settings go into a keyfile, reduced to the active library), then primes the copy's index and thumbnails. Every run starts from a fresh copy of that template. `--reprepare` takes a new copy. The pictures are only read; the report says whether any image under the roots changed while it ran.
+- **Folders:** three frozen fixtures made from reflink copies (small: 40 images; large: 2,400; mixed: JPEG, PNG, WebP, JPEG XL, GIF, BMP, TIFF, AVIF, no HEIC), plus the library's own largest folders for startup, stepping and rapid switching. They are recorded in `plan.json`; numbers compare only between runs with the same plan.
+- **Isolation:** each run is one app instance under `tools/gtk-offscreen.py` (private compositor, D-Bus and runtime directory) inside a 6 GB `systemd-run` scope without swap; no build or run starts until 6,000 MB are available (the release build uses 4 jobs). The tool refuses to start while Sharpr is running and refuses a library with a root under `~/Network`.
+- **Variants:** `warm`/`cold` is Sharpr's and the desktop's thumbnail caches present or empty (the operating system's file cache is not dropped). `idle` starts measuring once indexing has finished; `active` removes half the search vectors and all real-detail estimates from the run's copy, so both services work throughout. Startup is over before background indexing begins, so it is the same in both.
+- **Reports:** `.tmp/baselines/runs/<time>/report.md` and `results.json`; each run keeps its bench log, script and `metrics.json`. They are not in Git.
+
+What the metrics mean:
+
+| Metric | From → to |
+| --- | --- |
+| `startup_*` | the program starting (`exec_to_folder`) or `main` (the others) → first folder ready, first image drawn, visible thumbnails filled |
+| `open_<folder>_*`, `switch<n>_*` | folder chosen → `folder.open.ready`, image drawn, visible thumbnails filled |
+| `thumbnail_scroll_*`, `thumbnail_folder_change_*` | scroll jump or folder choice → `thumbnail.apply` for each row then on screen that was not already filled |
+| `jump_fill_*`, `fling_stop_to_thumbnails_ms` | scroll jump, or the end of a fling → every row on screen filled |
+| `blank_visible_rows` | rows on screen that nothing filled within 3 s |
+| `viewer_<folder>_p50/p95`, `viewer_burst_*` | Alt+Right → the next image drawn (60 single presses; the last of 25 presses 33 ms apart) |
+| `search_*` | text put in the search box → results shown; includes the entry's 150 ms delay. `visual_first` also starts the model server |
+| `stalls_*` | `mainloop.stall` events (50 ms or more), before and after the first folder is ready |
+| `peak_rss_mb`, `peak_rss_with_children_mb` | Sharpr's high-water mark; sampled total with `llama-server` and image loaders (graphics memory not counted) |
+
+**Regression limit:** a metric fails when its median exceeds the baseline median plus the largest of 5%, twice the baseline's spread, and a floor. Spread is maximum minus minimum; from five runs it leaves out the one run furthest from the median. The floors are 16 ms for times, 25 MB for memory, 1 for counts, 25 ms for the worst stall.
+
+**Limits of the numbers:** the off-screen display uses GTK's Cairo renderer, not the desktop's graphics-card renderer; keys and scrolling are made inside the app, so input handling before the shortcut is not timed; and they depend on this laptop and library. Compare only runs from the same machine and plan, preferably paired, with nothing else heavy running.
+
+The workflow abilities to keep are listed in `parity-checklist.md`.
+
 ## Rust Conventions
 
 - Prefer simple, idiomatic code: exhaustive `match`, and enums that make invalid states unrepresentable. Add traits only at real boundaries.
