@@ -53,7 +53,7 @@ The product vision, firm requirements, workflows, UX principles, non-goals, and 
 
 ## Next Evolution: Workbenches
 
-Planning in progress (December 7, 2026). The direction, decisions and milestones are being written up in `docs/reference/workbenches.md`; until then the working drafts are outside the repository.
+Approved December 7, 2026 (D50–D56). What and why: `docs/reference/workbenches.md`. Items 41–50 below build it in order: first a measured baseline and a green `./check.sh`, then a native canvas spike that must pass its gates, then Workbench folders, Send Home, live reconciliation and the canvas itself. Items 36 and 37 can run alongside.
 
 ## Work Order
 
@@ -69,6 +69,16 @@ A brief states **Goal** (what must work), **Done when** (the evidence that ends 
 | 24 | Non-UTF-8 paths. **Skipped for now by the user, October 19, 2026** | Opus high |
 | 36 | Dark only (D46): Sharpr always runs dark whatever the desktop's setting; light-mode-only CSS and code paths go, high contrast stays; the off-screen GTK screenshots drop their light captures | Sonnet low |
 | 37 | Leave Libadwaita, piece by piece (D46): inventory what Libadwaita still provides (toasts with Undo, confirmation dialogs, split views and breakpoints, sheets and rows, the style manager, accent and high contrast) and propose, with the user, the order and the Sharpr component that replaces each; each replacement then becomes its own row. Toasts carry trash and move Undo, so their replacement keeps every Undo path working | Opus medium |
+| 41 | Baselines (B0): paired release bench runs and a workflow parity checklist on a copy of the library, recorded before any dependency or feature change | Sonnet high |
+| 42 | SQLite advisory RUSTSEC-2026-0459: bump rusqlite / libsqlite3-sys (≥ 0.39) / r2d2_sqlite, regenerate Flatpak sources, migration fixture, compare with item 41 | Sonnet high |
+| 43 | The four glycin-sandbox AVIF/HEIC encode test failures: reproduce on the unchanged baseline, fix or document; keep the tests | Sonnet high |
+| 44 | Seam plan for item 21 with the user: which pieces of `setup`/`build_ui` the Workbench and canvas wiring need; extractions as separate commits | Opus medium |
+| 45 | Native canvas spike: a throwaway GTK4 `GtkSnapshot` board with 500 real thumbnails, measured against the gates in `workbenches.md` | Opus high |
+| 46 | Workbench folders and Send to Work (D51): schema v3, `Work/` discovery, `originals/` move with origin record and Undo, `Work` sidebar section, recursive listing, `+ Subfolder`, Compare from a Workbench | Opus high |
+| 47 | Send Home and links (D50, D52): the two-way move, naming, buckets, Wallslæd, readout link, Undo, failure cases | Opus high |
+| 48 | Live reconciliation and outside moves (D52, D55): Arrived tray feed, outside-moved winners, same-folder near-duplicate flag, search relationships | Opus medium |
+| 49 | Table Mode canvas core (D53): navigation, LOD, selection, Peek, Compare and return, card actions, built from the spike | Opus high |
+| 50 | Piles and grouping (D53, D54): piles, persistence, first-open grouping, Auto-Group, Explode, suggested labels, Save Pile as Bucket | Opus high |
 
 ## Item Briefs
 
@@ -84,6 +94,30 @@ Open items only.
 - **Done when:** one such file survives each of those in a test.
 - **Guardrails:** schema changes are additive, so add a byte column beside the text one. Low value: **ask the user before starting.**
 
+**41. Baselines.**
+- **Goal:** numbers that make D56 checkable.
+- **Done when:** paired release runs on a library copy (cold/warm cache, idle/active indexing) record p95 input-to-viewer, visible-thumbnail latency, folder open, search time, GTK stalls and peak memory with their run-to-run spread, and the parity checklist in `workbenches.md` is written as a repeatable script or checklist; results in `CURRENT_TASKS.md`.
+- **Guardrails:** library copy only; one heavy job at a time in a memory-capped scope.
+
+**45. Native canvas spike.**
+- **Goal:** prove the canvas can be smooth and bounded in GTK4 on this laptop before any feature is built on it.
+- **Done when:** the spike meets every gate in `workbenches.md` (Proving gates, 2), with the numbers and a short screen recording or screenshots in `CURRENT_TASKS.md`; or the item stops and records what failed.
+- **Guardrails:** spike branch, never merged as is; no schema or user-data writes; reuse the thumbnail worker and caches through a capped lane that yields to the filmstrip; study Rnote's rendering approach.
+
+**46. Workbench folders and Send to Work.**
+- **Goal:** the user sends one or more images to work and finds them in `~/Pictures/Work/<name>/originals/`, with every Workbench (also hand-made ones) listed and browsable.
+- **Done when:** migration tests (pre-membership and migrated fixtures, failed backup, interruption, repeat start, newer-version refusal) pass; Send to Work and its Undo keep bytes and buckets; folder substitution, disk full and crash between file and database are tested; baselines hold.
+- **Guardrails:** moves are exclusive and verified; enabled local roots only; symlinks, nested mounts and lossy paths rejected.
+
+**47. Send Home and links.**
+- **Goal:** the winner goes home under `<stem>-<suffix>`, the original moves into `originals/`, and the link survives restarts.
+- **Done when:** concurrent sends, reused names, identical copies, a missing Workbench, a database failure after the move (retry links without moving again) and Replace with upgrade (D49) on a linked file are tested; Wallslæd follows; Undo restores both files and buckets.
+
+**49–50. Canvas and piles.**
+- **Goal:** the accepted prototype, natively, at the spike's measured performance.
+- **Done when:** the D53/D54 behaviour in `workbenches.md` works by pointer and keyboard; layouts persist for Workbenches; leaving restores selection, focus and zoom; the spike gates and baselines still hold; a GTK workflow covers pile → Compare → Send Home.
+- **Guardrails:** the user tries each build before the next; one owner model per item and a different provider reviews.
+
 ## Backlog
 
 Optional. Pick something up when work touches that area, or the user asks.
@@ -96,6 +130,8 @@ Optional. Pick something up when work touches that area, or the user asks.
 
 - Found November 25, 2026, during Work Order items 39/40, and failing on `main` too: (1) the four AVIF/HEIC tests that encode through glycin's sandbox (`export::tests::avif_and_heic_crops_keep_their_format` and three others) fail on this machine with "zbus i/o error … Setting process memory limit / libnuma: node 0 not allowed", which looks environmental (the sandbox under the current OS), not a code change; (2) `cargo deny check` reports RUSTSEC-2026-0459 (C SQLite CVE in `libsqlite3-sys`, through `rusqlite` with `bundled`), which needs a `rusqlite` update or an ignore with a reason.
 - GTK test harness: `crop_and_export_choices_cover_menus_guide_fullscreen_and_keyboard` once compared the wrong crop's pixels during a full off-screen run (November 25, 2026); it passed alone. Make its choice of the new output file deterministic if it recurs.
+- Work Strip (Workbench research, December 7): a docked strip under the viewer showing the selected image's Workbench while browsing elsewhere. Consider after the canvas is in use.
+- A `-work` filter word to leave `Work/` out of whole-library search (D55 follow-up, December 7).
 - Learning the user's taste from Wallslæd likes and "never show" choices (user, November 25). Wallslæd records no view or skip history today, so it would first have to.
 - An "Open in Sharpr" item in Wallslæd's menu (user, November 25). It would reopen D34 (Sharpr is library-only).
 - Replace with upgrade across drives (D49): today a pair on another filesystem is skipped; a copy-then-trash path would need its own safety design.

@@ -10,6 +10,7 @@ Project-specific instructions for Sharpr (shared workflow, Single-Pick Validatio
 4. `docs/reference/architecture.md`: modules, threading, persistence, and invariants. Read before any non-trivial change.
 5. `docs/reference/development.md`: build, run, test, verification, packaging, and native launcher.
 6. `docs/reference/design.md` and `docs/reference/ui-gtk.md`: read before UI work.
+7. `docs/reference/workbenches.md`: the planned Workbench and sorting-canvas evolution (D50–D56). Read before working on it.
 
 `README.md` is for GitHub readers; `docs/archive/` is historical only. Precedence: this file → `product.md` → `ROADMAP.md`. Product decisions change only with user approval and a decision-log entry.
 
@@ -29,7 +30,8 @@ Sharpr is a fast, offline Linux app for finding, curating, and preparing wallpap
 - **Disabled folders are excluded** from every scan, index, search, view, and write path.
 - **Folders are the source of truth.** Caches, thumbnails, dimensions, hashes, and vectors are rebuildable; tags and bucket membership are user data.
 - **Offline only.** No runtime network calls, downloads, or external inference. Sole exception: loopback `llama-server` child process managed by Sharpr for visual search (D23/D24, user-installed models).
-- **No generated tags.**
+- **No generated tags.** Suggested pile labels on the sorting canvas are not tags (D54).
+- **No regressions (D56).** No change may degrade current performance or abilities; prove large features with research and a prototype first.
 
 ## Project Rules & Git
 

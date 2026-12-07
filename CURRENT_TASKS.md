@@ -4,12 +4,11 @@
 
 **Branch:** `docs/next-evolution` (docs only, no code). **Lead:** Claude Opus 5.5 in T3 Code, with Gemini 4 Neon (interaction design, canvas prototype) and GPT-6.2 Sol (systems and feasibility, plan critique).
 
-**State (December 7, 2026):** the user accepted the direction (Workbenches in `~/Pictures/Work/` plus a zoomable sorting canvas), answered the open questions, and called the canvas design "really impressive". The canvas spec and prototype are being revised with the user's notes (Ctrl+drag pans anywhere, Auto-Group and Explode, Send to Work into `Work/<image>/originals/`, winner named original stem plus suffix).
+**State (December 7, 2026):** the user accepted the Workbench direction and the canvas prototype ("really impressive"). The design is written up in `docs/reference/workbenches.md` (decisions D50–D56 in `product.md`, research and prototype in `docs/research/workbenches/`), and the build order is Work Order items 41–50 in `ROADMAP.md`.
 
 **Next:**
-1. Write the accepted design into `docs/reference/workbenches.md`, add the decisions to `product.md`, and put the milestones in the `ROADMAP.md` Work Order.
-2. The user accepts the docs branch; merge into `main`.
-3. First build items: baselines (B0), then the SQLite advisory and glycin test failures, so `./check.sh` is green before any feature work.
+1. The user accepts the docs branch; merge it into `main`.
+2. Item 41 (baselines), then 42 and 43 so `./check.sh` is green; item 45 (canvas spike) can start after 41.
 
 ## Recently accepted and merged
 
