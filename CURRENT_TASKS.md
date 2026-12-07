@@ -1,13 +1,12 @@
 # Current Tasks
 
-## Active: Workbench evolution, item 41 (baselines)
+## Active: Workbench evolution (integration branch `feature/workbench-canvas`)
 
-**Branch:** `feature/baselines` (implemented and verified December 7, 2026; not accepted or merged). **Lead:** Claude Opus 5.5 in T3 Code, with Gemini 4 Neon (interaction design, canvas prototype) and GPT-6.2 Sol (systems and feasibility, plan critique).
+**Lead:** Claude Opus 5.5 in T3 Code. Builds and tests run on gigabyte (`tools/gigabyte.sh`), measurements on the laptop. Nothing merges into `main` until the user accepts.
 
-**Built:** `tools/baseline.py` (how to rerun: `development.md`, Performance Baselines), a session driver compiled only with the `bench-script` feature, and `docs/reference/parity-checklist.md`. No shipped behaviour changed.
-
-**Next:**
-1. Review and merge item 41, then 42 and 43 so `./check.sh` is green; item 45 (canvas spike) can start after 41.
+- **Done on the branch:** remote build workflow (`8af60a9`); item 41 baselines (`e2adb26`, merged `1c34f04`); item 44 seam plan (no `setup()` split needed; Table Mode follows Compare's pattern).
+- **Running:** items 42+43 green `./check.sh` (`fix/green-check`); item 45 canvas spikes, GTK4 (`spike/canvas-gtk`) and Rune (`spike/canvas-rune`) side by side, same protocol (user's choice, December 7).
+- **Next:** the user picks the canvas framework from the spike numbers; then 46–50.
 
 ## Baseline (D56), December 7, 2026
 
