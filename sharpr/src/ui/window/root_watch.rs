@@ -561,7 +561,10 @@ impl SharprWindow {
 
     /// New images in the open Workbench, already in its rows. Table Mode's
     /// Arrived tray takes them from here.
-    pub(super) fn workbench_arrived_paths(&self, _workbench_id: i64, _paths: &[PathBuf]) {
+    pub(super) fn workbench_arrived_paths(&self, workbench_id: i64, paths: &[PathBuf]) {
+        if self.table_browse_scope() == Some(ViewScope::Workbench(workbench_id)) {
+            self.table_files_arrived(paths.to_vec());
+        }
         self.refresh_table_files();
     }
 

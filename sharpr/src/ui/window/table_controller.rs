@@ -27,6 +27,14 @@ pub(super) struct TableController {
     retained: RefCell<Option<(Source, BoardSession)>>,
     mirrored: RefCell<Option<HashSet<PathBuf>>>,
     return_generation: Cell<u64>,
+    /// The open board's Workbench persistence; `None` for session-only boards.
+    pub(super) persist: RefCell<Option<super::table_workbench::Persist>>,
+    pub(super) saver: RefCell<Option<super::table_workbench::Saver>>,
+    /// Bumped when a new board opens, so late worker replies are dropped.
+    pub(super) load_generation: Cell<u64>,
+    pub(super) labels_running: Cell<bool>,
+    /// The label model couldn't run this session; don't keep trying.
+    pub(super) labels_unavailable: Cell<bool>,
 }
 
 impl SharprWindow {
@@ -37,8 +45,19 @@ impl SharprWindow {
             retained: RefCell::new(None),
             mirrored: RefCell::new(None),
             return_generation: Cell::new(0),
+            persist: RefCell::new(None),
+            saver: RefCell::new(None),
+            load_generation: Cell::new(0),
+            labels_running: Cell::new(false),
+            labels_unavailable: Cell::new(false),
         });
         self.imp().table.replace(Some(table.clone()));
+        let weak = self.downgrade();
+        table.page.canvas.set_edit_handler(Some(Rc::new(move || {
+            if let Some(window) = weak.upgrade() {
+                window.table_board_edited();
+            }
+        })));
 
         for (name, apply) in [
             ("table", Self::toggle_table as fn(&Self)),
@@ -50,6 +69,9 @@ impl SharprWindow {
             ("table-peek", Self::table_peek),
             ("table-explode", Self::table_explode),
             ("table-fit-selection", Self::table_fit_selection),
+            ("table-auto-group", Self::table_auto_group),
+            ("table-fold", Self::table_fold),
+            ("table-save-pile-bucket", Self::table_save_pile_bucket),
         ] {
             let action = gio::SimpleAction::new(name, None);
             if name == "table-compare" {
@@ -107,12 +129,14 @@ impl SharprWindow {
         if stack.visible_child_name().as_deref() != Some("viewer") {
             return;
         }
+        let workbench = self.selected_workbench();
         let (mut source, images, selected, explicit, focus_path) = {
             let state = self.imp().state.borrow();
             let selected = state.selected_paths.clone();
             let multi = selected.len() >= 2;
             let folder = match &state.scope {
                 ViewScope::Folder(folder) => Some(folder.as_path()),
+                ViewScope::Workbench(_) => workbench.as_ref().map(|w| w.folder.path.as_path()),
                 _ => state.library.current_folder.as_deref(),
             };
             let mut seen = HashSet::new();
@@ -191,6 +215,11 @@ impl SharprWindow {
                 .page
                 .canvas
                 .select_paths(&selected, focus_path.as_deref());
+            // Only a whole Workbench keeps its layout (D57); every other
+            // board is session-only.
+            let persistent = workbench
+                .filter(|w| source.scope == ViewScope::Workbench(w.id) && source.members.is_none());
+            self.table_board_opened(&table, persistent);
         }
 
         let focus = gtk4::prelude::GtkWindowExt::focus(self);
@@ -228,6 +257,7 @@ impl SharprWindow {
         table
             .return_generation
             .set(table.return_generation.get().wrapping_add(1));
+        self.table_save_on_leave(&table);
         if let Some(board) = table.page.canvas.suspend() {
             table.retained.replace(Some((saved.source.clone(), board)));
         }
@@ -320,6 +350,8 @@ impl SharprWindow {
             gdk4::Key::F2 if !ctrl => self.table_rename(),
             gdk4::Key::Delete if !ctrl && !shift => self.table_trash(),
             gdk4::Key::m if !ctrl => table.page.toggle_minimap(),
+            gdk4::Key::a if !ctrl => self.table_auto_group(),
+            gdk4::Key::b if ctrl && !shift => self.table_save_pile_bucket(),
             gdk4::Key::Menu | gdk4::Key::F10 if !ctrl && (key == gdk4::Key::Menu || shift) => {
                 table.page.keyboard_menu()
             }
@@ -345,7 +377,7 @@ impl SharprWindow {
         glib::Propagation::Stop
     }
 
-    fn table_for_action(&self) -> Option<Rc<TableController>> {
+    pub(super) fn table_for_action(&self) -> Option<Rc<TableController>> {
         (self.table_active()
             && self.visible_dialog().is_none()
             && self.crop_session().is_none()
@@ -503,6 +535,7 @@ impl SharprWindow {
             }
             table.page.canvas.add_copy(source, output, size);
         }
+        self.table_board_edited();
     }
 
     pub(super) fn refresh_table_files(&self) {
@@ -538,6 +571,10 @@ impl SharprWindow {
                 }
             }
         }
+        if !live {
+            table.page.remove_arrived(paths);
+        }
+        self.table_board_edited();
     }
 
     pub(super) fn table_file_renamed(&self, old: &Path, new: &Path) {
@@ -559,6 +596,7 @@ impl SharprWindow {
                 }
             }
         };
+        self.table_board_edited();
     }
 
     pub(super) fn leave_table_for_scope_change(&self) {

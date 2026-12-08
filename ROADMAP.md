@@ -78,7 +78,7 @@ A brief states **Goal** (what must work), **Done when** (the evidence that ends 
 | 47 | **Done December 8** (`feature/workbench-canvas`): Send Home (`Ctrl+Shift+P`), naming, D57 second-winner + "Keep both", buckets, Wallslæd `Relink`, D49 Replace link carry-over, `Work: … ↗` readout link + reopen, Undo | Neon high |
 | 48 | **Done December 8** (`t3/live-reconcile-workbench-search`): live reconciliation, Krita/GIMP in-place edit refresh, outside-moved winners with "Move original to Work & link" / "Keep both", search relationships (`In Work/…`, `rejected/` last, `-work`). The Arrived tray itself is wired with item 50 (`workbench_arrived_paths`) | Sonnet high |
 | 49 | **Core done December 8** (`feature/workbench-canvas`, item 49a): Table Mode canvas core, navigation, LOD, selection, Peek, Compare return target, card actions, minimap, Tidy/snapping, named layout Undo, session retention | Sol high |
-| 50 | Piles and grouping (D53, D54): Workbench SQLite layout persistence, `ORIG` cues, folded piles, first-open similarity grouping, Auto-Group, Explode, suggested labels, Save Pile as Bucket, pile → Compare → Send Home workflow | Opus high |
+| 50 | **Done December 8** (`feature/workbench-canvas`): Workbench SQLite layout persistence, `ORIG` cues, folded piles, first-open similarity grouping, Auto-Group, Explode, offline suggested labels, Save Pile as Bucket, Arrived tray, pile → Compare → Send Home workflow | Opus high |
 
 ## Item Briefs
 

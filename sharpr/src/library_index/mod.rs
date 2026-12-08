@@ -16,9 +16,13 @@ mod outside_moves;
 pub use outside_moves::WorkbenchRecords;
 mod schema;
 mod workbench;
+mod workbench_board;
 use crate::db_version::{BUCKET_MEMBERSHIP_VERSION, PRE_MEMBERSHIP_VERSION, WORKBENCH_VERSION};
 use schema::initialize_schema;
 pub use workbench::{SendHomeCommit, SendHomeDbOutcome, StoredWorkbenchLink};
+#[cfg(test)]
+pub(crate) use workbench_board::tests::workbench_index;
+pub use workbench_board::{StoredBoard, StoredCard, StoredPile};
 
 const LEGACY_SCHEMA_META_VERSION: &str = "3";
 
