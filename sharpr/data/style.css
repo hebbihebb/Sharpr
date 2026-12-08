@@ -423,6 +423,19 @@ window.sharpr .sharpr-compare-count {
   color: alpha(currentColor, 0.65);
   margin-left: 4px;
 }
+/* Table Mode's Arrived tray: files waiting to be placed, on the OSD surface. */
+window.sharpr .sharpr-arrived {
+  padding: 4px 6px;
+  border-radius: var(--sharpr-radius);
+  background-color: var(--sharpr-osd-bg);
+  box-shadow: inset 0 0 0 1px var(--sharpr-osd-line);
+  font-family: var(--sharpr-mono);
+  color: var(--sharpr-text);
+}
+window.sharpr .sharpr-arrived-list {
+  padding: 0 6px 2px 6px;
+  color: var(--sharpr-text-2);
+}
 window.sharpr .sharpr-compare-caption,
 window.sharpr .sharpr-compare-error {
   padding: 5px 9px;

@@ -53,6 +53,7 @@ mod replace_controller;
 mod search_controller;
 mod similar_controller;
 mod table_controller;
+mod table_workbench;
 mod tag_controller;
 
 // ---------------------------------------------------------------------------
@@ -1195,6 +1196,7 @@ impl SharprWindow {
             st.settings.window_height = h;
             st.settings.save();
             drop(st);
+            win.flush_table_layout();
             win.stop_file_jobs();
             glib::Propagation::Proceed
         });

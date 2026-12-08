@@ -7,5 +7,7 @@ pub mod board;
 pub mod camera;
 pub mod geom;
 pub mod grid;
+pub mod grouping;
 pub mod layout;
 pub mod lod;
+pub mod persist;

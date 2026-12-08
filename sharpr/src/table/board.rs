@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 
 use super::geom::Rect;
 use super::grid::SpatialGrid;
-use super::layout::{card_size, pile_layout, starting_grid, GRID_GAP, PILE_PAD};
+use super::layout::{
+    card_size, pile_layout, shelf_pack, starting_grid, FOLDED_H, FOLDED_W, GRID_GAP, PILE_PAD,
+};
 
 pub type CardId = u32;
 pub type PileId = u32;
@@ -34,7 +36,87 @@ pub struct Pile {
     pub id: PileId,
     pub frame: Rect,
     pub members: Vec<CardId>,
+    /// The user's own name; empty while unnamed. Never written by grouping.
     pub title: String,
+    /// Collapsed to a compact chip; its cards are hidden and not hit.
+    pub folded: bool,
+    /// Made by first-open grouping or Auto-Group, so it may carry a
+    /// suggested label (D54). A user-made pile never gets one.
+    pub auto: bool,
+    /// The suggested label (`~ Mountain dawn`), shown only while unnamed.
+    pub suggested: Option<String>,
+    /// The best label's score once scored; `None` until (re)scored.
+    pub confidence: Option<f32>,
+}
+
+impl Pile {
+    fn new(id: PileId, frame: Rect) -> Self {
+        Self {
+            id,
+            frame,
+            members: Vec::new(),
+            title: String::new(),
+            folded: false,
+            auto: false,
+            suggested: None,
+            confidence: None,
+        }
+    }
+
+    /// The header text before the count: the user's title, else a
+    /// suggested label marked with `~`, else nothing.
+    pub fn display_title(&self) -> Option<String> {
+        if !self.title.is_empty() {
+            Some(self.title.clone())
+        } else {
+            self.suggested.as_ref().map(|label| format!("~ {label}"))
+        }
+    }
+
+    /// What Save Pile as Bucket… offers as the name.
+    pub fn bucket_name(&self) -> String {
+        if !self.title.is_empty() {
+            self.title.clone()
+        } else {
+            self.suggested.clone().unwrap_or_default()
+        }
+    }
+}
+
+/// A pile as persisted for a Workbench (positions in world units).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedPile {
+    pub id: PileId,
+    pub title: String,
+    pub auto: bool,
+    pub suggested: Option<String>,
+    pub confidence: Option<f32>,
+    pub folded: bool,
+    pub frame: Rect,
+}
+
+/// A card's persisted place: its top-left corner, pile and drawing rank.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedCard {
+    pub id: CardId,
+    pub at: (f64, f64),
+    pub pile: Option<PileId>,
+    pub z: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SavedLayout {
+    pub piles: Vec<SavedPile>,
+    pub cards: Vec<SavedCard>,
+}
+
+/// A pile that first-open grouping wants made.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlannedPile {
+    pub members: Vec<CardId>,
+    pub title: String,
+    pub folded: bool,
+    pub auto: bool,
 }
 
 /// Something drawn at the top level: a loose card or a whole pile.
@@ -131,6 +213,11 @@ impl Board {
         board
     }
 
+    /// Every card ever on the board, live or not: ids run below this.
+    pub fn card_count(&self) -> usize {
+        self.cards.len()
+    }
+
     pub fn len(&self) -> usize {
         self.live_cards().count()
     }
@@ -182,12 +269,9 @@ impl Board {
     /// Leave the card's layout slot and pile order available for file-job Undo.
     pub fn set_live(&mut self, path: &Path, live: bool) -> Option<CardId> {
         let id = self.id_for(path)?;
-        let card = &mut self.cards[id as usize];
-        card.live = live;
-        if live {
-            self.grid.insert(id, &card.rect);
-        } else {
-            self.grid.remove(id);
+        self.cards[id as usize].live = live;
+        self.sync_grid(id);
+        if !live {
             self.selection.remove(&id);
             if self.focus == Some(id) {
                 self.focus = None;
@@ -230,14 +314,98 @@ impl Board {
             path,
             live: true,
         });
-        self.grid.insert(id, &rect);
         if let Some(pid) = pile {
-            self.attach(pid, &[id]);
+            if let Some(pile) = self.pile_mut(pid) {
+                pile.members.push(id);
+            }
+            self.membership_changed(pid);
+            self.reflow(pid);
         } else {
             self.order.push(Item::Card(id));
         }
+        self.sync_grid(id);
         self.rerank();
         id
+    }
+
+    /// Adds a loose card for a file that arrived, top-left at `at`. Layout
+    /// history keeps it where it was placed.
+    pub fn add_card(&mut self, path: PathBuf, image: (u32, u32), at: (f64, f64)) -> CardId {
+        let id = self.cards.len() as CardId;
+        let (w, h) = card_size(image.0, image.1);
+        let rect = Rect::new(at.0, at.1, w, h);
+        for (_, layout) in self.undo.iter_mut().chain(&mut self.redo) {
+            layout.rects.push(rect);
+            layout.pile_of.push(None);
+            layout.order.push(Item::Card(id));
+        }
+        self.cards.push(Card {
+            rect,
+            image,
+            pile: None,
+            path,
+            live: true,
+        });
+        self.order.push(Item::Card(id));
+        self.sync_grid(id);
+        self.rerank();
+        id
+    }
+
+    /// Brings a card back as a loose card at `at` (an arrived file that
+    /// was held off the board), on top of everything.
+    pub fn place(&mut self, id: CardId, at: (f64, f64)) {
+        self.detach(&[id]);
+        let card = &mut self.cards[id as usize];
+        card.rect = Rect::new(at.0, at.1, card.rect.w, card.rect.h);
+        let rect = card.rect;
+        // Placing is no layout step: history keeps it where it lands.
+        for (_, layout) in self.undo.iter_mut().chain(&mut self.redo) {
+            let was = layout.pile_of[id as usize].take();
+            if let Some(pile) = layout.piles.iter_mut().find(|p| Some(p.id) == was) {
+                pile.members.retain(|&m| m != id);
+            }
+            layout.rects[id as usize] = rect;
+            if !layout.order.contains(&Item::Card(id)) {
+                layout.order.push(Item::Card(id));
+            }
+        }
+        let card = &mut self.cards[id as usize];
+        card.live = true;
+        self.order.push(Item::Card(id));
+        self.sync_grid(id);
+        self.rerank();
+    }
+
+    /// Whether the card takes part in hit tests, lasso and keyboard focus:
+    /// live and not hidden inside a folded pile.
+    pub fn is_shown(&self, id: CardId) -> bool {
+        let card = &self.cards[id as usize];
+        card.live
+            && !card
+                .pile
+                .and_then(|pid| self.pile(pid))
+                .is_some_and(|pile| pile.folded)
+    }
+
+    fn sync_grid(&mut self, id: CardId) {
+        if self.is_shown(id) {
+            let rect = self.cards[id as usize].rect;
+            self.grid.insert(id, &rect);
+        } else {
+            self.grid.remove(id);
+        }
+    }
+
+    /// A pile's cards changed: a suggested label no longer describes it,
+    /// so clear it for rescoring. A user's title is never touched.
+    fn membership_changed(&mut self, pid: PileId) {
+        if let Some(pile) = self.pile_mut(pid) {
+            if pile.auto {
+                pile.suggested = None;
+                pile.confidence = None;
+            }
+        }
     }
 
     pub fn piles(&self) -> &[Pile] {
@@ -266,12 +434,15 @@ impl Board {
     /// The rectangle holding every card and pile.
     pub fn bounds(&self) -> Rect {
         Rect::bounds(
-            self.cards.iter().filter(|c| c.live).map(|c| c.rect).chain(
-                self.piles
-                    .iter()
-                    .filter(|p| self.pile_has_live_cards(p))
-                    .map(|p| p.frame),
-            ),
+            self.live_cards()
+                .filter(|&id| self.is_shown(id))
+                .map(|id| self.card(id).rect)
+                .chain(
+                    self.piles
+                        .iter()
+                        .filter(|p| self.pile_has_live_cards(p))
+                        .map(|p| p.frame),
+                ),
         )
         .unwrap_or_default()
     }
@@ -403,12 +574,12 @@ impl Board {
         for (id, card) in self.cards.iter_mut().enumerate() {
             card.rect = layout.rects[id];
             card.pile = layout.pile_of[id];
-            if card.live {
-                self.grid.insert(id as u32, &card.rect);
-            }
         }
         self.piles = layout.piles;
         self.order = layout.order;
+        for id in 0..self.cards.len() as CardId {
+            self.sync_grid(id);
+        }
         if self.pile_focus.is_some_and(|pid| self.pile(pid).is_none()) {
             self.pile_focus = None;
         }
@@ -462,9 +633,7 @@ impl Board {
         for &id in ids {
             let card = &mut self.cards[id as usize];
             card.rect = card.rect.translated(dx, dy);
-            if card.live {
-                self.grid.insert(id, &card.rect);
-            }
+            self.sync_grid(id);
         }
     }
 
@@ -499,17 +668,15 @@ impl Board {
                 let origin = self.cards[target as usize].rect;
                 self.detach(ids);
                 self.order.retain(|item| *item != Item::Card(target));
-                self.piles.push(Pile {
-                    id: pid,
-                    frame: Rect::new(
+                self.piles.push(Pile::new(
+                    pid,
+                    Rect::new(
                         origin.x - super::layout::PILE_PAD,
                         origin.y - super::layout::PILE_HEAD_H - super::layout::PILE_PAD,
                         0.0,
                         0.0,
                     ),
-                    members: Vec::new(),
-                    title: String::new(),
-                });
+                ));
                 self.order.push(Item::Pile(pid));
                 self.attach(pid, &[target]);
                 self.attach(pid, ids);
@@ -577,7 +744,9 @@ impl Board {
                     emptied.push(pid);
                 }
             }
+            self.membership_changed(pid);
             self.reflow(pid);
+            self.sync_grid(id);
         }
         self.piles.retain(|p| !emptied.contains(&p.id));
         self.order
@@ -591,6 +760,9 @@ impl Board {
         pile.members.extend_from_slice(ids);
         for &id in ids {
             self.cards[id as usize].pile = Some(pid);
+        }
+        if !ids.is_empty() {
+            self.membership_changed(pid);
         }
         self.reflow(pid);
     }
@@ -609,16 +781,345 @@ impl Board {
                 (r.w, r.h)
             })
             .collect();
-        let (frame, rects) = pile_layout(origin, &sizes);
+        let (mut frame, rects) = pile_layout(origin, &sizes);
+        if pile.folded {
+            frame = Rect::new(origin.0, origin.1, FOLDED_W, FOLDED_H);
+        }
         for (&id, rect) in members.iter().zip(rects) {
             self.cards[id as usize].rect = rect;
-            if self.is_live(id) {
-                self.grid.insert(id, &rect);
-            }
         }
         if let Some(pile) = self.pile_mut(pid) {
             pile.frame = frame;
         }
+        for id in members {
+            self.sync_grid(id);
+        }
+    }
+
+    /// Folds or unfolds a pile as one named layout step.
+    pub fn set_folded(&mut self, pid: PileId, folded: bool) -> bool {
+        if self.pile(pid).is_none_or(|pile| pile.folded == folded) {
+            return false;
+        }
+        self.checkpoint_named(if folded { "Fold pile" } else { "Unfold pile" });
+        if let Some(pile) = self.pile_mut(pid) {
+            pile.folded = folded;
+        }
+        self.reflow(pid);
+        if folded {
+            let members = self
+                .pile(pid)
+                .map(|p| p.members.clone())
+                .unwrap_or_default();
+            self.selection.retain(|id| !members.contains(id));
+            if self.focus.is_some_and(|id| members.contains(&id)) {
+                self.focus = None;
+                self.pile_focus = Some(pid);
+            }
+        }
+        self.rerank();
+        true
+    }
+
+    /// Sets a suggested label from a background scoring pass, only while
+    /// the pile still holds exactly the scored cards, has no user title and
+    /// was made by grouping. Not a layout step: it is no user change.
+    pub fn set_suggestion(
+        &mut self,
+        pid: PileId,
+        scored: &[CardId],
+        label: Option<String>,
+        confidence: f32,
+    ) -> bool {
+        let Some(pile) = self.pile_mut(pid) else {
+            return false;
+        };
+        if !pile.auto || !pile.title.is_empty() || pile.members != scored {
+            return false;
+        }
+        pile.suggested = label;
+        pile.confidence = Some(confidence);
+        true
+    }
+
+    /// Unnamed grouped piles still waiting for a label score, with their
+    /// live cards.
+    pub fn piles_needing_labels(&self) -> Vec<(PileId, Vec<CardId>)> {
+        self.piles
+            .iter()
+            .filter(|pile| pile.auto && pile.title.is_empty() && pile.confidence.is_none())
+            .filter(|pile| self.pile_has_live_cards(pile))
+            .map(|pile| (pile.id, pile.members.clone()))
+            .collect()
+    }
+
+    /// Live cards that are in no pile.
+    pub fn loose_cards(&self) -> Vec<CardId> {
+        self.live_cards()
+            .filter(|&id| self.card(id).pile.is_none())
+            .collect()
+    }
+
+    /// The layout to persist: every pile, and every card's place in
+    /// drawing order (`z`), so piles' order and their cards' order return.
+    pub fn saved_layout(&self) -> SavedLayout {
+        let mut cards = Vec::with_capacity(self.cards.len());
+        let mut piles = Vec::with_capacity(self.piles.len());
+        let mut z = 0u32;
+        for item in &self.order {
+            match *item {
+                Item::Card(id) => {
+                    let rect = self.card(id).rect;
+                    cards.push(SavedCard {
+                        id,
+                        at: (rect.x, rect.y),
+                        pile: None,
+                        z,
+                    });
+                    z += 1;
+                }
+                Item::Pile(pid) => {
+                    let Some(pile) = self.pile(pid) else { continue };
+                    piles.push(SavedPile {
+                        id: pid,
+                        title: pile.title.clone(),
+                        auto: pile.auto,
+                        suggested: pile.suggested.clone(),
+                        confidence: pile.confidence,
+                        folded: pile.folded,
+                        frame: pile.frame,
+                    });
+                    for &id in &pile.members {
+                        let rect = self.card(id).rect;
+                        cards.push(SavedCard {
+                            id,
+                            at: (rect.x, rect.y),
+                            pile: Some(pid),
+                            z,
+                        });
+                        z += 1;
+                    }
+                }
+            }
+        }
+        SavedLayout { piles, cards }
+    }
+
+    /// Puts back a persisted layout over this board's cards. Saved places
+    /// always win; cards without one are taken off the board (not live)
+    /// and returned, for the Arrived tray. History starts afresh.
+    pub fn apply_saved(&mut self, saved: SavedLayout) -> Vec<CardId> {
+        let mut cards = saved.cards;
+        cards.retain(|c| (c.id as usize) < self.cards.len());
+        cards.sort_by_key(|c| c.z);
+        self.piles = saved
+            .piles
+            .iter()
+            .map(|p| Pile {
+                title: p.title.clone(),
+                folded: p.folded,
+                auto: p.auto,
+                suggested: p.suggested.clone(),
+                confidence: p.confidence,
+                ..Pile::new(p.id, p.frame)
+            })
+            .collect();
+        for card in &mut self.cards {
+            card.pile = None;
+        }
+        let mut placed = vec![false; self.cards.len()];
+        let mut order = Vec::new();
+        for saved in &cards {
+            if placed[saved.id as usize] {
+                continue;
+            }
+            placed[saved.id as usize] = true;
+            let card = &mut self.cards[saved.id as usize];
+            card.rect = Rect::new(saved.at.0, saved.at.1, card.rect.w, card.rect.h);
+            let pile = saved
+                .pile
+                .and_then(|pid| self.piles.iter_mut().find(|p| p.id == pid));
+            match pile {
+                Some(pile) => {
+                    pile.members.push(saved.id);
+                    self.cards[saved.id as usize].pile = Some(pile.id);
+                    if !order.contains(&Item::Pile(pile.id)) {
+                        order.push(Item::Pile(pile.id));
+                    }
+                }
+                None => order.push(Item::Card(saved.id)),
+            }
+        }
+        self.piles.retain(|p| !p.members.is_empty());
+        let unplaced: Vec<CardId> = (0..self.cards.len() as CardId)
+            .filter(|&id| !placed[id as usize])
+            .collect();
+        for &id in &unplaced {
+            self.cards[id as usize].live = false;
+            order.push(Item::Card(id));
+        }
+        self.order = order;
+        self.next_pile = self.piles.iter().map(|p| p.id + 1).max().unwrap_or(1);
+        let pids: Vec<_> = self.piles.iter().map(|p| p.id).collect();
+        for pid in pids {
+            self.reflow(pid);
+        }
+        self.reset_after_arrange();
+        unplaced
+    }
+
+    /// Lays the board out afresh from first-open grouping: `planned` piles
+    /// first, then the loose cards in `loose` order, in one grid. Every
+    /// other card stays loose after them. History starts afresh.
+    pub fn apply_plan(&mut self, planned: &[PlannedPile], loose: &[CardId]) {
+        self.piles.clear();
+        for card in &mut self.cards {
+            card.pile = None;
+        }
+        let mut order = Vec::new();
+        let mut used = vec![false; self.cards.len()];
+        for plan in planned {
+            let members: Vec<CardId> = plan
+                .members
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    (id as usize) < used.len() && !std::mem::replace(&mut used[id as usize], true)
+                })
+                .collect();
+            if members.is_empty() {
+                continue;
+            }
+            let pid = self.next_pile;
+            self.next_pile += 1;
+            for &id in &members {
+                self.cards[id as usize].pile = Some(pid);
+            }
+            self.piles.push(Pile {
+                members,
+                title: plan.title.clone(),
+                folded: plan.folded,
+                auto: plan.auto,
+                ..Pile::new(pid, Rect::default())
+            });
+            order.push(Item::Pile(pid));
+        }
+        let rest: Vec<CardId> = loose
+            .iter()
+            .copied()
+            .chain(0..self.cards.len() as CardId)
+            .filter(|&id| {
+                (id as usize) < used.len() && !std::mem::replace(&mut used[id as usize], true)
+            })
+            .collect();
+        order.extend(rest.into_iter().map(Item::Card));
+        self.order = order;
+        let pids: Vec<_> = self.piles.iter().map(|p| p.id).collect();
+        for &pid in &pids {
+            self.reflow(pid);
+        }
+        let sizes: Vec<_> = self
+            .order
+            .iter()
+            .map(|&item| match item {
+                Item::Card(id) => (self.card(id).rect.w, self.card(id).rect.h),
+                Item::Pile(pid) => self
+                    .pile(pid)
+                    .map_or((0.0, 0.0), |p| (p.frame.w, p.frame.h)),
+            })
+            .collect();
+        let rects = starting_grid(&sizes);
+        for (item, rect) in self.order.clone().into_iter().zip(rects) {
+            match item {
+                Item::Card(id) => {
+                    let card = &mut self.cards[id as usize];
+                    card.rect = Rect::new(rect.x, rect.y, card.rect.w, card.rect.h);
+                }
+                Item::Pile(pid) => {
+                    if let Some(pile) = self.pile_mut(pid) {
+                        pile.frame.x = rect.x;
+                        pile.frame.y = rect.y;
+                    }
+                    self.reflow(pid);
+                }
+            }
+        }
+        self.reset_after_arrange();
+    }
+
+    fn reset_after_arrange(&mut self) {
+        for id in 0..self.cards.len() as CardId {
+            self.sync_grid(id);
+        }
+        self.selection.clear();
+        self.focus = None;
+        self.pile_focus = None;
+        self.undo.clear();
+        self.redo.clear();
+        self.rerank();
+    }
+
+    /// Auto-Group: makes a pile of each cluster's loose cards, beside the
+    /// board, as one named layout step. Cards already in piles are never
+    /// taken, so the user's piles stay exactly as they are.
+    pub fn auto_group(&mut self, clusters: &[Vec<CardId>]) -> Vec<PileId> {
+        let clusters: Vec<Vec<CardId>> = clusters
+            .iter()
+            .map(|cluster| {
+                let mut seen = BTreeSet::new();
+                cluster
+                    .iter()
+                    .copied()
+                    .filter(|&id| {
+                        (id as usize) < self.cards.len()
+                            && self.is_live(id)
+                            && self.card(id).pile.is_none()
+                            && seen.insert(id)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .filter(|cluster| cluster.len() >= 2)
+            .collect();
+        if clusters.is_empty() {
+            return Vec::new();
+        }
+        self.checkpoint_named("Auto-Group");
+        let bounds = self.bounds();
+        let sizes: Vec<(f64, f64)> = clusters
+            .iter()
+            .map(|cluster| {
+                let members: Vec<_> = cluster
+                    .iter()
+                    .map(|&id| (self.card(id).rect.w, self.card(id).rect.h))
+                    .collect();
+                let (frame, _) = pile_layout((0.0, 0.0), &members);
+                (frame.w, frame.h)
+            })
+            .collect();
+        let width = sizes
+            .iter()
+            .map(|s| s.0)
+            .fold(0.0, f64::max)
+            .max(bounds.h.max(1200.0));
+        let origin = (bounds.right() + GRID_GAP * 6.0, bounds.y);
+        let spots = shelf_pack(&sizes, origin, width, GRID_GAP * 2.0);
+        let mut made = Vec::new();
+        for (cluster, spot) in clusters.iter().zip(spots) {
+            let pid = self.next_pile;
+            self.next_pile += 1;
+            self.order
+                .retain(|item| !matches!(item, Item::Card(id) if cluster.contains(id)));
+            self.piles.push(Pile {
+                auto: true,
+                ..Pile::new(pid, Rect::new(spot.x, spot.y, 0.0, 0.0))
+            });
+            self.order.push(Item::Pile(pid));
+            self.attach(pid, cluster);
+            made.push(pid);
+        }
+        self.selection.clear();
+        self.rerank();
+        made
     }
 
     /// Wraps loose or piled cards into a new pile where the first one was.
@@ -655,6 +1156,9 @@ impl Board {
             self.cards[id as usize].pile = None;
         }
         self.piles.retain(|p| p.id != pid);
+        for &id in &members {
+            self.sync_grid(id);
+        }
         let loose = members.iter().map(|&id| Item::Card(id));
         match at {
             Some(pos) => {
@@ -753,7 +1257,7 @@ impl Board {
         self.cards
             .iter()
             .enumerate()
-            .filter(|&(id, card)| id as u32 != from && card.live)
+            .filter(|&(id, _)| id as u32 != from && self.is_shown(id as CardId))
             .filter_map(|(id, card)| {
                 let (cx, cy) = card.rect.center();
                 let (dx, dy) = (cx - origin.0, cy - origin.1);
@@ -774,7 +1278,7 @@ impl Board {
         self.cards
             .iter()
             .enumerate()
-            .filter(|(_, card)| card.live)
+            .filter(|&(id, _)| self.is_shown(id as CardId))
             .map(|(id, card)| {
                 let (cx, cy) = card.rect.center();
                 ((cx - at.0).powi(2) + (cy - at.1).powi(2), id as u32)
@@ -787,6 +1291,7 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::table::layout::{FOLDED_H, FOLDED_W};
 
     fn board(n: usize) -> Board {
         Board::new(&vec![(3840, 2160); n])
@@ -943,6 +1448,147 @@ mod tests {
         let below = b.neighbor(0, Direction::Down).unwrap();
         assert!(b.card(below).rect.y > b.card(0).rect.bottom());
         assert_eq!(b.neighbor(below, Direction::Up), Some(0));
+    }
+
+    fn planned(members: &[CardId], auto: bool) -> PlannedPile {
+        PlannedPile {
+            members: members.to_vec(),
+            title: String::new(),
+            folded: false,
+            auto,
+        }
+    }
+
+    #[test]
+    fn auto_group_takes_only_loose_cards_and_undoes_as_one_step() {
+        let mut b = board(10);
+        let user = b.group(&[0, 1]).unwrap();
+        b.rename_pile(user, "Keepers".into());
+        let kept = b.pile(user).unwrap().clone();
+        let kept_rects: Vec<Rect> = kept.members.iter().map(|&id| b.card(id).rect).collect();
+        let made = b.auto_group(&[vec![0, 2, 3], vec![4, 5], vec![6], vec![1, 7]]);
+        assert_eq!(made.len(), 2);
+        assert_eq!(b.pile(made[0]).unwrap().members, vec![2, 3]);
+        assert_eq!(b.pile(made[1]).unwrap().members, vec![4, 5]);
+        assert!(made.iter().all(|&pid| b.pile(pid).unwrap().auto));
+        assert_eq!(b.pile(user), Some(&kept), "the user's pile is untouched");
+        let rects: Vec<Rect> = kept.members.iter().map(|&id| b.card(id).rect).collect();
+        assert_eq!(rects, kept_rects);
+        assert_eq!(b.card(6).pile, None);
+        for &pid in &made {
+            let frame = b.pile(pid).unwrap().frame;
+            assert!(!frame.intersects(&kept.frame));
+            assert!(!frame.intersects(&b.card(8).rect));
+        }
+        assert_eq!(b.piles_needing_labels().len(), 2);
+        assert_eq!(b.undo().as_deref(), Some("Auto-Group"));
+        assert_eq!(b.piles(), std::slice::from_ref(&kept));
+        assert!((2..10).all(|id| b.card(id).pile.is_none()));
+        assert_eq!(b.redo().as_deref(), Some("Auto-Group"));
+        assert_eq!(b.piles().len(), 3);
+        // Nothing loose to group: no step at all.
+        let mut c = board(2);
+        c.group(&[0, 1]);
+        let steps = c.can_undo();
+        assert!(c.auto_group(&[vec![0, 1]]).is_empty());
+        assert_eq!(c.can_undo(), steps);
+    }
+
+    #[test]
+    fn a_folded_pile_hides_its_cards_takes_drops_and_unfolds_with_undo() {
+        let mut b = board(8);
+        let pid = b.group(&[0, 1, 2]).unwrap();
+        let open = b.pile(pid).unwrap().frame;
+        let inside = b.card(1).rect.center();
+        assert!(b.set_folded(pid, true));
+        assert!(!b.set_folded(pid, true));
+        let chip = b.pile(pid).unwrap().frame;
+        assert_eq!((chip.w, chip.h), (FOLDED_W, FOLDED_H));
+        assert!(!b.is_shown(0) && b.is_live(0));
+        assert_eq!(b.hit((chip.x + 20.0, chip.y + 60.0)), Hit::Pile(pid));
+        assert!(b
+            .lasso(&open)
+            .iter()
+            .all(|id| !b.pile(pid).unwrap().members.contains(id)));
+        assert_ne!(b.hit(inside), Hit::Card(1));
+        // Dropping a card on the chip joins the folded pile.
+        b.checkpoint_named("Move 1 card");
+        let at = (chip.x + 10.0, chip.y + 10.0);
+        assert_eq!(b.drop_cards(&[5], at), Dropped::JoinedPile(pid));
+        assert!(!b.is_shown(5));
+        assert_eq!(b.pile(pid).unwrap().frame.w, FOLDED_W);
+        assert_eq!(b.undo().as_deref(), Some("Move 1 card"));
+        assert_eq!(b.undo().as_deref(), Some("Fold pile"));
+        assert!(!b.pile(pid).unwrap().folded && b.is_shown(0));
+        assert_eq!(b.pile(pid).unwrap().frame, open);
+        assert_eq!(b.hit(inside), Hit::Card(1));
+        // Exploding a folded pile brings every card back.
+        b.redo();
+        b.explode(pid);
+        assert!((0..3).all(|id| b.is_shown(id)));
+    }
+
+    #[test]
+    fn suggestions_clear_when_cards_change_and_never_cover_a_title() {
+        let mut b = board(8);
+        b.apply_plan(&[planned(&[0, 1, 2], true)], &[]);
+        let pid = b.piles()[0].id;
+        assert_eq!(b.piles_needing_labels(), vec![(pid, vec![0, 1, 2])]);
+        assert!(b.set_suggestion(pid, &[0, 1, 2], Some("Mountain dawn".into()), 0.09));
+        assert!(b.piles_needing_labels().is_empty());
+        assert_eq!(
+            b.pile(pid).unwrap().display_title().as_deref(),
+            Some("~ Mountain dawn")
+        );
+        // Dragging a card out clears the label for rescoring.
+        b.move_cards(&[2], 5000.0, 5000.0);
+        let far = b.card(2).rect.center();
+        assert_eq!(b.drop_cards(&[2], far), Dropped::Loose);
+        assert_eq!(b.pile(pid).unwrap().suggested, None);
+        assert_eq!(b.piles_needing_labels(), vec![(pid, vec![0, 1])]);
+        // A score for the old cards is stale and refused.
+        assert!(!b.set_suggestion(pid, &[0, 1, 2], Some("Neon street".into()), 0.2));
+        assert!(b.set_suggestion(pid, &[0, 1], None, 0.01));
+        assert_eq!(b.pile(pid).unwrap().display_title(), None);
+        // The user's title always wins.
+        b.rename_pile(pid, "Finalists".into());
+        assert!(!b.set_suggestion(pid, &[0, 1], Some("Neon street".into()), 0.2));
+        let frame = b.pile(pid).unwrap().frame;
+        b.drop_cards(&[3], (frame.x + 4.0, frame.y + 4.0));
+        assert_eq!(b.pile(pid).unwrap().title, "Finalists");
+        assert!(b.piles_needing_labels().is_empty());
+        assert_eq!(b.pile(pid).unwrap().bucket_name(), "Finalists");
+        // A pile the user made never gets a label.
+        let own = b.group(&[4, 5]).unwrap();
+        assert!(!b.pile(own).unwrap().auto);
+        assert!(!b.set_suggestion(own, &[4, 5], Some("Cars".into()), 0.3));
+        assert_eq!(b.pile(own).unwrap().bucket_name(), "");
+    }
+
+    #[test]
+    fn arrived_cards_are_placed_on_the_board_and_stay_put_through_undo() {
+        let root = PathBuf::from("/work");
+        let mut b = board(3);
+        for id in 0..3 {
+            b.set_path(id, root.join(format!("{id}.png")));
+        }
+        let mut saved = b.saved_layout();
+        saved.cards.retain(|c| c.id != 2);
+        let unplaced = b.apply_saved(saved);
+        assert_eq!(unplaced, vec![2]);
+        assert_eq!(b.len(), 2);
+        b.checkpoint_named("Move 1 card");
+        b.move_cards(&[0], 30.0, 0.0);
+        b.place(2, (900.0, 40.0));
+        let new = b.add_card(root.join("3.png"), (1920, 1080), (1200.0, 40.0));
+        assert_eq!(b.len(), 4);
+        assert!(b.is_shown(2) && b.is_shown(new));
+        assert_eq!(b.hit(b.card(2).rect.center()), Hit::Card(2));
+        assert_eq!(b.id_for(&root.join("3.png")), Some(new));
+        assert_eq!(b.undo().as_deref(), Some("Move 1 card"));
+        assert_eq!((b.card(2).rect.x, b.card(2).rect.y), (900.0, 40.0));
+        assert_eq!((b.card(new).rect.x, b.card(new).rect.y), (1200.0, 40.0));
+        assert_eq!(b.len(), 4);
     }
 
     #[test]

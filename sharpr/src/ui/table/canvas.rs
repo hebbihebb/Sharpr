@@ -21,10 +21,10 @@ use gtk4::{gdk, gio, glib, graphene, gsk};
 use super::decode::{self, PeekPixels, Pixels};
 use super::lane::{BusyProbe, Done, Job, Lane};
 use crate::palette::Ink;
-use crate::table::board::{Board, CardId, Direction, Hit, Item, PileId};
+use crate::table::board::{Board, CardId, Direction, Hit, Item, PileId, PlannedPile, SavedLayout};
 use crate::table::camera::{self, Camera};
 use crate::table::geom::Rect;
-use crate::table::layout::PILE_HEAD_H;
+use crate::table::layout::{shelf_pack, GRID_GAP, PILE_HEAD_H, PILE_PAD};
 use crate::table::lod::{TextureBudget, Tier};
 
 // Sharpr tokens (design.md), as snapshot colours.
@@ -71,11 +71,9 @@ pub struct CardMeta {
     pub original: Option<OriginalBadge>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OriginalBadge {
-    #[allow(dead_code)] // Workbench links supply this once available.
     Original,
-    #[allow(dead_code)] // Workbench links supply this once available.
     InWork,
 }
 
@@ -236,6 +234,9 @@ mod imp {
         pub compare_action: glib::WeakRef<gio::SimpleAction>,
         pub reported_compare: Cell<bool>,
         pub status: RefCell<Option<(String, Instant)>>,
+        /// Counts user edits, so work started before one can tell it is stale.
+        pub edits: Cell<u64>,
+        pub edit_handler: RefCell<Option<Rc<dyn Fn()>>>,
     }
 
     #[glib::object_subclass]
@@ -540,7 +541,203 @@ impl TableCanvas {
         let result = state.as_mut().map(|s| f(&mut s.session.board));
         drop(state);
         self.queue_draw();
+        if result.is_some() {
+            self.edited();
+        }
         result
+    }
+
+    /// Reads the board and camera without counting as an edit.
+    pub fn snapshot<R>(&self, f: impl FnOnce(&Board, Camera) -> R) -> Option<R> {
+        let state = self.imp().state.borrow();
+        state
+            .as_ref()
+            .map(|s| f(&s.session.board, s.session.camera))
+    }
+
+    /// Called after every possible board change (Workbench persistence
+    /// debounces its saves on it).
+    pub fn set_edit_handler(&self, handler: Option<Rc<dyn Fn()>>) {
+        self.imp().edit_handler.replace(handler);
+    }
+
+    pub fn edit_count(&self) -> u64 {
+        self.imp().edits.get()
+    }
+
+    fn edited(&self) {
+        self.imp().edits.set(self.imp().edits.get().wrapping_add(1));
+        let handler = self.imp().edit_handler.borrow().clone();
+        if let Some(handler) = handler {
+            handler();
+        }
+    }
+
+    /// Updates the cues of every card, e.g. `ORIG` once the Workbench's
+    /// origins have been read.
+    pub fn update_meta(&self, mut f: impl FnMut(&Path, &mut CardMeta)) {
+        if let Some(state) = self.imp().state.borrow_mut().as_mut() {
+            let session = &mut state.session;
+            for (id, meta) in session.meta.iter_mut().enumerate() {
+                f(&session.board.card(id as CardId).path, meta);
+            }
+        }
+        self.queue_draw();
+    }
+
+    /// Puts back a Workbench's saved layout and camera. Returns the cards
+    /// that had no saved place, which leave the board for the Arrived tray.
+    pub fn apply_saved(&self, layout: SavedLayout, camera: Camera) -> Vec<(PathBuf, CardMeta)> {
+        let mut out = Vec::new();
+        if let Some(state) = self.imp().state.borrow_mut().as_mut() {
+            let session = &mut state.session;
+            for id in session.board.apply_saved(layout) {
+                state.textures.forget(id);
+                state.uploads.retain(|done| done.card != id);
+                out.push((
+                    session.board.card(id).path.clone(),
+                    session.meta[id as usize].clone(),
+                ));
+            }
+            session.camera = Camera {
+                zoom: camera.zoom.clamp(camera::MIN_ZOOM, camera::MAX_ZOOM),
+                ..camera
+            };
+            session.min_zoom = camera::MIN_ZOOM.min(session.camera.zoom);
+            session.needs_fit = false;
+            state.drop_target = None;
+        }
+        self.queue_draw();
+        out
+    }
+
+    /// Lays the board out from first-open grouping and fits it.
+    pub fn apply_plan(&self, piles: &[PlannedPile], loose: &[CardId]) {
+        if let Some(state) = self.imp().state.borrow_mut().as_mut() {
+            state.session.board.apply_plan(piles, loose);
+            state.session.needs_fit = true;
+            state.drop_target = None;
+        }
+        self.queue_draw();
+    }
+
+    /// Auto-Group's piles from `clusters` of card ids; one layout step.
+    pub fn auto_group(&self, clusters: &[Vec<CardId>]) -> usize {
+        let made = self
+            .with_board(|board| board.auto_group(clusters).len())
+            .unwrap_or(0);
+        if made > 0 {
+            self.show_status(format!(
+                "Auto-Group made {made} {} · Ctrl+Z to undo",
+                if made == 1 { "pile" } else { "piles" }
+            ));
+        }
+        made
+    }
+
+    /// Stores a background label score; no edit, no layout step.
+    pub fn set_suggestion(
+        &self,
+        pile: PileId,
+        scored: &[CardId],
+        label: Option<String>,
+        confidence: f32,
+    ) -> bool {
+        let set = self.imp().state.borrow_mut().as_mut().is_some_and(|state| {
+            state
+                .session
+                .board
+                .set_suggestion(pile, scored, label, confidence)
+        });
+        self.queue_draw();
+        set
+    }
+
+    /// Folds or unfolds the focused pile (or the focused card's pile).
+    pub fn toggle_fold(&self) {
+        self.with_board(|board| {
+            let pid = board
+                .pile_focus
+                .or_else(|| board.focus.and_then(|id| board.card(id).pile))?;
+            let folded = board.pile(pid)?.folded;
+            board.set_folded(pid, !folded);
+            board.pile_focus = Some(pid);
+            board.focus = None;
+            Some(())
+        });
+    }
+
+    /// Drops files from the Arrived tray onto the board, in a row at the
+    /// middle of the view, selected. A file already on the board as a held
+    /// card returns there; one already shown is skipped.
+    pub fn place_arrived(&self, items: Vec<(PathBuf, CardMeta)>) -> usize {
+        let (w, h) = self.viewport();
+        let placed = {
+            let mut guard = self.imp().state.borrow_mut();
+            let Some(state) = guard.as_mut() else {
+                return 0;
+            };
+            let session = &mut state.session;
+            let items: Vec<_> = items
+                .into_iter()
+                .filter(|(path, _)| {
+                    session
+                        .board
+                        .id_for(path)
+                        .is_none_or(|id| !session.board.is_live(id))
+                })
+                .collect();
+            if items.is_empty() {
+                return 0;
+            }
+            let sizes: Vec<_> = items
+                .iter()
+                .map(|(path, meta)| match session.board.id_for(path) {
+                    Some(id) => {
+                        let r = session.board.card(id).rect;
+                        (r.w, r.h)
+                    }
+                    None => crate::table::layout::card_size(meta.resolution.0, meta.resolution.1),
+                })
+                .collect();
+            let center = session.camera.to_world((w / 2.0, h / 2.0));
+            let width = (sizes.iter().map(|s| s.0 + GRID_GAP).sum::<f64>()).min(1400.0);
+            let origin = (center.0 - width / 2.0, center.1 - 70.0);
+            let spots = shelf_pack(&sizes, origin, width.max(1.0), GRID_GAP);
+            let mut ids = Vec::new();
+            for ((path, meta), spot) in items.into_iter().zip(spots) {
+                let id = match session.board.id_for(&path) {
+                    Some(id) => {
+                        session.board.place(id, (spot.x, spot.y));
+                        session.meta[id as usize] = CardMeta {
+                            subfolder: meta
+                                .subfolder
+                                .or(session.meta[id as usize].subfolder.take()),
+                            ..meta
+                        };
+                        id
+                    }
+                    None => {
+                        let id = session
+                            .board
+                            .add_card(path, meta.resolution, (spot.x, spot.y));
+                        session.meta.push(meta);
+                        id
+                    }
+                };
+                session.failures.remove(&id);
+                session.file_stamps.remove(&id);
+                ids.push(id);
+            }
+            session.board.pile_focus = None;
+            session.board.focus = ids.first().copied();
+            session.board.selection = ids.iter().copied().collect();
+            ids.len()
+        };
+        self.queue_draw();
+        self.edited();
+        self.refresh_files();
+        placed
     }
 
     /// Selects `ids` (replacing the selection) and shows a lasso
@@ -683,6 +880,7 @@ impl TableCanvas {
             state.press = None;
         }
         self.queue_draw();
+        self.edited();
     }
 
     /// Opens Peek on `path` at `zoom` (0 for Fit, else device pixels per
@@ -1124,6 +1322,22 @@ impl TableCanvas {
             .is_some_and(|peek| peek.shown.is_some())
     }
 
+    pub fn meta_of(&self, path: &Path) -> Option<CardMeta> {
+        let state = self.imp().state.borrow();
+        let session = &state.as_ref()?.session;
+        let id = session.board.id_for(path)?;
+        session.meta.get(id as usize).cloned()
+    }
+
+    #[cfg(test)]
+    pub fn status_text(&self) -> Option<String> {
+        self.imp()
+            .status
+            .borrow()
+            .as_ref()
+            .map(|(text, _)| text.clone())
+    }
+
     pub fn rename_path(&self, old: &Path, new: PathBuf) {
         if let Some(state) = self.imp().state.borrow_mut().as_mut() {
             if let Some(id) = state.session.rename_path(old, new) {
@@ -1163,7 +1377,7 @@ impl TableCanvas {
     }
 
     pub fn fit_pile(&self, pile: PileId) {
-        if let Some(Some(rect)) = self.with_board(|board| board.pile(pile).map(|p| p.frame)) {
+        if let Some(Some(rect)) = self.snapshot(|board, _| board.pile(pile).map(|p| p.frame)) {
             self.set_camera(Camera::fit(
                 &rect,
                 self.viewport(),
@@ -1175,7 +1389,7 @@ impl TableCanvas {
 
     pub fn fit_selection(&self) {
         let bounds = self
-            .with_board(|board| {
+            .snapshot(|board, _| {
                 let pile = board
                     .pile_focus
                     .or_else(|| board.focus.and_then(|id| board.card(id).pile));
@@ -1441,6 +1655,7 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
     };
     let center = (w / 2.0, h / 2.0);
 
+    let mut folded_wants: Vec<(f64, CardId)> = Vec::new();
     let mut draw_card = |state: &mut State, id: CardId, snapshot: &gtk4::Snapshot| {
         let card = state.session.board.card(id);
         if !state.session.board.is_live(id) {
@@ -1584,6 +1799,8 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
                 };
                 let frame = camera.rect_to_screen(&pile.frame);
                 let members = pile.members.clone();
+                let folded = pile.folded;
+                let heading = pile.display_title();
                 snapshot.append_color(&color(PILE_PLATE), &grect(&frame));
                 let head = Rect::new(frame.x, frame.y, frame.w, PILE_HEAD_H * camera.zoom);
                 snapshot.append_color(&color(PILE_HEAD), &grect(&head));
@@ -1602,10 +1819,10 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
                         .iter()
                         .filter(|&&id| state.session.board.is_live(id))
                         .count();
-                    let title = if pile.title.is_empty() {
-                        format!("· {count}")
-                    } else {
-                        format!("{} · {count}", pile.title)
+                    let glyph = if folded { "▸" } else { "▾" };
+                    let title = match &heading {
+                        Some(heading) => format!("{glyph} {heading} · {count}"),
+                        None => format!("{glyph} · {count}"),
                     };
                     snapshot.push_clip(&grect(&head));
                     label(
@@ -1617,12 +1834,68 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
                     );
                     snapshot.pop();
                 }
-                for id in members {
-                    draw_card(state, id, snapshot);
+                if folded {
+                    // A small stack: plates, the top one with the first
+                    // card's thumbnail once it is decoded.
+                    let z = camera.zoom;
+                    let top = members
+                        .iter()
+                        .copied()
+                        .find(|&id| state.session.board.is_live(id));
+                    let plate = |i: f64| {
+                        Rect::new(
+                            frame.x + (PILE_PAD + 12.0 - 6.0 * i) * z,
+                            head.bottom() + (12.0 + 6.0 * i) * z,
+                            150.0 * z,
+                            64.0 * z,
+                        )
+                    };
+                    for i in (1..3).rev() {
+                        let r = plate(f64::from(i));
+                        snapshot.append_color(&color(PILE_HEAD), &grect(&r));
+                        outline(snapshot, HAIRLINE, &r, 1.0);
+                    }
+                    let r = plate(0.0);
+                    let thumb = top.and_then(|id| {
+                        state
+                            .textures
+                            .best(id, Tier::Thumb)
+                            .map(|(texture, _)| texture.clone())
+                    });
+                    match thumb {
+                        Some(texture) => {
+                            snapshot.push_clip(&grect(&r));
+                            let aspect =
+                                f64::from(texture.width()) / f64::from(texture.height().max(1));
+                            let cover = if r.w / r.h > aspect {
+                                Rect::new(r.x, r.y - (r.w / aspect - r.h) / 2.0, r.w, r.w / aspect)
+                            } else {
+                                Rect::new(r.x - (r.h * aspect - r.w) / 2.0, r.y, r.h * aspect, r.h)
+                            };
+                            snapshot.append_scaled_texture(
+                                &texture,
+                                gsk::ScalingFilter::Trilinear,
+                                &grect(&cover),
+                            );
+                            snapshot.pop();
+                        }
+                        None => snapshot.append_color(&color(PLACEHOLDER), &grect(&r)),
+                    }
+                    outline(snapshot, HAIRLINE, &r, 1.0);
+                    if let Some(id) = top.filter(|id| !state.session.failures.contains_key(id)) {
+                        if !peek_open && r.intersects(&viewport) {
+                            folded_wants.push((0.0, id));
+                        }
+                    }
+                } else {
+                    for id in members {
+                        draw_card(state, id, snapshot);
+                    }
                 }
             }
         }
     }
+    candidates.extend(folded_wants.into_iter().map(|(d, id)| (d, id, Tier::Thumb)));
     state.draw_list = list;
     let frame = state.frame;
     state.waiting.retain(|_, e| e.2 == frame);
@@ -2069,8 +2342,10 @@ fn install_controllers(canvas: &TableCanvas) {
     canvas.add_controller(keys);
 }
 
-/// A press released without moving: select, toggle or clear.
+/// A press released without moving: select, toggle or clear, or fold a
+/// pile from the toggle at the start of its header.
 fn click(canvas: &TableCanvas) {
+    let mut toggled = false;
     if let Some(state) = canvas.imp().state.borrow_mut().as_mut() {
         let Some(press) = state.press else { return };
         if press.button != 1 {
@@ -2092,7 +2367,23 @@ fn click(canvas: &TableCanvas) {
                 state.session.board.raise(&[id]);
             }
             Hit::Pile(pid) => {
-                if let Some(pile) = state.session.board.pile(pid) {
+                let world = state.session.camera.to_world(press.at);
+                let zone = (PILE_HEAD_H).max(24.0 / state.session.camera.zoom);
+                let toggle = state.session.board.pile(pid).is_some_and(|pile| {
+                    world.1 <= pile.frame.y + PILE_HEAD_H && world.0 <= pile.frame.x + zone
+                });
+                if toggle {
+                    let folded = state
+                        .session
+                        .board
+                        .pile(pid)
+                        .is_some_and(|pile| pile.folded);
+                    state.session.board.set_folded(pid, !folded);
+                    state.session.board.pile_focus = Some(pid);
+                    state.session.board.focus = None;
+                    state.session.board.selection.clear();
+                    toggled = true;
+                } else if let Some(pile) = state.session.board.pile(pid) {
                     state.session.board.selection = pile
                         .members
                         .iter()
@@ -2111,6 +2402,9 @@ fn click(canvas: &TableCanvas) {
         }
     }
     canvas.queue_draw();
+    if toggled {
+        canvas.edited();
+    }
 }
 
 fn key_pressed(canvas: &TableCanvas, key: gdk::Key, modifiers: gdk::ModifierType) -> bool {
@@ -2160,6 +2454,7 @@ fn key_pressed(canvas: &TableCanvas, key: gdk::Key, modifiers: gdk::ModifierType
             canvas.zoom_by(1.25, (w / 2.0, h / 2.0))
         }
         gdk::Key::minus | gdk::Key::KP_Subtract => canvas.zoom_by(0.8, (w / 2.0, h / 2.0)),
+        gdk::Key::c | gdk::Key::C => canvas.toggle_fold(),
         gdk::Key::g | gdk::Key::G if shift => canvas.explode(),
         gdk::Key::g | gdk::Key::G => canvas.group(),
         _ => return false,

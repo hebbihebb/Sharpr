@@ -17,6 +17,9 @@ pub const PILE_HEAD_H: f64 = 40.0;
 pub const PILE_PAD: f64 = 14.0;
 pub const PILE_GAP: f64 = 12.0;
 const PILE_MIN_W: f64 = 280.0;
+/// A folded pile's compact chip: its header and a small stack.
+pub const FOLDED_W: f64 = 260.0;
+pub const FOLDED_H: f64 = PILE_HEAD_H + 96.0;
 const PILE_MIN_H: f64 = 132.0;
 
 /// The world size of the card for an image of `width` × `height` pixels.

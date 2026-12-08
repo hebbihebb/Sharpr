@@ -7456,3 +7456,409 @@ fn send_home_readout_link_reopen_and_undo() {
     assert_eq!(std::fs::read(&in_orig).unwrap(), orig_bytes);
     window.close();
 }
+
+/// Item 50: a Workbench in Table Mode groups itself on first open from the
+/// stored vectors (original first, `rejected/` folded), Auto-Group takes
+/// only loose cards and undoes as one step, the user's moves, names and
+/// folds survive leaving and reopening, a pile saves as a bucket, and a
+/// pile goes through Compare to Send Home.
+#[test]
+#[ignore = "requires isolated GSettings/data directories and an off-screen GTK session"]
+fn workbench_table_groups_persists_saves_bucket_and_sends_home() {
+    use crate::table::board::Hit;
+    use crate::ui::table::canvas::OriginalBadge;
+    let root = isolated_fixture("workbench-table");
+    let origin = root.join("Wallpapers");
+    let work = root.join("Work");
+    std::fs::create_dir_all(&origin).unwrap();
+    let orig = origin.join("Vestrahorn.png");
+    image::RgbImage::from_pixel(160, 90, image::Rgb([180, 60, 40]))
+        .save(&orig)
+        .unwrap();
+    // Placeholder model files: vectors are keyed by them; the server never
+    // starts, so suggested labels are skipped quietly.
+    let model_dir = crate::visual_search::files::model_dir();
+    if crate::visual_search::files::locate().is_err() {
+        std::fs::create_dir_all(model_dir.join("runtime")).unwrap();
+        for file in [
+            crate::visual_search::files::MODEL_FILE,
+            crate::visual_search::files::PROJECTOR_FILE,
+        ] {
+            std::fs::write(model_dir.join(file), b"GGUF placeholder").unwrap();
+        }
+        let server = model_dir.join("runtime").join("llama-server");
+        std::fs::write(&server, "#!/bin/sh\nexit 1\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    gtk4::init().unwrap();
+    libadwaita::init().unwrap();
+    crate::register_resources();
+    libadwaita::StyleManager::default().set_color_scheme(libadwaita::ColorScheme::ForceDark);
+    let mut settings = AppSettings::load();
+    settings.libraries.clear();
+    settings
+        .add_library("WorkTable", root.clone(), FolderMode::DrillDown)
+        .unwrap();
+    settings.set_workbench_root(&work).unwrap();
+    settings.set_active_library_last_folder(Some(origin.clone()));
+    let app = libadwaita::Application::builder()
+        .application_id("io.github.hebbihebb.Sharpr.WorkTableTest")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = SharprWindow::new(&app);
+    window.set_default_size(1024, 600);
+    window.present();
+    pump_until(|| {
+        let state = window.imp().state.borrow();
+        window.is_mapped() && state.library.image_count() == 1 && !state.bucket_migration_pending
+    });
+    let index = window.app_state().borrow().library_index.clone().unwrap();
+    let tags_before = window
+        .app_state()
+        .borrow()
+        .tags
+        .clone()
+        .unwrap()
+        .stored_rows()
+        .unwrap();
+
+    window.send_to_work(
+        vec![orig.clone()],
+        window.workbench_scope(),
+        crate::workbench::Destination::New("Vestrahorn".into()),
+    );
+    let bench = work.join("Vestrahorn");
+    let in_orig = bench.join("originals/Vestrahorn.png");
+    pump_until(|| in_orig.is_file() && !orig.exists());
+    let undo_btn = || {
+        find_widgets::<gtk4::Button>(window.upcast_ref())
+            .into_iter()
+            .find(|b| b.label().as_deref() == Some("Undo") && b.is_mapped())
+    };
+    pump_until(|| undo_btn().is_some());
+    if let Some(overlay) = window.imp().toast_overlay.borrow().as_ref() {
+        overlay.dismiss_all();
+    }
+
+    // Candidates of the same picture, two rejects, and two unindexed files.
+    let file = |rel: &str, (w, h): (u32, u32), shade: u8| {
+        let path = bench.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        image::RgbImage::from_pixel(w, h, image::Rgb([shade, 90, 160]))
+            .save(&path)
+            .unwrap();
+        path
+    };
+    let small = file("upscaled/cand-2k.png", (320, 180), 10);
+    let large = file("upscaled/cand-4k.png", (640, 360), 20);
+    let alt = file("chatgpt/alt.png", (200, 100), 30);
+    let reject_a = file("rejected/bad-1.png", (300, 170), 40);
+    let reject_b = file("rejected/bad-2.png", (310, 170), 50);
+    let loose_a = file("loose-a.png", (180, 100), 60);
+    let loose_b = file("loose-b.png", (190, 100), 70);
+    let store =
+        crate::visual_search::store::Store::open(&crate::visual_search::store::default_path())
+            .unwrap();
+    let key = store
+        .model_key(&crate::visual_search::files::locate().unwrap())
+        .unwrap();
+    let mut rows = Vec::new();
+    for (path, axis) in [
+        (&in_orig, Some(0)),
+        (&small, Some(0)),
+        (&large, Some(0)),
+        (&alt, Some(0)),
+        (&reject_a, Some(0)),
+        (&reject_b, Some(0)),
+        (&loose_a, None),
+        (&loose_b, None),
+    ] {
+        let metadata = std::fs::metadata(path).unwrap();
+        let (size, mtime) = crate::fingerprint::file_stamp(&metadata);
+        let hash = crate::fingerprint::hash_file(path).unwrap();
+        if let Some(axis) = axis {
+            let mut vector = vec![0.0; crate::visual_search::DIMENSIONS];
+            vector[axis] = 1.0;
+            vector[7] = 0.05 * f32::from(rows.len() as u8);
+            store.put_vector(&key, &hash, &vector).unwrap();
+        }
+        rows.push((path.to_path_buf(), size, mtime, hash));
+    }
+    index.store_fingerprints(&rows).unwrap();
+    // The searcher may have cached the vectors before these were added.
+    if let Some(visual) = window.imp().visual_index.borrow().as_ref() {
+        visual
+            .vectors_version()
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    let listing = crate::workbench::discover(&index, &window.workbench_scope())
+        .unwrap()
+        .remove(0);
+    let id = listing.workbench.id;
+    window.open_workbench(listing.workbench, false, |_| {});
+    pump_until(|| {
+        let state = window.imp().state.borrow();
+        state.scope == ViewScope::Workbench(id)
+            && state.library.image_count() == 8
+            && (0..8).all(|i| {
+                state
+                    .library
+                    .entry_at(i)
+                    .is_some_and(|e| e.dimensions().is_some())
+            })
+    });
+    assert_eq!(index.workbench_board(id).unwrap(), None);
+    let stack = window.imp().content_stack.borrow().clone().unwrap();
+    assert!(window_shortcut(&window, "<Alt>t"));
+    assert_eq!(stack.visible_child_name().as_deref(), Some("table"));
+    let table = window.table().unwrap();
+    let canvas = &table.page.canvas;
+    let key = |key, modifiers| {
+        assert_eq!(
+            window.handle_mode_key(key, modifiers),
+            glib::Propagation::Stop
+        );
+    };
+    let none = gdk4::ModifierType::empty();
+    let ctrl = gdk4::ModifierType::CONTROL_MASK;
+    let shift = gdk4::ModifierType::SHIFT_MASK;
+
+    // First open: one similarity pile led by the original, by resolution,
+    // and `rejected/` folded; saved at once so reopening never regroups.
+    pump_until(|| canvas.snapshot(|b, _| b.piles().len()) == Some(2));
+    let piles = canvas.snapshot(|b, _| b.piles().to_vec()).unwrap();
+    let paths_of = |members: &[u32]| -> Vec<PathBuf> {
+        canvas
+            .snapshot(|b, _| members.iter().map(|&m| b.card(m).path.clone()).collect())
+            .unwrap()
+    };
+    let similar = piles.iter().find(|p| p.auto).unwrap().clone();
+    let rejected = piles.iter().find(|p| p.folded).unwrap().clone();
+    assert_eq!(
+        paths_of(&similar.members),
+        vec![in_orig.clone(), large.clone(), small.clone(), alt.clone()]
+    );
+    assert_eq!(rejected.title, "rejected");
+    let mut rejects = paths_of(&rejected.members);
+    rejects.sort();
+    assert_eq!(rejects, vec![reject_a.clone(), reject_b.clone()]);
+    assert_eq!(
+        canvas.meta_of(&in_orig).unwrap().original,
+        Some(OriginalBadge::Original)
+    );
+    assert_eq!(
+        canvas.meta_of(&large).unwrap().subfolder.as_deref(),
+        Some("upscaled")
+    );
+    pump_until(|| index.workbench_board(id).unwrap().is_some());
+    pump_until(|| canvas.width() > 900);
+    settle(150);
+    let captures = root.with_extension("captures");
+    std::fs::create_dir_all(&captures).unwrap();
+    screenshot(&window, &captures.join("table-first-open-1024.png"));
+
+    // The user piles the two unindexed cards and names it, then explodes
+    // the similarity pile; Auto-Group regroups only the loose cards.
+    let id_of = |path: &Path| canvas.snapshot(|b, _| b.id_for(path).unwrap()).unwrap();
+    let (la, lb) = (id_of(&loose_a), id_of(&loose_b));
+    let user = canvas
+        .with_board(|b| {
+            b.checkpoint_named("Group 2 cards");
+            let pid = b.group(&[la, lb]).unwrap();
+            b.rename_pile(pid, "Keepers".into());
+            pid
+        })
+        .unwrap();
+    let keepers = canvas
+        .snapshot(|b, _| b.pile(user).cloned())
+        .unwrap()
+        .unwrap();
+    canvas.with_board(|b| b.pile_focus = Some(similar.id));
+    key(gdk4::Key::G, shift);
+    assert_eq!(canvas.snapshot(|b, _| b.piles().len()), Some(2));
+    key(gdk4::Key::a, none);
+    pump_until(|| canvas.snapshot(|b, _| b.piles().len()) == Some(3));
+    let regrouped = canvas
+        .snapshot(|b, _| b.piles().iter().find(|p| p.auto).map(|p| p.members.clone()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        paths_of(&regrouped),
+        vec![in_orig.clone(), large.clone(), small.clone(), alt.clone()],
+        "an Auto-Group pile is led by its original, then by resolution"
+    );
+    assert_eq!(
+        canvas
+            .snapshot(|b, _| b.pile(user).cloned())
+            .unwrap()
+            .as_ref(),
+        Some(&keepers),
+        "Auto-Group leaves the user's pile alone"
+    );
+    key(gdk4::Key::z, ctrl);
+    assert_eq!(canvas.status_text().as_deref(), Some("Undid Auto-Group"));
+    assert_eq!(canvas.snapshot(|b, _| b.piles().len()), Some(2));
+    key(gdk4::Key::Z, ctrl | shift);
+    assert_eq!(canvas.snapshot(|b, _| b.piles().len()), Some(3));
+
+    // A move, a rename and an unfold persist across leaving and reopening.
+    canvas.with_board(|b| {
+        b.checkpoint_named("Move pile");
+        b.move_pile(user, 700.0, 420.0);
+        b.rename_pile(user, "Finalists".into());
+        b.pile_focus = Some(rejected.id);
+    });
+    key(gdk4::Key::c, none);
+    assert!(!canvas
+        .snapshot(|b, _| b.pile(rejected.id).unwrap().folded)
+        .unwrap());
+    let moved = canvas.snapshot(|b, _| b.pile(user).unwrap().frame).unwrap();
+    key(gdk4::Key::Escape, none);
+    assert!(!window.table_active());
+    window.leave_table_for_scope_change();
+    pump_until(|| {
+        index.workbench_board(id).unwrap().is_some_and(|stored| {
+            stored.piles.iter().any(|p| {
+                p.title.as_deref() == Some("Finalists") && p.x == moved.x && p.y == moved.y
+            }) && stored
+                .piles
+                .iter()
+                .any(|p| p.id == i64::from(rejected.id) && !p.folded)
+        })
+    });
+    assert!(window_shortcut(&window, "<Alt>t"));
+    pump_until(|| {
+        canvas
+            .snapshot(|b, _| b.pile(user).is_some_and(|p| p.title == "Finalists"))
+            .unwrap_or(false)
+    });
+    assert_eq!(
+        canvas.snapshot(|b, _| b.pile(user).unwrap().frame).unwrap(),
+        moved
+    );
+    assert_eq!(canvas.snapshot(|b, _| b.piles().len()), Some(3));
+    assert!(!canvas
+        .snapshot(|b, _| b.pile(rejected.id).unwrap().folded)
+        .unwrap());
+    assert_eq!(table.page.arrived_count(), 0);
+
+    // The Arrived tray: a file that appears is held until placed.
+    let late = file("upscaled/late.png", (330, 180), 80);
+    window.table_files_arrived(vec![late.clone(), in_orig.clone()]);
+    assert_eq!(table.page.arrived_count(), 1);
+    assert_eq!(table.page.place_all_arrived(), 1);
+    assert_eq!(table.page.arrived_count(), 0);
+    assert!(canvas
+        .snapshot(|b, _| b.id_for(&late).is_some_and(|id| b.is_shown(id)))
+        .unwrap());
+    canvas.with_board(|b| {
+        let id = b.id_for(&late).unwrap();
+        b.move_cards(&[id], -5000.0, -5000.0);
+    });
+
+    // Save Pile as Bucket… from the keyboard, with the title prefilled.
+    canvas.with_board(|b| b.pile_focus = Some(user));
+    key(gdk4::Key::b, ctrl);
+    let entry = find_widgets::<gtk4::Entry>(canvas.upcast_ref())
+        .into_iter()
+        .find(|e| e.text() == "Finalists")
+        .expect("Save Pile as Bucket sheet");
+    entry.set_text("Iceland finalists");
+    find_widgets::<gtk4::Button>(canvas.upcast_ref())
+        .into_iter()
+        .find(|b| b.label().as_deref() == Some("Save Bucket"))
+        .unwrap()
+        .emit_clicked();
+    pump_until(|| {
+        index
+            .list_collections()
+            .unwrap()
+            .iter()
+            .any(|c| c.name == "Iceland finalists")
+    });
+    let bucket = index
+        .list_collections()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.name == "Iceland finalists")
+        .unwrap();
+    let mut members: Vec<PathBuf> = index
+        .bucket_members(&[bucket.id])
+        .unwrap()
+        .into_iter()
+        .map(|row| row.last_path)
+        .collect();
+    members.sort();
+    assert_eq!(members, vec![loose_a.clone(), loose_b.clone()]);
+
+    // Pile → Compare → Send Home.
+    let grouped = canvas
+        .snapshot(|b, _| b.piles().iter().find(|p| p.auto).map(|p| p.id))
+        .unwrap()
+        .unwrap();
+    let frame = canvas
+        .snapshot(|b, _| b.pile(grouped).unwrap().frame)
+        .unwrap();
+    canvas.fit_pile(grouped);
+    let at = canvas
+        .camera()
+        .unwrap()
+        .to_screen((frame.x + 60.0, frame.y + 6.0));
+    assert_eq!(canvas.focus_at(at), Hit::Pile(grouped));
+    assert_eq!(canvas.selection().len(), 4);
+    key(gdk4::Key::C, ctrl | shift);
+    let page = window.imp().compare_page.borrow().clone().unwrap();
+    assert_eq!(stack.visible_child_name().as_deref(), Some("compare"));
+    for _ in 0..3 {
+        key(gdk4::Key::bracketleft, none);
+    }
+    let survivors = page.survivors();
+    assert_eq!(survivors.len(), 1);
+    assert_ne!(survivors[0], in_orig, "the original is knocked out first");
+    let winner = survivors[0].clone();
+    let winner_bytes = std::fs::read(&winner).unwrap();
+    key(gdk4::Key::Escape, none);
+    assert_eq!(stack.visible_child_name().as_deref(), Some("table"));
+    assert_eq!(canvas.selection(), survivors);
+    key(gdk4::Key::p, ctrl | shift);
+    let find_sheet = |title: &str| {
+        gtk4::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|child| child.downcast::<gtk4::Window>().ok())
+            .find(|child| child.is_visible() && child.title().as_deref() == Some(title))
+    };
+    pump_until(|| find_sheet("Send Home").is_some());
+    let sheet = find_sheet("Send Home").unwrap();
+    find_widgets::<gtk4::Button>(sheet.upcast_ref())
+        .into_iter()
+        .find(|b| b.label().as_deref() == Some("Send Home"))
+        .unwrap()
+        .emit_clicked();
+    let suffix = winner
+        .parent()
+        .and_then(|p| p.file_name())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let sent = origin.join(format!("Vestrahorn-{suffix}.png"));
+    pump_until(|| sent.is_file() && !winner.exists());
+    assert_eq!(std::fs::read(&sent).unwrap(), winner_bytes);
+    assert!(in_orig.is_file());
+
+    // Suggested labels are no tags: tags.sqlite3 rows are unchanged.
+    assert_eq!(
+        window
+            .app_state()
+            .borrow()
+            .tags
+            .clone()
+            .unwrap()
+            .stored_rows()
+            .unwrap(),
+        tags_before
+    );
+    window.close();
+}
