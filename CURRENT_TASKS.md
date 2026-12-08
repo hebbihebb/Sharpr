@@ -6,6 +6,7 @@
 
 - **Done on the branch:** remote build workflow (`8af60a9`); item 41 baselines (`e2adb26`, merged `1c34f04`); item 44 seam plan (no `setup()` split needed; Table Mode follows Compare's pattern); items 42+43 green `./check.sh` (`fix/green-check`, merged `0a6ad7f`: Rust 1.100.1, rusqlite 0.43 with SQLite 3.54, old-database tests, HEIC encode outside glycin's sandbox); item 45 canvas spike (**GTK4 accepted and locked in**, December 8; Rune failed to run on user's manual test).
 - **Running:** item 46 (Workbench folders, schema v3, Send to Work, Work sidebar) and item 49a (Table Mode canvas core integrated from `spike/canvas-gtk`) in parallel on GPT-6.2 Sol worktrees.
+- **Item 49a** is committed on `t3/table-mode-canvas-core` (`0d02bf8`). On gigabyte, the locked build and `./check.sh` passed with 396 tests, and all 48 off-screen GTK tests passed. The 30-image debug/Cairo spike run exercised load, deep LOD and Peek. RSS was still 31.7 MiB above idle two seconds after exit. The 500-image Vulkan release gate and paired laptop baselines remain for the integration candidate.
 - **Next:** integrate & cross-review 46 + 49a; then items 47 (Send Home & links), 48 (live reconciliation & outside moves), and 50 (piles, Auto-Group, Explode, suggested labels, Save Pile as Bucket); then full baseline + GTK verification.
 
 ## Baseline (D56), December 7, 2026

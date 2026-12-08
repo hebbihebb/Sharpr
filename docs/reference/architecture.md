@@ -19,6 +19,7 @@ The October 2026 browsing and copy modules are committed in the Phase 0 checkpoi
 | `fingerprint.rs` | Content fingerprints (xxh3-128) and the background pass service (GTK-free) |
 | `ui/look.rs`, `palette.rs`, `data/style.css`, `ui/fonts.rs` | One stylesheet/provider, shared palette/drawing tokens and the embedded JetBrains Mono fonts. Fonts are registered once on GTK's Pango font map from anonymous `memfd` files; their handles stay alive on the UI thread, with `CLOEXEC` so inference children do not inherit them. |
 | `ui/sidebar.rs` | Folder tree and buckets (the Tags page was removed on 2026-10-13, D20) |
+| `table/`, `ui/table/`, `ui/table_page.rs`, `ui/window/table_controller.rs` | Table Mode (D53, D57) uses stable card IDs, a spatial grid, a camera, piles and layout history. One GtkSnapshot canvas draws everything in a plain GTK page. The window controller owns the browse return state and one retained board. Compare carries an explicit Table return target. |
 | `ui/export_dialog.rs`, `ui/crop_mode.rs`, `ui/crop_view.rs`, `export/batch.rs` | Phase 6 output: the "Export…" dialog and its background batch job, and Crop Copy in the viewer at full size, with zoom and pan (`crop_view.rs` is the pure view geometry; a full-resolution decode for zooming in runs on a worker) |
 | `ui/state.rs` | `AppState` (`Rc<RefCell<_>>`, GTK thread only) and `ViewScope` |
 | `model/library.rs` | `LibraryManager`: list store, path index, selection, and metadata caches |
@@ -78,6 +79,12 @@ The filmstrip is Sharpr's most performance-sensitive surface. Keep these rules:
 7. Visible requests take priority over preload. Extend the scheduler; do not rewrite it.
 
 The thumbnail caches are an unbounded per-view memory cache, a global memory cache (500 entries by default), and a disk cache under `~/.cache/sharpr/` keyed by path hash, size, and mtime. Virtual sort/filter reloads carry the active textures for retained paths into the new rows, even when they have left the global cache; excluded paths leave the active cache.
+
+## Table Canvas
+
+- A session board keeps its layout, camera and card identities in memory. Exiting drops the texture cache and decode lanes. The canvas requests a paint before trimming unused heap pages so the renderer can release the old frame.
+- Workers use the filmstrip's visible-work probe, stream PNG rows and use reduced JPEG decoding where supported. The canvas admits a stable subset of visible cards within each texture tier budget and draws placeholders for the rest. File stamps let a changed file retry a failed decode.
+- Layout history stores card IDs. In-app rename updates a card's path across the session. Trash leaves its layout slot available for the file-job Undo.
 
 ## Persistence
 

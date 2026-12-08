@@ -1,6 +1,6 @@
 # Workbenches and the Sorting Canvas
 
-Approved direction for Sharpr's next evolution (user, December 7, 2026; decisions D50–D56 in `product.md`). **Status: planned, nothing built yet.** This file says what will be built and why; `ROADMAP.md` holds the order (Work Order items 41–50). The research behind it is in `docs/research/workbenches/`: `concepts.md` and `canvas-design.md` (Gemini 4 Neon, interaction design), `systems-feasibility.md` and `plan-critique.md` (GPT-6.2 Sol), and `canvas-prototype.html`, the clickable prototype the user tried and accepted. Where those disagree with this file, this file wins.
+Approved direction for Sharpr's next evolution (user, December 7, 2026; decisions D50–D56 in `product.md`). The accepted GTK4 canvas is integrated on the item 49a branch. See `CURRENT_TASKS.md` for integration progress. This file says what will be built and why; `ROADMAP.md` holds the order (Work Order items 41–50). The research behind it is in `docs/research/workbenches/`: `concepts.md` and `canvas-design.md` (Gemini 4 Neon, interaction design), `systems-feasibility.md` and `plan-critique.md` (GPT-6.2 Sol), and `canvas-prototype.html`, the clickable prototype the user tried and accepted. Where those disagree with this file, this file wins.
 
 ## The problem
 
@@ -22,6 +22,8 @@ Sharpr finds and judges images well, but the middle of the wallpaper round trip 
 **Grouping.** A Workbench opened for the first time is grouped by similarity from the stored visual-search vectors, each pile led by its original and ordered by resolution, with `rejected/` folded. Piles may carry a **suggested label** from the embedding model (`~ Mountain dawn`), stored on the pile only; the user renames freely and unnamed piles are fine. **Every change the user makes is remembered and wins over regrouping.** **Auto-Group** clusters only loose cards and leaves the user's piles alone; **Explode** (`Shift+G`) dissolves the focused pile, or all piles, back into loose cards. Both undo.
 
 **Seeing state.** Quiet card cues: `ORIG` (or `ORIG · In Work` for a retired original), resolution with the below-4K hint, real detail's `upscaled` (D48), and the subfolder on hover or zoom. Thumbnails sharpen as the zoom grows (160 → 512 → up to 1600 px, under a hard memory cap), so the board never shows blurry enlargements (the reason Survey was retired, D43); judging pixels stays with Peek and Compare.
+
+**Table Mode in browsing.** `Alt+T` opens the selected images when at least two are selected. Otherwise it opens the current folder, bucket or search results. `Alt+T`, `Esc` or **Done** restore browsing. Compare opened on the table returns to the same camera and selects the survivors. `Ctrl+Z` and `Ctrl+Shift+Z` change layout, and the notice names the change. File-action Undo is on its own notice.
 
 **Flow.** From a pile or a selection: Compare (`Ctrl+Shift+C`) and back to the same board state; Crop, Rename, Trash with Undo, Show Similar, Send Home. Files arriving from outside land in an **Arrived** tray; files deleted outside leave quietly.
 
