@@ -72,8 +72,8 @@ A brief states **Goal** (what must work), **Done when** (the evidence that ends 
 | 41 | Baselines (B0): paired release bench runs and a workflow parity checklist on a copy of the library, recorded before any dependency or feature change | Sonnet high |
 | 42 | **Done December 7** (`fix/green-check`): rusqlite 0.43 / SQLite 3.54.1, serde_json 1.0.157, old-database fixture tests, toolchain pinned to 1.100.1. The comparison with item 41's baselines is still to be run | Sonnet high |
 | 43 | **Done December 7** (`fix/green-check`): glycin 3.1's seccomp filter killed x265, so HEIC Crop Copy failed natively too; HEIC is now written outside that sandbox. gigabyte has no HEIC encoder, and the tests say what they skip there | Sonnet high |
-| 44 | Seam plan for item 21 with the user: which pieces of `setup`/`build_ui` the Workbench and canvas wiring need; extractions as separate commits | Opus medium |
-| 45 | Native canvas spike: a throwaway GTK4 `GtkSnapshot` board with 500 real thumbnails, measured against the gates in `workbenches.md` | Opus high |
+| 44 | **Done December 7**: seam plan (`.tmp/vision/seam-plan.md`); Table Mode follows Compare's pattern, no `setup()` split needed | Opus medium |
+| 45 | **Done December 8 (GTK4 locked in)**: GTK4 vs Rune spikes measured on AMD Radeon 780M (`docs/research/gtk4-vs-rune.md` §9); user accepted GTK4 (Rune failed manual desktop launch) | Opus high |
 | 46 | Workbench folders and Send to Work (D51): schema v3, `Work/` discovery, `originals/` move with origin record and Undo, `Work` sidebar section, recursive listing, `+ Subfolder`, Compare from a Workbench | Opus high |
 | 47 | Send Home and links (D50, D52): the two-way move, naming, buckets, Wallslæd, readout link, Undo, failure cases | Opus high |
 | 48 | Live reconciliation and outside moves (D52, D55): Arrived tray feed, outside-moved winners, same-folder near-duplicate flag, search relationships | Opus medium |

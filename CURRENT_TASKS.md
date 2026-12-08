@@ -4,9 +4,9 @@
 
 **Lead:** Gemini 4 Neon in T3 Code (picked up from Claude Opus 5.5 on December 8; delegates builds/reviews to GPT-6.2 Sol). Builds and tests run on gigabyte (`tools/gigabyte.sh`), measurements on the laptop. Nothing merges into `main` until the user accepts.
 
-- **Done on the branch:** remote build workflow (`8af60a9`); item 41 baselines (`e2adb26`, merged `1c34f04`); item 44 seam plan (no `setup()` split needed; Table Mode follows Compare's pattern); items 42+43 green `./check.sh` (`fix/green-check`, merged `0a6ad7f`: Rust 1.100.1, rusqlite 0.43 with SQLite 3.54, old-database tests, HEIC encode outside glycin's sandbox).
-- **Done on spike branches (awaiting user pick):** item 45 canvas spikes, GTK4 (`spike/canvas-gtk`, `105454a`) and Rune (`spike/canvas-rune`, `1a8b14b`), same 500-image protocol on AMD Radeon 780M. GTK4 wins on first frame (155 vs 2,681 ms), draw CPU (0.27 vs 0.81 ms), LOD 160→512/512→1600 (33.5/50.3 vs 44.0/294.3 ms), board RSS (+186.1 MiB pass vs +233.3 MiB fail), binary size (20.4 vs 52.9 MB), and Linux desktop/Flatpak integration; both retain ~79–94 MiB after exit (glibc/Vulkan driver arenas; GTK4 also trimmed before the post-leave frame). Full comparison in `docs/research/gtk4-vs-rune.md` §9.
-- **Next:** user tries the hands-on test and confirms GTK4; then items 46–50 (plus item 42+43 paired baseline check).
+- **Done on the branch:** remote build workflow (`8af60a9`); item 41 baselines (`e2adb26`, merged `1c34f04`); item 44 seam plan (no `setup()` split needed; Table Mode follows Compare's pattern); items 42+43 green `./check.sh` (`fix/green-check`, merged `0a6ad7f`: Rust 1.100.1, rusqlite 0.43 with SQLite 3.54, old-database tests, HEIC encode outside glycin's sandbox); item 45 canvas spike (**GTK4 accepted and locked in**, December 8; Rune failed to run on user's manual test).
+- **Running:** item 46 (Workbench folders, schema v3, Send to Work, Work sidebar) and item 49a (Table Mode canvas core integrated from `spike/canvas-gtk`) in parallel on GPT-6.2 Sol worktrees.
+- **Next:** integrate & cross-review 46 + 49a; then items 47 (Send Home & links), 48 (live reconciliation & outside moves), and 50 (piles, Auto-Group, Explode, suggested labels, Save Pile as Bucket); then full baseline + GTK verification.
 
 ## Baseline (D56), December 7, 2026
 
