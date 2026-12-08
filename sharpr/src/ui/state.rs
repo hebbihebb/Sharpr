@@ -27,7 +27,7 @@ pub struct AppState {
     pub selection_explicit: bool,
     pub scope: ViewScope,
     pub previous_scope: Option<ViewScope>,
-    pub previous_content_page: Option<String>,
+    pub compare_return_target: CompareReturnTarget,
     pub disabled_folders: Vec<PathBuf>,
     pub collections: Vec<crate::library_index::Collection>,
 }
@@ -40,6 +40,14 @@ pub enum ViewScope {
     #[default]
     Search,
     Compare,
+    Table,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum CompareReturnTarget {
+    #[default]
+    Viewer,
+    Table,
 }
 
 impl AppState {
@@ -89,7 +97,7 @@ impl AppState {
             selection_explicit: false,
             scope: ViewScope::default(),
             previous_scope: None,
-            previous_content_page: None,
+            compare_return_target: CompareReturnTarget::Viewer,
             disabled_folders,
             collections: Vec::new(),
         }

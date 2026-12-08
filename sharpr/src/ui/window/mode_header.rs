@@ -142,6 +142,8 @@ impl SharprWindow {
                 }
                 return glib::Propagation::Stop;
             }
+        } else if self.table_active() {
+            return self.handle_table_key(key, modifiers);
         } else if is_comparing(self.upcast_ref()) {
             if let Some(page) = self.imp().compare_page.borrow().as_ref() {
                 return page.handle_key(key, modifiers);

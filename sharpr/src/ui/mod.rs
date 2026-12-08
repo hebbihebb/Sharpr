@@ -18,5 +18,7 @@ mod output_format;
 pub mod preferences;
 pub mod sidebar;
 pub mod state;
+pub mod table;
+mod table_page;
 pub mod viewer;
 pub mod window;

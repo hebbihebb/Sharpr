@@ -25,7 +25,7 @@ use crate::ui::filmstrip::FilmstripPane;
 use crate::ui::ops_indicator::OpsIndicator;
 use crate::ui::preferences::build_preferences_dialog;
 use crate::ui::sidebar::SidebarPane;
-use crate::ui::state::{AppState, ViewScope};
+use crate::ui::state::{AppState, CompareReturnTarget, ViewScope};
 use crate::ui::viewer::{ViewerPane, ZoomMode};
 
 mod background_indexing;
@@ -51,6 +51,7 @@ mod gtk_tests;
 mod replace_controller;
 mod search_controller;
 mod similar_controller;
+mod table_controller;
 mod tag_controller;
 
 // ---------------------------------------------------------------------------
@@ -77,7 +78,7 @@ pub(super) fn apply_scope_to_sidebar(scope: &ViewScope, sidebar: &SidebarPane) {
         ViewScope::Collection(id) => {
             sidebar.set_collection_selected(*id);
         }
-        ViewScope::Duplicates | ViewScope::Search | ViewScope::Compare => {
+        ViewScope::Duplicates | ViewScope::Search | ViewScope::Compare | ViewScope::Table => {
             sidebar.clear_collection_selection();
         }
     }
@@ -465,6 +466,7 @@ mod imp {
         pub last_pointer: Cell<Option<(f64, f64)>>,
         pub presentation_outer_split: RefCell<Option<libadwaita::OverlaySplitView>>,
         pub presentation_inner_split: RefCell<Option<libadwaita::OverlaySplitView>>,
+        pub(super) table: RefCell<Option<Rc<table_controller::TableController>>>,
         pub compare_page: RefCell<Option<crate::ui::compare_page::ComparePage>>,
         pub content_stack: RefCell<Option<gtk4::Stack>>,
         pub open_folder_cb: RefCell<Option<OpenFolderCallback>>,
@@ -544,6 +546,7 @@ mod imp {
                 last_pointer: Cell::new(None),
                 presentation_outer_split: RefCell::new(None),
                 presentation_inner_split: RefCell::new(None),
+                table: RefCell::new(None),
                 compare_page: RefCell::new(None),
                 content_stack: RefCell::new(None),
                 open_folder_cb: RefCell::new(None),
@@ -999,6 +1002,7 @@ impl SharprWindow {
         if let Some(service) = service.as_ref() {
             service.invalidate();
         }
+        self.leave_table_for_scope_change();
         let state_c = self.app_state();
         let Some(sidebar_c) = self.imp().sidebar.borrow().clone() else {
             return;
@@ -2007,6 +2011,8 @@ impl SharprWindow {
         *self.imp().compare_page.borrow_mut() = Some(compare_page.clone());
         content_stack.add_named(&viewer, Some("viewer"));
         content_stack.add_named(&compare_page, Some("compare"));
+        let table = self.setup_table();
+        content_stack.add_named(table.page.widget(), Some("table"));
 
         {
             let window_weak = self.downgrade();

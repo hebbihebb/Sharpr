@@ -233,7 +233,7 @@ glib::wrapper! {
 }
 
 /// True when an image of `(w, h)` reaches 4K in either orientation.
-fn reaches_4k((w, h): (u32, u32)) -> bool {
+pub(super) fn reaches_4k((w, h): (u32, u32)) -> bool {
     w.max(h) >= FOUR_K.0 && w.min(h) >= FOUR_K.1
 }
 

@@ -197,7 +197,10 @@ impl SharprWindow {
     ) {
         let target = {
             let st = self.imp().state.borrow();
-            let ViewScope::Folder(folder) = &st.scope else {
+            let scope = self
+                .table_browse_scope()
+                .unwrap_or_else(|| st.scope.clone());
+            let ViewScope::Folder(folder) = &scope else {
                 drop(st);
                 after(self);
                 return;
@@ -291,7 +294,10 @@ impl SharprWindow {
             NewFileTarget::Rows { token } => {
                 let (added, was_empty) = {
                     let mut st = state.borrow_mut();
-                    if st.scope != ViewScope::Folder(folder.to_path_buf())
+                    let scope = self
+                        .table_browse_scope()
+                        .unwrap_or_else(|| st.scope.clone());
+                    if scope != ViewScope::Folder(folder.to_path_buf())
                         || !st.library.is_current_load(folder, token)
                     {
                         return;
@@ -379,6 +385,7 @@ impl SharprWindow {
         let title = format!("Moving {} to the trash…", images_text(total));
         self.queue_file_job(Job::Trash(paths), title, move |win, report| {
             let trashed: Vec<PathBuf> = report.done.iter().map(|(p, _)| p.clone()).collect();
+            win.table_file_presence(&trashed, false);
             win.drop_paths_from_view(&trashed);
             if !trashed.is_empty() {
                 let mut message = format!("Moved {} to the trash", images_text(trashed.len()));
@@ -426,6 +433,7 @@ impl SharprWindow {
         self.queue_file_job(Job::Restore(paths), title, |win, report| {
             let restored: Vec<PathBuf> = report.done.iter().map(|(p, _)| p.clone()).collect();
             let failed = report.failed;
+            win.table_file_presence(&restored, true);
             crate::bench_event!(
                 "file.trash.undo",
                 serde_json::json!({"restored": restored.len(), "failed": failed.len()})
@@ -440,7 +448,9 @@ impl SharprWindow {
                     _ => None,
                 }
             };
-            if let Some(path) = in_view {
+            if win.table_browse_scope().is_some() {
+                win.show_new_files(restored.clone(), |_| {});
+            } else if let Some(path) = in_view {
                 // Reopens the folder with the restored image selected.
                 win.show_created_copy(path);
             }
@@ -548,10 +558,17 @@ impl SharprWindow {
         if self.without_pending(vec![path.clone()]).is_empty() {
             return;
         }
+        let from_table = self.table_active();
         let title = format!("Renaming “{}”…", file_name(&path));
-        self.queue_file_job(Job::Rename { path, new_name }, title, |win, report| {
+        self.queue_file_job(Job::Rename { path, new_name }, title, move |win, report| {
             let renamed: Vec<PathBuf> = report.done.iter().map(|(p, _)| p.clone()).collect();
             let created = new_paths(&report);
+            if let Some((old, new)) = renamed.first().zip(created.first()) {
+                win.table_file_renamed(old, new);
+            }
+            let undo = from_table
+                .then(|| renamed.first().cloned().zip(created.first().cloned()))
+                .flatten();
             let viewed = win
                 .imp()
                 .state
@@ -577,7 +594,20 @@ impl SharprWindow {
                 None if report.cancelled => "Rename stopped".to_string(),
                 None => "File renamed".to_string(),
             };
-            win.add_toast(libadwaita::Toast::new(&message));
+            let toast = libadwaita::Toast::new(&message);
+            if let Some((old, new)) = undo {
+                if let Some(old_name) = old.file_name().and_then(|name| name.to_str()) {
+                    let name = old_name.to_owned();
+                    let weak = win.downgrade();
+                    toast.set_button_label(Some("Undo"));
+                    toast.connect_button_clicked(move |_| {
+                        if let Some(window) = weak.upgrade() {
+                            window.rename_file(new.clone(), name.clone());
+                        }
+                    });
+                }
+            }
+            win.add_toast(toast);
         });
     }
 

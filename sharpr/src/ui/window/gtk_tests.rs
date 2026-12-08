@@ -1,5 +1,6 @@
 //! Run explicitly with isolated data/settings and a graphical session.
 use super::*;
+use std::collections::HashSet;
 
 fn isolated_fixture(case: &str) -> PathBuf {
     assert_eq!(std::env::var("GSETTINGS_BACKEND").unwrap(), "memory");
@@ -6925,5 +6926,221 @@ fn filmstrip_stays_responsive_while_measuring_detail() {
         measuring <= held * 2 + std::time::Duration::from_millis(60),
         "measuring stalled browsing: {measuring:?} against {held:?}"
     );
+    window.close();
+}
+
+#[test]
+#[ignore = "requires isolated GSettings/data directories and an off-screen GTK session"]
+fn table_mode_keyboard_round_trip_and_session_layout() {
+    let root = isolated_fixture("table-mode");
+    std::fs::create_dir_all(&root).unwrap();
+    let paths: Vec<_> = (0..6)
+        .map(|i| {
+            let path = root.join(format!("{i}.png"));
+            image::RgbImage::from_pixel(192, 108, image::Rgb([30 + 30 * i, 100, 160]))
+                .save(&path)
+                .unwrap();
+            path
+        })
+        .collect();
+    gtk4::init().unwrap();
+    libadwaita::init().unwrap();
+    libadwaita::StyleManager::default().set_color_scheme(libadwaita::ColorScheme::ForceDark);
+    crate::register_resources();
+    let mut settings = AppSettings::load();
+    settings.libraries.clear();
+    settings
+        .add_library("Test", root.clone(), FolderMode::TopLevel)
+        .unwrap();
+    settings.set_active_library_last_folder(Some(root.clone()));
+    let app = libadwaita::Application::builder()
+        .application_id("io.github.hebbihebb.Sharpr.TableTest")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = SharprWindow::new(&app);
+    window.set_default_size(1024, 600);
+    window.present();
+    pump_until(|| {
+        let state = window.imp().state.borrow();
+        window.is_mapped() && state.library.image_count() == 6 && !state.bucket_migration_pending
+    });
+    let stack = window.imp().content_stack.borrow().clone().unwrap();
+    let outer = window
+        .imp()
+        .presentation_outer_split
+        .borrow()
+        .clone()
+        .unwrap();
+    let inner = window
+        .imp()
+        .presentation_inner_split
+        .borrow()
+        .clone()
+        .unwrap();
+    outer.set_show_sidebar(true);
+    inner.set_show_sidebar(true);
+    let show = || (outer.shows_sidebar(), inner.shows_sidebar());
+    let initial_panels = show();
+    let original_selection: HashSet<_> = paths[..4].iter().cloned().collect();
+    {
+        let mut state = window.imp().state.borrow_mut();
+        state.scope = ViewScope::Folder(root.clone());
+        state.selected_paths = original_selection.clone();
+        state.selection_explicit = true;
+    }
+    let original_focus = gtk4::prelude::GtkWindowExt::focus(&window).unwrap();
+    let enter = || {
+        assert!(window_shortcut(&window, "<Alt>t"));
+        assert!(window.table_active());
+        assert_eq!(stack.visible_child_name().as_deref(), Some("table"));
+        assert_eq!(show(), (false, false));
+    };
+    enter();
+    let table = window.table().unwrap();
+    let canvas = &table.page.canvas;
+    pump_until(|| canvas.width() > 900 && canvas.camera().is_some_and(|c| c != Default::default()));
+    assert_eq!(canvas.with_board(|b| b.len()), Some(4));
+    let key = |key, modifiers| {
+        assert_eq!(
+            window.handle_mode_key(key, modifiers),
+            glib::Propagation::Stop
+        );
+    };
+    let none = gdk4::ModifierType::empty();
+    let ctrl = gdk4::ModifierType::CONTROL_MASK;
+    let shift = gdk4::ModifierType::SHIFT_MASK;
+    key(gdk4::Key::g, none);
+    assert_eq!(canvas.with_board(|b| b.piles().len()), Some(1));
+    key(gdk4::Key::G, shift);
+    assert_eq!(canvas.with_board(|b| b.piles().len()), Some(0));
+    key(gdk4::Key::z, ctrl);
+    assert_eq!(canvas.with_board(|b| b.piles().len()), Some(1));
+    key(gdk4::Key::Z, ctrl | shift);
+    assert_eq!(canvas.with_board(|b| b.piles().len()), Some(0));
+    key(gdk4::Key::z, ctrl);
+    key(gdk4::Key::m, none);
+    let camera = crate::table::camera::Camera {
+        pan: (38.0, 25.0),
+        zoom: 1.4,
+    };
+    canvas.set_camera(camera);
+    assert!(window.width() <= 1024 && window.height() <= 600);
+    assert!(canvas.height() >= 520);
+    pump_until(|| {
+        canvas.with_board(|board| {
+            board
+                .live_cards()
+                .all(|id| board.card(id).image == (192, 108))
+        }) == Some(true)
+    });
+    settle(80);
+    screenshot(&window, &root.join("table-1024.png"));
+
+    assert!(window_shortcut(&window, "<Alt>t"));
+    pump_until(|| gtk4::prelude::GtkWindowExt::focus(&window).as_ref() == Some(&original_focus));
+    assert_eq!(show(), initial_panels);
+    assert_eq!(
+        window.imp().state.borrow().selected_paths,
+        original_selection
+    );
+    assert_eq!(
+        window.imp().state.borrow().scope,
+        ViewScope::Folder(root.clone())
+    );
+    assert!(!canvas.is_loaded());
+
+    enter();
+    assert_eq!(canvas.camera(), Some(camera));
+    assert_eq!(canvas.with_board(|b| b.piles().len()), Some(1));
+    canvas.select_paths(&paths[..4], Some(&paths[0]));
+    key(gdk4::Key::C, ctrl | shift);
+    let page = window.imp().compare_page.borrow().clone().unwrap();
+    assert_eq!(stack.visible_child_name().as_deref(), Some("compare"));
+    assert_eq!(show(), (false, false));
+    key(gdk4::Key::bracketleft, none);
+    key(gdk4::Key::bracketleft, none);
+    let survivors = page.survivors();
+    assert_eq!(survivors.len(), 2);
+    key(gdk4::Key::Escape, none);
+    assert_eq!(stack.visible_child_name().as_deref(), Some("table"));
+    assert_eq!(show(), (false, false));
+    assert_eq!(canvas.camera(), Some(camera));
+    assert_eq!(canvas.selection(), survivors);
+
+    key(gdk4::Key::Escape, none);
+    assert_eq!(show(), initial_panels);
+    assert_eq!(
+        window.imp().state.borrow().selected_paths,
+        survivors.iter().cloned().collect()
+    );
+    enter();
+    assert_eq!(
+        canvas.with_board(|b| b.len()),
+        Some(4),
+        "Compare survivors reopen the same board"
+    );
+    key(gdk4::Key::Right, none);
+    assert!(canvas.focused_path().is_some());
+    key(gdk4::Key::space, none);
+    assert!(canvas.peek_open());
+    pump_until(|| canvas.peek_ready());
+    key(gdk4::Key::_1, none);
+    key(gdk4::Key::_4, none);
+    key(gdk4::Key::_0, none);
+    key(gdk4::Key::Escape, none);
+    assert!(!canvas.peek_open());
+    assert!(window.table_active());
+    key(gdk4::Key::_0, none);
+    assert!(window.child_focus(gtk4::DirectionType::TabForward));
+    canvas.grab_focus();
+
+    // A file job must preserve the card's identity and remain separate
+    // from the layout history.
+    let original = survivors[0].clone();
+    let original_bytes = std::fs::read(&original).unwrap();
+    let new = root.join("renamed-on-table.png");
+    canvas.select_paths(std::slice::from_ref(&original), Some(&original));
+    let placement = |path: &Path| {
+        canvas
+            .with_board(|board| {
+                board.id_for(path).map(|id| {
+                    let card = board.card(id);
+                    (card.pile, card.rect, board.is_live(id))
+                })
+            })
+            .flatten()
+    };
+    let (pile, rect, _) = placement(&original).unwrap();
+    assert!(pile.is_some());
+    key(gdk4::Key::F2, none);
+    pump_until(|| window.visible_dialog().is_some());
+    let dialog = window.visible_dialog().unwrap();
+    let entry = find_widgets::<gtk4::Entry>(dialog.upcast_ref())
+        .into_iter()
+        .next()
+        .unwrap();
+    entry.set_text("renamed-on-table");
+    assert_eq!(
+        window.handle_mode_key(gdk4::Key::Delete, none),
+        glib::Propagation::Proceed
+    );
+    let rename = find_widgets::<gtk4::Button>(dialog.upcast_ref())
+        .into_iter()
+        .find(|button| button.label().as_deref() == Some("Rename"))
+        .unwrap();
+    rename.emit_clicked();
+    pump_until(|| placement(&new) == Some((pile, rect, true)));
+    assert_eq!(std::fs::read(&new).unwrap(), original_bytes);
+    assert!(!original.exists());
+
+    canvas.grab_focus();
+    key(gdk4::Key::Delete, none);
+    pump_until(|| placement(&new) == Some((pile, rect, false)) && !new.exists());
+    window.restore_trashed(vec![new.clone()]);
+    pump_until(|| placement(&new) == Some((pile, rect, true)) && new.is_file());
+    assert_eq!(std::fs::read(new).unwrap(), original_bytes);
+    key(gdk4::Key::Escape, none);
+    assert_eq!(show(), initial_panels);
     window.close();
 }

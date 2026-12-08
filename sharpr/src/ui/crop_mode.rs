@@ -536,7 +536,11 @@ fn open(
     }
 
     // The side panels make way while cropping and come back afterwards.
-    let panels = window.hide_side_panels();
+    let from_table = window.table_active();
+    let panels = (!from_table).then(|| window.hide_side_panels());
+    if from_table {
+        window.show_table_crop();
+    }
     let close: Rc<dyn Fn()> = {
         let window = window.downgrade();
         let root = root.clone();
@@ -551,8 +555,12 @@ fn open(
             viewer.imp().overlay.remove_overlay(&root);
             if let Some(window) = window.upgrade() {
                 window.set_crop_session(None);
-                window.set_mode_header(None);
-                window.restore_side_panels(panels);
+                if let Some(panels) = panels {
+                    window.set_mode_header(None);
+                    window.restore_side_panels(panels);
+                } else {
+                    window.return_from_table_crop();
+                }
             }
         })
     };
@@ -610,6 +618,13 @@ fn open(
                 match result {
                     Ok(result) => {
                         operation.complete();
+                        if from_table {
+                            window.table_crop_created(
+                                &source,
+                                result.output.clone(),
+                                (result.width, result.height),
+                            );
+                        }
                         window.add_edit_copies(
                             crate::buckets::EditKind::Cropped,
                             vec![(source.clone(), result.output.clone())],
@@ -622,11 +637,15 @@ fn open(
                                 .unwrap_or_default()
                                 .to_string_lossy()
                         ));
-                        toast.set_button_label(Some("Show"));
+                        toast.set_button_label(Some(if from_table { "Undo" } else { "Show" }));
                         let weak = window.downgrade();
                         toast.connect_button_clicked(move |_| {
                             if let Some(window) = weak.upgrade() {
-                                window.show_created_copy(result.output.clone());
+                                if from_table {
+                                    window.trash_paths(vec![result.output.clone()]);
+                                } else {
+                                    window.show_created_copy(result.output.clone());
+                                }
                             }
                         });
                         window.add_toast(toast);

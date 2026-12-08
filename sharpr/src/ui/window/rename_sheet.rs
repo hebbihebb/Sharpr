@@ -63,7 +63,7 @@ impl SharprWindow {
     /// the image menu, so typing missed the field; this sheet focuses the
     /// field itself.
     pub(super) fn present_rename_sheet(&self, path: PathBuf) {
-        if file_actions_blocked(self.upcast_ref()) {
+        if !self.table_active() && file_actions_blocked(self.upcast_ref()) {
             return;
         }
         let current = path

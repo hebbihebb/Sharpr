@@ -35,6 +35,12 @@ mod imp {
             self.parent_activate();
             let app = self.obj();
 
+            // The canvas spike harness (item 45) opens only its board.
+            if crate::ui::table::spike::requested() {
+                crate::ui::table::spike::activate(app.upcast_ref());
+                return;
+            }
+
             // Reuse the existing window if one is already open.
             if let Some(window) = app.active_window() {
                 window.present();
@@ -130,7 +136,15 @@ impl SharprApplication {
     pub fn new() -> Self {
         glib::Object::builder()
             .property("application-id", "io.github.hebbihebb.Sharpr")
-            .property("flags", gio::ApplicationFlags::FLAGS_NONE)
+            // The canvas spike runs beside a running Sharpr without joining it.
+            .property(
+                "flags",
+                if crate::ui::table::spike::requested() {
+                    gio::ApplicationFlags::NON_UNIQUE
+                } else {
+                    gio::ApplicationFlags::FLAGS_NONE
+                },
+            )
             .build()
     }
 }

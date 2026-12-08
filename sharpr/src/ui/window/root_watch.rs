@@ -119,6 +119,7 @@ impl SharprWindow {
             sidebar.rescan_folders(self.app_state());
         }
         self.library_scope_changed();
+        self.refresh_table_files();
         self.add_images_found_in_open_folder();
     }
 

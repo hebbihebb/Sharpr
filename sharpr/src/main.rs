@@ -22,6 +22,7 @@ mod model;
 mod ops;
 mod palette;
 mod quality;
+mod table;
 mod tags;
 mod thumbnails;
 mod ui;

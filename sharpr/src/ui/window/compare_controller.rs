@@ -70,15 +70,20 @@ impl SharprWindow {
         if let Some(crop) = self.crop_session() {
             crop.close();
         }
-        {
+        let target = {
             let state_rc = self.app_state();
             let mut state = state_rc.borrow_mut();
             if state.scope != ViewScope::Compare {
                 state.previous_scope = Some(state.scope.clone());
+                state.compare_return_target = if state.scope == ViewScope::Table {
+                    CompareReturnTarget::Table
+                } else {
+                    CompareReturnTarget::Viewer
+                };
             }
             state.scope = ViewScope::Compare;
-            state.previous_content_page = Some("viewer".to_string());
-        }
+            state.compare_return_target
+        };
         let page = self.imp().compare_page.borrow().clone();
         if let Some(page) = page {
             begin(&page);
@@ -86,11 +91,14 @@ impl SharprWindow {
         }
         // The side panels make way, which also keeps the filmstrip's file
         // actions out of reach.
-        if self.imp().review_panels.get().is_none() {
+        if target == CompareReturnTarget::Viewer && self.imp().review_panels.get().is_none() {
             self.imp().review_panels.set(Some(self.hide_side_panels()));
         }
         if let Some(stack) = self.imp().content_stack.borrow().as_ref() {
-            stack.set_transition_type(gtk4::StackTransitionType::SlideLeft);
+            stack.set_transition_type(match target {
+                CompareReturnTarget::Viewer => gtk4::StackTransitionType::SlideLeft,
+                CompareReturnTarget::Table => gtk4::StackTransitionType::None,
+            });
             stack.set_visible_child_name("compare");
         }
         // Only now visible, the page can take the focus from the filmstrip.
@@ -109,33 +117,29 @@ impl SharprWindow {
     /// Back to browsing, with `survivors` selected and the first one shown,
     /// or handed to whoever opened Compare (`compare_then`).
     pub fn exit_compare_mode(&self, survivors: Vec<PathBuf>) {
-        self.set_mode_header(None);
-        if let Some(done) = self.imp().compare_done.take() {
-            {
-                let state_rc = self.app_state();
-                let mut state = state_rc.borrow_mut();
-                if state.scope == ViewScope::Compare {
-                    state.scope = state.previous_scope.take().unwrap_or_default();
-                }
-                state.previous_content_page = None;
-            }
-            if let Some(stack) = self.imp().content_stack.borrow().as_ref() {
-                stack.set_transition_type(gtk4::StackTransitionType::SlideRight);
-                stack.set_visible_child_name("viewer");
-            }
-            if let Some(panels) = self.imp().review_panels.take() {
-                self.restore_side_panels(panels);
-            }
-            done(survivors);
-            return;
-        }
-        {
-            let state_rc = self.app_state();
-            let mut state = state_rc.borrow_mut();
+        let target = {
+            let mut state = self.imp().state.borrow_mut();
+            let target = std::mem::take(&mut state.compare_return_target);
             if state.scope == ViewScope::Compare {
                 state.scope = state.previous_scope.take().unwrap_or_default();
             }
-            state.previous_content_page = None;
+            target
+        };
+        let done = self.imp().compare_done.take();
+        if target == CompareReturnTarget::Table {
+            if done.is_some() {
+                self.return_from_table_crop();
+            } else {
+                self.return_from_table_compare(survivors.clone());
+            }
+            if let Some(done) = done {
+                done(survivors);
+            }
+            return;
+        }
+        self.set_mode_header(None);
+        if done.is_none() {
+            let mut state = self.imp().state.borrow_mut();
             state.selected_paths = survivors
                 .iter()
                 .filter(|path| state.library.index_of_path(path).is_some())
@@ -149,6 +153,10 @@ impl SharprWindow {
         }
         if let Some(panels) = self.imp().review_panels.take() {
             self.restore_side_panels(panels);
+        }
+        if let Some(done) = done {
+            done(survivors);
+            return;
         }
         let first = survivors
             .first()
@@ -179,6 +187,7 @@ pub(crate) fn file_actions_blocked(widget: &gtk4::Widget) -> bool {
                 .state
                 .try_borrow()
                 .map_or(true, |state| state.bucket_migration_pending)
+                || win.table_active()
                 || win.imp().crop_session.borrow().is_some()
                 || win.imp().crop_preparing.get()
         })
