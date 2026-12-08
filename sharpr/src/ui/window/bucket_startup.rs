@@ -98,9 +98,9 @@ impl SharprWindow {
                 if let Some(error) = error {
                     operation.fail(error.clone());
                     crate::bench_error!("buckets.migrate.fail", serde_json::json!({"error":error}));
-                    let toast = libadwaita::Toast::new(&format!("Buckets could not be upgraded, so they can’t be changed yet. Nothing was lost: {error}"));
-                    toast.set_timeout(0);
-                    window.add_toast(toast);
+                    let receipt = crate::ui::receipt::Receipt::new(&format!("Buckets could not be upgraded, so they can’t be changed yet. Nothing was lost: {error}"));
+                    receipt.set_timeout(0);
+                    window.add_receipt(receipt);
                 } else {
                     operation.complete();
                 }
@@ -113,9 +113,9 @@ impl SharprWindow {
                     .or_else(|| window.imp().sidebar.borrow().as_ref().and_then(|s| s.first_folder_path()));
                 if let (Some(folder), Some(open)) = (folder, window.imp().open_folder_cb.borrow().clone()) { open(folder); }
                 for message in notices {
-                    let toast = libadwaita::Toast::new(&message);
-                    toast.set_timeout(0);
-                    window.add_toast(toast);
+                    let receipt = crate::ui::receipt::Receipt::new(&message);
+                    receipt.set_timeout(0);
+                    window.add_receipt(receipt);
                 }
                 window.library_scope_changed();
                 window.refresh_workbenches();

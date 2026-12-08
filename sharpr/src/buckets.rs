@@ -686,7 +686,7 @@ pub fn drop_missing(
     Ok(dropped)
 }
 
-/// The one toast for a `drop_missing` result.
+/// The one receipt for a `drop_missing` result.
 pub fn dropped_message(collections: &[Collection], dropped: &BTreeMap<i64, usize>) -> String {
     let total: usize = dropped.values().sum();
     let names: Vec<&str> = dropped

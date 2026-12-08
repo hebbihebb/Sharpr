@@ -130,6 +130,9 @@ window.sharpr {
   --sharpr-hairline: alpha(currentColor, 0.10);
   --sharpr-hover: alpha(currentColor, 0.06);
   --sharpr-press: alpha(currentColor, 0.12);
+  /* Sheets: the card's surface and the dim behind it (D58). */
+  --sharpr-surface: #242426;
+  --sharpr-scrim: rgba(0, 0, 0, 0.55);
   /* The accent is Libadwaita's until it goes (D46); only these change then. */
   --sharpr-accent: var(--accent-color);
   --sharpr-accent-bg: var(--accent-bg-color);
@@ -257,6 +260,91 @@ window.sharpr .sharpr-sheet button:not(.circular) {
 }
 window.sharpr .sharpr-sheet list.boxed-list {
   border-radius: var(--sharpr-radius);
+}
+
+/* The in-window sheet (D58): a dim backdrop and one square-cornered card
+   with a hairline; nothing glows. */
+window.sharpr .sharpr-sheet-backdrop {
+  background-color: var(--sharpr-scrim);
+}
+window.sharpr .sharpr-sheet-card {
+  background-color: var(--sharpr-surface);
+  border-radius: var(--sharpr-radius);
+  box-shadow: inset 0 0 0 1px var(--sharpr-hairline);
+}
+window.sharpr .sharpr-sheet-bar {
+  min-height: 42px;
+  padding: 0 8px 0 12px;
+  box-shadow: inset 0 -1px var(--sharpr-hairline);
+}
+window.sharpr .sharpr-sheet-bar entry {
+  min-height: 26px;
+  border-radius: var(--sharpr-radius);
+}
+
+/* The Keys Sheet: three monospace columns, dim 11 px headings. */
+window.sharpr .sharpr-keys-columns {
+  padding: 14px 16px 10px 16px;
+}
+window.sharpr .sharpr-keys-heading {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: alpha(currentColor, 0.60);
+  margin-bottom: 2px;
+}
+window.sharpr .sharpr-keys-row {
+  min-height: 20px;
+  font-size: 12px;
+}
+window.sharpr .sharpr-keys-note {
+  font-size: 11px;
+  color: alpha(currentColor, 0.60);
+}
+window.sharpr .sharpr-keys-empty {
+  padding: 24px;
+  color: alpha(currentColor, 0.65);
+}
+window.sharpr .sharpr-keys-footnote {
+  padding: 6px 16px 8px 16px;
+  font-size: 11px;
+  color: alpha(currentColor, 0.65);
+  box-shadow: inset 0 1px var(--sharpr-hairline);
+}
+
+/* The receipt line at the viewer's foot (D58): one sharp OSD line. */
+window.sharpr .sharpr-receipt {
+  min-height: 30px;
+  padding: 0 4px 0 12px;
+  border-radius: var(--sharpr-radius);
+  background-color: var(--sharpr-osd-bg);
+  box-shadow: inset 0 0 0 1px var(--sharpr-osd-line);
+  color: var(--sharpr-text);
+  font-family: var(--sharpr-mono);
+  font-size: 12px;
+}
+window.sharpr .sharpr-receipt button {
+  min-height: 22px;
+  padding: 0 6px;
+  border-radius: var(--sharpr-radius);
+  color: var(--sharpr-text);
+}
+window.sharpr .sharpr-receipt .sharpr-keycap {
+  color: var(--sharpr-text-2);
+  box-shadow: inset 0 0 0 1px var(--sharpr-osd-line);
+}
+window.sharpr .sharpr-receipt-countdown {
+  color: var(--sharpr-text-3);
+  font-size: 11px;
+}
+window.sharpr .sharpr-receipt-close {
+  min-width: 22px;
+  color: var(--sharpr-text-3);
+}
+
+/* User Guide tables wrap inside the sheet. */
+window.sharpr .sharpr-manual-table label {
+  font-size: 12px;
 }
 
 /* A tighter sidebar: it is for jumping, not reading. */
@@ -666,3 +754,21 @@ window.sharpr.sharpr-high-contrast .sharpr-peek-hud.animated.idle {
   opacity: 1;
   transition: none;
 }
+window.sharpr.sharpr-high-contrast .sharpr-sheet-card {
+  background-color: var(--sharpr-hc-bg);
+  color: var(--sharpr-hc-fg);
+  box-shadow: inset 0 0 0 1px var(--sharpr-hc-fg);
+}
+window.sharpr.sharpr-high-contrast .sharpr-keys-heading,
+window.sharpr.sharpr-high-contrast .sharpr-keys-note,
+window.sharpr.sharpr-high-contrast .sharpr-keys-footnote,
+window.sharpr.sharpr-high-contrast .sharpr-keys-empty { color: var(--sharpr-hc-fg); }
+window.sharpr.sharpr-high-contrast .sharpr-receipt {
+  color: var(--sharpr-hc-fg);
+  background-color: var(--sharpr-hc-bg);
+  box-shadow: inset 0 0 0 1px var(--sharpr-hc-fg);
+}
+window.sharpr.sharpr-high-contrast .sharpr-receipt button,
+window.sharpr.sharpr-high-contrast .sharpr-receipt-countdown,
+window.sharpr.sharpr-high-contrast .sharpr-receipt-close,
+window.sharpr.sharpr-high-contrast .sharpr-receipt .sharpr-keycap { color: var(--sharpr-hc-fg); }

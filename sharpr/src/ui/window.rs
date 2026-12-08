@@ -395,6 +395,11 @@ fn start_raw_dimension_hydrator(
     });
 }
 
+/// Tests make the export worker exit without a report, as a crash would.
+#[cfg(test)]
+pub(crate) static EXPORT_WORKER_VANISHES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// The line under the search box: coverage and strength, the selection
 /// count, "Add to Bucket…", and "Show More".
 #[derive(Clone)]
@@ -471,7 +476,10 @@ mod imp {
         pub result_rx: RefCell<Option<Receiver<ThumbnailWorkerResponse>>>,
         pub sharpness_result_rx: RefCell<Option<Receiver<SharpnessResult>>>,
         pub global_thumbnail_op: RefCell<Option<crate::ops::queue::OpHandle>>,
-        pub toast_overlay: RefCell<Option<libadwaita::ToastOverlay>>,
+        /// The receipt line at the foot of the viewer (D58).
+        pub receipt_line: RefCell<Option<crate::ui::receipt::ReceiptLine>>,
+        /// The in-window modal sheet host (D58).
+        pub sheet_host: RefCell<Option<Rc<crate::ui::sheet_host::SheetHost>>>,
         pub sidebar: RefCell<Option<SidebarPane>>,
         pub filmstrip: RefCell<Option<FilmstripPane>>,
         pub inline_search_entry: RefCell<Option<gtk4::SearchEntry>>,
@@ -563,7 +571,8 @@ mod imp {
                 result_rx: RefCell::new(None),
                 sharpness_result_rx: RefCell::new(None),
                 global_thumbnail_op: RefCell::new(None),
-                toast_overlay: RefCell::new(None),
+                receipt_line: RefCell::new(None),
+                sheet_host: RefCell::new(None),
                 sidebar: RefCell::new(None),
                 filmstrip: RefCell::new(None),
                 inline_search_entry: RefCell::new(None),
@@ -781,17 +790,18 @@ impl SharprWindow {
         }
     }
 
-    /// Exports `sources` in the chosen format in the background (D47). A toast
-    /// counts progress and can cancel; cancelling keeps finished images and
-    /// leaves no partial file. The summary opens the folder, or lists
-    /// failures.
+    /// Exports `sources` in the chosen format in the background (D47). A
+    /// progress receipt counts and can cancel; cancelling keeps finished
+    /// images and leaves no partial file. The summary opens the folder, or
+    /// lists failures. However the worker ends, even without a report, the
+    /// progress receipt goes.
     pub(crate) fn allow_file_paths<'a>(&self, paths: impl IntoIterator<Item = &'a Path>) -> bool {
         let state = self.imp().state.borrow();
         if let Some(path) = paths
             .into_iter()
             .find(|path| path_is_disabled(path, &state.disabled_folders))
         {
-            self.add_toast(libadwaita::Toast::new(&format!(
+            self.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                 "{} is inside a disabled folder",
                 path.display()
             )));
@@ -825,20 +835,30 @@ impl SharprWindow {
         let cancel = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicUsize::new(0));
         let operation = self.imp().state.borrow().ops.add("Exporting images…");
-        let toast = libadwaita::Toast::new(&format!("Exporting {total} images…"));
-        toast.set_timeout(0);
-        toast.set_button_label(Some("Cancel"));
-        {
+        let progress = self.receipt_line().map(|line| {
             let cancel = cancel.clone();
-            toast.connect_button_clicked(move |_| cancel.store(true, Ordering::Relaxed));
-        }
-        self.add_toast(toast.clone());
-        let finished = Rc::new(std::cell::Cell::new(false));
+            let done = done.clone();
+            line.progress(
+                &format!("Exporting {total} images…"),
+                move || cancel.store(true, Ordering::Relaxed),
+                move || {
+                    let finished = done.load(Ordering::Relaxed);
+                    Some(format!(
+                        "Exporting {} of {total} images…",
+                        (finished + 1).min(total)
+                    ))
+                },
+            )
+        });
         let (tx, rx) = async_channel::bounded(1);
         let destination = options.destination.clone();
         {
             let (cancel, done) = (cancel.clone(), done.clone());
             std::thread::spawn(move || {
+                #[cfg(test)]
+                if EXPORT_WORKER_VANISHES.load(Ordering::Relaxed) {
+                    return;
+                }
                 // Export yields to browsing: lowest CPU and I/O priority.
                 #[cfg(not(test))]
                 crate::fingerprint::lower_thread_priority();
@@ -854,27 +874,21 @@ impl SharprWindow {
                 let _ = tx.send_blocking(report);
             });
         }
-        {
-            let toast = toast.clone();
-            let done = done.clone();
-            let finished = finished.clone();
-            glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
-                if finished.get() {
-                    return glib::ControlFlow::Break;
-                }
-                let finished = done.load(Ordering::Relaxed);
-                toast.set_title(&format!("Exporting {} of {total} images…", finished + 1));
-                glib::ControlFlow::Continue
-            });
-        }
         let weak = self.downgrade();
         glib::MainContext::default().spawn_local(async move {
-            let Ok(report) = rx.recv().await else {
+            let report = rx.recv().await;
+            // The progress receipt and its updater end here, report or not.
+            drop(progress);
+            let Ok(report) = report else {
                 operation.fail("Export worker stopped");
+                if let Some(win) = weak.upgrade() {
+                    win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
+                        "Export stopped unexpectedly; files already written in {} stay",
+                        destination.display()
+                    )));
+                }
                 return;
             };
-            finished.set(true);
-            toast.dismiss();
             operation.complete();
             let Some(win) = weak.upgrade() else { return };
             win.add_edit_copies(
@@ -902,24 +916,22 @@ impl SharprWindow {
             if !report.failed.is_empty() {
                 message.push_str(&format!("; {} couldn't be exported", report.failed.len()));
             }
-            let summary = libadwaita::Toast::new(&message);
+            let summary = crate::ui::receipt::Receipt::new(&message);
             summary.set_timeout(8);
             if report.failed.is_empty() {
                 if written > 0 {
-                    summary.set_button_label(Some("Show"));
                     let weak = win.downgrade();
                     let first = report.written[0].clone();
-                    summary.connect_button_clicked(move |_| {
+                    summary.add_action("Show", None, move || {
                         if let Some(win) = weak.upgrade() {
                             win.show_created_copy(first.clone());
                         }
                     });
                 }
             } else {
-                summary.set_button_label(Some("Details"));
                 let weak = win.downgrade();
                 let failed = report.failed.clone();
-                summary.connect_button_clicked(move |_| {
+                summary.add_action("Details", None, move || {
                     let Some(win) = weak.upgrade() else { return };
                     let body = failed
                         .iter()
@@ -946,7 +958,7 @@ impl SharprWindow {
                     alert.present(Some(&win));
                 });
             }
-            win.add_toast(summary);
+            win.add_receipt(summary);
         });
     }
 
@@ -1018,7 +1030,9 @@ impl SharprWindow {
             (job, self.imp().visual_index.borrow().as_ref())
         {
             service.rebuild(crate::visual_search::index::Job { roots, disabled });
-            self.add_toast(libadwaita::Toast::new("Rebuilding the visual search index"));
+            self.add_receipt(crate::ui::receipt::Receipt::new(
+                "Rebuilding the visual search index",
+            ));
         }
     }
 
@@ -1153,7 +1167,7 @@ impl SharprWindow {
         } else {
             "Folder enabled"
         };
-        self.add_toast(libadwaita::Toast::new(label));
+        self.add_receipt(crate::ui::receipt::Receipt::new(label));
     }
 
     /// Asks for a fingerprint pass over the active library. Passes over the
@@ -1195,10 +1209,79 @@ impl SharprWindow {
         }
     }
 
-    pub fn add_toast(&self, toast: libadwaita::Toast) {
-        if let Some(overlay) = self.imp().toast_overlay.borrow().as_ref() {
-            overlay.add_toast(toast);
+    /// Shows `receipt` on the receipt line at the foot of the viewer.
+    pub fn add_receipt(&self, receipt: crate::ui::receipt::Receipt) {
+        if let Some(line) = self.receipt_line() {
+            line.add_receipt(receipt);
         }
+    }
+
+    pub fn receipt_line(&self) -> Option<crate::ui::receipt::ReceiptLine> {
+        self.imp().receipt_line.borrow().clone()
+    }
+
+    /// Browse's Ctrl+Z and Ctrl+Shift+O: the shown receipt's keyed action.
+    pub(crate) fn activate_receipt_key(&self, key: crate::ui::receipt::ReceiptKey) -> bool {
+        self.receipt_line()
+            .is_some_and(|line| line.activate_key(key))
+    }
+
+    pub(crate) fn sheet_host(&self) -> Option<Rc<crate::ui::sheet_host::SheetHost>> {
+        self.imp().sheet_host.borrow().clone()
+    }
+
+    /// Opens `sheet` in the window's sheet host.
+    pub(crate) fn present_sheet(&self, sheet: crate::ui::sheet_host::Sheet) {
+        if let Some(host) = self.sheet_host() {
+            host.present(sheet);
+        }
+    }
+
+    /// Closes the open in-window sheet, if any.
+    pub fn close_sheet(&self) {
+        if let Some(host) = self.sheet_host() {
+            host.close();
+        }
+    }
+
+    /// Which mode the Keys Sheet opens on.
+    pub(crate) fn keys_mode(&self) -> crate::ui::keys::Mode {
+        use crate::ui::keys::Mode;
+        if self.table_active() {
+            Mode::Table
+        } else if self.crop_session().is_some() {
+            Mode::Crop
+        } else if is_comparing(self.upcast_ref()) {
+            let reviewing = self
+                .imp()
+                .compare_page
+                .borrow()
+                .as_ref()
+                .is_some_and(|page| page.reviewing());
+            if reviewing {
+                Mode::Replace
+            } else {
+                Mode::Compare
+            }
+        } else {
+            Mode::Browse
+        }
+    }
+
+    /// Ctrl+? and Help → Keyboard Shortcuts: the Keys Sheet on the active
+    /// mode's sections; pressed again, it closes.
+    pub fn toggle_keys_sheet(&self) {
+        let Some(host) = self.sheet_host() else {
+            return;
+        };
+        if host.name() == Some(crate::ui::keys_sheet::NAME) {
+            host.close();
+            return;
+        }
+        if self.visible_dialog().is_some() {
+            return;
+        }
+        self.present_sheet(crate::ui::keys_sheet::build(self.keys_mode()));
     }
 
     fn setup(&self) {
@@ -1323,13 +1406,14 @@ impl SharprWindow {
             .build();
         content_stack.add_named(&welcome_page, Some("welcome"));
 
-        let toast_overlay = libadwaita::ToastOverlay::new();
-        *self.imp().toast_overlay.borrow_mut() = Some(toast_overlay.clone());
+        let receipt_line = crate::ui::receipt::ReceiptLine::new();
+        *self.imp().receipt_line.borrow_mut() = Some(receipt_line.clone());
         if let Some(error) = self.imp().state.borrow().tags_error.clone() {
-            let toast =
-                libadwaita::Toast::new(&format!("Tags and buckets are unavailable: {error}"));
-            toast.set_timeout(0);
-            toast_overlay.add_toast(toast);
+            let receipt = crate::ui::receipt::Receipt::new(&format!(
+                "Tags and buckets are unavailable: {error}"
+            ));
+            receipt.set_timeout(0);
+            receipt_line.add_receipt(receipt);
         }
         let outer_split = libadwaita::OverlaySplitView::new();
         *self.imp().presentation_outer_split.borrow_mut() = Some(outer_split.clone());
@@ -1346,7 +1430,7 @@ impl SharprWindow {
             let viewer_c = viewer.clone();
             let sidebar_c = sidebar.clone();
             let state_c = state.clone();
-            let toast_overlay_c = toast_overlay.clone();
+            let receipt_line_c = receipt_line.clone();
             let window_weak = self.downgrade();
             let content_stack = content_stack.clone();
             let open_folder_now: Rc<dyn Fn(PathBuf)> = Rc::new(move |path: PathBuf| {
@@ -1355,7 +1439,8 @@ impl SharprWindow {
                 }
                 let disabled_folders = state_c.borrow().disabled_folders.clone();
                 if path_is_disabled(&path, &disabled_folders) {
-                    toast_overlay_c.add_toast(libadwaita::Toast::new("Folder is disabled"));
+                    receipt_line_c
+                        .add_receipt(crate::ui::receipt::Receipt::new("Folder is disabled"));
                     sidebar_c.set_folder_ignored(&path, true);
                     return;
                 }
@@ -1518,7 +1603,7 @@ impl SharprWindow {
                 let state_rx = state_c.clone();
                 let created_window = window_weak.clone();
                 let path_rx = path.clone();
-                let toast_overlay_rx = toast_overlay_c.clone();
+                let receipt_line_rx = receipt_line_c.clone();
                 glib::MainContext::default().spawn_local(async move {
                     let Ok(first_result) = rx.recv().await else {
                         return;
@@ -1557,7 +1642,7 @@ impl SharprWindow {
                                 index_error,
                             } => {
                                 if let Some(error) = index_error {
-                                    toast_overlay_rx.add_toast(libadwaita::Toast::new(&format!(
+                                    receipt_line_rx.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                                         "Library index unavailable; using direct folder scan ({error})"
                                     )));
                                 }
@@ -1969,7 +2054,7 @@ impl SharprWindow {
             &filmstrip,
             &viewer,
             &content_stack,
-            &toast_overlay,
+            &receipt_line,
             refresh_sidebar_collections.clone(),
         );
 
@@ -2216,7 +2301,12 @@ impl SharprWindow {
 
         content_stack.set_visible_child_name("welcome");
 
-        viewer_toolbar.set_content(Some(&content_stack));
+        // The receipt line floats at the viewer's foot, over every page of
+        // the content stack (D58).
+        let viewer_overlay = gtk4::Overlay::new();
+        viewer_overlay.set_child(Some(&content_stack));
+        viewer_overlay.add_overlay(receipt_line.widget());
+        viewer_toolbar.set_content(Some(&viewer_overlay));
         viewer_toolbar.set_top_bar_style(libadwaita::ToolbarStyle::Flat);
 
         let viewer_page = libadwaita::NavigationPage::builder()
@@ -2284,7 +2374,19 @@ impl SharprWindow {
         // filmstrip and the viewer.
         outer_split.set_min_sidebar_width(170.0);
         outer_split.set_max_sidebar_width(210.0);
-        toast_overlay.set_child(Some(&outer_split));
+        // The window's content sits under one overlay: the in-window modal
+        // sheet host covers it while a sheet is open (D58).
+        let root_overlay = gtk4::Overlay::new();
+        root_overlay.set_child(Some(&outer_split));
+        let sheet_host = crate::ui::sheet_host::SheetHost::new(self, &outer_split);
+        root_overlay.add_overlay(sheet_host.widget());
+        {
+            let list = filmstrip.imp().list_view.clone();
+            sheet_host.set_fallback_focus(move || {
+                list.grab_focus();
+            });
+        }
+        *self.imp().sheet_host.borrow_mut() = Some(sheet_host);
         crate::ui::look::install(self);
         self.add_css_class("sharpr");
         // The user chose the readout face everywhere (pass 2);
@@ -2313,7 +2415,7 @@ impl SharprWindow {
             });
         }
 
-        self.set_content(Some(&toast_overlay));
+        self.set_content(Some(&root_overlay));
 
         // Drive the indicator from the ops event channel.
         {
@@ -2407,6 +2509,9 @@ impl SharprWindow {
                 if ch.is_control()
                     || ch.is_whitespace()
                     || file_actions_blocked(window.upcast_ref())
+                    || window
+                        .downcast_ref::<SharprWindow>()
+                        .is_some_and(SharprWindow::has_modal_sheet)
                 {
                     return glib::Propagation::Proceed;
                 }
@@ -2591,6 +2696,7 @@ impl SharprWindow {
         content_stack: gtk4::Stack,
     ) {
         let shortcuts = gtk4::ShortcutController::new();
+        shortcuts.set_name(Some("sharpr-window"));
         // Managed scope means the window itself handles these even when a child
         // widget has focus.
         shortcuts.set_scope(gtk4::ShortcutScope::Managed);
@@ -2674,6 +2780,7 @@ impl SharprWindow {
 
         // Presentation mode navigation (Global scope to override ScrolledWindow arrow consumption).
         let presentation_shortcuts = gtk4::ShortcutController::new();
+        presentation_shortcuts.set_name(Some("sharpr-presentation"));
         presentation_shortcuts.set_scope(gtk4::ShortcutScope::Global);
         presentation_shortcuts.set_propagation_phase(gtk4::PropagationPhase::Capture);
 
@@ -2681,7 +2788,10 @@ impl SharprWindow {
             |state: Rc<RefCell<AppState>>, filmstrip: FilmstripPane, delta: i32| {
                 gtk4::CallbackAction::new(move |widget, _| {
                     if let Some(win) = widget.downcast_ref::<SharprWindow>() {
-                        if !win.imp().presentation_mode.get() || file_actions_blocked(widget) {
+                        if !win.imp().presentation_mode.get()
+                            || file_actions_blocked(widget)
+                            || win.has_modal_sheet()
+                        {
                             return glib::Propagation::Proceed;
                         }
                         // Avoid triggering if we are in a text entry (e.g. search)
@@ -2884,6 +2994,10 @@ impl SharprWindow {
                 }
                 win.trash_paths(paths);
                 true
+            }),
+            // The receipt on screen, and only that one (D58).
+            ("<Control>z", |win, _| {
+                win.activate_receipt_key(crate::ui::receipt::ReceiptKey::Undo)
             }),
         ] {
             let strip = filmstrip.clone();
@@ -3403,18 +3517,13 @@ impl SharprWindow {
         }
         self.add_action(&manual_action);
 
-        // Keep the existing menu action and GTK's help key binding, but
-        // present a sheet in this window so it inherits Sharpr's look.
+        // The existing action name and Ctrl+? open the Keys Sheet (D58).
         let shortcuts_action = gio::SimpleAction::new("show-help-overlay", None);
         let window_weak = self.downgrade();
         shortcuts_action.connect_activate(move |_, _| {
-            let Some(window) = window_weak.upgrade() else {
-                return;
-            };
-            let builder =
-                gtk4::Builder::from_resource("/io/github/hebbihebb/Sharpr/help-overlay.ui");
-            let dialog: libadwaita::ShortcutsDialog = builder.object("help_overlay").unwrap();
-            dialog.present(Some(&window));
+            if let Some(window) = window_weak.upgrade() {
+                window.toggle_keys_sheet();
+            }
         });
         self.add_action(&shortcuts_action);
 

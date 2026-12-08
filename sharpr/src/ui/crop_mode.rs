@@ -189,9 +189,9 @@ pub fn start(window: &SharprWindow, source: PathBuf, frame: Option<(f64, f64, f6
                     open(&window, source, dims, stamp, frame, viewer_view, paintable);
                 }
             }
-            Err(error) => {
-                window.add_toast(libadwaita::Toast::new(&format!("Could not crop: {error}")))
-            }
+            Err(error) => window.add_receipt(crate::ui::receipt::Receipt::new(&format!(
+                "Could not crop: {error}"
+            ))),
         }
     });
 }
@@ -652,7 +652,7 @@ fn open(
                             crate::buckets::EditKind::Cropped,
                             vec![(source.clone(), result.output.clone())],
                         );
-                        let toast = libadwaita::Toast::new(&format!(
+                        let receipt = crate::ui::receipt::Receipt::new(&format!(
                             "Saved {}",
                             result
                                 .output
@@ -660,9 +660,13 @@ fn open(
                                 .unwrap_or_default()
                                 .to_string_lossy()
                         ));
-                        toast.set_button_label(Some(if from_table { "Undo" } else { "Show" }));
                         let weak = window.downgrade();
-                        toast.connect_button_clicked(move |_| {
+                        let (label, key) = if from_table {
+                            ("Undo", Some(crate::ui::receipt::ReceiptKey::Undo))
+                        } else {
+                            ("Show", None)
+                        };
+                        receipt.add_action(label, key, move || {
                             if let Some(window) = weak.upgrade() {
                                 if from_table {
                                     window.trash_paths(vec![result.output.clone()]);
@@ -671,11 +675,13 @@ fn open(
                                 }
                             }
                         });
-                        window.add_toast(toast);
+                        window.add_receipt(receipt);
                     }
                     Err(error) => {
                         operation.fail(error.to_string());
-                        window.add_toast(libadwaita::Toast::new(&format!("Crop failed: {error}")));
+                        window.add_receipt(crate::ui::receipt::Receipt::new(&format!(
+                            "Crop failed: {error}"
+                        )));
                     }
                 }
             });
@@ -796,7 +802,7 @@ fn load_full(window: &SharprWindow, crop: &Rc<Crop>, canvas: &crate::ui::guide_l
             }
             Err(error) => {
                 if let Some(window) = window.upgrade() {
-                    window.add_toast(libadwaita::Toast::new(&format!(
+                    window.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                         "Could not load the full image to zoom: {error}"
                     )));
                 }

@@ -758,6 +758,7 @@ impl ViewerPane {
         // Keyboard shortcuts
         // -----------------------------------------------------------------------
         let shortcuts = gtk4::ShortcutController::new();
+        shortcuts.set_name(Some("sharpr-viewer"));
         shortcuts.set_scope(gtk4::ShortcutScope::Managed);
 
         // Ctrl+0 — reset zoom

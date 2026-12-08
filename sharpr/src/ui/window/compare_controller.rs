@@ -34,8 +34,11 @@ impl SharprWindow {
         self.browse_live() && &self.browse_ticket() == ticket
     }
 
-    pub(super) fn has_modal_sheet(&self) -> bool {
+    /// A dialog, an in-window sheet (D58) or a modal window is in front;
+    /// every mode and shortcut gate checks this.
+    pub(crate) fn has_modal_sheet(&self) -> bool {
         self.visible_dialog().is_some()
+            || self.sheet_host().is_some_and(|host| host.is_open())
             || gtk4::Window::list_toplevels()
                 .into_iter()
                 .filter_map(|widget| widget.downcast::<gtk4::Window>().ok())
@@ -90,6 +93,7 @@ impl SharprWindow {
 
     pub(super) fn install_compare_shortcut(&self) {
         let shortcuts = gtk4::ShortcutController::new();
+        shortcuts.set_name(Some("sharpr-compare"));
         shortcuts.set_scope(gtk4::ShortcutScope::Managed);
         shortcuts.add_shortcut(gtk4::Shortcut::new(
             Some(gtk4::ShortcutTrigger::parse_string("<Control><Shift>c").unwrap()),

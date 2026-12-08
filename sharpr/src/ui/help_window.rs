@@ -2,6 +2,8 @@ use gtk4::prelude::*;
 use gtk4::{gio, glib};
 use libadwaita as adw;
 use libadwaita::prelude::*;
+use std::cell::Cell;
+use std::rc::Rc;
 
 /// One compact home for help and infrequently used maintenance actions.
 pub fn show_help(parent: &crate::ui::window::SharprWindow) {
@@ -16,6 +18,22 @@ pub fn show_help(parent: &crate::ui::window::SharprWindow) {
     content.set_margin_bottom(16);
     content.set_margin_start(16);
     content.set_margin_end(16);
+    // The chosen item runs once Help has fully closed, so an in-window
+    // sheet (Keys) opens in front, not behind the closing dialog.
+    let chosen: Rc<Cell<Option<&'static str>>> = Rc::default();
+    {
+        let chosen = chosen.clone();
+        let weak_parent = parent.downgrade();
+        dialog.connect_closed(move |_| {
+            let Some(action) = chosen.take() else { return };
+            let weak = weak_parent.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(parent) = weak.upgrade() {
+                    let _ = gtk4::prelude::WidgetExt::activate_action(&parent, action, None);
+                }
+            });
+        });
+    }
     for (title, items) in [
         (
             "Help",
@@ -42,18 +60,13 @@ pub fn show_help(parent: &crate::ui::window::SharprWindow) {
             row.set_title(label);
             row.add_suffix(&gtk4::Image::from_icon_name("go-next-symbolic"));
             row.set_activatable(true);
-            let weak_parent = parent.downgrade();
             let weak_dialog = dialog.downgrade();
+            let chosen = chosen.clone();
             row.connect_activated(move |_| {
+                chosen.set(Some(action));
                 if let Some(dialog) = weak_dialog.upgrade() {
                     dialog.close();
                 }
-                let weak = weak_parent.clone();
-                glib::idle_add_local_once(move || {
-                    if let Some(parent) = weak.upgrade() {
-                        let _ = gtk4::prelude::WidgetExt::activate_action(&parent, action, None);
-                    }
-                });
             });
             group.add(&row);
         }
@@ -128,7 +141,8 @@ fn inline_markup(text: &str) -> String {
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
-    let bold = replace_delimited(&escaped, "**", "<b>", "</b>");
+    let code = replace_delimited(&escaped, "`", "<tt>", "</tt>");
+    let bold = replace_delimited(&code, "**", "<b>", "</b>");
     replace_delimited(&bold, "*", "<i>", "</i>")
 }
 
@@ -187,24 +201,38 @@ fn flush_table(rows: &mut Vec<Vec<String>>, container: &gtk4::Box) {
     if rows.is_empty() {
         return;
     }
+    // Cells wrap inside the scroller's width, so a long cell never pushes
+    // the table past the sheet's edge (at 1024 × 600 too). The first column
+    // holds keys and names, so it keeps its natural width when it can.
     let grid = gtk4::Grid::new();
-    grid.set_halign(gtk4::Align::Start);
+    grid.add_css_class("sharpr-manual-table");
+    grid.set_halign(gtk4::Align::Fill);
+    grid.set_hexpand(true);
     grid.set_margin_top(8);
     grid.set_margin_bottom(8);
-    grid.set_column_spacing(24);
+    grid.set_column_spacing(18);
     grid.set_row_spacing(3);
 
     for (row_idx, cells) in rows.iter().enumerate() {
         for (col_idx, cell) in cells.iter().enumerate() {
             let label = gtk4::Label::new(None);
             let markup = if row_idx == 0 {
-                format!("<b>{}</b>", glib::markup_escape_text(cell))
+                format!("<b>{}</b>", inline_markup(cell))
             } else {
-                glib::markup_escape_text(cell).to_string()
+                inline_markup(cell)
             };
             label.set_markup(&markup);
-            label.set_halign(gtk4::Align::Start);
+            label.set_halign(gtk4::Align::Fill);
+            label.set_valign(gtk4::Align::Start);
             label.set_xalign(0.0);
+            label.set_wrap(true);
+            label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+            if col_idx == 0 {
+                label.set_max_width_chars(22);
+            } else {
+                label.set_hexpand(true);
+                label.set_width_chars(16);
+            }
             grid.attach(&label, col_idx as i32, row_idx as i32, 1, 1);
         }
     }

@@ -96,14 +96,16 @@ impl SharprWindow {
             UpgradeSource::Bucket(_) => true,
         };
         if !allowed {
-            self.add_toast(libadwaita::Toast::new(
+            self.add_receipt(crate::ui::receipt::Receipt::new(
                 "Choose images from an enabled library folder",
             ));
             return;
         }
         let ticket = self.browse_ticket();
         let Some(index) = index else {
-            self.add_toast(libadwaita::Toast::new("The library index is unavailable"));
+            self.add_receipt(crate::ui::receipt::Receipt::new(
+                "The library index is unavailable",
+            ));
             return;
         };
         let operation = self
@@ -135,7 +137,7 @@ impl SharprWindow {
                 }
                 Err(error) => {
                     operation.fail(&error);
-                    window.add_toast(libadwaita::Toast::new(&format!(
+                    window.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                         "Couldn't look for originals: {error}"
                     )));
                 }
@@ -147,7 +149,7 @@ impl SharprWindow {
     /// for unmatched images, and starts the review.
     fn present_upgrades(&self, found: Vec<Found>) {
         if found.is_empty() {
-            self.add_toast(libadwaita::Toast::new(
+            self.add_receipt(crate::ui::receipt::Receipt::new(
                 "No images to replace originals with",
             ));
             return;
@@ -364,7 +366,7 @@ impl SharprWindow {
             }
         }
         if pairs.is_empty() {
-            self.add_toast(libadwaita::Toast::new("No originals replaced"));
+            self.add_receipt(crate::ui::receipt::Receipt::new("No originals replaced"));
             return;
         }
         let mut body = format!(
@@ -441,19 +443,22 @@ impl SharprWindow {
                         "; Wallslæd isn't running, so its favourites stay with the old names",
                     );
                 }
-                let toast = libadwaita::Toast::new(&message);
+                let receipt = crate::ui::receipt::Receipt::new(&message);
                 if !report.replaced.is_empty() {
-                    toast.set_button_label(Some("Undo"));
-                    toast.set_timeout(10);
+                    receipt.set_timeout(10);
                     let weak = win.downgrade();
                     let replaced = report.replaced.clone();
-                    toast.connect_button_clicked(move |_| {
-                        if let Some(window) = weak.upgrade() {
-                            window.undo_replacements(replaced.clone());
-                        }
-                    });
+                    receipt.add_action(
+                        "Undo",
+                        Some(crate::ui::receipt::ReceiptKey::Undo),
+                        move || {
+                            if let Some(window) = weak.upgrade() {
+                                window.undo_replacements(replaced.clone());
+                            }
+                        },
+                    );
                 }
-                win.add_toast(toast);
+                win.add_receipt(receipt);
             },
         );
     }
@@ -482,7 +487,7 @@ impl SharprWindow {
                         "; Wallslæd isn't running, so its favourites stay with the new names",
                     );
                 }
-                win.add_toast(libadwaita::Toast::new(&message));
+                win.add_receipt(crate::ui::receipt::Receipt::new(&message));
             },
         );
     }

@@ -153,7 +153,7 @@ impl SharprWindow {
         glib::MainContext::default().spawn_local(async move {
             while let Ok(message) = dropped_rx.recv().await {
                 let Some(win) = weak.upgrade() else { return };
-                win.add_toast(libadwaita::Toast::new(&message));
+                win.add_receipt(crate::ui::receipt::Receipt::new(&message));
             }
         });
         let weak = self.downgrade();

@@ -16,7 +16,9 @@ impl SharprWindow {
         if let Some(id) = id {
             self.change_collection_tags(id, paths, false);
         } else {
-            self.add_toast(libadwaita::Toast::new("Choose a bucket with Ctrl+B first"));
+            self.add_receipt(crate::ui::receipt::Receipt::new(
+                "Choose a bucket with Ctrl+B first",
+            ));
         }
     }
 
@@ -36,6 +38,7 @@ impl SharprWindow {
         });
         self.add_action(&action);
         let shortcuts = gtk4::ShortcutController::new();
+        shortcuts.set_name(Some("sharpr-bucket-repeat"));
         shortcuts.set_scope(gtk4::ShortcutScope::Managed);
         shortcuts.add_shortcut(gtk4::Shortcut::new(
             Some(gtk4::ShortcutTrigger::parse_string("<Control><Shift>b").unwrap()),

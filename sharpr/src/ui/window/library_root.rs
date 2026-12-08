@@ -37,7 +37,7 @@ impl SharprWindow {
                 Ok(false) => return,
                 Err(error) => error,
             };
-            window.add_toast(libadwaita::Toast::new(&message));
+            window.add_receipt(crate::ui::receipt::Receipt::new(&message));
         });
         self.add_action(&remove);
     }
@@ -100,9 +100,11 @@ impl SharprWindow {
                             return;
                         }
                         match result.and_then(|root| apply(&window, root)) {
-                            Ok(true) => window.add_toast(libadwaita::Toast::new(done)),
+                            Ok(true) => window.add_receipt(crate::ui::receipt::Receipt::new(done)),
                             Ok(false) => {}
-                            Err(error) => window.add_toast(libadwaita::Toast::new(&error)),
+                            Err(error) => {
+                                window.add_receipt(crate::ui::receipt::Receipt::new(&error))
+                            }
                         }
                     },
                 );
@@ -167,9 +169,9 @@ impl SharprWindow {
                 glib::timeout_add_local_once(std::time::Duration::from_millis(16), move || {
                     let Some(window) = weak.upgrade() else { return };
                     match window.edit_library_roots(edit, done.clone()) {
-                        Ok(true) => window.add_toast(libadwaita::Toast::new(&done)),
+                        Ok(true) => window.add_receipt(crate::ui::receipt::Receipt::new(&done)),
                         Ok(false) => {}
-                        Err(error) => window.add_toast(libadwaita::Toast::new(&error)),
+                        Err(error) => window.add_receipt(crate::ui::receipt::Receipt::new(&error)),
                     }
                 });
                 return Ok(false);

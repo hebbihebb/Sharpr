@@ -33,7 +33,7 @@ impl SharprWindow {
         let pairs: Vec<_> = pairs.into_iter().filter(|(_, copy)| inside(copy)).collect();
         let name = kind.bucket_name();
         if outside > 0 {
-            self.add_toast(libadwaita::Toast::new(&format!(
+            self.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                 "Saved outside the library, so {name} can't show {}",
                 if outside == 1 {
                     "the copy"
@@ -87,7 +87,7 @@ impl SharprWindow {
                         win.refresh_current_bucket(id);
                     }
                 }
-                Err(error) => win.add_toast(libadwaita::Toast::new(&format!(
+                Err(error) => win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                     "Could not add to {name}: {error}"
                 ))),
             }

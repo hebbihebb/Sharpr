@@ -1,0 +1,319 @@
+//! The in-window modal sheet (D58): a dim backdrop over the whole window and
+//! one centred `.sharpr-sheet` card. While a sheet is open the window's
+//! content takes no pointer or focus, Tab stays inside the card, keys meant
+//! for the window behind it stop at the card, Escape closes it, and closing
+//! gives the focus back to whatever had it before (or a fallback).
+//!
+//! The Keys Sheet is the first user; Send to Work and Send Home move here
+//! next (Phase 5). Plain GTK4, no Libadwaita (D46).
+use gtk4::{gdk, glib, prelude::*};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+type KeyHandler = Rc<dyn Fn(gdk::Key, gdk::ModifierType) -> glib::Propagation>;
+
+/// What to show, and how it behaves.
+pub struct Sheet {
+    /// A short name, for `SheetHost::name` and tests.
+    pub name: &'static str,
+    /// Read by screen readers as the dialog's name.
+    pub title: String,
+    pub child: gtk4::Widget,
+    /// Takes the focus when the sheet opens; otherwise the first focusable
+    /// widget in the card does.
+    pub initial_focus: Option<gtk4::Widget>,
+    /// Sees every key the card's widgets left alone, before the host's own
+    /// handling (Escape closes).
+    pub on_key: Option<KeyHandler>,
+    /// Runs once the sheet has closed and the focus is back.
+    pub on_closed: Option<Box<dyn FnOnce()>>,
+    /// A click on the backdrop closes the sheet.
+    pub close_on_backdrop: bool,
+}
+
+impl Sheet {
+    pub fn new(name: &'static str, title: &str, child: &impl IsA<gtk4::Widget>) -> Self {
+        Self {
+            name,
+            title: title.to_string(),
+            child: child.clone().upcast(),
+            initial_focus: None,
+            on_key: None,
+            on_closed: None,
+            close_on_backdrop: false,
+        }
+    }
+}
+
+struct Open {
+    name: &'static str,
+    card: gtk4::Box,
+    restore: Option<glib::WeakRef<gtk4::Widget>>,
+    initial: Option<glib::WeakRef<gtk4::Widget>>,
+    on_key: Option<KeyHandler>,
+    on_closed: Option<Box<dyn FnOnce()>>,
+    close_on_backdrop: bool,
+}
+
+pub struct SheetHost {
+    me: std::rc::Weak<SheetHost>,
+    backdrop: gtk4::Box,
+    content: gtk4::Widget,
+    window: glib::WeakRef<gtk4::Window>,
+    open: RefCell<Option<Open>>,
+    /// Pulls a stray focus back into the card on idle, once.
+    reclaim_queued: Cell<bool>,
+    fallback_focus: RefCell<Option<Box<dyn Fn()>>>,
+}
+
+impl SheetHost {
+    /// A host for `window` that fences off `content` (the window's main
+    /// content) while a sheet is open. Add `widget()` as an overlay above
+    /// `content`.
+    pub fn new(window: &impl IsA<gtk4::Window>, content: &impl IsA<gtk4::Widget>) -> Rc<Self> {
+        let backdrop = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        backdrop.add_css_class("sharpr-sheet-backdrop");
+        backdrop.set_hexpand(true);
+        backdrop.set_vexpand(true);
+        backdrop.set_visible(false);
+        let host = Rc::new_cyclic(|me| Self {
+            me: me.clone(),
+            backdrop,
+            content: content.clone().upcast(),
+            window: window.upcast_ref::<gtk4::Window>().downgrade(),
+            open: RefCell::new(None),
+            reclaim_queued: Cell::new(false),
+            fallback_focus: RefCell::new(None),
+        });
+        {
+            let keys = gtk4::EventControllerKey::new();
+            let weak = Rc::downgrade(&host);
+            keys.connect_key_pressed(move |_, key, _, modifiers| {
+                weak.upgrade().map_or(glib::Propagation::Proceed, |host| {
+                    host.handle_key(key, modifiers)
+                })
+            });
+            host.backdrop.add_controller(keys);
+        }
+        {
+            let click = gtk4::GestureClick::new();
+            let weak = Rc::downgrade(&host);
+            click.connect_pressed(move |gesture, _, x, y| {
+                let Some(host) = weak.upgrade() else { return };
+                let on_backdrop = host
+                    .backdrop
+                    .pick(x, y, gtk4::PickFlags::DEFAULT)
+                    .is_some_and(|picked| picked == *host.backdrop.upcast_ref::<gtk4::Widget>());
+                if on_backdrop {
+                    gesture.set_state(gtk4::EventSequenceState::Claimed);
+                    let close = host
+                        .open
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|open| open.close_on_backdrop);
+                    if close {
+                        host.close();
+                    }
+                }
+            });
+            host.backdrop.add_controller(click);
+        }
+        {
+            let weak = Rc::downgrade(&host);
+            window.connect_notify_local(Some("focus-widget"), move |_, _| {
+                if let Some(host) = weak.upgrade() {
+                    host.keep_focus_inside();
+                }
+            });
+        }
+        host
+    }
+
+    /// The overlay layer to put over the content.
+    pub fn widget(&self) -> &gtk4::Box {
+        &self.backdrop
+    }
+
+    /// Where the focus goes when the widget that had it before the sheet
+    /// is gone.
+    pub fn set_fallback_focus(&self, focus: impl Fn() + 'static) {
+        *self.fallback_focus.borrow_mut() = Some(Box::new(focus));
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open.borrow().is_some()
+    }
+
+    /// The open sheet's name.
+    pub fn name(&self) -> Option<&'static str> {
+        self.open.borrow().as_ref().map(|open| open.name)
+    }
+
+    /// The open sheet's card.
+    pub fn card(&self) -> Option<gtk4::Box> {
+        self.open.borrow().as_ref().map(|open| open.card.clone())
+    }
+
+    /// Shows `sheet`, replacing any open one (whose focus target is kept,
+    /// so closing still returns to where the user started).
+    pub fn present(&self, sheet: Sheet) {
+        let window = self.window.upgrade();
+        let mut restore = window
+            .as_ref()
+            .and_then(gtk4::prelude::GtkWindowExt::focus)
+            .filter(|focus| !focus.is_ancestor(&self.backdrop))
+            .map(|focus| focus.downgrade());
+        if let Some(previous) = self.open.take() {
+            self.backdrop.remove(&previous.card);
+            restore = restore.or(previous.restore);
+        }
+        let card: gtk4::Box = glib::Object::builder()
+            .property("orientation", gtk4::Orientation::Vertical)
+            .property("accessible-role", gtk4::AccessibleRole::Dialog)
+            .build();
+        card.add_css_class("sharpr-sheet");
+        card.add_css_class("sharpr-sheet-card");
+        card.set_halign(gtk4::Align::Center);
+        card.set_valign(gtk4::Align::Center);
+        card.set_vexpand(true);
+        card.set_margin_top(24);
+        card.set_margin_bottom(24);
+        card.set_margin_start(24);
+        card.set_margin_end(24);
+        card.update_property(&[
+            gtk4::accessible::Property::Label(&sheet.title),
+            gtk4::accessible::Property::Modal(true),
+        ]);
+        card.append(&sheet.child);
+        // A resize across a breakpoint briefly unmaps the window content and
+        // GTK drops the focus; take it back into the card once it shows again.
+        let weak = self.me.clone();
+        card.connect_map(move |card| {
+            let Some(host) = weak.upgrade() else { return };
+            let Some(window) = host.window.upgrade() else {
+                return;
+            };
+            let inside = gtk4::prelude::GtkWindowExt::focus(&window).is_some_and(|focus| {
+                focus == *card.upcast_ref::<gtk4::Widget>() || focus.is_ancestor(card)
+            });
+            if !inside && host.card().is_some_and(|open| open == *card) {
+                host.focus_card();
+            }
+        });
+        self.backdrop.append(&card);
+        *self.open.borrow_mut() = Some(Open {
+            name: sheet.name,
+            card: card.clone(),
+            restore,
+            initial: sheet.initial_focus.as_ref().map(|w| w.downgrade()),
+            on_key: sheet.on_key,
+            on_closed: sheet.on_closed,
+            close_on_backdrop: sheet.close_on_backdrop,
+        });
+        self.backdrop.set_visible(true);
+        self.focus_card();
+        // Fence off the content only once the focus is inside the card.
+        self.content.set_can_target(false);
+        self.content.set_can_focus(false);
+    }
+
+    /// Closes the open sheet and gives the focus back.
+    pub fn close(&self) {
+        let Some(open) = self.open.take() else { return };
+        self.backdrop.remove(&open.card);
+        self.backdrop.set_visible(false);
+        self.content.set_can_target(true);
+        self.content.set_can_focus(true);
+        let restored = open
+            .restore
+            .and_then(|weak| weak.upgrade())
+            .filter(|widget| widget.is_mapped() && widget.is_sensitive())
+            .is_some_and(|widget| widget.grab_focus());
+        if !restored {
+            if let Some(fallback) = self.fallback_focus.borrow().as_ref() {
+                fallback();
+            }
+        }
+        if let Some(closed) = open.on_closed {
+            closed();
+        }
+    }
+
+    /// The card's key handling: the sheet's own handler first, then Escape
+    /// closes. Keys that move the focus go on to the window; every other key
+    /// stops here so the window's shortcuts never act behind the sheet.
+    pub fn handle_key(&self, key: gdk::Key, modifiers: gdk::ModifierType) -> glib::Propagation {
+        let Some(on_key) = self.open.borrow().as_ref().map(|open| open.on_key.clone()) else {
+            return glib::Propagation::Proceed;
+        };
+        if let Some(on_key) = on_key {
+            if on_key(key, modifiers) == glib::Propagation::Stop {
+                return glib::Propagation::Stop;
+            }
+        }
+        match key {
+            gdk::Key::Escape => {
+                self.close();
+                glib::Propagation::Stop
+            }
+            gdk::Key::Tab
+            | gdk::Key::ISO_Left_Tab
+            | gdk::Key::KP_Tab
+            | gdk::Key::Left
+            | gdk::Key::Right
+            | gdk::Key::Up
+            | gdk::Key::Down
+            | gdk::Key::KP_Left
+            | gdk::Key::KP_Right
+            | gdk::Key::KP_Up
+            | gdk::Key::KP_Down
+                if !modifiers
+                    .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK) =>
+            {
+                glib::Propagation::Proceed
+            }
+            _ => glib::Propagation::Stop,
+        }
+    }
+
+    fn focus_card(&self) {
+        let Some((card, initial)) = self
+            .open
+            .borrow()
+            .as_ref()
+            .map(|open| (open.card.clone(), open.initial.clone()))
+        else {
+            return;
+        };
+        let initial = initial.and_then(|weak| weak.upgrade());
+        let focused = initial.is_some_and(|widget| widget.grab_focus())
+            || card.child_focus(gtk4::DirectionType::TabForward);
+        if !focused {
+            card.set_focusable(true);
+            card.grab_focus();
+        }
+    }
+
+    /// Focus moved outside the card (a pane refocusing itself on idle, say):
+    /// bring it back.
+    fn keep_focus_inside(&self) {
+        let Some(card) = self.card() else { return };
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let outside = gtk4::prelude::GtkWindowExt::focus(&window).is_some_and(|focus| {
+            focus != *card.upcast_ref::<gtk4::Widget>() && !focus.is_ancestor(&card)
+        });
+        if !outside || self.reclaim_queued.replace(true) {
+            return;
+        }
+        let weak = self.me.clone();
+        glib::idle_add_local_once(move || {
+            let Some(host) = weak.upgrade() else { return };
+            host.reclaim_queued.set(false);
+            if host.is_open() {
+                host.focus_card();
+            }
+        });
+    }
+}

@@ -14,7 +14,9 @@ impl SharprWindow {
         let collections = {
             let state = self.imp().state.borrow();
             if state.library_index.is_none() {
-                self.add_toast(libadwaita::Toast::new("Library index unavailable"));
+                self.add_receipt(crate::ui::receipt::Receipt::new(
+                    "Library index unavailable",
+                ));
                 return;
             }
             collections_for_sidebar(&state)
@@ -213,7 +215,9 @@ impl SharprWindow {
             )
         };
         let Some(index) = index else {
-            self.add_toast(libadwaita::Toast::new("Bucket database is unavailable"));
+            self.add_receipt(crate::ui::receipt::Receipt::new(
+                "Bucket database is unavailable",
+            ));
             return;
         };
         let count = paths.len();
@@ -261,12 +265,12 @@ impl SharprWindow {
                     {
                         refresh();
                     }
-                    win.add_toast(libadwaita::Toast::new(&format!(
+                    win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                         "Added {count} images to {}",
                         collection.name
                     )));
                 }
-                Err(error) => win.add_toast(libadwaita::Toast::new(&format!(
+                Err(error) => win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                     "Could not create bucket: {error}"
                 ))),
             }
@@ -279,7 +283,9 @@ impl SharprWindow {
             (state.library_index.clone(), state.scope.clone())
         };
         let Some(index) = index else {
-            self.add_toast(libadwaita::Toast::new("Bucket database is unavailable"));
+            self.add_receipt(crate::ui::receipt::Receipt::new(
+                "Bucket database is unavailable",
+            ));
             return;
         };
         let (tx, rx) = async_channel::bounded(1);
@@ -306,9 +312,11 @@ impl SharprWindow {
                             win.refresh_current_bucket(active);
                         }
                     }
-                    win.add_toast(libadwaita::Toast::new(&format!("Moved bucket {name}")));
+                    win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
+                        "Moved bucket {name}"
+                    )));
                 }
-                Err(error) => win.add_toast(libadwaita::Toast::new(&format!(
+                Err(error) => win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                     "Could not move bucket: {error}"
                 ))),
             }
@@ -326,7 +334,9 @@ impl SharprWindow {
             )
         };
         let Some(index) = index else {
-            self.add_toast(libadwaita::Toast::new("Library index is unavailable"));
+            self.add_receipt(crate::ui::receipt::Receipt::new(
+                "Library index is unavailable",
+            ));
             return;
         };
         let count = paths.len();
@@ -391,13 +401,13 @@ impl SharprWindow {
                     {
                         win.refresh_current_bucket(id);
                     }
-                    win.add_toast(libadwaita::Toast::new(&format!(
+                    win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                         "{} {count} images {} {name}",
                         if remove { "Removed" } else { "Added" },
                         if remove { "from" } else { "to" }
                     )));
                 }
-                Err(error) => win.add_toast(libadwaita::Toast::new(&format!(
+                Err(error) => win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                     "Could not update bucket: {error}"
                 ))),
             }
@@ -416,7 +426,7 @@ impl SharprWindow {
             (st.library_index.clone(), st.tags.clone())
         };
         let (Some(index), Some(tags)) = (index, tags) else {
-            self.add_toast(libadwaita::Toast::new(
+            self.add_receipt(crate::ui::receipt::Receipt::new(
                 "Tag database or library index is unavailable",
             ));
             return;
@@ -441,10 +451,12 @@ impl SharprWindow {
             let Some(win) = weak.upgrade() else { return };
             match result {
                 Ok(rows) if rows.is_empty() => {
-                    win.add_toast(libadwaita::Toast::new("No old automatic tags found"));
+                    win.add_receipt(crate::ui::receipt::Receipt::new(
+                        "No old automatic tags found",
+                    ));
                 }
                 Ok(rows) => win.confirm_automatic_tag_cleanup(rows, tags),
-                Err(error) => win.add_toast(libadwaita::Toast::new(&format!(
+                Err(error) => win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                     "Could not look for automatic tags: {error}"
                 ))),
             }
@@ -525,7 +537,7 @@ impl SharprWindow {
                                 "backup": backup.display().to_string(),
                             })
                         );
-                        win.add_toast(libadwaita::Toast::new(&format!(
+                        win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                             "Removed {removed} automatic tags; a backup was saved first"
                         )));
                         win.tags_changed();
@@ -535,7 +547,7 @@ impl SharprWindow {
                             "tags.automatic_cleanup.fail",
                             serde_json::json!({"error": error})
                         );
-                        win.add_toast(libadwaita::Toast::new(&format!(
+                        win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                             "Nothing was removed: {error}"
                         )));
                     }
@@ -546,7 +558,7 @@ impl SharprWindow {
     }
 
     /// Looks for manual tags no bucket uses and offers them as buckets
-    /// (`ROADMAP.md` Phase 5). With `once`, it only shows a toast pointing to
+    /// (`ROADMAP.md` Phase 5). With `once`, it only shows a receipt pointing to
     /// the offer, and only the first time there is something to offer.
     pub(super) fn offer_tags_as_buckets(&self, once: bool) {
         if self.app_state().borrow().bucket_migration_pending {
@@ -564,7 +576,7 @@ impl SharprWindow {
         };
         let (Some(index), Some(tags), false) = (index, tags, roots.is_empty()) else {
             if !once {
-                self.add_toast(libadwaita::Toast::new(
+                self.add_receipt(crate::ui::receipt::Receipt::new(
                     "Tag database or library index is unavailable",
                 ));
             }
@@ -592,25 +604,24 @@ impl SharprWindow {
                 Ok(None) => {}
                 Ok(Some(offers)) if offers.is_empty() => {
                     if !once {
-                        win.add_toast(libadwaita::Toast::new(
+                        win.add_receipt(crate::ui::receipt::Receipt::new(
                             "No tags are left to turn into buckets",
                         ));
                     }
                 }
                 Ok(Some(offers)) if once => {
-                    let toast = libadwaita::Toast::new(&format!(
+                    let receipt = crate::ui::receipt::Receipt::new(&format!(
                         "Tags are retired. {} of your tags can become buckets",
                         offers.len()
                     ));
-                    toast.set_button_label(Some("Review…"));
-                    toast.set_timeout(0);
+                    receipt.set_timeout(0);
                     let weak = win.downgrade();
-                    toast.connect_button_clicked(move |_| {
+                    receipt.add_action("Review…", None, move || {
                         if let Some(win) = weak.upgrade() {
                             win.present_tag_offers(offers.clone());
                         }
                     });
-                    win.add_toast(toast);
+                    win.add_receipt(receipt);
                 }
                 Ok(Some(offers)) => win.present_tag_offers(offers),
                 Err(error) => crate::bench_warn!(
@@ -707,7 +718,7 @@ impl SharprWindow {
         let (Some(index), Some(tags), Some(library), false) =
             (index, tags, library, roots.is_empty())
         else {
-            self.add_toast(libadwaita::Toast::new(
+            self.add_receipt(crate::ui::receipt::Receipt::new(
                 "Tag database or library index is unavailable",
             ));
             return;
@@ -761,7 +772,7 @@ impl SharprWindow {
             } else {
                 format!("Created {created}; could not create {}", failed.join("; "))
             };
-            win.add_toast(libadwaita::Toast::new(&message));
+            win.add_receipt(crate::ui::receipt::Receipt::new(&message));
         });
     }
 }

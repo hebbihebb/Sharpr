@@ -231,6 +231,8 @@ impl SharprWindow {
         self.add_action(&open_linked);
 
         let shortcuts = gtk4::ShortcutController::new();
+
+        shortcuts.set_name(Some("sharpr-work"));
         shortcuts.set_scope(gtk4::ShortcutScope::Managed);
         shortcuts.add_shortcut(gtk4::Shortcut::new(
             gtk4::ShortcutTrigger::parse_string("<Control><Shift>w"),
@@ -266,6 +268,10 @@ impl SharprWindow {
                 };
                 if !win.browse_shortcut_allowed() {
                     return glib::Propagation::Proceed;
+                }
+                // A receipt naming a Workbench opens that one first.
+                if win.activate_receipt_key(crate::ui::receipt::ReceiptKey::Open) {
+                    return glib::Propagation::Stop;
                 }
                 let path = win
                     .imp()
@@ -575,7 +581,7 @@ impl SharprWindow {
                     return;
                 }
                 let paths = result.unwrap_or_else(|error| {
-                    win.add_toast(libadwaita::Toast::new(&format!(
+                    win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                         "Could not open Workbench. {error}"
                     )));
                     Vec::new()
@@ -614,7 +620,7 @@ impl SharprWindow {
             return;
         }
         let Ok(index) = self.workbench_index().inspect_err(|error| {
-            self.add_toast(libadwaita::Toast::new(error));
+            self.add_receipt(crate::ui::receipt::Receipt::new(error));
         }) else {
             return;
         };
@@ -627,7 +633,7 @@ impl SharprWindow {
             .iter()
             .any(|path| self.work_path_kind(path) != WorkPathKind::Ordinary)
         {
-            self.add_toast(libadwaita::Toast::new(
+            self.add_receipt(crate::ui::receipt::Receipt::new(
                 "Images already in Work cannot be sent to Work",
             ));
             return;
@@ -885,7 +891,7 @@ impl SharprWindow {
                 }
                 match result {
                     Ok(workbench) => win.open_workbench(workbench, false, |_| {}),
-                    Err(error) => win.add_toast(libadwaita::Toast::new(&error)),
+                    Err(error) => win.add_receipt(crate::ui::receipt::Receipt::new(&error)),
                 }
             },
         );
@@ -913,7 +919,7 @@ impl SharprWindow {
         }
         if !matches!(paths.as_slice(), [path] if matches!(self.work_path_kind(path), WorkPathKind::InWorkbench(_)))
         {
-            self.add_toast(libadwaita::Toast::new(
+            self.add_receipt(crate::ui::receipt::Receipt::new(
                 "Select one image inside a Workbench to Send Home",
             ));
             return;
@@ -925,7 +931,7 @@ impl SharprWindow {
         let index = match self.workbench_index() {
             Ok(index) => index,
             Err(error) => {
-                self.add_toast(libadwaita::Toast::new(&error));
+                self.add_receipt(crate::ui::receipt::Receipt::new(&error));
                 return;
             }
         };
@@ -955,7 +961,7 @@ impl SharprWindow {
                 }
                 match result {
                     Ok(plan) => win.present_send_home_sheet(plan, expected),
-                    Err(error) => win.add_toast(libadwaita::Toast::new(&error)),
+                    Err(error) => win.add_receipt(crate::ui::receipt::Receipt::new(&error)),
                 }
             },
         );

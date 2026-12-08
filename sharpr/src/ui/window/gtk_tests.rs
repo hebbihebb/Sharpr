@@ -3159,16 +3159,17 @@ fn preferences_and_shortcuts_share_the_main_window() {
             pump_until(|| window.visible_dialog().is_none());
             gtk4::prelude::WidgetExt::activate_action(&window, "win.show-help-overlay", None)
                 .unwrap();
-            pump_until(|| window.visible_dialog().is_some());
-            let shortcuts = window.visible_dialog().unwrap();
-            assert!(shortcuts.is::<libadwaita::ShortcutsDialog>());
-            assert_eq!(shortcuts.root(), Some(window.clone().upcast()));
-            assert_eq!(app.windows().len(), 1, "no separate Shortcuts window");
-            pump_until(|| shortcuts.is_mapped());
+            let host = window.sheet_host().unwrap();
+            assert_eq!(host.name(), Some(crate::ui::keys_sheet::NAME));
+            let keys = host.card().unwrap();
+            assert_eq!(keys.root(), Some(window.clone().upcast()));
+            assert_eq!(app.windows().len(), 1, "no separate Keys window");
+            assert!(window.visible_dialog().is_none(), "an in-window sheet");
+            pump_until(|| keys.is_mapped());
             settle(250);
             screenshot(&window, &out.join(format!("{theme}-{width}-shortcuts.png")));
-            shortcuts.close();
-            pump_until(|| window.visible_dialog().is_none());
+            window.close_sheet();
+            assert!(!window.has_modal_sheet());
         }
     }
     window.close();
@@ -3336,7 +3337,7 @@ fn interface_tour_screenshots() {
     .unwrap();
     go_to("alpine-dawn.png");
     pump_until(|| viewer.imp().metadata_chip.is_visible());
-    // Let the "Added to bucket" toasts pass, and every thumbnail load.
+    // Let the "Added to bucket" receipts pass, and every thumbnail load.
     settle(11_000);
 
     // 01: the main window, full screen and small, both themes.
@@ -3508,9 +3509,10 @@ fn interface_tour_screenshots() {
     shot("08-manual");
     close_dialog();
     gtk4::prelude::WidgetExt::activate_action(&window, "win.show-help-overlay", None).unwrap();
-    pump_until(|| window.visible_dialog().is_some());
+    pump_until(|| window.has_modal_sheet());
+    settle(150);
     shot("08-shortcuts");
-    close_dialog();
+    window.close_sheet();
     gtk4::prelude::WidgetExt::activate_action(&window, "win.show-preferences", None).unwrap();
     pump_until(|| window.visible_dialog().is_some());
     let prefs = window
@@ -4085,14 +4087,14 @@ fn phase_nine_help_viewer_menu_and_theme_layouts() {
                 .find(|row| row.title() == "Keyboard Shortcuts")
                 .unwrap()
                 .emit_by_name::<()>("activated", &[]);
+            // Help closes first, then the Keys Sheet opens in front.
             pump_until(|| {
-                window
-                    .visible_dialog()
-                    .is_some_and(|dialog| dialog.is::<libadwaita::ShortcutsDialog>())
+                window.visible_dialog().is_none()
+                    && window.sheet_host().unwrap().name() == Some(crate::ui::keys_sheet::NAME)
             });
             assert_eq!(app.windows().len(), 1);
-            window.visible_dialog().unwrap().close();
-            pump_until(|| window.visible_dialog().is_none());
+            window.close_sheet();
+            assert!(!window.has_modal_sheet());
         }
     }
     window.close();
@@ -7439,7 +7441,7 @@ fn workbench_send_browse_subfolder_compare_and_undo() {
     let undo = || {
         find_widgets::<gtk4::Button>(window.upcast_ref())
             .into_iter()
-            .find(|button| button.label().as_deref() == Some("Undo") && button.is_mapped())
+            .find(|button| button_text(button) == "Undo" && button.is_mapped())
     };
     pump_until(|| undo().is_some());
     undo().unwrap().emit_clicked();
@@ -7537,7 +7539,7 @@ fn send_home_readout_link_reopen_and_undo() {
         window.is_mapped() && state.library.image_count() == 1 && !state.bucket_migration_pending
     });
 
-    // Send original to Work and dismiss its toast so the Send Home toast is shown next.
+    // Send original to Work and dismiss its receipt so the Send Home receipt is shown next.
     let scope = window.workbench_scope();
     window.send_to_work(
         vec![orig.clone()],
@@ -7549,12 +7551,10 @@ fn send_home_readout_link_reopen_and_undo() {
     let undo_btn = || {
         find_widgets::<gtk4::Button>(window.upcast_ref())
             .into_iter()
-            .find(|b| b.label().as_deref() == Some("Undo") && b.is_mapped())
+            .find(|b| button_text(b) == "Undo" && b.is_mapped())
     };
     pump_until(|| undo_btn().is_some());
-    if let Some(overlay) = window.imp().toast_overlay.borrow().as_ref() {
-        overlay.dismiss_all();
-    }
+    window.receipt_line().unwrap().dismiss_all();
     pump_until(|| undo_btn().is_none());
 
     // Seed an earlier winner so the same-name sheet also previews retirement.
@@ -7579,13 +7579,7 @@ fn send_home_readout_link_reopen_and_undo() {
         original_stamp: None,
     });
     pump_until(|| earlier_home.is_file() && undo_btn().is_some());
-    window
-        .imp()
-        .toast_overlay
-        .borrow()
-        .as_ref()
-        .unwrap()
-        .dismiss_all();
+    window.receipt_line().unwrap().dismiss_all();
     pump_until(|| undo_btn().is_none());
 
     // Place an upscaled candidate in the Workbench.
@@ -7660,7 +7654,7 @@ fn send_home_readout_link_reopen_and_undo() {
     window.open_workbench_by_id(linked_id);
     pump_until(|| window.imp().state.borrow().scope == ViewScope::Workbench(linked_id));
 
-    // Click Undo on the Send Home toast and confirm restoration.
+    // Click Undo on the Send Home receipt and confirm restoration.
     undo_btn().unwrap().emit_clicked();
     pump_until(|| winner.is_file() && !archived.exists());
     assert_eq!(std::fs::read(&orig).unwrap(), orig_bytes);
@@ -7840,7 +7834,7 @@ fn work_follows_the_disk_and_search_knows_it() {
     let button = |label: &str| {
         find_widgets::<gtk4::Button>(window.upcast_ref())
             .into_iter()
-            .find(|b| b.label().as_deref() == Some(label) && b.is_mapped())
+            .find(|b| button_text(b) == label && b.is_mapped())
     };
     pump_until(|| button("Move original to Work & link").is_some());
     button("Move original to Work & link")
@@ -7946,12 +7940,10 @@ fn workbench_table_groups_persists_saves_bucket_and_sends_home() {
     let undo_btn = || {
         find_widgets::<gtk4::Button>(window.upcast_ref())
             .into_iter()
-            .find(|b| b.label().as_deref() == Some("Undo") && b.is_mapped())
+            .find(|b| button_text(b) == "Undo" && b.is_mapped())
     };
     pump_until(|| undo_btn().is_some());
-    if let Some(overlay) = window.imp().toast_overlay.borrow().as_ref() {
-        overlay.dismiss_all();
-    }
+    window.receipt_line().unwrap().dismiss_all();
 
     // Candidates of the same picture, two rejects, and two unindexed files.
     let file = |rel: &str, (w, h): (u32, u32), shade: u8| {
@@ -9311,7 +9303,10 @@ fn d58_table_arrivals_peek_menus_and_keyboard_targets() {
     canvas.select_paths(std::slice::from_ref(&a), Some(&a));
     stop(gdk4::Key::Right, shift);
     assert_eq!(canvas.focused_path().as_deref(), Some(b.as_path()));
-    assert_eq!(canvas.selection(), [a.clone(), b.clone()]);
+    // Selection order follows card ids, which follow arrival order.
+    let mut selected = canvas.selection();
+    selected.sort();
+    assert_eq!(selected, [a.clone(), b.clone()]);
     click(3, (6.0, 6.0));
     let empty = open_menu();
     assert_eq!(
@@ -9502,5 +9497,640 @@ fn d58_table_arrivals_peek_menus_and_keyboard_targets() {
     window.table_file_presence(&[waiting], false);
     assert_eq!(focus().as_ref(), Some(canvas.upcast_ref()));
     assert!(!tray.is_visible());
+    window.close();
+}
+
+/// A window on a folder of `count` generated images, at 1024 × 600.
+fn phase4_window(case: &str, count: usize) -> (PathBuf, SharprWindow) {
+    phase4_window_with(case, count, |_| 0)
+}
+
+/// As `phase4_window`, with `prepare` adding files before the window opens.
+fn phase4_window_with(
+    case: &str,
+    count: usize,
+    prepare: impl FnOnce(&Path) -> usize,
+) -> (PathBuf, SharprWindow) {
+    let root = isolated_fixture(case);
+    std::fs::create_dir_all(&root).unwrap();
+    for i in 0..count {
+        image::RgbImage::from_pixel(320, 180, image::Rgb([40 + 50 * i as u8, 90, 160]))
+            .save(root.join(format!("{i}.png")))
+            .unwrap();
+    }
+    let count = count + prepare(&root);
+    gtk4::init().unwrap();
+    libadwaita::init().unwrap();
+    crate::register_resources();
+    libadwaita::StyleManager::default().set_color_scheme(libadwaita::ColorScheme::ForceDark);
+    let mut settings = AppSettings::load();
+    settings.libraries.clear();
+    settings
+        .add_library("Keys", root.clone(), FolderMode::TopLevel)
+        .unwrap();
+    settings.set_active_library_last_folder(Some(root.clone()));
+    let app = libadwaita::Application::builder()
+        .application_id("io.github.hebbihebb.Sharpr.GtkTest")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = SharprWindow::new(&app);
+    window.set_default_size(1024, 600);
+    window.present();
+    pump_until(|| {
+        window.is_mapped() && window.app_state().borrow().library.image_count() as usize == count
+    });
+    (root, window)
+}
+
+fn focus_of(window: &SharprWindow) -> Option<gtk4::Widget> {
+    gtk4::prelude::GtkWindowExt::focus(window)
+}
+
+/// D58 Phase 4: Ctrl+? opens the Keys Sheet in the window, on the active
+/// mode's sections; it fits 1024 × 600, keeps Tab inside, filters as you
+/// type, blocks the window's shortcuts behind it, clears its filter on the
+/// first Escape, closes on the second and gives the focus back.
+#[test]
+#[ignore = "requires isolated GSettings/data directories and a graphical session"]
+fn keys_sheet_follows_the_mode_filters_and_gives_focus_back() {
+    let (root, window) = phase4_window("keys-sheet", 3);
+    let app = window.application().unwrap();
+    assert_eq!(
+        app.accels_for_action("win.show-help-overlay"),
+        ["<Control>question"]
+    );
+    let host = window.sheet_host().unwrap();
+    let filmstrip = window.imp().filmstrip.borrow().clone().unwrap();
+    let list = filmstrip.imp().list_view.clone();
+    list.grab_focus();
+    pump_until(|| {
+        focus_of(&window)
+            .is_some_and(|f| f == *list.upcast_ref::<gtk4::Widget>() || f.is_ancestor(&list))
+    });
+    let opener = focus_of(&window).unwrap();
+    let open_keys = || {
+        gtk4::prelude::WidgetExt::activate_action(&window, "win.show-help-overlay", None).unwrap();
+        pump_until(|| host.card().is_some_and(|card| card.is_mapped()));
+        host.card().unwrap()
+    };
+    let card = open_keys();
+    assert_eq!(host.name(), Some(crate::ui::keys_sheet::NAME));
+    assert!(window.has_modal_sheet() && !window.browse_live());
+    assert!(window.visible_dialog().is_none(), "no Libadwaita dialog");
+    assert_eq!(app.windows().len(), 1);
+    let groups = crate::ui::keys_sheet::shown_groups(card.upcast_ref());
+    assert_eq!(&groups[..3], ["MODES", "BROWSE", "WORK"]);
+    assert_eq!(groups.len(), 8);
+    let all_rows = crate::ui::keys_sheet::shown_rows(card.upcast_ref());
+    assert_eq!(all_rows, crate::ui::keys::KEYS.len());
+    let filter = find_widgets::<gtk4::Entry>(card.upcast_ref()).remove(0);
+    pump_until(|| focus_of(&window).is_some_and(|f| f.is_ancestor(&filter)));
+    // No Mac control glyph anywhere on the sheet.
+    for label in find_widgets::<gtk4::Label>(card.upcast_ref()) {
+        assert!(!label.text().contains('⌃'), "{}", label.text());
+    }
+    assert!(find_widgets::<gtk4::Label>(card.upcast_ref())
+        .iter()
+        .any(|l| l.text() == crate::ui::keys::UNDO_NOTE));
+
+    // It fits at 1024 × 600: the card and every label sit inside the window.
+    settle(200);
+    let inside = |widget: &gtk4::Widget, within: &gtk4::Widget| {
+        let Some(bounds) = widget.compute_bounds(within) else {
+            return true;
+        };
+        bounds.x() >= -0.5
+            && bounds.y() >= -0.5
+            && bounds.x() + bounds.width() <= within.width() as f32 + 0.5
+    };
+    assert!(inside(card.upcast_ref(), window.upcast_ref()));
+    let card_bounds = card.compute_bounds(&window).unwrap();
+    assert!(card_bounds.y() + card_bounds.height() <= 600.5);
+    for label in find_widgets::<gtk4::Label>(card.upcast_ref()) {
+        if label.is_mapped() {
+            assert!(
+                inside(label.upcast_ref(), card.upcast_ref()),
+                "{}",
+                label.text()
+            );
+        }
+    }
+    let scroll = find_widgets::<gtk4::ScrolledWindow>(card.upcast_ref()).remove(0);
+    assert!(
+        scroll.vadjustment().upper() > scroll.vadjustment().page_size(),
+        "it scrolls"
+    );
+    let shots = root.parent().unwrap().join("keys-sheet");
+    std::fs::create_dir_all(&shots).unwrap();
+    for (width, height) in [(1024, 600), (1920, 1080)] {
+        window.set_default_size(width, height);
+        pump_until(|| window.width() == width && window.height() == height);
+        for contrast in [false, true] {
+            if contrast {
+                window.add_css_class(crate::ui::look::HIGH_CONTRAST_CLASS);
+            } else {
+                window.remove_css_class(crate::ui::look::HIGH_CONTRAST_CLASS);
+            }
+            settle(150);
+            let card = host.card().unwrap();
+            assert!(inside(card.upcast_ref(), window.upcast_ref()));
+            screenshot(
+                &window,
+                &shots.join(format!(
+                    "{width}-{}-browse.png",
+                    if contrast { "high-contrast" } else { "dark" }
+                )),
+            );
+        }
+    }
+    window.remove_css_class(crate::ui::look::HIGH_CONTRAST_CLASS);
+    window.set_default_size(1024, 600);
+    pump_until(|| window.width() == 1024 && window.height() == 600);
+    // Crossing a breakpoint unmaps the content for a frame; the card takes
+    // the focus back when it shows again.
+    pump_until(|| card.is_mapped() && focus_of(&window).is_some_and(|f| f.is_ancestor(&card)));
+
+    // Tab stays inside the card.
+    for step in 0..30 {
+        let before = focus_of(&window).map(|f| f.type_().name().to_string());
+        window.emit_move_focus(gtk4::DirectionType::TabForward);
+        let focus =
+            focus_of(&window).unwrap_or_else(|| panic!("Tab {step} from {before:?} left no focus"));
+        assert!(focus.is_ancestor(&card) || focus == *card.upcast_ref::<gtk4::Widget>());
+    }
+    // A pane taking the focus back on idle is pulled back in.
+    list.grab_focus();
+    pump_until(|| focus_of(&window).is_some_and(|f| f.is_ancestor(&card)));
+
+    // The window's shortcuts never act behind the sheet.
+    let first = root.join("0.png");
+    assert!(!window_shortcut(&window, "Delete"));
+    assert!(!window_shortcut(&window, "<Control>a"));
+    assert_eq!(
+        host.handle_key(gdk4::Key::F9, gdk4::ModifierType::empty()),
+        glib::Propagation::Stop
+    );
+    assert_eq!(
+        window.handle_mode_key(gdk4::Key::Delete, gdk4::ModifierType::empty()),
+        glib::Propagation::Proceed
+    );
+    settle(200);
+    assert!(first.is_file());
+
+    // Typing filters across label, key and group.
+    filter.set_text("peek");
+    let groups = crate::ui::keys_sheet::shown_groups(card.upcast_ref());
+    assert!(
+        groups.contains(&"PEEK".to_string()) && groups.len() <= 3,
+        "{groups:?}"
+    );
+    filter.set_text("ctrl+shift+w");
+    assert_eq!(crate::ui::keys_sheet::shown_rows(card.upcast_ref()), 1);
+    filter.set_text("zzqx");
+    assert_eq!(crate::ui::keys_sheet::shown_rows(card.upcast_ref()), 0);
+    assert!(find_widgets::<gtk4::Label>(card.upcast_ref())
+        .iter()
+        .any(|l| l.is_visible() && l.text() == "No keys match “zzqx”"));
+    // Typing on a button goes to the filter.
+    filter.set_text("");
+    let close = find_widgets::<gtk4::Button>(card.upcast_ref())
+        .into_iter()
+        .find(|b| button_text(b) == "Close")
+        .unwrap();
+    close.grab_focus();
+    assert_eq!(
+        host.handle_key(gdk4::Key::t, gdk4::ModifierType::empty()),
+        glib::Propagation::Stop
+    );
+    assert_eq!(filter.text(), "t");
+    // Escape clears the filter first, then closes and gives focus back.
+    assert_eq!(
+        host.handle_key(gdk4::Key::Escape, gdk4::ModifierType::empty()),
+        glib::Propagation::Stop
+    );
+    assert!(host.is_open() && filter.text().is_empty());
+    assert_eq!(
+        crate::ui::keys_sheet::shown_rows(card.upcast_ref()),
+        all_rows
+    );
+    host.handle_key(gdk4::Key::Escape, gdk4::ModifierType::empty());
+    assert!(!host.is_open() && !window.has_modal_sheet());
+    assert_eq!(focus_of(&window).as_ref(), Some(&opener));
+    assert!(window.browse_live());
+
+    // Ctrl+? toggles; the backdrop closes it too.
+    open_keys();
+    gtk4::prelude::WidgetExt::activate_action(&window, "win.show-help-overlay", None).unwrap();
+    assert!(!host.is_open());
+
+    // In Table, Table and Peek come first.
+    window.enter_table(None);
+    pump_until(|| window.table_active());
+    let card = open_keys();
+    assert_eq!(
+        &crate::ui::keys_sheet::shown_groups(card.upcast_ref())[..2],
+        ["TABLE", "PEEK"]
+    );
+    assert_eq!(
+        window.handle_mode_key(gdk4::Key::Escape, gdk4::ModifierType::empty()),
+        glib::Propagation::Proceed,
+        "Table's Escape waits behind the sheet"
+    );
+    assert!(window.table_active());
+    settle(150);
+    screenshot(&window, &shots.join("1024-dark-table.png"));
+    window.close_sheet();
+    window.exit_table();
+    pump_until(|| !window.table_active());
+
+    // In Compare, Compare comes first.
+    list.grab_focus();
+    settle(100);
+    assert!(window_shortcut(&window, "<Control>a"));
+    assert!(window_shortcut(&window, "<Control><Shift>c"));
+    pump_until(|| is_comparing(window.upcast_ref()));
+    let card = open_keys();
+    assert_eq!(
+        crate::ui::keys_sheet::shown_groups(card.upcast_ref())[0],
+        "COMPARE"
+    );
+    window.close_sheet();
+    window.imp().compare_page.borrow().as_ref().unwrap().close();
+    pump_until(|| !is_comparing(window.upcast_ref()));
+    window.close();
+}
+
+/// Every shortcut the window and its panes register is in `keys.rs`, and
+/// every application accelerator too.
+#[test]
+#[ignore = "requires isolated GSettings/data directories and a graphical session"]
+fn keys_rs_covers_every_registered_shortcut() {
+    let (_root, window) = phase4_window("keys-coverage", 1);
+    let normal = |trigger: &str| {
+        gtk4::ShortcutTrigger::parse_string(trigger)
+            .unwrap_or_else(|| panic!("{trigger} parses"))
+            .to_str()
+            .to_string()
+    };
+    let declared: HashSet<String> = crate::ui::keys::KEYS
+        .iter()
+        .flat_map(|key| key.trigger.split('|'))
+        .map(normal)
+        .collect();
+    let mut registered = HashSet::new();
+    let mut origin = HashMap::new();
+    let mut widgets: Vec<gtk4::Widget> = vec![window.clone().upcast()];
+    widgets.push(window.imp_viewer().unwrap().upcast());
+    widgets.push(window.imp().filmstrip.borrow().clone().unwrap().upcast());
+    for widget in widgets {
+        let controllers = widget.observe_controllers();
+        for i in 0..controllers.n_items() {
+            let Some(controller) = controllers
+                .item(i)
+                .and_downcast::<gtk4::ShortcutController>()
+            else {
+                continue;
+            };
+            // Sharpr names its own; the toolkit's are not Sharpr's keys.
+            if !controller
+                .name()
+                .is_some_and(|name| name.starts_with("sharpr-"))
+            {
+                continue;
+            }
+            for j in 0..controller.n_items() {
+                let shortcut = controller.item(j).and_downcast::<gtk4::Shortcut>().unwrap();
+                if let Some(trigger) = shortcut.trigger() {
+                    for part in trigger.to_str().split('|') {
+                        registered.insert(normal(part));
+                        origin.insert(
+                            normal(part),
+                            format!("{} {:?}", widget.type_().name(), controller.name()),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let app = window.application().unwrap();
+    for action in app.list_action_descriptions() {
+        for accel in app.accels_for_action(&action) {
+            registered.insert(normal(&accel));
+            origin.insert(normal(&accel), action.to_string());
+        }
+    }
+    assert!(registered.len() > 20, "{registered:?}");
+    let mut missing: Vec<_> = registered
+        .difference(&declared)
+        .map(|trigger| format!("{trigger} from {}", origin[trigger]))
+        .collect();
+    missing.sort();
+    assert!(missing.is_empty(), "not in keys.rs: {missing:?}");
+    window.close();
+}
+
+/// The User Guide's tables wrap inside the sheet at 1024 × 600 and the
+/// guide describes the shipped app (Linux, Table, Peek, Workbenches).
+#[test]
+#[ignore = "requires isolated GSettings/data directories and a graphical session"]
+fn user_guide_tables_wrap_at_minimum_size() {
+    let (root, window) = phase4_window("guide", 1);
+    crate::ui::help_window::show_help_window(&window);
+    pump_until(|| window.visible_dialog().is_some_and(|d| d.is_mapped()));
+    settle(300);
+    let dialog = window.visible_dialog().unwrap();
+    let scroll = find_widgets::<gtk4::ScrolledWindow>(dialog.upcast_ref())
+        .into_iter()
+        .find(|s| s.is_mapped())
+        .unwrap();
+    let grids: Vec<gtk4::Grid> = find_widgets::<gtk4::Grid>(dialog.upcast_ref())
+        .into_iter()
+        .filter(|g| g.has_css_class("sharpr-manual-table"))
+        .collect();
+    assert!(!grids.is_empty());
+    let width = scroll.width() as f32;
+    let mut wrapped = false;
+    for grid in &grids {
+        for label in find_widgets::<gtk4::Label>(grid.upcast_ref()) {
+            assert!(label.wraps());
+            let bounds = label.compute_bounds(&scroll).unwrap();
+            assert!(
+                bounds.x() + bounds.width() <= width + 0.5,
+                "{} ends at {} of {width}",
+                label.text(),
+                bounds.x() + bounds.width()
+            );
+            wrapped |= label.layout().line_count() > 1;
+        }
+    }
+    assert!(wrapped, "a long cell wraps at this width");
+    let text: String = find_widgets::<gtk4::Label>(dialog.upcast_ref())
+        .iter()
+        .map(|l| l.text().to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("for Linux") && !text.contains("GNOME"));
+    for heading in ["Workbenches", "Table Mode", "Peek", "Replace Originals"] {
+        assert!(text.lines().any(|line| line == heading), "{heading}");
+    }
+    screenshot(&window, &root.parent().unwrap().join("guide-1024.png"));
+    dialog.force_close();
+    window.close();
+}
+
+/// The receipt line: Send to Work into one Workbench offers Open and Undo;
+/// Ctrl+Shift+O opens it and keeps Undo; Ctrl+Z in Browse undoes the
+/// receipt on screen and nothing once it is gone.
+#[test]
+#[ignore = "requires isolated GSettings/data directories and a graphical session"]
+fn receipt_line_open_undo_and_browse_ctrl_z() {
+    let root = isolated_fixture("receipt-line");
+    let origin = root.join("Wallpapers");
+    let work = root.join("Work");
+    std::fs::create_dir_all(&origin).unwrap();
+    let a = origin.join("Vestrahorn.png");
+    let b = origin.join("Skogafoss.png");
+    for (path, shade) in [(&a, 40u8), (&b, 160)] {
+        image::RgbImage::from_pixel(160, 90, image::Rgb([shade, 60, 40]))
+            .save(path)
+            .unwrap();
+    }
+    gtk4::init().unwrap();
+    libadwaita::init().unwrap();
+    crate::register_resources();
+    libadwaita::StyleManager::default().set_color_scheme(libadwaita::ColorScheme::ForceDark);
+    let mut settings = AppSettings::load();
+    settings.libraries.clear();
+    settings
+        .add_library("Receipts", root.clone(), FolderMode::DrillDown)
+        .unwrap();
+    settings.set_workbench_root(&work).unwrap();
+    settings.set_active_library_last_folder(Some(origin.clone()));
+    let app = libadwaita::Application::builder()
+        .application_id("io.github.hebbihebb.Sharpr.GtkTest")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = SharprWindow::new(&app);
+    window.set_default_size(1024, 600);
+    window.present();
+    pump_until(|| window.is_mapped() && window.app_state().borrow().library.image_count() == 2);
+    let line = window.receipt_line().unwrap();
+    let texts = || line.buttons().iter().map(button_text).collect::<Vec<_>>();
+    let list = window
+        .imp()
+        .filmstrip
+        .borrow()
+        .clone()
+        .unwrap()
+        .imp()
+        .list_view
+        .clone();
+
+    window.send_to_work(
+        vec![a.clone()],
+        window.workbench_scope(),
+        crate::workbench::Destination::New("Vestrahorn".into()),
+    );
+    let placed = work.join("Vestrahorn/originals/Vestrahorn.png");
+    pump_until(|| placed.is_file() && texts() == ["Open", "Undo"]);
+    let shown = line.shown().unwrap();
+    assert_eq!(shown.title(), "Sent 1 file to Work/Vestrahorn");
+    assert!(line.countdown().starts_with('·') && line.countdown().ends_with('s'));
+    assert!(line.widget().is_mapped());
+    let caps: Vec<String> = find_widgets::<gtk4::Label>(line.widget().upcast_ref())
+        .iter()
+        .filter(|l| l.has_css_class("sharpr-keycap"))
+        .map(|l| l.text().to_string())
+        .collect();
+    assert_eq!(caps, ["Ctrl+⇧O", "Ctrl+Z"]);
+    // Inside the viewer, at its foot, at 1024 × 600.
+    settle(150);
+    let strip = window.imp().filmstrip.borrow().clone().unwrap();
+    let strip = strip.compute_bounds(&window).unwrap();
+    let bar = line.widget().compute_bounds(&window).unwrap();
+    assert!(
+        bar.x() >= strip.x() + strip.width() - 0.5,
+        "over the viewer, not the filmstrip: {bar:?} {strip:?}"
+    );
+    assert!(bar.x() + bar.width() <= 1024.5 && bar.y() + bar.height() <= 600.5);
+    let shots = root.parent().unwrap().join("receipt-line");
+    std::fs::create_dir_all(&shots).unwrap();
+    for contrast in [false, true] {
+        if contrast {
+            window.add_css_class(crate::ui::look::HIGH_CONTRAST_CLASS);
+        } else {
+            window.remove_css_class(crate::ui::look::HIGH_CONTRAST_CLASS);
+        }
+        settle(120);
+        screenshot(
+            &window,
+            &shots.join(format!("1024-{}.png", if contrast { "hc" } else { "dark" })),
+        );
+    }
+    window.remove_css_class(crate::ui::look::HIGH_CONTRAST_CLASS);
+
+    // Ctrl+Shift+O opens that Workbench, and the receipt keeps its Undo.
+    list.grab_focus();
+    assert!(window_shortcut(&window, "<Control><Shift>o"));
+    pump_until(|| matches!(window.imp().state.borrow().scope, ViewScope::Workbench(_)));
+    assert!(shown.is_live());
+    // A text field keeps Ctrl+Z.
+    window.show_inline_search();
+    window
+        .imp()
+        .inline_search_entry
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .grab_focus();
+    settle(100);
+    assert!(!window_shortcut(&window, "<Control>z"));
+    assert!(placed.is_file());
+    window.close_browse_search();
+    list.grab_focus();
+    settle(100);
+    // Ctrl+Z in Browse undoes the receipt on screen.
+    assert!(window_shortcut(&window, "<Control>z"));
+    pump_until(|| a.is_file() && !placed.exists());
+    assert!(!shown.is_live());
+
+    // One Workbench per image: Undo only, no ambiguous Open.
+    pump_until(|| {
+        line.shown()
+            .is_some_and(|r| r.title().starts_with("Restored"))
+    });
+    window.send_to_work(
+        vec![a.clone(), b.clone()],
+        window.workbench_scope(),
+        crate::workbench::Destination::OnePerImage,
+    );
+    pump_until(|| !a.exists() && !b.exists() && texts() == ["Undo"]);
+    assert_eq!(line.shown().unwrap().title(), "Sent 2 files to Work");
+    // Dismissed is gone: Ctrl+Z does nothing.
+    let close = find_widgets::<gtk4::Button>(line.widget().upcast_ref())
+        .into_iter()
+        .find(|b| b.has_css_class("sharpr-receipt-close"))
+        .unwrap();
+    close.emit_clicked();
+    list.grab_focus();
+    settle(100);
+    assert!(!window_shortcut(&window, "<Control>z"));
+    settle(300);
+    assert!(!a.exists() && !b.exists());
+
+    // Expired is gone too.
+    let undone = Rc::new(Cell::new(false));
+    let receipt = crate::ui::receipt::Receipt::new("Short");
+    receipt.set_timeout(1);
+    {
+        let undone = undone.clone();
+        receipt.add_action(
+            "Undo",
+            Some(crate::ui::receipt::ReceiptKey::Undo),
+            move || undone.set(true),
+        );
+    }
+    window.add_receipt(receipt.clone());
+    assert!(line.countdown() == "·1s");
+    pump_until(|| !receipt.is_live());
+    assert!(!line.shown().is_some_and(|shown| shown.title() == "Short"));
+    assert!(!window_shortcut(&window, "<Control>z"));
+    assert!(!undone.get());
+    window.close();
+}
+
+/// Export's progress receipt goes when the worker exits without a report,
+/// and its updater stops.
+#[test]
+#[ignore = "requires isolated GSettings/data directories and a graphical session"]
+fn export_progress_receipt_ends_when_the_worker_vanishes() {
+    use std::sync::atomic::Ordering;
+    let (root, window) = phase4_window("export-vanish", 2);
+    let line = window.receipt_line().unwrap();
+    let out = root.parent().unwrap().join("export-vanish-out");
+    std::fs::create_dir_all(&out).unwrap();
+    let options = crate::export::batch::ExportOptions {
+        format: crate::export::OutputFormat::Png,
+        destination: out.clone(),
+        lossless: true,
+        quality: 90,
+        fit: None,
+    };
+    super::EXPORT_WORKER_VANISHES.store(true, Ordering::Relaxed);
+    window.start_export(
+        vec![root.join("0.png"), root.join("1.png")],
+        options.clone(),
+    );
+    let progress = line.shown().unwrap();
+    assert!(progress.title().starts_with("Exporting 2 images"));
+    assert_eq!(
+        line.buttons().iter().map(button_text).collect::<Vec<_>>(),
+        ["Cancel"]
+    );
+    pump_until(|| !progress.is_live());
+    super::EXPORT_WORKER_VANISHES.store(false, Ordering::Relaxed);
+    let shown = line.shown().unwrap();
+    assert!(
+        shown.title().starts_with("Export stopped unexpectedly"),
+        "{}",
+        shown.title()
+    );
+    assert!(line.buttons().is_empty());
+    // A healthy export still counts and finishes.
+    window.start_export(vec![root.join("0.png")], options);
+    pump_until(|| {
+        line.shown()
+            .is_some_and(|r| r.title().starts_with("Exported 1 image"))
+    });
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+    window.close();
+}
+
+/// Find Copies' trash offers the filmstrip's Undo, and both keep a kept
+/// Table board's cards in step.
+#[test]
+#[ignore = "requires isolated GSettings/data directories and a graphical session"]
+fn find_copies_trash_undo_restores_files_and_table_cards() {
+    let (root, window) = phase4_window_with("copies-undo", 1, |root| {
+        std::fs::copy(root.join("0.png"), root.join("0 copy.png")).unwrap();
+        1
+    });
+    let keep = root.join("0.png");
+    let copy = root.join("0 copy.png");
+    let bytes = std::fs::read(&copy).unwrap();
+    window.enter_table(None);
+    pump_until(|| window.table_active());
+    window.exit_table();
+    pump_until(|| !window.table_active());
+    assert_eq!(window.retained_card_live(&copy), Some(true));
+
+    let stamp = |path: &Path| {
+        (
+            path.to_path_buf(),
+            crate::fingerprint::file_stamp(&std::fs::metadata(path).unwrap()),
+        )
+    };
+    window.trash_copies(vec![crate::copies::TrashGroup {
+        extras: vec![stamp(&copy)],
+        kept: vec![stamp(&keep)],
+    }]);
+    let line = window.receipt_line().unwrap();
+    pump_until(|| !copy.exists() && line.buttons().iter().any(|b| button_text(b) == "Undo"));
+    assert_eq!(window.retained_card_live(&copy), Some(false));
+    assert!(line
+        .shown()
+        .unwrap()
+        .title()
+        .starts_with("Moved 1 file to the trash"));
+    line.buttons()
+        .into_iter()
+        .find(|b| button_text(b) == "Undo")
+        .unwrap()
+        .emit_clicked();
+    pump_until(|| copy.is_file() && window.retained_card_live(&copy) == Some(true));
+    assert_eq!(std::fs::read(&copy).unwrap(), bytes);
+    assert!(keep.is_file());
     window.close();
 }

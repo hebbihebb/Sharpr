@@ -11,13 +11,13 @@ impl SharprWindow {
         filmstrip: &FilmstripPane,
         viewer: &ViewerPane,
         content_stack: &gtk4::Stack,
-        toast_overlay: &libadwaita::ToastOverlay,
+        receipt_line: &crate::ui::receipt::ReceiptLine,
         refresh_sidebar_collections: impl Fn() + Clone + 'static,
     ) {
         // "New Bucket" + button → create root collection metadata.
         {
             let state_c = state.clone();
-            let toast_overlay_c = toast_overlay.clone();
+            let receipt_line_c = receipt_line.clone();
             let refresh_c = refresh_sidebar_collections.clone();
             let window_weak = self.downgrade();
             sidebar.connect_collection_add_requested(move || {
@@ -28,7 +28,7 @@ impl SharprWindow {
                     win.upcast(),
                     String::new(),
                     state_c.clone(),
-                    toast_overlay_c.clone(),
+                    receipt_line_c.clone(),
                     refresh_c.clone(),
                 );
             });
@@ -41,7 +41,7 @@ impl SharprWindow {
             let sidebar_c = sidebar.clone();
             let state_c = state.clone();
             let content_stack = content_stack.clone();
-            let toast_overlay_c = toast_overlay.clone();
+            let receipt_line_c = receipt_line.clone();
             let window_weak = self.downgrade();
             sidebar.connect_collection_selected(move |id| {
                 let Some(win) = window_weak.upgrade() else {
@@ -88,7 +88,7 @@ impl SharprWindow {
                 let filmstrip_c = filmstrip_c.clone();
                 let viewer_c = viewer_c.clone();
                 let state_c = state_c.clone();
-                let toast_overlay_c = toast_overlay_c.clone();
+                let receipt_line_c = receipt_line_c.clone();
                 let window_weak = window_weak.clone();
                 glib::MainContext::default().spawn_local(async move {
                     let Ok(result) = rx.recv().await else { return };
@@ -108,7 +108,7 @@ impl SharprWindow {
                         // fingerprint pass drops them (D42), not on every open.
                         Ok(view) => view.paths,
                         Err(error) => {
-                            toast_overlay_c.add_toast(libadwaita::Toast::new(&format!(
+                            receipt_line_c.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                                 "Could not open bucket: {error}"
                             )));
                             Vec::new()
@@ -134,7 +134,8 @@ impl SharprWindow {
                         filmstrip_c.navigate_to(0);
                     } else {
                         viewer_c.clear();
-                        toast_overlay_c.add_toast(libadwaita::Toast::new("No images in bucket"));
+                        receipt_line_c
+                            .add_receipt(crate::ui::receipt::Receipt::new("No images in bucket"));
                     }
                     win.finish_table_source(&ViewScope::Collection(id));
                     if !win.browse_live() {
@@ -158,7 +159,7 @@ impl SharprWindow {
         // Collection row context actions.
         {
             let state_c = state.clone();
-            let toast_overlay_c = toast_overlay.clone();
+            let receipt_line_c = receipt_line.clone();
             let refresh_c = refresh_sidebar_collections.clone();
             let window_weak = self.downgrade();
             sidebar.connect_collection_rename_requested(move |id| {
@@ -169,7 +170,7 @@ impl SharprWindow {
                     win.upcast(),
                     id,
                     state_c.clone(),
-                    toast_overlay_c.clone(),
+                    receipt_line_c.clone(),
                     refresh_c.clone(),
                 );
             });
@@ -177,7 +178,7 @@ impl SharprWindow {
 
         {
             let state_c = state.clone();
-            let toast_overlay_c = toast_overlay.clone();
+            let receipt_line_c = receipt_line.clone();
             let refresh_c = refresh_sidebar_collections.clone();
             let window_weak = self.downgrade();
             sidebar.connect_collection_color_requested(move |id| {
@@ -188,7 +189,7 @@ impl SharprWindow {
                     win.upcast(),
                     id,
                     state_c.clone(),
-                    toast_overlay_c.clone(),
+                    receipt_line_c.clone(),
                     refresh_c.clone(),
                 );
             });
@@ -199,7 +200,7 @@ impl SharprWindow {
             let filmstrip_c = filmstrip.clone();
             let viewer_c = viewer.clone();
             let state_c = state.clone();
-            let toast_overlay_c = toast_overlay.clone();
+            let receipt_line_c = receipt_line.clone();
             let refresh_c = refresh_sidebar_collections.clone();
             sidebar.connect_collection_delete_requested(move |id| {
                 let idx = { state_c.borrow().library_index.clone() };
@@ -208,7 +209,7 @@ impl SharprWindow {
                     let worker_scope = scope.clone();
                     let state = state_c.clone();
                     let refresh = refresh_c.clone();
-                    let toast = toast_overlay_c.clone();
+                    let receipt = receipt_line_c.clone();
                     let viewer = viewer_c.clone();
                     let filmstrip = filmstrip_c.clone();
                     crate::ui::collection_dialogs::run_collection_write(
@@ -237,9 +238,9 @@ impl SharprWindow {
                                 }
                                 refresh();
                             }
-                            Err(error) => toast.add_toast(libadwaita::Toast::new(&format!(
-                                "Could not delete bucket: {error}"
-                            ))),
+                            Err(error) => receipt.add_receipt(crate::ui::receipt::Receipt::new(
+                                &format!("Could not delete bucket: {error}"),
+                            )),
                         },
                     );
                 }
@@ -256,7 +257,7 @@ impl SharprWindow {
             });
 
             let state_move = state.clone();
-            let toast_move = toast_overlay.clone();
+            let receipts_move = receipt_line.clone();
             let window_weak = self.downgrade();
             let reparent_from_dialog = reparent_collection.clone();
             sidebar.connect_collection_move_requested(move |source_id| {
@@ -274,7 +275,7 @@ impl SharprWindow {
                     })
                     .collect();
                 if options.is_empty() {
-                    toast_move.add_toast(libadwaita::Toast::new(
+                    receipts_move.add_receipt(crate::ui::receipt::Receipt::new(
                         "No target bucket is available for reparenting",
                     ));
                     return;

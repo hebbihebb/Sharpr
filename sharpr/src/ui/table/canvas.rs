@@ -1877,6 +1877,12 @@ impl BoardSession {
         Some(id)
     }
 
+    /// Whether the card for `path` is live, if the board has one.
+    #[cfg(test)]
+    pub fn is_live_path(&self, path: &Path) -> Option<bool> {
+        self.board.id_for(path).map(|id| self.board.is_live(id))
+    }
+
     pub fn set_live(&mut self, path: &Path, live: bool) -> Option<CardId> {
         let id = self.board.set_live(path, live)?;
         self.failures.remove(&id);

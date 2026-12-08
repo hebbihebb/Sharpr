@@ -139,7 +139,7 @@ pub(super) fn show_new_collection_dialog<F>(
     window: gtk4::Window,
     initial_name: String,
     state: Rc<RefCell<AppState>>,
-    toast_overlay: libadwaita::ToastOverlay,
+    receipt_line: crate::ui::receipt::ReceiptLine,
     refresh: F,
 ) where
     F: Fn() + Clone + 'static,
@@ -160,7 +160,7 @@ pub(super) fn show_new_collection_dialog<F>(
     entry_box.append(&color_swatch_row);
     dialog.set_extra_child(Some(&entry_box));
     let state_d = state.clone();
-    let toast_d = toast_overlay.clone();
+    let receipts_d = receipt_line.clone();
     let refresh_d = refresh.clone();
     let name_clone = name_entry.clone();
     let selected_color_clone = selected_color.clone();
@@ -179,7 +179,7 @@ pub(super) fn show_new_collection_dialog<F>(
                 .clone()
                 .unwrap_or_default();
             let refresh = refresh_d.clone();
-            let toast = toast_d.clone();
+            let receipt = receipts_d.clone();
             run_collection_write(
                 move || {
                     idx.create_collection(
@@ -199,12 +199,12 @@ pub(super) fn show_new_collection_dialog<F>(
                             serde_json::json!({"id":collection.id})
                         );
                         refresh();
-                        toast.add_toast(libadwaita::Toast::new(&format!(
+                        receipt.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                             "Created bucket {}",
                             collection.name
                         )));
                     }
-                    Err(error) => toast.add_toast(libadwaita::Toast::new(&format!(
+                    Err(error) => receipt.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                         "Could not create bucket: {error}"
                     ))),
                 },
@@ -218,7 +218,7 @@ pub(super) fn show_rename_collection_dialog<F>(
     window: gtk4::Window,
     id: i64,
     state: Rc<RefCell<AppState>>,
-    toast_overlay: libadwaita::ToastOverlay,
+    receipt_line: crate::ui::receipt::ReceiptLine,
     refresh: F,
 ) where
     F: Fn() + Clone + 'static,
@@ -247,7 +247,7 @@ pub(super) fn show_rename_collection_dialog<F>(
     dialog.set_extra_child(Some(&box_));
 
     let state_d = state.clone();
-    let toast_d = toast_overlay.clone();
+    let receipts_d = receipt_line.clone();
     let refresh_d = refresh.clone();
     let name_clone = name_entry.clone();
     let window_weak = window.downgrade();
@@ -276,7 +276,7 @@ pub(super) fn show_rename_collection_dialog<F>(
             let _ = tx.send_blocking(result);
         });
         let state = state_d.clone();
-        let toast = toast_d.clone();
+        let receipt = receipts_d.clone();
         let refresh = refresh_d.clone();
         let weak = window_weak.clone();
         glib::MainContext::default().spawn_local(async move {
@@ -298,7 +298,7 @@ pub(super) fn show_rename_collection_dialog<F>(
                         }
                     }
                 }
-                Err(error) => toast.add_toast(libadwaita::Toast::new(&format!(
+                Err(error) => receipt.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                     "Could not rename bucket: {error}"
                 ))),
             }
@@ -312,7 +312,7 @@ pub(super) fn show_change_color_dialog<F>(
     window: gtk4::Window,
     id: i64,
     state: Rc<RefCell<AppState>>,
-    toast_overlay: libadwaita::ToastOverlay,
+    receipt_line: crate::ui::receipt::ReceiptLine,
     refresh: F,
 ) where
     F: Fn() + Clone + 'static,
@@ -338,7 +338,7 @@ pub(super) fn show_change_color_dialog<F>(
     dialog.set_extra_child(Some(&box_));
 
     let state_d = state.clone();
-    let toast_d = toast_overlay.clone();
+    let receipts_d = receipt_line.clone();
     let refresh_d = refresh.clone();
     let selected_color_clone = selected_color.clone();
     dialog.connect_response(None, move |_, response| {
@@ -350,7 +350,7 @@ pub(super) fn show_change_color_dialog<F>(
         };
         let color = selected_color_clone.borrow().clone();
         let refresh = refresh_d.clone();
-        let toast = toast_d.clone();
+        let receipt = receipts_d.clone();
         run_collection_write(
             move || {
                 let before = idx
@@ -371,7 +371,7 @@ pub(super) fn show_change_color_dialog<F>(
                     crate::bench_event!("collection.color", serde_json::json!({"id":id}));
                     refresh();
                 }
-                Err(error) => toast.add_toast(libadwaita::Toast::new(&format!(
+                Err(error) => receipt.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                     "Could not change bucket color: {error}"
                 ))),
             },

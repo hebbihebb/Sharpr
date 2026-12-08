@@ -147,6 +147,7 @@ impl SharprWindow {
             self.add_action(&action);
         }
         let shortcuts = gtk4::ShortcutController::new();
+        shortcuts.set_name(Some("sharpr-table"));
         shortcuts.set_scope(gtk4::ShortcutScope::Managed);
         shortcuts.add_shortcut(gtk4::Shortcut::new(
             gtk4::ShortcutTrigger::parse_string("<Alt>t"),
@@ -925,6 +926,14 @@ impl SharprWindow {
             .borrow()
             .as_ref()
             .map(|saved| saved.source.scope.clone())
+    }
+
+    /// The kept (retained) board's view of `path`, for tests.
+    #[cfg(test)]
+    pub(super) fn retained_card_live(&self, path: &Path) -> Option<bool> {
+        let table = self.table()?;
+        let retained = table.retained.borrow();
+        retained.as_ref()?.1.is_live_path(path)
     }
 
     pub(super) fn table_file_presence(&self, paths: &[PathBuf], live: bool) {

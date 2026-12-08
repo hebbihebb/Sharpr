@@ -253,7 +253,7 @@ impl SharprWindow {
             if self.table_active() {
                 table.page.canvas.show_status(message);
             } else {
-                self.add_toast(libadwaita::Toast::new(&message));
+                self.add_receipt(crate::ui::receipt::Receipt::new(&message));
             }
         }
         self.table_refresh_badge(&table);

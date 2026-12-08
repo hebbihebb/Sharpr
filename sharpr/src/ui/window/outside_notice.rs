@@ -257,7 +257,7 @@ impl SharprWindow {
         let weak = self.downgrade();
         glib::MainContext::default().spawn_local(async move {
             if let (Ok(Err(error)), Some(win)) = (rx.recv().await, weak.upgrade()) {
-                win.add_toast(libadwaita::Toast::new(&format!(
+                win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                     "Could not remember to keep both: {error}"
                 )));
             }
@@ -360,20 +360,22 @@ impl SharprWindow {
                 if report.relinked == Some(false) {
                     message.push_str(" (Wallslæd not notified)");
                 }
-                let toast = libadwaita::Toast::new(&message);
+                let receipt = crate::ui::receipt::Receipt::new(&message);
                 if let Some(sent) = sent {
-                    toast.set_priority(libadwaita::ToastPriority::High);
-                    toast.set_timeout(12);
-                    toast.set_button_label(Some("Undo"));
+                    receipt.set_timeout(12);
                     let weak = win.downgrade();
                     let record = RefCell::new(Some(sent));
-                    toast.connect_button_clicked(move |_| {
-                        if let (Some(win), Some(sent)) = (weak.upgrade(), record.take()) {
-                            win.undo_send_home(*sent);
-                        }
-                    });
+                    receipt.add_action(
+                        "Undo",
+                        Some(crate::ui::receipt::ReceiptKey::Undo),
+                        move || {
+                            if let (Some(win), Some(sent)) = (weak.upgrade(), record.take()) {
+                                win.undo_send_home(*sent);
+                            }
+                        },
+                    );
                 }
-                win.add_toast(toast);
+                win.add_receipt(receipt);
                 win.check_outside_moves();
             },
         );

@@ -316,7 +316,7 @@ impl SharprWindow {
             let paths = match result {
                 Ok(view) => view.paths,
                 Err(error) => {
-                    window.add_toast(libadwaita::Toast::new(&format!(
+                    window.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                         "Could not refresh bucket: {error}"
                     )));
                     return;
@@ -1345,9 +1345,9 @@ impl SharprWindow {
                         }
                     }
                 }
-                Err(error) => {
-                    win.add_toast(libadwaita::Toast::new(&format!("Search failed: {error}")))
-                }
+                Err(error) => win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
+                    "Search failed: {error}"
+                ))),
             }
         });
     }

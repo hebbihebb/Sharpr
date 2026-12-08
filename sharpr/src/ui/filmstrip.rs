@@ -2518,7 +2518,7 @@ impl FilmstripPane {
             gio::Cancellable::NONE,
             move |result| {
                 if let (Err(error), Some(win)) = (result, window.and_then(|win| win.upgrade())) {
-                    win.add_toast(libadwaita::Toast::new(&format!(
+                    win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                         "Could not open image: {error}"
                     )));
                 }
@@ -2582,7 +2582,7 @@ impl FilmstripPane {
                             if let Some(window) =
                                 strip.root().and_downcast::<super::window::SharprWindow>()
                             {
-                                window.add_toast(libadwaita::Toast::new(&format!(
+                                window.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                                     "Could not copy image: {error}"
                                 )));
                             }

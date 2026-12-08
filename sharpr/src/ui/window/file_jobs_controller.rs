@@ -63,8 +63,8 @@ impl SharprWindow {
     }
 
     /// Queues `job` behind earlier file jobs. It shows in the activity
-    /// indicator; a job with more than one file also gets a toast that counts
-    /// and can cancel. `on_done` runs on the GTK thread with the result.
+    /// indicator; a job with more than one file also gets a progress receipt
+    /// that counts and can cancel, gone when the job ends however it ends. `on_done` runs on the GTK thread with the result.
     pub(super) fn queue_file_job(
         &self,
         job: Job,
@@ -93,33 +93,33 @@ impl SharprWindow {
             .get_or_insert_with(crate::file_jobs::Worker::new)
             .submit(job, ctx);
         let operation = self.imp().state.borrow().ops.add(title.clone());
-        let toast = (total > 1).then(|| {
-            let toast = libadwaita::Toast::new(&title);
-            toast.set_timeout(0);
-            toast.set_button_label(Some("Cancel"));
-            toast.connect_button_clicked(move |_| {
-                cancel.store(true, std::sync::atomic::Ordering::Relaxed)
+        let progress = (total > 1)
+            .then(|| self.receipt_line())
+            .flatten()
+            .map(|line| {
+                line.progress(
+                    &title,
+                    move || cancel.store(true, std::sync::atomic::Ordering::Relaxed),
+                    || None,
+                )
             });
-            self.add_toast(toast.clone());
-            toast
-        });
         let weak = self.downgrade();
         glib::MainContext::default().spawn_local(async move {
             let report = loop {
                 match events.recv().await {
                     Ok(Event::Progress { done, total }) => {
                         operation.progress(Some(done as f32 / total.max(1) as f32));
-                        if let Some(toast) = &toast {
-                            toast.set_title(&format!("{title} ({done} of {total})"));
+                        if let Some(progress) = &progress {
+                            progress
+                                .receipt()
+                                .set_title(&format!("{title} ({done} of {total})"));
                         }
                     }
                     Ok(Event::Finished(report)) => break Some(report),
                     Err(_) => break None,
                 }
             };
-            if let Some(toast) = &toast {
-                toast.dismiss();
-            }
+            drop(progress);
             let Some(win) = weak.upgrade() else { return };
             {
                 let mut pending = win.imp().file_jobs_pending.borrow_mut();
@@ -409,16 +409,7 @@ impl SharprWindow {
                 if report.cancelled {
                     message.push_str(&format!(" ({} of {total}, stopped)", trashed.len()));
                 }
-                let toast = libadwaita::Toast::new(&message);
-                toast.set_button_label(Some("Undo"));
-                toast.set_timeout(10);
-                let weak = win.downgrade();
-                toast.connect_button_clicked(move |_| {
-                    if let Some(window) = weak.upgrade() {
-                        window.restore_trashed(trashed.clone());
-                    }
-                });
-                win.add_toast(toast);
+                win.add_receipt(win.trash_receipt(&message, trashed));
             }
             if let Some((path, error)) = report.failed.first() {
                 crate::bench_warn!(
@@ -437,9 +428,29 @@ impl SharprWindow {
                         report.failed.len()
                     )
                 };
-                win.add_toast(libadwaita::Toast::new(&message));
+                win.add_receipt(crate::ui::receipt::Receipt::new(&message));
             }
         });
+    }
+
+    /// "Moved … to the trash" with Undo, which restores `trashed` (and
+    /// their Table cards); with nothing trashed, just the message.
+    fn trash_receipt(&self, message: &str, trashed: Vec<PathBuf>) -> crate::ui::receipt::Receipt {
+        let receipt = crate::ui::receipt::Receipt::new(message);
+        if !trashed.is_empty() {
+            receipt.set_timeout(10);
+            let weak = self.downgrade();
+            receipt.add_action(
+                "Undo",
+                Some(crate::ui::receipt::ReceiptKey::Undo),
+                move || {
+                    if let Some(window) = weak.upgrade() {
+                        window.restore_trashed(trashed.clone());
+                    }
+                },
+            );
+        }
+        receipt
     }
 
     /// Undo for the filmstrip's trash (D25): puts `paths` back, never over a
@@ -482,7 +493,7 @@ impl SharprWindow {
                     message
                 }
             };
-            win.add_toast(libadwaita::Toast::new(&message));
+            win.add_receipt(crate::ui::receipt::Receipt::new(&message));
         });
     }
 
@@ -507,6 +518,7 @@ impl SharprWindow {
         let title = "Moving copies to the trash…".to_string();
         self.queue_file_job(job, title, move |win, report| {
             let trashed: Vec<PathBuf> = report.done.iter().map(|(p, _)| p.clone()).collect();
+            win.table_file_presence(&trashed, false);
             win.drop_paths_from_view(&trashed);
             if let Some(filmstrip) = win.imp().filmstrip.borrow().as_ref() {
                 filmstrip.refresh_virtual();
@@ -527,7 +539,8 @@ impl SharprWindow {
                     file_name(path)
                 ));
             }
-            win.add_toast(libadwaita::Toast::new(&message));
+            // The same Undo as the filmstrip's trash, Table included.
+            win.add_receipt(win.trash_receipt(&message, trashed));
         });
     }
 
@@ -561,7 +574,9 @@ impl SharprWindow {
                 win.refresh_bucket_if_members_changed(id);
             }
             win.destination_changed();
-            win.add_toast(libadwaita::Toast::new(&summary("Moved", &report, total)));
+            win.add_receipt(crate::ui::receipt::Receipt::new(&summary(
+                "Moved", &report, total,
+            )));
         });
     }
 
@@ -587,25 +602,49 @@ impl SharprWindow {
                 let moved: Vec<_> = report.done.iter().map(|(path, _)| path.clone()).collect();
                 win.drop_paths_from_view(&moved);
                 win.refresh_workbench_after_job();
+                // One Workbench: the receipt names it and can open it.
+                let bench = report
+                    .sent
+                    .first()
+                    .map(|sent| sent.workbench.clone())
+                    .filter(|first| report.sent.iter().all(|sent| sent.workbench.id == first.id));
+                let place = bench
+                    .as_ref()
+                    .map(|bench| format!("Work/{}", file_name(&bench.folder.path)))
+                    .unwrap_or_else(|| "Work".into());
                 let message = if report.failed.is_empty() && !report.cancelled {
-                    format!("Sent {} to Work", files_text(report.done.len()))
+                    format!("Sent {} to {place}", files_text(report.done.len()))
                 } else {
-                    summary("Sent to Work", &report, total)
+                    summary(&format!("Sent to {place}:"), &report, total)
                 };
-                let toast = libadwaita::Toast::new(&message);
+                let receipt = crate::ui::receipt::Receipt::new(&message);
                 if !report.sent.is_empty() {
-                    toast.set_priority(libadwaita::ToastPriority::High);
-                    toast.set_timeout(12);
-                    toast.set_button_label(Some("Undo"));
+                    receipt.set_timeout(12);
+                    if let Some(bench) = bench {
+                        let weak = win.downgrade();
+                        receipt.add_action(
+                            "Open",
+                            Some(crate::ui::receipt::ReceiptKey::Open),
+                            move || {
+                                if let Some(win) = weak.upgrade() {
+                                    win.open_workbench_by_id(bench.id);
+                                }
+                            },
+                        );
+                    }
                     let weak = win.downgrade();
                     let sent = RefCell::new(std::mem::take(&mut report.sent));
-                    toast.connect_button_clicked(move |_| {
-                        if let Some(win) = weak.upgrade() {
-                            win.undo_send_to_work(sent.take());
-                        }
-                    });
+                    receipt.add_action(
+                        "Undo",
+                        Some(crate::ui::receipt::ReceiptKey::Undo),
+                        move || {
+                            if let Some(win) = weak.upgrade() {
+                                win.undo_send_to_work(sent.take());
+                            }
+                        },
+                    );
                 }
-                win.add_toast(toast);
+                win.add_receipt(receipt);
             },
         );
     }
@@ -628,7 +667,9 @@ impl SharprWindow {
                 win.drop_paths_from_view(&removed);
                 win.show_new_files(new_paths(&report), |_| {});
                 win.refresh_workbench_after_job();
-                win.add_toast(libadwaita::Toast::new(&summary("Restored", &report, total)));
+                win.add_receipt(crate::ui::receipt::Receipt::new(&summary(
+                    "Restored", &report, total,
+                )));
             },
         );
     }
@@ -667,20 +708,22 @@ impl SharprWindow {
                 if report.relinked == Some(false) {
                     message.push_str(" (Wallslæd not notified)");
                 }
-                let toast = libadwaita::Toast::new(&message);
+                let receipt = crate::ui::receipt::Receipt::new(&message);
                 if let Some(sent_home) = report.sent_home.take() {
-                    toast.set_priority(libadwaita::ToastPriority::High);
-                    toast.set_timeout(12);
-                    toast.set_button_label(Some("Undo"));
+                    receipt.set_timeout(12);
                     let weak = win.downgrade();
                     let record = RefCell::new(Some(sent_home));
-                    toast.connect_button_clicked(move |_| {
-                        if let (Some(win), Some(sent)) = (weak.upgrade(), record.take()) {
-                            win.undo_send_home(*sent);
-                        }
-                    });
+                    receipt.add_action(
+                        "Undo",
+                        Some(crate::ui::receipt::ReceiptKey::Undo),
+                        move || {
+                            if let (Some(win), Some(sent)) = (weak.upgrade(), record.take()) {
+                                win.undo_send_home(*sent);
+                            }
+                        },
+                    );
                 }
-                win.add_toast(toast);
+                win.add_receipt(receipt);
             },
         );
     }
@@ -725,7 +768,7 @@ impl SharprWindow {
                 if report.relinked == Some(false) {
                     message.push_str(" (Wallslæd not notified)");
                 }
-                win.add_toast(libadwaita::Toast::new(&message));
+                win.add_receipt(crate::ui::receipt::Receipt::new(&message));
             },
         );
     }
@@ -755,9 +798,9 @@ impl SharprWindow {
             "Creating subfolder…".into(),
             |win, report| {
                 if let Some((_, error)) = report.failed.first() {
-                    win.add_toast(libadwaita::Toast::new(error));
+                    win.add_receipt(crate::ui::receipt::Receipt::new(error));
                 } else if let Some((_, Some(path))) = report.done.first() {
-                    win.add_toast(libadwaita::Toast::new(&format!(
+                    win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                         "Created “{}”",
                         file_name(path)
                     )));
@@ -788,7 +831,9 @@ impl SharprWindow {
         self.queue_file_job(Job::Copy { paths, dest_dir }, title, move |win, report| {
             win.show_new_files(new_paths(&report), |_| {});
             win.destination_changed();
-            win.add_toast(libadwaita::Toast::new(&summary("Copied", &report, total)));
+            win.add_receipt(crate::ui::receipt::Receipt::new(&summary(
+                "Copied", &report, total,
+            )));
         });
     }
 
@@ -833,20 +878,24 @@ impl SharprWindow {
                 None if report.cancelled => "Rename stopped".to_string(),
                 None => "File renamed".to_string(),
             };
-            let toast = libadwaita::Toast::new(&message);
+            let receipt = crate::ui::receipt::Receipt::new(&message);
             if let Some((old, new)) = undo {
                 if let Some(old_name) = old.file_name().and_then(|name| name.to_str()) {
                     let name = old_name.to_owned();
                     let weak = win.downgrade();
-                    toast.set_button_label(Some("Undo"));
-                    toast.connect_button_clicked(move |_| {
-                        if let Some(window) = weak.upgrade() {
-                            window.rename_file(new.clone(), name.clone());
-                        }
-                    });
+                    receipt.set_timeout(10);
+                    receipt.add_action(
+                        "Undo",
+                        Some(crate::ui::receipt::ReceiptKey::Undo),
+                        move || {
+                            if let Some(window) = weak.upgrade() {
+                                window.rename_file(new.clone(), name.clone());
+                            }
+                        },
+                    );
                 }
             }
-            win.add_toast(toast);
+            win.add_receipt(receipt);
         });
     }
 
@@ -870,7 +919,7 @@ impl SharprWindow {
                 (_, Some((_, error))) => format!("Duplicate failed: {error}"),
                 _ => "Duplicate stopped".to_string(),
             };
-            win.add_toast(libadwaita::Toast::new(&message));
+            win.add_receipt(crate::ui::receipt::Receipt::new(&message));
         });
     }
 }
