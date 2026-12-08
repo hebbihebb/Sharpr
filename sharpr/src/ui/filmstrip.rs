@@ -2147,6 +2147,9 @@ fn collection_action_paths(widget: &FilmstripPane, clicked_path: &Path) -> Vec<P
 }
 
 fn show_cue(label: &gtk4::Label, cue: Option<&crate::model::browse::Cue>) {
+    if cue.is_none() && !label.is_visible() {
+        return;
+    }
     label.set_visible(cue.is_some());
     label.set_text(cue.map_or("", |cue| &cue.label));
     label.set_tooltip_text(cue.map(|cue| cue.detail.as_str()));

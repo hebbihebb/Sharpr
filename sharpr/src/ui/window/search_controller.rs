@@ -1226,16 +1226,28 @@ impl SharprWindow {
                 let mut result = result;
                 if let (Ok(result), Some((index, work, findings))) = (&mut result, &cue_sources) {
                     // Without these the results simply show no cues.
-                    if let (Ok(records), Ok(fingerprints)) =
-                        (index.workbench_records(work), index.cached_fingerprints())
-                    {
-                        result.cues = crate::model::browse::work_cues(
-                            &result.paths,
-                            work,
-                            &records,
-                            &fingerprints,
-                            findings,
-                        );
+                    if let Ok(records) = index.workbench_records(work) {
+                        let has_work = !records.workbenches.is_empty()
+                            || !records.links.is_empty()
+                            || !records.origins.is_empty()
+                            || work.exists();
+                        if has_work
+                            || !findings.is_empty()
+                            || result.paths.iter().any(|path| path.starts_with(work))
+                        {
+                            let fingerprints = if has_work {
+                                index.cached_fingerprints().unwrap_or_default()
+                            } else {
+                                Default::default()
+                            };
+                            result.cues = crate::model::browse::work_cues(
+                                &result.paths,
+                                work,
+                                &records,
+                                &fingerprints,
+                                findings,
+                            );
+                        }
                     }
                 }
                 result

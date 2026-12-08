@@ -133,7 +133,9 @@ impl SharprWindow {
         store.connect_items_changed(move |_, _, _, added| {
             if added > 0 {
                 if let Some(window) = weak.upgrade() {
-                    window.schedule_view_look(VIEW_AFTER_ROWS, false);
+                    if window.imp().root_watch.borrow().view.timer.is_none() {
+                        window.schedule_view_look(VIEW_AFTER_ROWS, false);
+                    }
                 }
             }
         });
@@ -266,6 +268,11 @@ impl SharprWindow {
         let busy = !self.imp().file_jobs_pending.borrow().is_empty();
         if busy || self.imp().root_watch.borrow().view.running {
             self.schedule_view_look(VIEW_QUIET, false);
+            return;
+        }
+        let loading = self.imp().state.borrow().library.is_loading_folder();
+        if loading {
+            self.schedule_view_look(VIEW_AFTER_ROWS, false);
             return;
         }
         let Some((scope, watched)) = self.watched_view() else {

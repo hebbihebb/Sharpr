@@ -91,6 +91,9 @@ pub fn detect(
     read: &Readers,
 ) -> Result<Vec<Finding>, String> {
     let records = index.workbench_records(&scope.root).map_err(text)?;
+    if records.workbenches.is_empty() && records.origins.is_empty() && !scope.root.exists() {
+        return Ok(Vec::new());
+    }
     let cached = index.cached_fingerprints().map_err(text)?;
     let mut evidence = Evidence {
         origin_paths: records
