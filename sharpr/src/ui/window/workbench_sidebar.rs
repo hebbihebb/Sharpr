@@ -424,13 +424,28 @@ impl SharprWindow {
             let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
             content.append(&label);
             content.append(&count);
+            let target = workbench.id.to_variant();
+            // A quiet ▦ on hover or selection opens this Workbench on
+            // Table (D58); the keyboard has Alt+T and the row menu.
+            let table = gtk4::Button::from_icon_name("sharpr-table-symbolic");
+            table.add_css_class("flat");
+            table.add_css_class("sharpr-row-table");
+            table.set_focusable(false);
+            table.set_focus_on_click(false);
+            table.set_valign(gtk4::Align::Center);
+            table.set_tooltip_text(Some(&format!("Open {name} on Table (Alt+T)")));
+            table.update_property(&[gtk4::accessible::Property::Label(&format!(
+                "Open {name} on Table"
+            ))]);
+            table.set_action_name(Some("win.workbench-table"));
+            table.set_action_target_value(Some(&target));
+            content.append(&table);
             let row = gtk4::ListBoxRow::builder()
                 .child(&content)
                 .tooltip_text(name)
                 .build();
             row.set_widget_name(&format!("workbench-{}", workbench.id));
             let menu = gio::Menu::new();
-            let target = workbench.id.to_variant();
             let item = gio::MenuItem::new(Some("Open on Table"), None);
             item.set_action_and_target_value(Some("win.workbench-table"), Some(&target));
             item.set_attribute_value("accel", Some(&"<Alt>t".to_variant()));
@@ -1153,7 +1168,7 @@ impl SharprWindow {
     }
 }
 
-fn workbench_name(workbench: &Workbench) -> &str {
+pub(super) fn workbench_name(workbench: &Workbench) -> &str {
     workbench
         .folder
         .path

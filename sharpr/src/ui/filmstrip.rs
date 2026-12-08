@@ -290,6 +290,7 @@ mod imp {
         pub last_scroll_value: Cell<f64>,
         pub last_buffer_scan_time: Cell<Option<std::time::Instant>>,
         pub action_group: RefCell<Option<gio::SimpleActionGroup>>,
+        pub(crate) selection_strip: RefCell<Option<super::SelectionStrip>>,
     }
 
     impl Default for FilmstripPane {
@@ -353,6 +354,7 @@ mod imp {
                 last_scroll_value: Cell::new(0.0),
                 last_buffer_scan_time: Cell::new(None),
                 action_group: RefCell::new(None),
+                selection_strip: RefCell::new(None),
             }
         }
     }
@@ -464,6 +466,11 @@ impl FilmstripPane {
         *imp.sort_btn.borrow_mut() = Some(sort_btn.clone());
         *imp.header_bar.borrow_mut() = Some(header.clone());
         imp.toolbar_view.add_top_bar(&header);
+        // Under the filmstrip, never under the viewer, so the canvas keeps
+        // its size when a selection starts (D58).
+        let strip = SelectionStrip::new(self);
+        imp.toolbar_view.add_bottom_bar(&strip.root);
+        *imp.selection_strip.borrow_mut() = Some(strip);
 
         let group = gio::SimpleActionGroup::new();
 
@@ -2209,6 +2216,46 @@ impl FilmstripPane {
         self.refresh_multi_selection_visuals();
     }
 
+    /// Shows the selection strip for two or more images chosen on purpose,
+    /// with their count.
+    pub fn sync_selection_strip(&self) {
+        let count = self
+            .imp()
+            .state
+            .borrow()
+            .as_ref()
+            .and_then(|state| {
+                state.try_borrow().ok().map(|state| {
+                    let browsing = !matches!(state.scope, ViewScope::Table | ViewScope::Compare);
+                    if browsing && state.selection_explicit && state.selected_paths.len() >= 2 {
+                        resolve_targets(&state, None).len()
+                    } else {
+                        0
+                    }
+                })
+            })
+            .unwrap_or(0);
+        if let Some(strip) = self.imp().selection_strip.borrow().as_ref() {
+            strip.show(count);
+        }
+    }
+
+    /// The strip's Esc: forgets the chosen images.
+    fn clear_explicit_selection(&self) {
+        if let Some(state) = self.imp().state.borrow().as_ref() {
+            let mut state = state.borrow_mut();
+            state.selected_paths.clear();
+            state.selection_explicit = false;
+        }
+        self.refresh_multi_selection_visuals();
+        self.take_focus();
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // The GTK tests read it.
+    pub(crate) fn selection_strip(&self) -> Option<SelectionStrip> {
+        self.imp().selection_strip.borrow().clone()
+    }
+
     pub fn refresh_multi_selection_visuals(&self) {
         let (selected_paths, explicit) = self
             .imp()
@@ -2228,6 +2275,138 @@ impl FilmstripPane {
             &selected_paths,
             show_multi,
         );
+        self.sync_selection_strip();
+    }
+}
+
+/// The 26 px strip at the filmstrip's foot (D58): `N selected  Compare
+/// Ctrl+⇧C  Table Alt+T  Esc`, or `N · Compare · Table · Esc` when narrow,
+/// with the full keys in the tooltips.
+#[derive(Clone)]
+pub(crate) struct SelectionStrip {
+    pub root: gtk4::Box,
+    pub content: crate::ui::adaptive::AdaptiveBin,
+    counts: [gtk4::Label; 2],
+    compare: [gtk4::Button; 2],
+    table: [gtk4::Button; 2],
+    clear: [gtk4::Button; 2],
+}
+
+impl SelectionStrip {
+    fn new(filmstrip: &FilmstripPane) -> Self {
+        let root = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        root.add_css_class("sharpr-selection-strip");
+        root.set_visible(false);
+        let mut rows = Vec::new();
+        let mut counts = Vec::new();
+        let (mut compare, mut table, mut clear) = (Vec::new(), Vec::new(), Vec::new());
+        for wide in [true, false] {
+            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, if wide { 6 } else { 2 });
+            let count = gtk4::Label::new(None);
+            count.add_css_class("numeric");
+            count.add_css_class("sharpr-selection-count");
+            count.set_xalign(0.0);
+            row.append(&count);
+            let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+            spacer.set_hexpand(true);
+            if wide {
+                row.append(&spacer);
+            }
+            let dot = || {
+                let dot = gtk4::Label::new(Some("·"));
+                dot.add_css_class("sharpr-mode-meta");
+                dot
+            };
+            let make = |text: &str, key: &str| {
+                if wide {
+                    crate::ui::look::key_button(text, key)
+                } else {
+                    let button = gtk4::Button::with_label(text);
+                    button.add_css_class("flat");
+                    button
+                }
+            };
+            let compare_button = make("Compare", "Ctrl+⇧C");
+            compare_button.set_action_name(Some("win.compare"));
+            let table_button = make("Table", "Alt+T");
+            table_button.set_action_name(Some("win.table"));
+            let clear_button = gtk4::Button::new();
+            clear_button.set_child(Some(&crate::ui::look::keycap("Esc")));
+            clear_button.add_css_class("flat");
+            clear_button
+                .update_property(&[gtk4::accessible::Property::Label("Clear the selection")]);
+            clear_button.set_tooltip_text(Some("Clear the selection (Esc)"));
+            let weak = filmstrip.downgrade();
+            clear_button.connect_clicked(move |_| {
+                if let Some(filmstrip) = weak.upgrade() {
+                    filmstrip.clear_explicit_selection();
+                }
+            });
+            for button in [&compare_button, &table_button, &clear_button] {
+                if !wide {
+                    row.append(&dot());
+                }
+                row.append(button);
+            }
+            if !wide {
+                row.append(&spacer);
+            }
+            counts.push(count);
+            compare.push(compare_button);
+            table.push(table_button);
+            clear.push(clear_button);
+            rows.push(row.upcast::<gtk4::Widget>());
+        }
+        let content = crate::ui::adaptive::AdaptiveBin::new(&rows);
+        content.set_hexpand(true);
+        root.append(&content);
+        let pair = |v: Vec<gtk4::Button>| -> [gtk4::Button; 2] { [v[0].clone(), v[1].clone()] };
+        Self {
+            root,
+            content,
+            counts: [counts[0].clone(), counts[1].clone()],
+            compare: pair(compare),
+            table: pair(table),
+            clear: pair(clear),
+        }
+    }
+
+    fn show(&self, count: usize) {
+        self.root.set_visible(count >= 2);
+        if count < 2 {
+            return;
+        }
+        self.counts[0].set_text(&format!("{count} selected"));
+        self.counts[1].set_text(&count.to_string());
+        for label in &self.counts {
+            label.set_tooltip_text(Some(&format!("{count} images selected")));
+        }
+        for button in &self.compare {
+            button.set_tooltip_text(Some(&format!(
+                "Compare the {count} selected images, two at a time (Ctrl+Shift+C)"
+            )));
+        }
+        for button in &self.table {
+            button.set_tooltip_text(Some(&format!(
+                "Sort the {count} selected images on a table · session only (Alt+T)"
+            )));
+        }
+    }
+
+    /// The strip's buttons on screen now: Compare, Table, Esc.
+    #[cfg_attr(not(test), allow(dead_code))] // The GTK tests use them.
+    pub(crate) fn shown_buttons(&self) -> [gtk4::Button; 3] {
+        let i = self.content.shown().min(1);
+        [
+            self.compare[i].clone(),
+            self.table[i].clone(),
+            self.clear[i].clone(),
+        ]
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // The GTK tests read it.
+    pub(crate) fn count_text(&self) -> String {
+        self.counts[self.content.shown().min(1)].text().to_string()
     }
 }
 

@@ -2882,7 +2882,7 @@ fn mode_headers_keep_choices_and_restore_search() {
             assert!(!entry.is_mapped());
             let save = find_widgets::<gtk4::Button>(header.upcast_ref())
                 .into_iter()
-                .find(|b| b.label().as_deref() == Some("Save Copy"))
+                .find(|b| button_text(b) == "Save Copy")
                 .unwrap();
             let bounds = save.compute_bounds(&window).unwrap();
             assert!(bounds.y() < 42.0 && bounds.x() + bounds.width() <= window.width() as f32);
@@ -2899,11 +2899,72 @@ fn mode_headers_keep_choices_and_restore_search() {
     }
     crate::ui::crop_mode::start(&window, paths[0].clone(), None);
     pump_until(|| window.crop_session().is_some());
+    assert!(header.has_css_class("sharpr-mode-active"));
+    let cancel = find_widgets::<gtk4::Button>(header.upcast_ref())
+        .into_iter()
+        .find(|b| button_text(b) == "Cancel")
+        .unwrap();
+    // Enter on a focused bar control is that control's (D58): on Cancel
+    // it never saves.
+    cancel.grab_focus();
+    assert_eq!(
+        window.handle_mode_key(gdk4::Key::Return, none),
+        glib::Propagation::Proceed
+    );
+    assert!(window.crop_session().is_some());
+    settle(100);
+    assert!(!std::fs::read_dir(&output)
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|e| e.path().extension().is_some_and(|e| e == "png")));
+    // The keyboard moves and resizes the selection inside the image,
+    // keeping 16:9: arrows move, Shift+arrows resize, Alt takes ten steps.
+    gtk4::prelude::GtkWindowExt::set_focus(&window, None::<&gtk4::Widget>);
+    let crop = window.crop_session().unwrap();
+    let start = crop.rect();
+    let alt = gdk4::ModifierType::ALT_MASK;
+    let shift = gdk4::ModifierType::SHIFT_MASK;
+    let press = |key, modifiers| {
+        assert_eq!(
+            window.handle_mode_key(key, modifiers),
+            glib::Propagation::Stop
+        );
+        crop.rect()
+    };
+    let shrunk = press(gdk4::Key::Left, shift);
+    assert!(shrunk.width < start.width && shrunk.width * 9 == shrunk.height * 16);
+    let moved = press(gdk4::Key::Right, gdk4::ModifierType::empty());
+    assert!(moved.x > shrunk.x && moved.width == shrunk.width);
+    let far = press(gdk4::Key::Right, alt);
+    assert!(far.x > moved.x && far.x + far.width <= 160, "{far:?}");
+    let down = press(gdk4::Key::Down, alt);
+    assert!(
+        down.y + down.height <= 90 && down.width == far.width,
+        "{down:?}"
+    );
+    let back = press(gdk4::Key::Up, gdk4::ModifierType::empty());
+    assert!(back.y <= down.y);
+    let free = find_widgets::<gtk4::ToggleButton>(header.upcast_ref())
+        .into_iter()
+        .find(|b| b.label().as_deref() == Some("Free"))
+        .unwrap();
+    free.set_active(true);
+    let before = crop.rect();
+    let narrower = press(gdk4::Key::Left, shift);
+    assert_eq!(
+        (narrower.width, narrower.height),
+        (before.width - 1, before.height)
+    );
+    let shorter = press(gdk4::Key::Up, shift);
+    assert_eq!(shorter.height, narrower.height - 1);
+    crop.set_rect(start);
+    // Enter with the canvas focused saves.
     let save = find_widgets::<gtk4::Button>(header.upcast_ref())
         .into_iter()
-        .find(|b| b.label().as_deref() == Some("Save Copy"))
+        .find(|b| button_text(b) == "Save Copy")
         .unwrap();
-    save.grab_focus();
+    assert!(save.is_mapped());
+    gtk4::prelude::GtkWindowExt::set_focus(&window, None::<&gtk4::Widget>);
     assert_eq!(
         window.handle_mode_key(gdk4::Key::Return, none),
         glib::Propagation::Stop
@@ -6264,7 +6325,7 @@ fn crop_and_export_choices_cover_menus_guide_fullscreen_and_keyboard() {
         if i % 2 == 0 {
             find_widgets::<gtk4::Button>(window.upcast_ref())
                 .into_iter()
-                .find(|b| b.label().as_deref() == Some("Save Copy"))
+                .find(|b| button_text(b) == "Save Copy")
                 .unwrap()
                 .emit_clicked();
         } else {
@@ -8469,5 +8530,520 @@ fn d58_scope_targeting_and_filtered_boards() {
     assert!(!window_shortcut(&window, "End"));
     assert!(state.borrow().library.selected_index.is_none());
     window.exit_presentation_mode();
+    window.close();
+}
+
+/// A button's visible words: its label, or the first label inside it.
+fn button_text(button: &gtk4::Button) -> String {
+    button
+        .label()
+        .map(|label| label.to_string())
+        .or_else(|| {
+            find_widgets::<gtk4::Label>(button.upcast_ref())
+                .first()
+                .map(|label| label.text().to_string())
+        })
+        .unwrap_or_default()
+}
+
+/// The parts of the top bar a mode uses, and the window's own controls,
+/// sit inside the window without overlapping (D58, 1024 × 600).
+#[track_caller]
+fn assert_bar_fits(window: &SharprWindow, header: &libadwaita::HeaderBar, parts: &[gtk4::Widget]) {
+    let width = window.width() as f32;
+    let mut boxes: Vec<(String, gtk4::graphene::Rect)> = Vec::new();
+    let mut chrome: Vec<gtk4::Widget> = parts.to_vec();
+    chrome.extend(
+        find_widgets::<gtk4::WindowControls>(header.upcast_ref())
+            .into_iter()
+            .filter(|c| c.is_mapped() && !c.is_empty())
+            .map(|c| c.upcast()),
+    );
+    chrome.extend(
+        find_widgets::<crate::ui::ops_indicator::OpsIndicator>(header.upcast_ref())
+            .into_iter()
+            .map(|c| c.upcast()),
+    );
+    chrome.extend(
+        find_widgets::<gtk4::MenuButton>(header.upcast_ref())
+            .into_iter()
+            .filter(|b| b.icon_name().as_deref() == Some("open-menu-symbolic"))
+            .map(|c| c.upcast()),
+    );
+    for part in chrome.iter().filter(|p| p.is_mapped() && p.width() > 0) {
+        let bounds = part.compute_bounds(window).unwrap();
+
+        assert!(
+            bounds.x() >= -0.5 && bounds.x() + bounds.width() <= width + 0.5,
+            "{} leaves the window: {:?}",
+            part.type_().name(),
+            (bounds.x(), bounds.width(), width)
+        );
+        boxes.push((part.type_().name().to_owned(), bounds));
+    }
+    for (i, (a, ra)) in boxes.iter().enumerate() {
+        for (b, rb) in &boxes[i + 1..] {
+            let overlap = ra.x() < rb.x() + rb.width() - 0.5 && rb.x() < ra.x() + ra.width() - 0.5;
+            assert!(
+                !overlap,
+                "{a} {:?} overlaps {b} {:?}",
+                (ra.x(), ra.width()),
+                (rb.x(), rb.width())
+            );
+        }
+    }
+    // Every control's words fit inside its own box: nothing is clipped.
+    for part in parts {
+        for button in find_widgets::<gtk4::Button>(part) {
+            if !button.is_mapped() {
+                continue;
+            }
+            // `width()` leaves out padding; the border box is what was given.
+            let (min, _, _, _) = button.measure(gtk4::Orientation::Horizontal, -1);
+            let given = button.compute_bounds(&button).unwrap().width()
+                + (button.margin_start() + button.margin_end()) as f32;
+            assert!(
+                given + 0.5 >= min as f32,
+                "{} is squeezed below its minimum ({given} < {min})",
+                button_text(&button)
+            );
+        }
+    }
+}
+
+/// D58 Phase 2: `Table Alt+T` on the filmstrip bar, the selection strip
+/// at the filmstrip's foot, the View menu, the Table bar at 1024 × 600
+/// with the busy indicator, and the Compare bar's caller-aware exit,
+/// lone survivor and focused-button keys.
+#[test]
+#[ignore = "requires isolated GSettings/data directories and an off-screen GTK session"]
+fn d58_table_entry_selection_strip_and_mode_bars() {
+    let root = isolated_fixture("d58-mode-bars");
+    std::fs::create_dir_all(&root).unwrap();
+    let paths: Vec<_> = (0..6)
+        .map(|i| {
+            let path = root.join(format!("{i}.png"));
+            image::RgbImage::from_pixel(192, 108, image::Rgb([30 + 30 * i, 100, 160]))
+                .save(&path)
+                .unwrap();
+            path
+        })
+        .collect();
+    gtk4::init().unwrap();
+    libadwaita::init().unwrap();
+    libadwaita::StyleManager::default().set_color_scheme(libadwaita::ColorScheme::ForceDark);
+    crate::register_resources();
+    let mut settings = AppSettings::load();
+    settings.libraries.clear();
+    settings
+        .add_library("Test", root.clone(), FolderMode::TopLevel)
+        .unwrap();
+    settings.set_active_library_last_folder(Some(root.clone()));
+    let app = libadwaita::Application::builder()
+        .application_id("io.github.hebbihebb.Sharpr.D58BarsTest")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = SharprWindow::new(&app);
+    window.set_default_size(1024, 600);
+    window.present();
+    let state = window.app_state();
+    pump_until(|| {
+        let state = state.borrow();
+        window.is_mapped()
+            && !state.bucket_migration_pending
+            && !state.library.is_loading_folder()
+            && state.library.image_count() == 6
+    });
+    let captures = root.with_extension("captures");
+    std::fs::create_dir_all(&captures).unwrap();
+    let inner = window
+        .imp()
+        .presentation_inner_split
+        .borrow()
+        .clone()
+        .unwrap();
+    inner.set_show_sidebar(true);
+    let stack = window.imp().content_stack.borrow().clone().unwrap();
+    let header = window.imp().presentation_header.borrow().clone().unwrap();
+    let filmstrip = window.imp().filmstrip.borrow().clone().unwrap();
+    let viewer = window.imp_viewer().unwrap();
+    let entry = window.imp().table_entry.borrow().clone().unwrap();
+    let entry_bin = entry
+        .child()
+        .and_downcast::<crate::ui::adaptive::AdaptiveBin>()
+        .unwrap();
+    let tooltip = |widget: &gtk4::Button| widget.tooltip_text().unwrap_or_default().to_string();
+
+    // The entry sits on the filmstrip's bar with its key cap, in neutral ink.
+    pump_until(|| entry.is_mapped() && entry.is_sensitive());
+    assert_eq!(
+        tooltip(&entry),
+        "Sort these 6 images on a table · session only · Alt+T"
+    );
+    let strip_header = entry
+        .ancestor(libadwaita::HeaderBar::static_type())
+        .unwrap();
+    assert!(entry.is_ancestor(&filmstrip));
+    let bounds = entry.compute_bounds(&strip_header).unwrap();
+    assert!(bounds.x() >= 0.0 && bounds.x() + bounds.width() <= strip_header.width() as f32);
+    assert!(entry.height() <= 30, "a 26 px bar button");
+    assert_eq!(entry_bin.shown(), 0, "the key cap shows at 1024 × 600");
+    assert!(!entry.has_css_class("suggested-action"));
+
+    // The main menu's View section reaches Table, the sidebar and fullscreen.
+    let menu = find_widgets::<gtk4::MenuButton>(header.upcast_ref())
+        .into_iter()
+        .find(|b| b.icon_name().as_deref() == Some("open-menu-symbolic"))
+        .unwrap();
+    let model = menu
+        .popover()
+        .and_downcast::<gtk4::PopoverMenu>()
+        .unwrap()
+        .menu_model()
+        .unwrap();
+    let rows = menu_rows(&model);
+    for row in [
+        ("Table", "win.table"),
+        ("Sidebar", "win.toggle-sidebar"),
+        ("Fullscreen", "win.toggle-presentation"),
+    ] {
+        assert!(
+            rows.contains(&(row.0.into(), row.1.into())),
+            "{row:?} in {rows:?}"
+        );
+    }
+
+    // Two or more chosen images: the strip appears under the filmstrip and
+    // the viewer keeps its size.
+    let strip = filmstrip.selection_strip().unwrap();
+    assert!(!strip.root.is_visible());
+    settle(100);
+    let viewer_size = (viewer.width(), viewer.height());
+    let select = |chosen: &[PathBuf]| {
+        {
+            let mut state = state.borrow_mut();
+            state.selected_paths = chosen.iter().cloned().collect();
+            state.selection_explicit = true;
+        }
+        filmstrip.refresh_multi_selection_visuals();
+    };
+    select(&paths[..3]);
+    pump_until(|| strip.root.is_mapped() && strip.root.height() > 0);
+    settle(100);
+    assert_eq!((viewer.width(), viewer.height()), viewer_size);
+    let strip_bounds = strip.root.compute_bounds(&window).unwrap();
+    let film_bounds = filmstrip.compute_bounds(&window).unwrap();
+    assert!(strip_bounds.x() >= film_bounds.x() - 0.5);
+    assert!(strip_bounds.x() + strip_bounds.width() <= film_bounds.x() + film_bounds.width() + 0.5);
+    assert!(
+        (strip_bounds.y() + strip_bounds.height() - (film_bounds.y() + film_bounds.height())).abs()
+            < 1.0
+    );
+    assert!(
+        (26..=28).contains(&strip.root.height()),
+        "{}",
+        strip.root.height()
+    );
+    assert!(strip.count_text() == "3" || strip.count_text() == "3 selected");
+    pump_until(|| {
+        tooltip(&entry) == "Sort the 3 selected images on a table · session only · Alt+T"
+    });
+    screenshot(&window, &captures.join("browse-strip-1024.png"));
+
+    // The strip's Compare opens Compare on the three; Done names Browse.
+    let [compare, table_button, clear] = strip.shown_buttons();
+    compare.emit_clicked();
+    assert_eq!(stack.visible_child_name().as_deref(), Some("compare"));
+    let page = window.imp().compare_page.borrow().clone().unwrap();
+    assert_eq!(page.survivors().len(), 3);
+    assert!(header.has_css_class("sharpr-mode-active"));
+    assert_eq!(page.imp().mode_word.text(), "COMPARE");
+    assert_eq!(
+        page.imp().done.tooltip_text().as_deref(),
+        Some("Back to Browse, survivors selected (Esc)")
+    );
+    // Space on a focused bar button presses it rather than flipping.
+    let fit = find_widgets::<gtk4::Button>(page.header().center.upcast_ref())
+        .into_iter()
+        .find(|b| button_text(b) == "Fit")
+        .unwrap();
+    fit.grab_focus();
+    let none = gdk4::ModifierType::empty();
+    assert_eq!(
+        window.handle_mode_key(gdk4::Key::space, none),
+        glib::Propagation::Proceed
+    );
+    assert_ne!(page.view().mode(), crate::ui::compare_view::Mode::Flip);
+    page.view().grab_focus();
+    assert_eq!(
+        window.handle_mode_key(gdk4::Key::Escape, none),
+        glib::Propagation::Stop
+    );
+    pump_until(|| stack.visible_child_name().as_deref() == Some("viewer"));
+    assert!(!header.has_css_class("sharpr-mode-active"));
+    pump_until(|| strip.root.is_mapped());
+
+    // Esc clears the explicit selection, and the strip goes.
+    viewer.grab_focus();
+    assert!(window_shortcut(&window, "Escape"));
+    assert!(state.borrow().selected_paths.is_empty());
+    pump_until(|| !strip.root.is_visible());
+    select(&paths[..2]);
+    pump_until(|| strip.root.is_mapped());
+    let [_, _, clear_now] = strip.shown_buttons();
+    assert_eq!(clear_now, clear);
+    clear.emit_clicked();
+    assert!(!state.borrow().selection_explicit);
+    pump_until(|| !strip.root.is_visible());
+
+    // The strip's Table puts just the selection on a session board.
+    select(&paths[..2]);
+    pump_until(|| strip.root.is_mapped());
+    table_button.emit_clicked();
+    assert!(window.table_active());
+    let table = window.table().unwrap();
+    assert_eq!(table.page.canvas.with_board(|b| b.len()), Some(2));
+    assert_eq!(table.page.badge_text(), "session");
+    let root_name = root.file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(table.page.source_text(), format!("Selected in {root_name}"));
+    window.exit_table();
+    window.clear_explicit_selection();
+    pump_until(|| !strip.root.is_visible());
+
+    // The keycap gives way first in a narrow filmstrip.
+    let (min, max) = (inner.min_sidebar_width(), inner.max_sidebar_width());
+    inner.set_min_sidebar_width(150.0);
+    inner.set_max_sidebar_width(190.0);
+    pump_until(|| entry_bin.shown() == 1);
+    assert!(entry.is_mapped());
+    inner.set_min_sidebar_width(min);
+    inner.set_max_sidebar_width(max);
+    pump_until(|| entry_bin.shown() == 0);
+
+    // The real button opens the whole folder on Table; the bar fits at
+    // 1024 × 600 with a long source name and the busy indicator.
+    entry.grab_focus();
+    entry.emit_clicked();
+    assert!(window.table_active());
+    pump_until(|| !entry.is_sensitive() && tooltip(&entry) == "Nothing to put on the table");
+    let canvas = &table.page.canvas;
+    pump_until(|| canvas.width() > 900);
+    assert_eq!(canvas.with_board(|b| b.len()), Some(6));
+    assert_eq!(table.page.badge_text(), "session");
+    assert_eq!(table.page.source_text(), root_name);
+    assert!(header.has_css_class("sharpr-mode-active"));
+    let busy = state.borrow().ops.add("A long-running job");
+    table.page.set_source(
+        "An exceptionally long source folder name that has to ellipsize",
+        "Folder /a/very/long/path",
+    );
+    canvas.select_paths(&paths[..2], Some(&paths[0]));
+    pump_until(|| {
+        window
+            .lookup_action("table-group")
+            .is_some_and(|a| a.is_enabled())
+    });
+    gio::prelude::ActionGroupExt::activate_action(&window, "table-group", None);
+    pump_until(|| canvas.bar_state().pile_focused);
+    let pile_button = find_widgets::<gtk4::MenuButton>(table.page.header.center.upcast_ref())
+        .into_iter()
+        .find(|b| b.label().as_deref() == Some("Pile"))
+        .unwrap();
+    pump_until(|| pile_button.is_mapped());
+    let indicator =
+        find_widgets::<crate::ui::ops_indicator::OpsIndicator>(header.upcast_ref()).remove(0);
+    pump_until(|| indicator.width() > 0);
+    settle(150);
+    assert_eq!(window.width(), 1024);
+    let parts: Vec<gtk4::Widget> = [
+        &table.page.header.start,
+        &table.page.header.center,
+        &table.page.header.end,
+    ]
+    .into_iter()
+    .map(|b| b.clone().upcast())
+    .collect();
+    assert_bar_fits(&window, &header, &parts);
+    let done = find_widgets::<gtk4::Button>(table.page.header.end.upcast_ref())
+        .into_iter()
+        .rfind(|b| b.is_mapped())
+        .unwrap();
+    assert_eq!(
+        button_text(&done),
+        "Done",
+        "Done is last before the window's controls"
+    );
+    screenshot(&window, &captures.join("table-bar-1024.png"));
+    // Arrange ▾ offers what applies now.
+    let arrange = find_widgets::<gtk4::MenuButton>(table.page.header.center.upcast_ref())
+        .into_iter()
+        .find(|b| b.label().as_deref() == Some("Arrange"))
+        .unwrap();
+    arrange.popup();
+    let arranged = menu_rows(&arrange.menu_model().unwrap());
+    arrange.popdown();
+    for label in [
+        "Auto-Group Loose Cards",
+        "Tidy",
+        "Explode Pile",
+        "Explode All Piles",
+        "Undo Layout",
+    ] {
+        assert!(
+            arranged.iter().any(|(l, _)| l == label),
+            "{label} in {arranged:?}"
+        );
+    }
+    assert!(!arranged.iter().any(|(l, _)| l == "Redo Layout"));
+    pile_button.popup();
+    let piled = menu_rows(&pile_button.menu_model().unwrap());
+    pile_button.popdown();
+    assert!(piled.contains(&("Compare Pile (2)".into(), "win.table-compare".into())));
+    drop(busy);
+
+    // Compare from the Table names the Table; a lone survivor loses the
+    // pair's controls, Space can't flip to nothing, Ctrl+Shift+Z isn't Undo.
+    canvas.select_paths(&paths[..2], Some(&paths[0]));
+    gio::prelude::ActionGroupExt::activate_action(&window, "table-compare", None);
+    assert_eq!(stack.visible_child_name().as_deref(), Some("compare"));
+    assert_eq!(
+        page.imp().done.tooltip_text().as_deref(),
+        Some("Back to Table, survivors selected (Esc)")
+    );
+    assert!(page.imp().modes.is_visible() && page.imp().lock.is_visible());
+    page.view().grab_focus();
+    let ctrl = gdk4::ModifierType::CONTROL_MASK;
+    let shift = gdk4::ModifierType::SHIFT_MASK;
+    window.handle_mode_key(gdk4::Key::bracketleft, none);
+    assert_eq!(page.survivors().len(), 1);
+    assert!(!page.imp().modes.is_visible() && !page.imp().lock.is_visible());
+    window.handle_mode_key(gdk4::Key::Z, ctrl | shift);
+    assert_eq!(page.survivors().len(), 1, "Ctrl+Shift+Z is not Undo");
+    assert_eq!(
+        window.handle_mode_key(gdk4::Key::space, none),
+        glib::Propagation::Stop
+    );
+    assert!(!page.view().flipped(), "nothing to flip to");
+    window.handle_mode_key(gdk4::Key::z, ctrl);
+    assert_eq!(page.survivors().len(), 2);
+    assert!(page.imp().modes.is_visible());
+    window.handle_mode_key(gdk4::Key::Escape, none);
+    assert!(window.table_active());
+    window.handle_mode_key(gdk4::Key::Escape, none);
+    assert!(!window.table_active());
+    pump_until(|| gtk4::prelude::GtkWindowExt::focus(&window).as_ref() == Some(entry.upcast_ref()));
+    pump_until(|| entry.is_sensitive());
+    window.close();
+}
+
+/// D58 Phase 2: a Workbench row's ▦ opens it on Table, and the badge says
+/// `saved` only once the saver confirmed the latest layout.
+#[test]
+#[ignore = "requires isolated GSettings/data directories and an off-screen GTK session"]
+fn d58_workbench_table_entry_and_truthful_badge() {
+    let root = isolated_fixture("d58-bench-badge");
+    let work = root.join("Work");
+    let bench = work.join("Vestrahorn");
+    std::fs::create_dir_all(&bench).unwrap();
+    let paths: Vec<_> = (0..3)
+        .map(|i| {
+            let path = bench.join(format!("peak-{i}.png"));
+            image::RgbImage::from_pixel(128, 72, image::Rgb([60 + 40 * i, 80, 120]))
+                .save(&path)
+                .unwrap();
+            path
+        })
+        .collect();
+    image::RgbImage::from_pixel(128, 72, image::Rgb([9, 9, 9]))
+        .save(root.join("home.png"))
+        .unwrap();
+    gtk4::init().unwrap();
+    libadwaita::init().unwrap();
+    crate::register_resources();
+    let mut settings = AppSettings::load();
+    settings.libraries.clear();
+    settings
+        .add_library("Bench", root.clone(), FolderMode::DrillDown)
+        .unwrap();
+    settings.set_workbench_root(&work).unwrap();
+    settings.set_active_library_last_folder(Some(root.clone()));
+    let app = libadwaita::Application::builder()
+        .application_id("io.github.hebbihebb.Sharpr.D58BenchTest")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = SharprWindow::new(&app);
+    window.set_default_size(1500, 850);
+    window.present();
+    let state = window.app_state();
+    pump_until(|| {
+        let state = state.borrow();
+        window.is_mapped()
+            && !state.bucket_migration_pending
+            && !state.library.is_loading_folder()
+            && window.workbench_at_folder(&bench).is_some()
+    });
+    let id = window.workbench_at_folder(&bench).unwrap().id;
+    let index = state.borrow().library_index.clone().unwrap();
+    let sidebar = window.imp().sidebar.borrow().clone().unwrap();
+    let list = &sidebar.imp().workbench_list;
+    let row_table = find_widgets::<gtk4::Button>(list.upcast_ref())
+        .into_iter()
+        .find(|b| b.has_css_class("sharpr-row-table"))
+        .unwrap();
+    assert!(!row_table.is_focusable());
+    assert_eq!(
+        row_table.tooltip_text().as_deref(),
+        Some("Open Vestrahorn on Table (Alt+T)")
+    );
+    row_table.emit_clicked();
+    pump_until(|| window.table_active());
+    let table = window.table().unwrap();
+    let canvas = &table.page.canvas;
+    assert_eq!(table.page.source_text(), "Work/Vestrahorn");
+    pump_until(|| table.page.badge_text() == "saved");
+    assert!(index.workbench_board(id).unwrap().is_some());
+    assert_eq!(canvas.with_board(|b| b.len()), Some(3));
+    // The first-open fit happens while drawing, after the grouping was
+    // saved; it is part of the layout, so it is saved too and the badge
+    // ends on "saved" with the stored camera matching the screen.
+    let camera_saved = || {
+        let live = canvas.camera().unwrap();
+        let stored = index.workbench_board(id).unwrap().unwrap().camera;
+        table.page.badge_text() == "saved" && stored == (live.pan.0, live.pan.1, live.zoom)
+    };
+    pump_until(camera_saved);
+
+    // A selection is not a layout change; the badge stays.
+    canvas.select_paths(&paths[..2], Some(&paths[0]));
+    assert_eq!(table.page.badge_text(), "saved");
+    // A layout change says saving… until the saver confirms it.
+    canvas.explode_all();
+    canvas.select_paths(&paths[..2], Some(&paths[0]));
+    canvas.group();
+    assert_eq!(table.page.badge_text(), "saving…");
+    pump_until(|| table.page.badge_text() == "saved");
+    let stored = index.workbench_board(id).unwrap().unwrap();
+    assert!(
+        stored
+            .cards
+            .iter()
+            .filter(|card| card.pile_id.is_some())
+            .count()
+            >= 2
+    );
+    window.exit_table();
+
+    // In Browse, the Table entry names the Workbench's saved table.
+    let entry = window.imp().table_entry.borrow().clone().unwrap();
+    pump_until(|| {
+        entry.tooltip_text().as_deref() == Some("Open Vestrahorn's table · layout saved · Alt+T")
+    });
+    entry.emit_clicked();
+    assert!(window.table_active());
+    assert_eq!(table.page.badge_text(), "saved");
+    assert_eq!(table.page.source_text(), "Work/Vestrahorn");
+    window.exit_table();
     window.close();
 }

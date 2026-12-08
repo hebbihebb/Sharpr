@@ -114,6 +114,13 @@ pub(super) fn build(page: &ComparePage) {
     bar.root.append(&buttons);
     bar.also.set_halign(gtk4::Align::Center);
     bar.also.set_visible(false);
+    // Long or many names wrap rather than widen the decision bar.
+    let also_label = gtk4::Label::new(None);
+    also_label.set_wrap(true);
+    also_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    also_label.set_max_width_chars(64);
+    also_label.set_xalign(0.0);
+    bar.also.set_child(Some(&also_label));
     bar.root.append(&bar.also);
     page.imp().root.append(&bar.root);
 }
@@ -255,10 +262,12 @@ impl ComparePage {
         let offer = !item.weak && original.is_some() && !others.is_empty();
         bar.also.set_visible(offer);
         if offer {
-            bar.also.set_label(Some(&format!(
-                "Also trash the other matched copies: {}",
-                others.join(", ")
-            )));
+            let text = format!("Also trash the other matched copies: {}", others.join(", "));
+            if let Some(label) = bar.also.child().and_downcast::<gtk4::Label>() {
+                label.set_text(&text);
+            }
+            bar.also
+                .update_property(&[gtk4::accessible::Property::Label(&text)]);
         }
     }
 
@@ -349,7 +358,8 @@ impl ComparePage {
         if !self.reviewing() {
             return None;
         }
-        let control = modifiers.contains(gdk4::ModifierType::CONTROL_MASK);
+        let control = modifiers.contains(gdk4::ModifierType::CONTROL_MASK)
+            && !modifiers.contains(gdk4::ModifierType::SHIFT_MASK);
         let plain = !modifiers.intersects(
             gdk4::ModifierType::CONTROL_MASK
                 | gdk4::ModifierType::ALT_MASK

@@ -242,6 +242,7 @@ fn open(
 
     let controls = crate::ui::window::mode_header::ModeControls::new();
     let bar = &controls.start;
+    bar.append(&crate::ui::look::mode_word("CROP"));
     let aspects = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     aspects.add_css_class("linked");
     let wide = gtk4::ToggleButton::with_label("16:9");
@@ -249,7 +250,8 @@ fn open(
     free.set_group(Some(&wide));
     wide.set_active(aspect.is_some());
     free.set_active(aspect.is_none());
-    wide.set_sensitive(aspect.is_some());
+    // An image too small for 16:9 doesn't offer it at all.
+    wide.set_visible(aspect.is_some());
     aspects.append(&wide);
     aspects.append(&free);
     bar.append(&aspects);
@@ -260,8 +262,9 @@ fn open(
     // Look prototype: the keys that work here, in one quiet line (D26),
     // over the canvas so the canvas keeps the viewer's size.
     let hints = gtk4::Label::new(None);
+    // Save and Cancel show their keys on the bar; these are the rest.
     hints.set_markup(
-        "scroll to zoom · drag the picture to pan · drag the box to move · drag a corner to resize   <b>Enter</b> save   <b>Esc</b> cancel",
+        "scroll to zoom · drag the picture to pan · drag the box to move · drag a corner to resize   <b>arrows</b> move · <b>Shift+arrows</b> resize · <b>Alt</b> ×10",
     );
     hints.add_css_class("sharpr-keys");
     hints.add_css_class("sharpr-keys-osd");
@@ -320,10 +323,17 @@ fn open(
     )));
     bar.append(&format);
     bar.append(&folder);
-    let cancel = gtk4::Button::with_label("Cancel");
-    let save = gtk4::Button::with_label("Save Copy");
+    let cancel = gtk4::Button::new();
+    cancel.set_child(Some(&crate::ui::look::key_label("Cancel", "Esc")));
+    cancel.update_property(&[gtk4::accessible::Property::Label("Cancel")]);
+    cancel.set_tooltip_text(Some("Leave Crop without saving (Esc)"));
+    let save = gtk4::Button::new();
+    save.set_child(Some(&crate::ui::look::key_label("Save Copy", "Enter")));
+    save.update_property(&[gtk4::accessible::Property::Label("Save Copy")]);
     save.add_css_class("suggested-action");
-    save.set_tooltip_text(Some("Save the selection in the chosen format (Enter)"));
+    save.set_tooltip_text(Some(
+        "Save the selection as a new copy in the chosen format; the original is never changed (Enter)",
+    ));
     bar.append(&cancel);
     bar.append(&save);
 
@@ -851,6 +861,51 @@ impl CropSession {
 
     pub fn save(&self) {
         (self.save)();
+    }
+
+    /// The keyboard's crop geometry: `(dx, dy)` steps move the selection,
+    /// or with `resize` grow (right, down) or shrink (left, up) it from its
+    /// top-left corner. A step is one screen pixel in image pixels, ten
+    /// with `big`. 16:9 stays exact and everything stays inside the image.
+    pub fn nudge(&self, dx: i32, dy: i32, resize: bool, big: bool) {
+        let crop = &self.crop;
+        let size = canvas_size(&self.canvas);
+        let scale = crop.view(size).scale(crop.dims, size);
+        let pixel = if scale > 0.0 {
+            (1.0 / scale).ceil()
+        } else {
+            1.0
+        };
+        let step = pixel.max(1.0) * if big { 10.0 } else { 1.0 };
+        let start = crop.rect.get();
+        let rect = if !resize {
+            start.moved(f64::from(dx) * step, f64::from(dy) * step, crop.dims)
+        } else if let Some((a, b)) = crop.aspect.get() {
+            // Whole a×b units, so the ratio stays exact: right and down
+            // grow, left and up shrink.
+            let sign = if dx > 0 || dy > 0 { 1.0 } else { -1.0 };
+            let units = (step / f64::from(a)).round().max(1.0) * sign;
+            start.resized(
+                Corner::BottomRight,
+                units * f64::from(a),
+                units * f64::from(b),
+                crop.dims,
+                Some((a, b)),
+            )
+        } else {
+            start.resized(
+                Corner::BottomRight,
+                f64::from(dx) * step,
+                f64::from(dy) * step,
+                crop.dims,
+                None,
+            )
+        };
+        if rect != start && rect.fits(crop.dims) {
+            crop.rect.set(rect);
+            (self.update_size)();
+            self.canvas.queue_draw();
+        }
     }
 
     pub fn close(&self) {

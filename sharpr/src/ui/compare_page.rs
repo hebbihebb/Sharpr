@@ -62,6 +62,45 @@ impl ComparePage {
         self.imp().header.clone()
     }
 
+    /// Names where Done returns and what Undo does, for whoever opened
+    /// Compare (Browse, Table, Find Copies, or a Replace review).
+    pub(crate) fn set_exit_hints(&self, done: &str, undo: &str) {
+        self.imp()
+            .exit_hints
+            .replace((done.to_owned(), undo.to_owned()));
+        self.apply_exit_hints();
+    }
+
+    fn apply_exit_hints(&self) {
+        let imp = self.imp();
+        let (done, undo) = imp.exit_hints.borrow().clone();
+        imp.done.set_tooltip_text(Some(&done));
+        imp.undo.set_tooltip_text(Some(&undo));
+    }
+
+    /// Whether two images are on screen (rather than a lone survivor).
+    fn has_pair(&self) -> bool {
+        self.imp()
+            .knockout
+            .borrow()
+            .as_ref()
+            .is_some_and(|k| k.right().is_some())
+    }
+
+    /// 100% means the left image's pixels when both views follow it
+    /// (linked, or one pane), otherwise each image's own.
+    fn update_actual_tooltip(&self) {
+        let imp = self.imp();
+        let text = if !self.has_pair() {
+            "Actual pixels of the remaining image"
+        } else if imp.view.locked() || imp.view.mode() != Mode::SideBySide {
+            "Actual pixels of the left image; the right follows it"
+        } else {
+            "Actual pixels of each image"
+        };
+        imp.actual.set_tooltip_text(Some(text));
+    }
+
     /// Keep one side by dismissing its opponent; the next candidate arrives there.
     pub fn keep(&self, side: Side) {
         self.dismiss(match side {
@@ -133,7 +172,9 @@ impl ComparePage {
         if let Some(propagation) = self.review_key(key, modifiers) {
             return propagation;
         }
-        let control = modifiers.contains(gdk4::ModifierType::CONTROL_MASK);
+        // Ctrl+Z undoes; Ctrl+Shift+Z is not an undo.
+        let control = modifiers.contains(gdk4::ModifierType::CONTROL_MASK)
+            && !modifiers.contains(gdk4::ModifierType::SHIFT_MASK);
         let plain = !modifiers.intersects(
             gdk4::ModifierType::CONTROL_MASK
                 | gdk4::ModifierType::ALT_MASK
@@ -173,6 +214,8 @@ impl ComparePage {
                     self.keep(Side::Right)
                 }
             }
+            // A lone survivor has no other side to flip to.
+            gdk4::Key::space if plain && !self.has_pair() => {}
             gdk4::Key::space if plain => {
                 if view.mode() != Mode::Flip {
                     self.imp().mode_buttons.borrow()[2].set_active(true);
@@ -295,13 +338,21 @@ impl ComparePage {
         if let Some(knockout) = imp.knockout.borrow().as_ref() {
             imp.candidates.sync(self, knockout);
         }
-        // A lone survivor fills the canvas.
+        // A lone survivor fills the canvas; the pair's view controls go.
         if pair[1].is_none() {
             if imp.view.flipped() {
                 imp.view.flip();
             }
             imp.mode_buttons.borrow()[2].set_active(true);
         }
+        imp.modes.set_visible(pair[1].is_some());
+        imp.lock.set_visible(pair[1].is_some());
+        imp.mode_word.set_text(if self.reviewing() {
+            "REPLACE"
+        } else {
+            "COMPARE"
+        });
+        self.update_actual_tooltip();
         self.update_sides();
         self.update_review();
     }
@@ -663,6 +714,15 @@ mod imp {
         pub sizes: Cell<[Option<(u32, u32)>; 2]>,
         pub counter: gtk4::Label,
         pub undo: gtk4::Button,
+        pub done: gtk4::Button,
+        /// `COMPARE` or `REPLACE`, at the start of the bar (D58).
+        pub mode_word: gtk4::Label,
+        /// Side by Side / Split / Flip, and Linked zoom: only for a pair.
+        pub modes: gtk4::Box,
+        pub lock: gtk4::ToggleButton,
+        pub actual: gtk4::Button,
+        /// Where Done goes and what Undo brings back, named by the caller.
+        pub exit_hints: RefCell<(String, String)>,
         pub mode_buttons: RefCell<Vec<gtk4::ToggleButton>>,
         pub close_cb: RefCell<Option<CloseCallback>>,
         /// Per side: counts what the side has shown, so results for an
@@ -696,7 +756,16 @@ mod imp {
                 failed: Cell::new([false; 2]),
                 sizes: Cell::new([None; 2]),
                 counter: gtk4::Label::new(None),
-                undo: gtk4::Button::from_icon_name("edit-undo-symbolic"),
+                undo: gtk4::Button::new(),
+                done: gtk4::Button::new(),
+                mode_word: crate::ui::look::mode_word("COMPARE"),
+                modes: gtk4::Box::new(gtk4::Orientation::Horizontal, 0),
+                lock: gtk4::ToggleButton::with_label("Linked zoom"),
+                actual: gtk4::Button::with_label("100%"),
+                exit_hints: RefCell::new((
+                    "Back to Browse, survivors selected (Esc)".into(),
+                    "Bring back the last dismissed image (Ctrl+Z)".into(),
+                )),
                 mode_buttons: RefCell::new(Vec::new()),
                 close_cb: RefCell::new(None),
                 epochs: Cell::new([0; 2]),
@@ -789,7 +858,8 @@ fn build(page: &ComparePage) {
 
     // These controls live in the window's existing top bar (D28).
     let toolbar = &imp.header.start;
-    let modes = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    toolbar.append(&imp.mode_word);
+    let modes = &imp.modes;
     modes.add_css_class("linked");
     let mut buttons = Vec::new();
     for (label, tooltip, mode) in [
@@ -825,15 +895,16 @@ fn build(page: &ComparePage) {
             if let (true, Some(page)) = (button.is_active(), weak.upgrade()) {
                 page.imp().view.set_mode(mode);
                 page.update_sides();
+                page.update_actual_tooltip();
             }
         });
         modes.append(&button);
         buttons.push(button);
     }
     *imp.mode_buttons.borrow_mut() = buttons;
-    toolbar.append(&modes);
+    toolbar.append(modes);
     let toolbar = &imp.header.center;
-    let lock = gtk4::ToggleButton::with_label("Linked zoom");
+    let lock = &imp.lock;
     lock.set_active(true);
     lock.set_tooltip_text(Some(
         "Zoom lock: both images zoom and pan together, showing the same region",
@@ -843,14 +914,14 @@ fn build(page: &ComparePage) {
         lock.connect_toggled(move |button| {
             if let Some(page) = weak.upgrade() {
                 page.imp().view.set_locked(button.is_active());
+                page.update_actual_tooltip();
             }
         });
     }
-    toolbar.append(&lock);
+    toolbar.append(lock);
     let fit = gtk4::Button::with_label("Fit");
     fit.set_tooltip_text(Some("Fit both images (or double-click)"));
-    let actual = gtk4::Button::with_label("100%");
-    actual.set_tooltip_text(Some("Actual pixels of the left image"));
+    let actual = &imp.actual;
     {
         let weak = page.downgrade();
         fit.connect_clicked(move |_| {
@@ -866,12 +937,15 @@ fn build(page: &ComparePage) {
         });
     }
     toolbar.append(&fit);
-    toolbar.append(&actual);
+    toolbar.append(actual);
+    page.update_actual_tooltip();
     imp.counter.add_css_class("numeric");
     let toolbar = &imp.header.end;
-    imp.undo.set_label("Undo");
     imp.undo
-        .set_tooltip_text(Some("Bring back the last dismissed image (Ctrl+Z)"));
+        .set_child(Some(&crate::ui::look::key_label("Undo", "Ctrl+Z")));
+    imp.undo
+        .update_property(&[gtk4::accessible::Property::Label("Undo")]);
+    imp.undo.add_css_class("flat");
     {
         let weak = page.downgrade();
         imp.undo.connect_clicked(move |_| {
@@ -881,11 +955,11 @@ fn build(page: &ComparePage) {
         });
     }
     toolbar.append(&imp.undo);
-    let close = gtk4::Button::with_label("Done");
-    close.add_css_class("suggested-action");
-    close.set_tooltip_text(Some(
-        "Back to browsing with the remaining images selected (Escape)",
-    ));
+    let close = &imp.done;
+    close.set_child(Some(&crate::ui::look::key_label("Done", "Esc")));
+    close.update_property(&[gtk4::accessible::Property::Label("Done")]);
+    close.add_css_class("sharpr-mode-done");
+    page.apply_exit_hints();
     {
         let weak = page.downgrade();
         close.connect_clicked(move |_| {
@@ -898,7 +972,8 @@ fn build(page: &ComparePage) {
             }
         });
     }
-    toolbar.append(&close);
+    // The way out is always last before the window's own controls (D58).
+    toolbar.append(close);
 
     // Keep Left and Keep Right mirrored on the canvas's centre line, each
     // showing its key (D45).

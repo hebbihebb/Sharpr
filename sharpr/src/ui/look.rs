@@ -134,3 +134,29 @@ pub fn keycap(key: &str) -> gtk4::Label {
     label.set_valign(gtk4::Align::Center);
     label
 }
+
+/// A label followed by its key cap, the content of an action with its key.
+pub fn key_label(text: &str, key: &str) -> gtk4::Box {
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    row.append(&gtk4::Label::new(Some(text)));
+    row.append(&keycap(key));
+    row
+}
+
+/// A flat bar button showing `text` and its key; the accessible name is
+/// the text alone.
+pub fn key_button(text: &str, key: &str) -> gtk4::Button {
+    let button = gtk4::Button::new();
+    button.add_css_class("flat");
+    button.set_child(Some(&key_label(text, key)));
+    button.update_property(&[gtk4::accessible::Property::Label(text)]);
+    button
+}
+
+/// The dim 11 px word that names a mode at the start of its bar (D58).
+pub fn mode_word(text: &str) -> gtk4::Label {
+    let label = gtk4::Label::new(Some(text));
+    label.add_css_class("sharpr-mode-word");
+    label.set_valign(gtk4::Align::Center);
+    label
+}

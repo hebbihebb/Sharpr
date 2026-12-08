@@ -108,6 +108,33 @@ fn remove_path_from_action_selection(state: &mut AppState, path: &Path) {
 
 /// Look prototype: Sort, then the filters, in one menu. A filter here adds
 /// the same chip as typing it (option A), so what is active always shows.
+/// `▦ Table Alt+T` (D58): a flat 26 px button in neutral ink. Its key cap
+/// gives way first when the filmstrip column narrows; it never shows a
+/// count, so the bar never reflows.
+fn build_table_entry() -> gtk4::Button {
+    let variant = |keycap: bool| {
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        row.append(&gtk4::Image::from_icon_name("sharpr-table-symbolic"));
+        row.append(&gtk4::Label::new(Some("Table")));
+        if keycap {
+            row.append(&crate::ui::look::keycap("Alt+T"));
+        }
+        row.upcast::<gtk4::Widget>()
+    };
+    let content = crate::ui::adaptive::AdaptiveBin::new(&[variant(true), variant(false)]);
+    let button = gtk4::Button::new();
+    button.set_child(Some(&content));
+    button.add_css_class("flat");
+    button.add_css_class("sharpr-table-entry");
+    button.update_property(&[gtk4::accessible::Property::Label("Table")]);
+    button.set_tooltip_text(Some("Nothing to put on the table"));
+    button.set_sensitive(false);
+    button.connect_clicked(|button| {
+        let _ = button.activate_action("win.table", None);
+    });
+    button
+}
+
 fn sort_and_filter_menu(sort: &gio::MenuModel) -> gio::Menu {
     let menu = gio::Menu::new();
     menu.append_section(None, sort);
@@ -472,6 +499,10 @@ mod imp {
         pub(super) presentation_panels: RefCell<Option<SidePanels>>,
         pub presentation_header: RefCell<Option<libadwaita::HeaderBar>>,
         pub(super) mode_header: RefCell<Option<mode_header::ModeHeader>>,
+        /// `Table Alt+T` on the filmstrip's bar (D58), and whether its
+        /// state is due for a refresh.
+        pub(super) table_entry: RefCell<Option<gtk4::Button>>,
+        pub(super) browse_entries_pending: Cell<bool>,
         /// Look prototype: the last pointer position, where pickers open.
         pub last_pointer: Cell<Option<(f64, f64)>>,
         pub presentation_outer_split: RefCell<Option<libadwaita::OverlaySplitView>>,
@@ -556,6 +587,8 @@ mod imp {
                 presentation_panels: RefCell::new(None),
                 presentation_header: RefCell::new(None),
                 mode_header: RefCell::new(None),
+                table_entry: RefCell::new(None),
+                browse_entries_pending: Cell::new(false),
                 last_pointer: Cell::new(None),
                 presentation_outer_split: RefCell::new(None),
                 presentation_inner_split: RefCell::new(None),
@@ -2037,7 +2070,11 @@ impl SharprWindow {
             self.insert_action_group("filmstrip-sort", Some(&actions));
             strip_header.add_css_class("sharpr-top");
             strip_header.set_show_start_title_buttons(false);
-            strip_header.set_title_widget(Some(&gtk4::Box::new(gtk4::Orientation::Horizontal, 0)));
+            // Table replaces the filmstrip, so its entry sits on the
+            // filmstrip's bar, visible at every window size (D58).
+            let table_entry = build_table_entry();
+            strip_header.set_title_widget(Some(&table_entry));
+            *self.imp().table_entry.borrow_mut() = Some(table_entry);
             strip_header.pack_start(&sidebar_toggle);
             // No name here: the sidebar already shows what is open (user,
             // October 15).
@@ -2153,8 +2190,20 @@ impl SharprWindow {
                 compare_action.set_enabled(count >= 2);
                 if let Some(win) = weak.upgrade() {
                     win.show_search_selection(count);
+                    win.queue_browse_entries();
                 }
             });
+        }
+        {
+            // Rows arriving or leaving change what Table would take.
+            let store = state.borrow().library.store.clone();
+            let weak = self.downgrade();
+            store.connect_items_changed(move |_, _, _, _| {
+                if let Some(win) = weak.upgrade() {
+                    win.queue_browse_entries();
+                }
+            });
+            self.queue_browse_entries();
         }
 
         content_stack.set_visible_child_name("welcome");
@@ -2628,7 +2677,6 @@ impl SharprWindow {
             state.clone(),
             filmstrip.clone(),
             viewer.clone(),
-            outer_split.clone(),
             content_stack.clone(),
         );
         sidebar.refresh_active_library(state.clone());
@@ -2714,7 +2762,6 @@ impl SharprWindow {
         state: Rc<RefCell<AppState>>,
         filmstrip: FilmstripPane,
         viewer: ViewerPane,
-        outer_split: libadwaita::OverlaySplitView,
         content_stack: gtk4::Stack,
     ) {
         let shortcuts = gtk4::ShortcutController::new();
@@ -2778,6 +2825,17 @@ impl SharprWindow {
                         .is_some_and(|viewer| viewer.hide_info())
                     {
                         return glib::Propagation::Stop;
+                    }
+                    // Browse: Info, then search or Similar, then an explicit
+                    // selection, then fullscreen (D58).
+                    if win.browse_shortcut_allowed() {
+                        if win.browse_has_search() {
+                            win.close_browse_search();
+                            return glib::Propagation::Stop;
+                        }
+                        if win.clear_explicit_selection() {
+                            return glib::Propagation::Stop;
+                        }
                     }
                     if win.imp().presentation_mode.get() {
                         win.exit_presentation_mode();
@@ -2860,10 +2918,9 @@ impl SharprWindow {
         shortcuts.add_shortcut(gtk4::Shortcut::new(
             Some(gtk4::ShortcutTrigger::parse_string("F9").unwrap()),
             Some(gtk4::CallbackAction::new(move |widget, _| {
-                if file_actions_blocked(widget) {
-                    return glib::Propagation::Stop;
+                if let Some(win) = widget.downcast_ref::<SharprWindow>() {
+                    win.toggle_library_sidebar();
                 }
-                outer_split.set_show_sidebar(!outer_split.shows_sidebar());
                 glib::Propagation::Stop
             })),
         ));
@@ -3310,6 +3367,94 @@ impl SharprWindow {
         });
     }
 
+    /// F9 and View → Sidebar: the Library sidebar, outside the modes.
+    fn toggle_library_sidebar(&self) {
+        if file_actions_blocked(self.upcast_ref()) {
+            return;
+        }
+        if let Some(outer) = self.imp().presentation_outer_split.borrow().as_ref() {
+            outer.set_show_sidebar(!outer.shows_sidebar());
+        }
+    }
+
+    /// Esc in Browse: forgets a selection chosen on purpose. Returns
+    /// whether there was one.
+    pub(crate) fn clear_explicit_selection(&self) -> bool {
+        let cleared = {
+            let mut state = self.imp().state.borrow_mut();
+            if !state.selection_explicit || state.selected_paths.is_empty() {
+                false
+            } else {
+                state.selected_paths.clear();
+                state.selection_explicit = false;
+                true
+            }
+        };
+        if cleared {
+            if let Some(filmstrip) = self.imp().filmstrip.borrow().as_ref() {
+                filmstrip.refresh_multi_selection_visuals();
+            }
+        }
+        cleared
+    }
+
+    /// The Table entry and the selection strip follow the scope, its
+    /// images, the selection and the mode; refreshed once per idle.
+    pub(super) fn queue_browse_entries(&self) {
+        if self.imp().browse_entries_pending.replace(true) {
+            return;
+        }
+        let weak = self.downgrade();
+        glib::idle_add_local_once(move || {
+            if let Some(win) = weak.upgrade() {
+                win.imp().browse_entries_pending.set(false);
+                win.refresh_browse_entries();
+            }
+        });
+    }
+
+    pub(super) fn refresh_browse_entries(&self) {
+        if let Some(filmstrip) = self.imp().filmstrip.borrow().as_ref() {
+            filmstrip.sync_selection_strip();
+        }
+        let Some(button) = self.imp().table_entry.borrow().clone() else {
+            return;
+        };
+        let live = self.browse_live() && self.crop_session().is_none();
+        let searching = live && self.browse_has_search();
+        let bench = (live && !searching)
+            .then(|| self.selected_workbench())
+            .flatten();
+        let Ok(state) = self.imp().state.try_borrow() else {
+            self.queue_browse_entries();
+            return;
+        };
+        let count = state.library.image_count();
+        let selected = if state.selection_explicit && state.selected_paths.len() >= 2 {
+            crate::ui::state::resolve_targets(&state, None).len()
+        } else {
+            0
+        };
+        drop(state);
+        let tooltip = if !live || count == 0 {
+            "Nothing to put on the table".to_owned()
+        } else if selected >= 2 {
+            format!("Sort the {selected} selected images on a table · session only · Alt+T")
+        } else if let Some(bench) = bench {
+            format!(
+                "Open {}'s table · layout saved · Alt+T",
+                workbench_sidebar::workbench_name(&bench)
+            )
+        } else {
+            format!(
+                "Sort these {count} {} on a table · session only · Alt+T",
+                if count == 1 { "image" } else { "images" }
+            )
+        };
+        button.set_sensitive(live && count > 0);
+        button.set_tooltip_text(Some(&tooltip));
+    }
+
     fn build_primary_menu() -> gio::Menu {
         let menu = gio::Menu::new();
 
@@ -3321,6 +3466,19 @@ impl SharprWindow {
         library_section.append_item(&copies);
         library_section.append(Some("Library Overview…"), Some("win.library-overview"));
         menu.append_section(Some("Library"), &library_section);
+
+        // D21, D58: how to reach Table, the sidebar and fullscreen.
+        let view_section = gio::Menu::new();
+        for (label, action, accel) in [
+            ("Table", "win.table", "<Alt>t"),
+            ("Sidebar", "win.toggle-sidebar", "F9"),
+            ("Fullscreen", "win.toggle-presentation", "F11"),
+        ] {
+            let item = gio::MenuItem::new(Some(label), Some(action));
+            item.set_attribute_value("accel", Some(&accel.to_variant()));
+            view_section.append_item(&item);
+        }
+        menu.append_section(Some("View"), &view_section);
 
         let app_section = gio::Menu::new();
         app_section.append(Some("Preferences"), Some("win.show-preferences"));
@@ -3349,6 +3507,15 @@ impl SharprWindow {
             }
         });
         self.add_action(&toggle_presentation_action);
+
+        let toggle_sidebar = gio::SimpleAction::new("toggle-sidebar", None);
+        let w = self.downgrade();
+        toggle_sidebar.connect_activate(move |_, _| {
+            if let Some(win) = w.upgrade() {
+                win.toggle_library_sidebar();
+            }
+        });
+        self.add_action(&toggle_sidebar);
 
         let guide_action =
             gio::SimpleAction::new_stateful("toggle-guide", None, &false.to_variant());

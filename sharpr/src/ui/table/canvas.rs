@@ -56,6 +56,38 @@ const DEADZONE: f64 = 4.0;
 /// Fit leaves this margin around the board.
 const FIT_MARGIN: f64 = 44.0;
 
+/// Told the bar's new state.
+pub type BarHandler = Rc<dyn Fn(BarState)>;
+
+/// What the Table bar shows and dims (D58), reported after each frame
+/// that changed it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BarState {
+    /// Live cards on the board.
+    pub cards: usize,
+    /// Live cards selected.
+    pub selected: usize,
+    /// Live cards Compare would open (a focused pile's, or the selection).
+    pub compare: usize,
+    pub pile_focused: bool,
+    pub pile_folded: bool,
+    pub piles: usize,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub peek: bool,
+}
+
+impl BarState {
+    /// Make Pile: two or more live cards, not a pile already.
+    pub fn can_make_pile(&self) -> bool {
+        !self.peek && !self.pile_focused && self.selected >= 2
+    }
+
+    pub fn can_compare(&self) -> bool {
+        !self.peek && (2..=50).contains(&self.compare)
+    }
+}
+
 pub struct CardSource {
     pub path: PathBuf,
     /// The image's upright pixel size.
@@ -233,6 +265,8 @@ mod imp {
         pub zoom_label: glib::WeakRef<gtk4::Label>,
         pub compare_action: glib::WeakRef<gio::SimpleAction>,
         pub reported_compare: Cell<bool>,
+        pub reported_bar: Cell<Option<super::BarState>>,
+        pub bar_handler: RefCell<Option<super::BarHandler>>,
         pub status: RefCell<Option<(String, Instant)>>,
         /// Counts user edits, so work started before one can tell it is stale.
         pub edits: Cell<u64>,
@@ -475,6 +509,37 @@ impl TableCanvas {
         }
     }
 
+    /// Called with the bar's state whenever a frame changes it.
+    pub fn set_bar_handler(&self, handler: Option<BarHandler>) {
+        self.imp().bar_handler.replace(handler);
+        self.imp().reported_bar.set(None);
+        self.queue_draw();
+    }
+
+    /// The bar's state now, read from the board.
+    pub fn bar_state(&self) -> BarState {
+        let peek = self.peek_open();
+        self.snapshot(|board, _| bar_state_of(board, peek))
+            .unwrap_or_default()
+    }
+
+    fn report_bar(&self, state: BarState) {
+        if self.imp().reported_bar.replace(Some(state)) != Some(state) {
+            let weak = self.downgrade();
+            glib::idle_add_local_once(move || {
+                let Some(canvas) = weak.upgrade() else { return };
+                // Only the newest state matters.
+                let Some(state) = canvas.imp().reported_bar.get() else {
+                    return;
+                };
+                let handler = canvas.imp().bar_handler.borrow().clone();
+                if let Some(handler) = handler {
+                    handler(state);
+                }
+            });
+        }
+    }
+
     fn report_zoom(&self, zoom: f64) {
         let percent = (zoom * 100.0).round() as u32;
         if self.imp().reported_zoom.replace(percent) != percent {
@@ -566,6 +631,20 @@ impl TableCanvas {
 
     pub fn edit_count(&self) -> u64 {
         self.imp().edits.get()
+    }
+
+    /// A deferred fit moved the camera while drawing. The camera is part of
+    /// a saved layout, so persistence hears of it, but it is not a user
+    /// edit: `edit_count` stays, so a layout still loading is not dropped.
+    fn report_fitted(&self) {
+        let weak = self.downgrade();
+        glib::idle_add_local_once(move || {
+            let Some(canvas) = weak.upgrade() else { return };
+            let handler = canvas.imp().edit_handler.borrow().clone();
+            if let Some(handler) = handler {
+                handler();
+            }
+        });
     }
 
     fn edited(&self) {
@@ -1443,11 +1522,30 @@ impl TableCanvas {
         });
     }
 
+    /// Explode All Piles, as one undoable step.
+    pub fn explode_all(&self) {
+        self.with_board(|board| {
+            let ids: Vec<_> = board.piles().iter().map(|p| p.id).collect();
+            if !ids.is_empty() {
+                board.checkpoint_named(format!("Explode {} piles", ids.len()));
+                for pid in ids {
+                    board.explode(pid);
+                }
+                board.pile_focus = None;
+            }
+        });
+    }
+
+    pub fn tidy(&self) {
+        self.with_board(Board::tidy);
+    }
+
     pub fn handle_key(&self, key: gdk::Key, modifiers: gdk::ModifierType) -> bool {
         key_pressed(self, key, modifiers)
     }
 
-    fn history(&self, redo: bool) {
+    /// Undo Layout (`redo` false) or Redo Layout.
+    pub fn history(&self, redo: bool) {
         if let Some(name) = self
             .with_board(|board| if redo { board.redo() } else { board.undo() })
             .flatten()
@@ -1629,7 +1727,8 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
     let Some(state) = guard.as_mut() else {
         return;
     };
-    if state.session.needs_fit && w > 0.0 && h > 0.0 {
+    let fitted = state.session.needs_fit && w > 0.0 && h > 0.0;
+    if fitted {
         state.session.camera = Camera::fit(
             &state.session.board.bounds(),
             (w, h),
@@ -2030,15 +2129,15 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
         }
     }
     let texture_bytes = state.textures.total();
-    let board = &state.session.board;
-    let comparison_count = board.pile_focus.and_then(|id| board.pile(id)).map_or_else(
-        || board.selection.len(),
-        |pile| pile.members.iter().filter(|&&id| board.is_live(id)).count(),
-    );
-    let compare_available = !peek_open && (2..=50).contains(&comparison_count);
+    let bar = bar_state_of(&state.session.board, peek_open);
+    let compare_available = bar.can_compare();
     drop(guard);
 
+    if fitted {
+        canvas.report_fitted();
+    }
     canvas.report_compare_available(compare_available);
+    canvas.report_bar(bar);
     if !canvas.imp().spike_stats.get() {
         canvas.report_zoom(camera.zoom);
         return;
@@ -2414,6 +2513,23 @@ fn click(canvas: &TableCanvas) {
     canvas.queue_draw();
     if toggled {
         canvas.edited();
+    }
+}
+
+fn bar_state_of(board: &Board, peek: bool) -> BarState {
+    let live = |ids: &mut dyn Iterator<Item = CardId>| ids.filter(|&id| board.is_live(id)).count();
+    let selected = live(&mut board.selection.iter().copied());
+    let pile = board.pile_focus.and_then(|id| board.pile(id));
+    BarState {
+        cards: board.live_cards().count(),
+        selected,
+        compare: pile.map_or(selected, |pile| live(&mut pile.members.iter().copied())),
+        pile_focused: pile.is_some(),
+        pile_folded: pile.is_some_and(|pile| pile.folded),
+        piles: board.piles().len(),
+        can_undo: board.can_undo(),
+        can_redo: board.can_redo(),
+        peek,
     }
 }
 

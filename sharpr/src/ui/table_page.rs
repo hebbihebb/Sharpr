@@ -5,9 +5,9 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib};
 
-use crate::table::board::{Board, Hit};
-use crate::ui::look::keycap;
-use crate::ui::table::canvas::{CardMeta, TableCanvas};
+use crate::table::board::Hit;
+use crate::ui::look::{key_button, key_label};
+use crate::ui::table::canvas::{BarState, CardMeta, TableCanvas};
 use crate::ui::window::mode_header::ModeControls;
 
 /// Files that appeared in the board's source while it was open, waiting
@@ -29,7 +29,29 @@ pub struct TablePage {
     minimap: gtk4::ToggleButton,
     layout_controls: gtk4::Box,
     arrived: Rc<ArrivedTray>,
+    /// The bar's start: where the cards came from, how many, and whether
+    /// the layout is saved (D57, D58).
+    source: gtk4::Label,
+    count: gtk4::Label,
+    badge: gtk4::Label,
+    done: gtk4::Button,
+    make_pile: gtk4::Button,
+    pile: gtk4::MenuButton,
 }
+
+/// What the persistence badge says (D57): only a whole Workbench saves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Badge {
+    Loading,
+    Saved,
+    Saving,
+    Failed(String),
+    Session(Option<String>),
+}
+
+/// How a session-only board is kept (D57).
+pub const SESSION_NOTE: &str =
+    "Kept until another board opens or Sharpr quits. Only whole Workbenches save their layout.";
 
 impl TablePage {
     pub fn new() -> Self {
@@ -38,10 +60,74 @@ impl TablePage {
         root.set_child(Some(&canvas));
 
         let header = ModeControls::new();
-        let done = action_button("Done", "Esc", "win.table");
-        header.start.append(&done);
+        for part in [&header.start, &header.center, &header.end] {
+            part.set_spacing(4);
+        }
 
-        let fit = button("Fit", "0");
+        // Start: TABLE, the source, its card count and the badge.
+        header.start.append(&crate::ui::look::mode_word("TABLE"));
+        let source = gtk4::Label::new(None);
+        source.add_css_class("sharpr-mode-source");
+        source.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        source.set_max_width_chars(22);
+        source.set_xalign(0.0);
+        header.start.append(&source);
+        let count = gtk4::Label::new(Some("· 0"));
+        count.add_css_class("sharpr-mode-meta");
+        count.add_css_class("numeric");
+        header.start.append(&count);
+        let badge = gtk4::Label::new(Some("· session"));
+        badge.add_css_class("sharpr-mode-meta");
+        // The longest common states fit, so saving never moves the bar.
+        badge.set_width_chars(9);
+        badge.set_xalign(0.0);
+        badge.set_has_tooltip(true);
+        header.start.append(&badge);
+
+        // Centre: Make Pile, Arrange ▾ and, for a focused pile, Pile ▾.
+        let make_pile = key_button("Make Pile", "G");
+        make_pile.set_action_name(Some("win.table-group"));
+        make_pile.set_tooltip_text(Some("Gather the selected cards into one pile (G)"));
+        let arrange = gtk4::MenuButton::new();
+        arrange.set_label("Arrange");
+        arrange.add_css_class("flat");
+        arrange.set_tooltip_text(Some("Auto-Group, Tidy, Explode and layout Undo"));
+        let arrange_menu = gio::Menu::new();
+        arrange.set_menu_model(Some(&arrange_menu));
+        {
+            let weak = canvas.downgrade();
+            arrange.set_create_popup_func(move |_| {
+                if let Some(canvas) = weak.upgrade() {
+                    fill_arrange_menu(&arrange_menu, &canvas.bar_state());
+                }
+            });
+        }
+        let pile = gtk4::MenuButton::new();
+        pile.set_label("Pile");
+        pile.add_css_class("flat");
+        pile.set_tooltip_text(Some(
+            "The focused pile: zoom, fold, rename, compare, save, explode",
+        ));
+        pile.set_visible(false);
+        let pile_menu = gio::Menu::new();
+        pile.set_menu_model(Some(&pile_menu));
+        {
+            let weak = canvas.downgrade();
+            pile.set_create_popup_func(move |_| {
+                if let Some(canvas) = weak.upgrade() {
+                    fill_pile_menu(&pile_menu, &canvas.bar_state());
+                }
+            });
+        }
+        let layout_controls = header.center.clone();
+        header.center.append(&make_pile);
+        header.center.append(&arrange);
+        header.center.append(&pile);
+
+        // End: Fit, zoom, Map, Compare, and Done last before the window's
+        // own controls.
+        let fit = key_button("Fit", "0");
+        fit.set_tooltip_text(Some("Show the whole table (0)"));
         let weak = canvas.downgrade();
         fit.connect_clicked(move |_| {
             if let Some(canvas) = weak.upgrade() {
@@ -50,32 +136,18 @@ impl TablePage {
         });
         let zoom = gtk4::Label::new(Some("100%"));
         zoom.set_width_chars(4);
-        zoom.add_css_class("caption");
-        header.start.append(&fit);
-        header.start.append(&zoom);
+        zoom.set_xalign(1.0);
+        zoom.add_css_class("sharpr-mode-meta");
+        zoom.add_css_class("numeric");
+        header.end.append(&fit);
+        header.end.append(&zoom);
         canvas.bind_zoom_label(&zoom);
-
-        let layout_controls = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        for (label, key, apply) in [
-            ("Tidy", "T", tidy as fn(&TableCanvas)),
-            ("Group", "G", TableCanvas::group),
-            ("Explode", "⇧G", TableCanvas::explode),
-        ] {
-            let button = button(label, key);
-            let weak = canvas.downgrade();
-            button.connect_clicked(move |_| {
-                if let Some(canvas) = weak.upgrade() {
-                    apply(&canvas);
-                }
-            });
-            layout_controls.append(&button);
-        }
-        layout_controls.append(&action_button("Auto-Group", "A", "win.table-auto-group"));
-        header.center.append(&layout_controls);
 
         let minimap = gtk4::ToggleButton::new();
         minimap.add_css_class("flat");
-        minimap.set_child(Some(&button_content("Minimap", "M")));
+        minimap.set_child(Some(&key_label("Map", "M")));
+        minimap.update_property(&[gtk4::accessible::Property::Label("Map")]);
+        minimap.set_tooltip_text(Some("Show where the view is on the whole table (M)"));
         let weak = canvas.downgrade();
         minimap.connect_toggled(move |toggle| {
             if let Some(canvas) = weak.upgrade() {
@@ -83,9 +155,18 @@ impl TablePage {
             }
         });
         header.end.append(&minimap);
-        header
-            .end
-            .append(&action_button("Compare", "⌃⇧C", "win.table-compare"));
+        let compare = key_button("Compare", "Ctrl+⇧C");
+        compare.set_action_name(Some("win.table-compare"));
+        compare.set_tooltip_text(Some(
+            "Compare the selected cards, 2 to 50, two at a time (Ctrl+Shift+C)",
+        ));
+        header.end.append(&compare);
+        let done = key_button("Done", "Esc");
+        done.remove_css_class("flat");
+        done.add_css_class("sharpr-mode-done");
+        done.set_action_name(Some("win.table"));
+        done.set_tooltip_text(Some("Back to Browse (Esc)"));
+        header.end.append(&done);
 
         let weak = canvas.downgrade();
         let menu = gtk4::GestureClick::new();
@@ -126,14 +207,102 @@ impl TablePage {
             arrived.root.append(&place);
         }
 
-        Self {
+        let page = Self {
             root,
             canvas,
             header,
             minimap,
             layout_controls,
             arrived,
+            source,
+            count,
+            badge,
+            done,
+            make_pile,
+            pile,
+        };
+        page.set_badge(Badge::Session(None));
+        page
+    }
+
+    /// Names the board's source on the bar (the tooltip has it in full) and
+    /// where Done returns.
+    pub fn set_source(&self, name: &str, detail: &str) {
+        self.source.set_text(name);
+        self.source.set_tooltip_text(Some(detail));
+        self.source
+            .update_property(&[gtk4::accessible::Property::Label(&format!("Table: {name}"))]);
+    }
+
+    /// The truthful persistence badge (D57, D58).
+    pub fn set_badge(&self, badge: Badge) {
+        let (text, tooltip) = match &badge {
+            Badge::Loading => (
+                "loading…",
+                "Reading this Workbench's saved layout; changes made meanwhile stay in this session"
+                    .to_owned(),
+            ),
+            Badge::Saved => (
+                "saved",
+                "This Workbench's layout is saved and comes back next time".to_owned(),
+            ),
+            Badge::Saving => (
+                "saving…",
+                "Saving the latest changes to this Workbench's layout".to_owned(),
+            ),
+            Badge::Failed(error) => (
+                "save failed",
+                format!(
+                    "The layout couldn't be saved ({error}). The board stays as it is; Sharpr retries on the next change"
+                ),
+            ),
+            Badge::Session(note) => (
+                "session",
+                match note {
+                    Some(note) => format!("{note}. {SESSION_NOTE}"),
+                    None => SESSION_NOTE.to_owned(),
+                },
+            ),
+        };
+        self.badge.set_text(&format!("· {text}"));
+        self.badge.set_tooltip_text(Some(&tooltip));
+        if matches!(badge, Badge::Failed(_)) {
+            self.badge.add_css_class("warning");
+        } else {
+            self.badge.remove_css_class("warning");
         }
+        self.done.set_tooltip_text(Some(match badge {
+            Badge::Session(_) => "Back to Browse; this board waits until another opens (Esc)",
+            _ => "Back to Browse; the layout is kept (Esc)",
+        }));
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // The GTK tests read it.
+    pub fn badge_text(&self) -> String {
+        self.badge.text().trim_start_matches("· ").to_owned()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // The GTK tests read it.
+    pub fn source_text(&self) -> String {
+        self.source.text().to_string()
+    }
+
+    /// Shows the bar state a frame reported.
+    pub fn show_bar_state(&self, bar: &BarState) {
+        self.count.set_text(&format!("· {}", bar.cards));
+        self.count.set_tooltip_text(Some(&format!(
+            "{} {} on the table",
+            bar.cards,
+            if bar.cards == 1 { "card" } else { "cards" }
+        )));
+        self.make_pile.set_tooltip_text(Some(if bar.pile_focused {
+            "A pile is focused; select loose cards to make a new pile (G)"
+        } else if bar.can_make_pile() {
+            "Gather the selected cards into one pile (G)"
+        } else {
+            "Select two or more cards to make a pile (G)"
+        }));
+        self.pile.set_visible(bar.pile_focused && !bar.peek);
     }
 
     /// Adds files to the Arrived tray (once each), e.g. from live
@@ -358,7 +527,7 @@ impl TablePage {
                 "win.table-fold",
                 "c",
             );
-            append(&menu, "Explode", "win.table-explode", "<Shift>g");
+            append(&menu, "Explode Pile", "win.table-explode", "<Shift>g");
             append(&menu, "Rename pile…", "win.table-rename", "F2");
             append(
                 &menu,
@@ -411,28 +580,77 @@ impl TablePage {
     }
 }
 
-fn tidy(canvas: &TableCanvas) {
-    canvas.with_board(Board::tidy);
+/// Arrange ▾ (D58): bulk layout tools; their keys work on the canvas too.
+fn fill_arrange_menu(menu: &gio::Menu, bar: &BarState) {
+    menu.remove_all();
+    let tools = gio::Menu::new();
+    append(
+        &tools,
+        "Auto-Group Loose Cards",
+        "win.table-auto-group",
+        "a",
+    );
+    append(&tools, "Tidy", "win.table-tidy", "t");
+    if bar.pile_focused {
+        append(&tools, "Explode Pile", "win.table-explode", "<Shift>g");
+    }
+    if bar.piles > 0 {
+        append(&tools, "Explode All Piles", "win.table-explode-all", "");
+    }
+    menu.append_section(None, &tools);
+    let history = gio::Menu::new();
+    if bar.can_undo {
+        append(&history, "Undo Layout", "win.table-undo", "<Control>z");
+    }
+    if bar.can_redo {
+        append(
+            &history,
+            "Redo Layout",
+            "win.table-redo",
+            "<Control><Shift>z",
+        );
+    }
+    if history.n_items() > 0 {
+        menu.append_section(None, &history);
+    }
 }
 
-fn button_content(label: &str, key: &str) -> gtk4::Box {
-    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    row.append(&gtk4::Label::new(Some(label)));
-    row.append(&keycap(key));
-    row
-}
-
-fn button(label: &str, key: &str) -> gtk4::Button {
-    let button = gtk4::Button::new();
-    button.add_css_class("flat");
-    button.set_child(Some(&button_content(label, key)));
-    button
-}
-
-fn action_button(label: &str, key: &str, name: &str) -> gtk4::Button {
-    let button = button(label, key);
-    button.set_action_name(Some(name));
-    button
+/// Pile ▾ (D58): everything for the focused pile, reachable at any zoom.
+fn fill_pile_menu(menu: &gio::Menu, bar: &BarState) {
+    menu.remove_all();
+    let look = gio::Menu::new();
+    append(&look, "Zoom to Pile", "win.table-fit-selection", "f");
+    append(
+        &look,
+        if bar.pile_folded { "Unfold" } else { "Fold" },
+        "win.table-fold",
+        "c",
+    );
+    append(&look, "Rename Pile…", "win.table-rename", "F2");
+    menu.append_section(None, &look);
+    let keep = gio::Menu::new();
+    if bar.can_compare() {
+        append(
+            &keep,
+            &format!("Compare Pile ({})", bar.compare),
+            "win.table-compare",
+            "<Control><Shift>c",
+        );
+    }
+    if bar.compare > 0 {
+        append(
+            &keep,
+            "Save Pile as Bucket…",
+            "win.table-save-pile-bucket",
+            "<Control>b",
+        );
+    }
+    if keep.n_items() > 0 {
+        menu.append_section(None, &keep);
+    }
+    let remove = gio::Menu::new();
+    append(&remove, "Explode Pile", "win.table-explode", "<Shift>g");
+    menu.append_section(None, &remove);
 }
 
 fn append(menu: &gio::Menu, label: &str, action: &str, key: &str) {

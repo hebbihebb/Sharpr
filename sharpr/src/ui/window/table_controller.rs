@@ -23,12 +23,21 @@ fn board_identity(
     }
 }
 
+/// How a board's cards were chosen from its scope.
+#[derive(Clone, Copy, PartialEq)]
+enum Origin {
+    Whole,
+    Search,
+    Selection,
+}
+
 #[derive(Clone, PartialEq)]
 struct Source {
     library: Option<String>,
     scope: ViewScope,
     members: Option<HashSet<PathBuf>>,
     identity: BoardIdentity,
+    origin: Origin,
 }
 
 struct BrowseReturn {
@@ -58,6 +67,8 @@ pub(super) struct TableController {
     pub(super) labels_running: Cell<bool>,
     /// The label model couldn't run this session; don't keep trying.
     pub(super) labels_unavailable: Cell<bool>,
+    /// Why a Workbench board fell back to session-only, for the badge.
+    pub(super) session_note: RefCell<Option<String>>,
 }
 
 impl SharprWindow {
@@ -75,6 +86,7 @@ impl SharprWindow {
             deferred_layout: RefCell::new(None),
             labels_running: Cell::new(false),
             labels_unavailable: Cell::new(false),
+            session_note: RefCell::new(None),
         });
         self.imp().table.replace(Some(table.clone()));
         let weak = self.downgrade();
@@ -86,6 +98,11 @@ impl SharprWindow {
 
         for (name, apply) in [
             ("table", Self::toggle_table as fn(&Self)),
+            ("table-group", Self::table_group),
+            ("table-tidy", Self::table_tidy),
+            ("table-explode-all", Self::table_explode_all),
+            ("table-undo", Self::table_undo),
+            ("table-redo", Self::table_redo),
             ("table-compare", Self::table_compare),
             ("table-crop", Self::table_crop),
             ("table-rename", Self::table_rename),
@@ -103,6 +120,9 @@ impl SharprWindow {
                 action.set_enabled(false);
                 table.page.canvas.bind_compare_action(&action);
             }
+            if name == "table-group" {
+                action.set_enabled(false);
+            }
             let weak = self.downgrade();
             action.connect_activate(move |_, _| {
                 if let Some(window) = weak.upgrade() {
@@ -118,6 +138,21 @@ impl SharprWindow {
             Some(gtk4::NamedAction::new("win.table")),
         ));
         self.add_controller(shortcuts);
+        // The bar follows the board: counts, Make Pile, Pile ▾ (D58).
+        let weak = self.downgrade();
+        table.page.canvas.set_bar_handler(Some(Rc::new(
+            move |bar: crate::ui::table::canvas::BarState| {
+                let Some(window) = weak.upgrade() else { return };
+                let Some(table) = window.table() else { return };
+                table.page.show_bar_state(&bar);
+                if let Some(action) = window
+                    .lookup_action("table-group")
+                    .and_downcast::<gio::SimpleAction>()
+                {
+                    action.set_enabled(bar.can_make_pile());
+                }
+            },
+        )));
         table
     }
 
@@ -348,6 +383,13 @@ impl SharprWindow {
                     ViewScope::Folder(_) | ViewScope::Collection(_) | ViewScope::Workbench(_)
                 ))
             .then(|| images.iter().map(|(path, _)| path.clone()).collect());
+            let origin = if searching {
+                Origin::Search
+            } else if members.is_some() {
+                Origin::Selection
+            } else {
+                Origin::Whole
+            };
             let source = Source {
                 library: state
                     .settings
@@ -356,6 +398,7 @@ impl SharprWindow {
                 scope: state.scope.clone(),
                 members,
                 identity,
+                origin,
             };
             (
                 source,
@@ -402,6 +445,9 @@ impl SharprWindow {
             self.table_board_opened(&table, persistent);
         }
 
+        let (name, detail) = self.table_source_label(&source);
+        table.page.set_source(&name, &detail);
+        self.table_refresh_badge(&table);
         let focus = gtk4::prelude::GtkWindowExt::focus(self);
         let saved_focus = glib::WeakRef::new();
         saved_focus.set(focus.as_ref());
@@ -419,6 +465,46 @@ impl SharprWindow {
         stack.set_transition_type(gtk4::StackTransitionType::None);
         stack.set_visible_child_name("table");
         table.page.canvas.grab_focus();
+    }
+
+    /// The bar's name for a board's source, and its full description.
+    fn table_source_label(&self, source: &Source) -> (String, String) {
+        let (name, detail) = match &source.scope {
+            ViewScope::Workbench(_) => match self.opened_workbench(&source.scope) {
+                Some(bench) => (
+                    format!("Work/{}", super::workbench_sidebar::workbench_name(&bench)),
+                    format!("Workbench {}", bench.folder.path.display()),
+                ),
+                None => ("Work".to_owned(), "A Workbench".to_owned()),
+            },
+            ViewScope::Folder(path) => (
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string()),
+                format!("Folder {}", path.display()),
+            ),
+            ViewScope::Collection(id) => {
+                let state = self.imp().state.borrow();
+                let name = state
+                    .collections
+                    .iter()
+                    .find(|bucket| bucket.id == *id)
+                    .map_or_else(|| "Bucket".to_owned(), |bucket| bucket.name.clone());
+                (name.clone(), format!("Bucket {name}"))
+            }
+            _ => ("Library".to_owned(), "The whole library".to_owned()),
+        };
+        match source.origin {
+            Origin::Whole => (name, detail),
+            Origin::Search => (
+                format!("Search in {name}"),
+                format!("Search results in {detail}"),
+            ),
+            Origin::Selection => (
+                format!("Selected in {name}"),
+                format!("The selected images in {detail}"),
+            ),
+        }
     }
 
     fn table_busy_probe(&self) -> Option<BusyProbe> {
@@ -655,6 +741,36 @@ impl SharprWindow {
     fn table_explode(&self) {
         if let Some(table) = self.table_for_action() {
             table.page.canvas.explode();
+        }
+    }
+
+    fn table_group(&self) {
+        if let Some(table) = self.table_for_action() {
+            table.page.canvas.group();
+        }
+    }
+
+    fn table_tidy(&self) {
+        if let Some(table) = self.table_for_action() {
+            table.page.canvas.tidy();
+        }
+    }
+
+    fn table_explode_all(&self) {
+        if let Some(table) = self.table_for_action() {
+            table.page.canvas.explode_all();
+        }
+    }
+
+    fn table_undo(&self) {
+        if let Some(table) = self.table_for_action() {
+            table.page.canvas.history(false);
+        }
+    }
+
+    fn table_redo(&self) {
+        if let Some(table) = self.table_for_action() {
+            table.page.canvas.history(true);
         }
     }
 

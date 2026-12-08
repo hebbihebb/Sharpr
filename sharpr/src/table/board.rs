@@ -604,6 +604,10 @@ impl Board {
         !self.undo.is_empty()
     }
 
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
     /// Puts the items holding `ids` on top, keeping their order.
     pub fn raise(&mut self, ids: &[CardId]) {
         let lifted: Vec<Item> = {

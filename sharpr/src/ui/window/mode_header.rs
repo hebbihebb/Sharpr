@@ -62,10 +62,21 @@ impl ModeHeader {
         self.start.set_visible(content.is_some());
         self.end.set_visible(content.is_some());
         self.chips.set_visible(content.is_none());
+        // A mode owns the bar: its hairline turns to the accent (D58).
+        if content.is_some() {
+            self.header.add_css_class("sharpr-mode-active");
+        } else {
+            self.header.remove_css_class("sharpr-mode-active");
+        }
     }
 
     pub fn active(&self) -> bool {
         self.start.is_visible()
+    }
+
+    /// Whether `widget` is one of the bar's own controls (or inside one).
+    fn contains(&self, widget: &gtk4::Widget) -> bool {
+        widget.is_ancestor(&self.header) || widget == self.header.upcast_ref::<gtk4::Widget>()
     }
 }
 
@@ -110,6 +121,19 @@ impl SharprWindow {
         if let Some(header) = self.imp().presentation_header.borrow().as_ref() {
             header.set_visible(content.is_some() || !self.imp().presentation_mode.get());
         }
+        self.queue_browse_entries();
+    }
+
+    /// Whether the keyboard focus is on a control in the window's top bar.
+    pub(crate) fn mode_bar_has_focus(&self) -> bool {
+        let Some(focus) = gtk4::prelude::GtkWindowExt::focus(self) else {
+            return false;
+        };
+        self.imp()
+            .mode_header
+            .borrow()
+            .as_ref()
+            .is_some_and(|header| header.contains(&focus))
     }
 
     /// Window-level capture also reaches controls moved outside the canvas.
@@ -129,19 +153,44 @@ impl SharprWindow {
             }
             focus = widget.parent();
         }
+        // A focused bar control keeps the keys that activate or move between
+        // controls: Enter on Cancel cancels, Space presses the button.
+        let on_bar = self.mode_bar_has_focus();
+        if on_bar
+            && matches!(
+                key,
+                gdk4::Key::Return | gdk4::Key::KP_Enter | gdk4::Key::space | gdk4::Key::KP_Space
+            )
+        {
+            return glib::Propagation::Proceed;
+        }
         if let Some(crop) = self.crop_session() {
-            if !modifiers.intersects(
-                gdk4::ModifierType::CONTROL_MASK
-                    | gdk4::ModifierType::ALT_MASK
-                    | gdk4::ModifierType::SUPER_MASK,
-            ) {
-                match key {
-                    gdk4::Key::Escape => crop.close(),
-                    gdk4::Key::Return | gdk4::Key::KP_Enter => crop.save(),
-                    _ => return glib::Propagation::Proceed,
-                }
-                return glib::Propagation::Stop;
+            if modifiers
+                .intersects(gdk4::ModifierType::CONTROL_MASK | gdk4::ModifierType::SUPER_MASK)
+            {
+                return glib::Propagation::Proceed;
             }
+            let alt = modifiers.contains(gdk4::ModifierType::ALT_MASK);
+            let shift = modifiers.contains(gdk4::ModifierType::SHIFT_MASK);
+            let step = match key {
+                gdk4::Key::Left | gdk4::Key::KP_Left => Some((-1, 0)),
+                gdk4::Key::Right | gdk4::Key::KP_Right => Some((1, 0)),
+                gdk4::Key::Up | gdk4::Key::KP_Up => Some((0, -1)),
+                gdk4::Key::Down | gdk4::Key::KP_Down => Some((0, 1)),
+                _ => None,
+            };
+            match key {
+                gdk4::Key::Escape if !alt => crop.close(),
+                gdk4::Key::Return | gdk4::Key::KP_Enter if !alt => crop.save(),
+                // Arrows move the selection, Shift+arrows resize it, Alt
+                // takes ten steps; on a bar control they move the focus.
+                _ if step.is_some() && !on_bar => {
+                    let (dx, dy) = step.unwrap_or_default();
+                    crop.nudge(dx, dy, shift, alt);
+                }
+                _ => return glib::Propagation::Proceed,
+            }
+            return glib::Propagation::Stop;
         } else if self.table_active() {
             return self.handle_table_key(key, modifiers);
         } else if is_comparing(self.upcast_ref()) {

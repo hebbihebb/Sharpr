@@ -34,15 +34,29 @@ pub(super) struct Persist {
     dirty: bool,
     debounce: u64,
     /// The last save failed; shown once until a save succeeds.
-    failed: bool,
+    error: Option<String>,
+    /// The layout differs from the last one handed to the saver; a save
+    /// is waiting for the debounce.
+    pending: bool,
+    /// The layout last handed to the saver (or loaded), to tell a real
+    /// change from a selection or focus move.
+    last_sent: Option<StoredBoard>,
+    /// Sequence of the last save queued, and of the last one the saver
+    /// confirmed written: `saved` shows only when they meet (D58).
+    queued_seq: u64,
+    acked_seq: u64,
 }
 
 enum SaveJob {
     /// The rows as loaded, which later saves diff against.
     Base(i64, StoredBoard),
-    Save(i64, StoredBoard),
+    /// Board, sequence and layout.
+    Save(i64, u64, StoredBoard),
     Flush,
 }
+
+/// The saver's reply: the board and sequence written, or why not.
+type SaveAck = Result<(i64, u64), (i64, u64, String)>;
 
 /// One thread writes every Workbench board in order.
 pub(super) struct Saver {
@@ -60,10 +74,7 @@ struct Loaded {
 }
 
 impl Saver {
-    fn start(
-        index: Arc<LibraryIndex>,
-        errors: async_channel::Sender<Result<i64, (i64, String)>>,
-    ) -> Self {
+    fn start(index: Arc<LibraryIndex>, errors: async_channel::Sender<SaveAck>) -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<(SaveJob, Option<std::sync::mpsc::Sender<()>>)>();
         let _ = std::thread::Builder::new()
             .name("table-layout-save".into())
@@ -78,24 +89,26 @@ impl Saver {
                             SaveJob::Base(id, board) => {
                                 last_ok.insert(id, board);
                             }
-                            // A newer save of the same board supersedes this one.
-                            SaveJob::Save(id, _)
+                            // A newer save of the same board supersedes this
+                            // one; its acknowledgement covers both.
+                            SaveJob::Save(id, _, _)
                                 if done.is_none()
                                     && queue.iter().any(|(job, _)| {
-                                        matches!(job, SaveJob::Save(next, _) if *next == id)
+                                        matches!(job, SaveJob::Save(next, _, _) if *next == id)
                                     }) => {}
-                            SaveJob::Save(id, board) => {
+                            SaveJob::Save(id, seq, board) => {
                                 if last_ok.get(&id) == Some(&board) {
                                     // Nothing changed since the last good save.
+                                    let _ = errors.send_blocking(Ok((id, seq)));
                                 } else {
                                     match index.save_workbench_board(id, &board, last_ok.get(&id)) {
                                         Ok(()) => {
                                             last_ok.insert(id, board);
-                                            let _ = errors.send_blocking(Ok(id));
+                                            let _ = errors.send_blocking(Ok((id, seq)));
                                         }
                                         Err(error) => {
-                                            let _ =
-                                                errors.send_blocking(Err((id, error.to_string())));
+                                            let _ = errors
+                                                .send_blocking(Err((id, seq, error.to_string())));
                                         }
                                     }
                                 }
@@ -212,44 +225,94 @@ impl SharprWindow {
         Some(())
     }
 
-    fn table_save_result(&self, result: Result<i64, (i64, String)>) {
+    fn table_save_result(&self, result: SaveAck) {
         let Some(table) = self.table() else { return };
-        let mut persist = table.persist.borrow_mut();
-        let Some(persist) = persist.as_mut() else {
-            return;
-        };
-        match result {
-            Ok(id) if id == persist.workbench_id => persist.failed = false,
-            Err((id, error)) if id == persist.workbench_id && !persist.failed => {
-                persist.failed = true;
-                let message = format!(
-                    "Layout couldn't be saved ({error}). The board stays as it is; Sharpr retries on the next change"
-                );
-                if self.table_active() {
-                    table.page.canvas.show_status(message);
-                } else {
-                    self.add_toast(libadwaita::Toast::new(&message));
+        let message = {
+            let mut persist = table.persist.borrow_mut();
+            let Some(persist) = persist.as_mut() else {
+                return;
+            };
+            match result {
+                Ok((id, seq)) if id == persist.workbench_id => {
+                    persist.acked_seq = persist.acked_seq.max(seq);
+                    persist.error = None;
+                    None
                 }
+                Err((id, seq, error)) if id == persist.workbench_id => {
+                    persist.acked_seq = persist.acked_seq.max(seq);
+                    let first = persist.error.is_none();
+                    persist.error = Some(error.clone());
+                    first.then(|| format!(
+                        "Layout couldn't be saved ({error}). The board stays as it is; Sharpr retries on the next change"
+                    ))
+                }
+                _ => None,
             }
-            _ => {}
+        };
+        if let Some(message) = message {
+            if self.table_active() {
+                table.page.canvas.show_status(message);
+            } else {
+                self.add_toast(libadwaita::Toast::new(&message));
+            }
         }
+        self.table_refresh_badge(&table);
+    }
+
+    /// The bar's persistence badge, from the open board's real state (D57):
+    /// `saved` only once the saver confirmed the latest layout.
+    pub(super) fn table_refresh_badge(&self, table: &TableController) {
+        use crate::ui::table_page::Badge;
+        let badge = match table.persist.borrow().as_ref() {
+            None => Badge::Session(table.session_note.borrow().clone()),
+            Some(p) if !p.ready => Badge::Loading,
+            Some(Persist {
+                error: Some(error), ..
+            }) => Badge::Failed(error.clone()),
+            Some(p) if p.pending || p.acked_seq < p.queued_seq => Badge::Saving,
+            Some(_) => Badge::Saved,
+        };
+        table.page.set_badge(badge);
     }
 
     /// Called on every board change (`TableCanvas::set_edit_handler`).
     pub(super) fn table_board_edited(&self) {
         let Some(table) = self.table() else { return };
+        // Only a real layout change needs saving; a selection or focus move
+        // leaves the badge alone.
+        let layout = {
+            let persist = table.persist.borrow();
+            let Some(persist) = persist.as_ref() else {
+                return;
+            };
+            persist.ready.then(|| {
+                table
+                    .page
+                    .canvas
+                    .snapshot(|board, camera| persist::to_stored(board, &persist.root, camera))
+            })
+        };
         let debounce = {
             let mut persist = table.persist.borrow_mut();
             let Some(persist) = persist.as_mut() else {
                 return;
             };
-            if !persist.ready {
-                persist.dirty = true;
-                return;
+            match layout {
+                None => persist.dirty = true,
+                Some(layout) if layout.is_some() && layout == persist.last_sent => {
+                    // Back to what the saver has (or is writing).
+                    persist.pending = false;
+                    persist.debounce = persist.debounce.wrapping_add(1);
+                }
+                Some(_) => {
+                    persist.pending = true;
+                    persist.debounce = persist.debounce.wrapping_add(1);
+                }
             }
-            persist.debounce = persist.debounce.wrapping_add(1);
-            persist.debounce
+            persist.pending.then_some(persist.debounce)
         };
+        self.table_refresh_badge(&table);
+        let Some(debounce) = debounce else { return };
         let weak = self.downgrade();
         glib::timeout_add_local_once(
             std::time::Duration::from_millis(SAVE_DEBOUNCE_MS),
@@ -271,25 +334,46 @@ impl SharprWindow {
 
     /// Queues a save of the open board; `done` is told once it is written.
     fn table_save_now(&self, table: &TableController, done: Option<std::sync::mpsc::Sender<()>>) {
-        let job = {
+        let layout = {
             let persist = table.persist.borrow();
             persist.as_ref().filter(|p| p.ready).and_then(|p| {
                 table
                     .page
                     .canvas
                     .snapshot(|board, camera| persist::to_stored(board, &p.root, camera))
-                    .map(|stored| SaveJob::Save(p.workbench_id, stored))
+                    .map(|stored| (p.workbench_id, stored))
             })
         };
-        if let Some(persist) = table.persist.borrow_mut().as_mut() {
-            persist.debounce = persist.debounce.wrapping_add(1);
-        }
         if self.table_saver(table).is_none() {
             return;
         }
+        let job = {
+            let mut persist = table.persist.borrow_mut();
+            let persist = persist.as_mut();
+            let job = match (persist, layout) {
+                (Some(persist), Some((id, stored))) => {
+                    persist.debounce = persist.debounce.wrapping_add(1);
+                    persist.pending = false;
+                    if persist.last_sent.as_ref() == Some(&stored) && persist.error.is_none() {
+                        None
+                    } else {
+                        persist.queued_seq = persist.queued_seq.wrapping_add(1);
+                        persist.last_sent = Some(stored.clone());
+                        Some(SaveJob::Save(id, persist.queued_seq, stored))
+                    }
+                }
+                (Some(persist), None) => {
+                    persist.debounce = persist.debounce.wrapping_add(1);
+                    None
+                }
+                _ => None,
+            };
+            job
+        };
         if let Some(saver) = table.saver.borrow().as_ref() {
             let _ = saver.jobs.send((job.unwrap_or(SaveJob::Flush), done));
         }
+        self.table_refresh_badge(table);
     }
 
     /// Saves the board before Table Mode leaves it.
@@ -317,6 +401,7 @@ impl SharprWindow {
     /// whole Workbench, load its saved layout (or group it) on a worker.
     pub(super) fn table_board_opened(&self, table: &TableController, workbench: Option<Workbench>) {
         table.persist.replace(None);
+        table.session_note.replace(None);
         table.deferred_layout.take();
         table.page.clear_arrived();
         table
@@ -332,7 +417,11 @@ impl SharprWindow {
             ready: false,
             dirty: false,
             debounce: 0,
-            failed: false,
+            error: None,
+            pending: false,
+            last_sent: None,
+            queued_seq: 0,
+            acked_seq: 0,
         }));
         let generation = table.load_generation.get();
         let opened_at = table.page.canvas.edit_count();
@@ -437,6 +526,10 @@ impl SharprWindow {
             Err(error) => {
                 // Without the saved rows, saving would overwrite them.
                 table.persist.replace(None);
+                table
+                    .session_note
+                    .replace(Some(format!("The saved layout couldn't be read ({error})")));
+                self.table_refresh_badge(table);
                 canvas.show_status(format!(
                     "The saved layout couldn't be read ({error}); this board won't be saved"
                 ));
@@ -466,6 +559,10 @@ impl SharprWindow {
                 // A late layout must neither replace edits nor let edits made
                 // against the temporary layout overwrite the saved layout.
                 table.persist.replace(None);
+                table.session_note.replace(Some(
+                    "The edits made while the saved layout loaded stay in this session".into(),
+                ));
+                self.table_refresh_badge(table);
                 canvas.show_status(
                     "This session keeps the edits made while the saved layout loaded".into(),
                 );
@@ -482,6 +579,9 @@ impl SharprWindow {
             // Later saves diff against what is on the board now, so rows
             // for files that are away are never touched.
             let base = canvas.snapshot(|board, camera| persist::to_stored(board, root, camera));
+            if let Some(persist) = table.persist.borrow_mut().as_mut() {
+                persist.last_sent = base.clone();
+            }
             if self.table_saver(table).is_some() {
                 if let (Some(saver), Some(base)) = (table.saver.borrow().as_ref(), base) {
                     saver.send(SaveJob::Base(id, base));
@@ -523,6 +623,7 @@ impl SharprWindow {
         if dirty || first_open {
             self.table_save_now(table, None);
         }
+        self.table_refresh_badge(table);
         self.table_request_labels(table);
     }
 

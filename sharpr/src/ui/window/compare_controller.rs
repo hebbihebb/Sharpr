@@ -135,6 +135,29 @@ impl SharprWindow {
         let page = self.imp().compare_page.borrow().clone();
         if let Some(page) = page {
             begin(&page);
+            // Done and Undo name the real way back (D58).
+            let (done, undo) = if page.reviewing() {
+                (
+                    "Finish the review; images not reached are skipped, and nothing is replaced until you confirm (Esc)",
+                    "Back to the previous image, forgetting its choice (Ctrl+Z)",
+                )
+            } else if self.imp().compare_done.borrow().is_some() {
+                (
+                    "Back to Find Copies with the remaining images (Esc)",
+                    "Bring back the last dismissed image (Ctrl+Z)",
+                )
+            } else if target == CompareReturnTarget::Table {
+                (
+                    "Back to Table, survivors selected (Esc)",
+                    "Bring back the last dismissed image (Ctrl+Z)",
+                )
+            } else {
+                (
+                    "Back to Browse, survivors selected (Esc)",
+                    "Bring back the last dismissed image (Ctrl+Z)",
+                )
+            };
+            page.set_exit_hints(done, undo);
             self.set_mode_header(Some(&page.header()));
         }
         // The side panels make way, which also keeps the filmstrip's file
