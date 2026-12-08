@@ -54,26 +54,10 @@ pub fn rename_destination(src: &Path, new_name: &str) -> Result<PathBuf, String>
 /// risk replacing a file another program creates at the same moment. Moves
 /// across filesystems fail as with `std::fs::rename`.
 pub fn rename_no_replace(src: &Path, dest: &Path) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let c_path = |p: &Path| {
-        std::ffi::CString::new(p.as_os_str().as_bytes())
-            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+    let error = match rename_no_replace_at(libc::AT_FDCWD, src, libc::AT_FDCWD, dest) {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
     };
-    let (c_src, c_dest) = (c_path(src)?, c_path(dest)?);
-    // SAFETY: both pointers are valid NUL-terminated strings for the call.
-    let rc = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            c_src.as_ptr(),
-            libc::AT_FDCWD,
-            c_dest.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if rc == 0 {
-        return Ok(());
-    }
-    let error = std::io::Error::last_os_error();
     if !matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) {
         return Err(error);
     }
@@ -91,6 +75,37 @@ pub fn rename_no_replace(src: &Path, dest: &Path) -> std::io::Result<()> {
             std::io::ErrorKind::Unsupported,
             "this drive cannot rename without risking an overwrite",
         )),
+    }
+}
+
+/// Atomic rename relative to pinned directories. Workbench moves use this
+/// directly so unsupported filesystems cannot fall back to two operations.
+pub fn rename_no_replace_at(
+    source_dir: std::os::fd::RawFd,
+    source: &Path,
+    target_dir: std::os::fd::RawFd,
+    target: &Path,
+) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = |p: &Path| {
+        std::ffi::CString::new(p.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+    };
+    let (source, target) = (c_path(source)?, c_path(target)?);
+    // SAFETY: both pointers are valid NUL-terminated strings for the call.
+    let rc = unsafe {
+        libc::renameat2(
+            source_dir,
+            source.as_ptr(),
+            target_dir,
+            target.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
 }
 

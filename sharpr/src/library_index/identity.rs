@@ -137,10 +137,29 @@ impl LibraryIndex {
         to: &Path,
         tags: &crate::tags::TagDatabase,
     ) -> Result<(), String> {
+        self.relocate_file_with(
+            from,
+            to,
+            tags,
+            |_| Ok(()),
+            || crate::file_ops::rename_no_replace(from, to).map_err(|e| e.to_string()),
+            || crate::file_ops::rename_no_replace(to, from).map_err(|e| e.to_string()),
+        )
+    }
+
+    pub(crate) fn relocate_file_with(
+        &self,
+        from: &Path,
+        to: &Path,
+        tags: &crate::tags::TagDatabase,
+        prepare: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<()>,
+        move_file: impl FnOnce() -> Result<(), String>,
+        restore_file: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         if from == to {
             return Ok(());
         }
-        let mut conn = self.conn().map_err(|e| e.to_string())?;
+        let mut conn = self.curation_conn().map_err(|e| e.to_string())?;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
@@ -176,20 +195,19 @@ impl LibraryIndex {
             params![path_to_string(from), path_to_string(to)],
         )
         .map_err(|e| e.to_string())?;
-        crate::file_ops::rename_no_replace(from, to).map_err(|e| e.to_string())?;
+        prepare(&tx).map_err(|e| e.to_string())?;
+        move_file()?;
         if let Err(error) = tags.rename_path(from, to) {
-            return match crate::file_ops::rename_no_replace(to, from) {
+            return match restore_file() {
                 Ok(()) => Err(format!("File left unchanged: {error}")),
                 Err(restore) => Err(format!("File moved to {}, but tags failed: {error}; restoring its old name also failed: {restore}", to.display())),
             };
         }
         if let Err(error) = tx.commit() {
-            let restored = crate::file_ops::rename_no_replace(to, from)
-                .map_err(|e| e.to_string())
-                .and_then(|()| tags.rename_path(to, from));
+            let restored = restore_file().and_then(|()| tags.rename_path(to, from));
             return Err(match restored {
                 Ok(()) => format!("File left unchanged: could not save bucket paths: {error}"),
-                Err(restore) => format!("Could not save bucket paths: {error}; restoring the file and tags failed: {restore}"),
+                Err(restore) => format!("Could not save bucket paths for {}: {error}; restoring the file and tags failed: {restore}", to.display()),
             });
         }
         Ok(())
@@ -212,7 +230,7 @@ impl LibraryIndex {
         new_fingerprint: Option<&str>,
     ) -> Result<(Vec<MemberRecord>, Vec<MemberRecord>), String> {
         let text = |e: rusqlite::Error| e.to_string();
-        let mut conn = self.conn().map_err(text)?;
+        let mut conn = self.curation_conn().map_err(text)?;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(text)?;
@@ -304,7 +322,7 @@ impl LibraryIndex {
         removed: &[MemberRecord],
         added: &[MemberRecord],
     ) -> rusqlite::Result<()> {
-        let mut conn = self.conn()?;
+        let mut conn = self.curation_conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         write_member_records(&tx, added, removed)?;
         move_fingerprint_row(&tx, placed, new_from)?;
@@ -502,7 +520,9 @@ impl LibraryIndex {
         if membership_migrated(&conn).map_err(|e| e.to_string())? {
             return Ok(());
         }
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
         let now = now_secs();
         {
             let mut insert = tx
@@ -541,7 +561,8 @@ impl LibraryIndex {
             params![MIGRATED_KEY, now.to_string()],
         )
         .map_err(|e| e.to_string())?;
-        crate::db_version::stamp(&tx, super::USER_VERSION).map_err(|e| e.to_string())?;
+        crate::db_version::stamp(&tx, super::BUCKET_MEMBERSHIP_VERSION)
+            .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())
     }
 
@@ -573,7 +594,7 @@ impl LibraryIndex {
         id: i64,
         members: &[(PathBuf, Option<String>)],
     ) -> rusqlite::Result<usize> {
-        let mut conn = self.conn()?;
+        let mut conn = self.curation_conn()?;
         let tx = conn.transaction()?;
         let added = insert_members(&tx, id, members)?;
         tx.commit()?;
@@ -592,7 +613,7 @@ impl LibraryIndex {
         if name.is_empty() {
             return Err("A bucket needs a name".into());
         }
-        let mut conn = self.conn().map_err(|e| e.to_string())?;
+        let mut conn = self.curation_conn().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let primary_tag = super::normalize_collection_tag(name);
         let taken: Option<String> = tx
@@ -625,7 +646,7 @@ impl LibraryIndex {
         if ids.is_empty() {
             return Ok(0);
         }
-        let mut conn = self.conn()?;
+        let mut conn = self.curation_conn()?;
         let tx = conn.transaction()?;
         let mut removed = 0;
         {
@@ -673,7 +694,7 @@ impl LibraryIndex {
         rows: &[(i64, PathBuf)],
         current: &dyn Fn() -> bool,
     ) -> rusqlite::Result<usize> {
-        let mut conn = self.conn()?;
+        let mut conn = self.curation_conn()?;
         let tx = conn.transaction()?;
         if !current() {
             return Ok(0);
@@ -700,7 +721,7 @@ impl LibraryIndex {
         moves: &[(i64, PathBuf, PathBuf)],
         current: &dyn Fn() -> bool,
     ) -> rusqlite::Result<bool> {
-        let mut conn = self.conn()?;
+        let mut conn = self.curation_conn()?;
         let tx = conn.transaction()?;
         if !current() {
             return Ok(false);

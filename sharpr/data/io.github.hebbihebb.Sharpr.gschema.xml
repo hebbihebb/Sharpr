@@ -11,6 +11,11 @@
       <summary>Index visual search on the graphics card</summary>
       <description>Whether visual-search indexing uses an installed GPU build of llama-server, falling back to the processor when no graphics card has room.</description>
     </key>
+    <key name="workbench-root" type="s">
+      <default>''</default>
+      <summary>Work folder</summary>
+      <description>Override for the folder holding Workbenches. Empty uses Pictures/Work.</description>
+    </key>
     <key name="edit-buckets" type="b">
       <default>true</default>
       <summary>Collect edits in buckets</summary>

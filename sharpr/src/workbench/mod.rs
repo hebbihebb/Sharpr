@@ -1,0 +1,329 @@
+//! Folder discovery, recursive browsing and exclusive moves for Workbenches.
+mod fs;
+mod moves;
+#[cfg(test)]
+mod tests;
+
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use self::fs::{Directory, Mounts};
+use crate::library_index::LibraryIndex;
+use crate::model::walk::{is_hidden, may_descend_into};
+use crate::model::LibraryManager;
+pub use moves::{interrupted_moves, undo_send_to_work, SendBatch};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Folder {
+    pub path: PathBuf,
+    pub dev: u64,
+    pub ino: u64,
+    /// Birth time guards against inode reuse on filesystems that expose it.
+    pub birth: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Workbench {
+    pub id: i64,
+    pub folder: Folder,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listing {
+    pub workbench: Workbench,
+    pub count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scope {
+    pub root: PathBuf,
+    pub library_roots: Vec<PathBuf>,
+    pub disabled: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Destination {
+    New(String),
+    OnePerImage,
+    Existing(Workbench),
+}
+
+#[derive(Clone, Debug)]
+pub struct Sent {
+    pub original: PathBuf,
+    pub placed: PathBuf,
+    pub workbench: Workbench,
+    original_folder: Folder,
+    originals: Folder,
+    dev: u64,
+    ino: u64,
+    fingerprint: String,
+    made_workbench: bool,
+    made_originals: bool,
+}
+
+#[derive(Debug)]
+pub struct PendingMove {
+    pub from: PathBuf,
+    pub to: PathBuf,
+    pub dev: u64,
+    pub ino: u64,
+    pub fingerprint: String,
+}
+
+fn text(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}
+
+fn validate_path(path: &Path) -> Result<(), String> {
+    if !path.is_absolute()
+        || path.to_str().is_none()
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err("Choose an absolute Workbench path with a valid UTF-8 name".into());
+    }
+    Ok(())
+}
+
+impl Scope {
+    fn library_root(&self, path: &Path) -> Result<&Path, String> {
+        validate_path(path)?;
+        if self
+            .disabled
+            .iter()
+            .any(|disabled| path.starts_with(disabled))
+        {
+            return Err(format!("Folder is disabled: {}", path.display()));
+        }
+        self.library_roots
+            .iter()
+            .find(|root| path.starts_with(root))
+            .map(PathBuf::as_path)
+            .ok_or_else(|| "Choose a Work folder inside an enabled local library root".into())
+    }
+
+    fn directory(&self, path: &Path, mounts: &Mounts) -> Result<Directory, String> {
+        let library_root = self.library_root(path)?;
+        let relative = path.strip_prefix(library_root).expect("path is in root");
+        let base = Directory::absolute(library_root, mounts).map_err(text)?;
+        base.below(relative).map_err(text)
+    }
+
+    fn work_root(&self, mounts: &Mounts, create: bool) -> Result<Option<Directory>, String> {
+        let library_root = self.library_root(&self.root)?;
+        let relative = self
+            .root
+            .strip_prefix(library_root)
+            .expect("path is in root");
+        if relative.as_os_str().is_empty() {
+            return Err("Choose a Work folder below the library root".into());
+        }
+        let name = self
+            .root
+            .file_name()
+            .expect("Work is below the library root");
+        if is_hidden(name) {
+            return Err("Choose a visible Work folder".into());
+        }
+        let parent = self.directory(self.root.parent().expect("Work has a parent"), mounts)?;
+        match parent.child(Path::new(name)) {
+            Ok(dir) => Ok(Some(dir)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if !create {
+                    return Ok(None);
+                }
+                parent.verify(mounts)?;
+                let (dir, _) = ensure_child(&parent, Path::new(name)).map_err(text)?;
+                dir.verify(mounts)?;
+                Ok(Some(dir))
+            }
+            Err(error) => Err(format!(
+                "Cannot use {}. Choose a real folder on a local drive. {error}",
+                self.root.display()
+            )),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        self.work_root(&Mounts::read().map_err(text)?, false)
+            .map(|_| ())
+    }
+
+    pub fn choose_root(&self) -> Result<(), String> {
+        self.work_root(&Mounts::read().map_err(text)?, true)
+            .map(|_| ())
+    }
+}
+
+pub fn folder_name(name: &str) -> Result<&str, String> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > 255 || name.starts_with('.') || name.contains(['/', '\0']) {
+        return Err("Use one visible folder name up to 255 bytes".into());
+    }
+    Ok(name)
+}
+
+fn truncate(text: &str, max: usize) -> &str {
+    &text[..text.floor_char_boundary(max.min(text.len()))]
+}
+
+pub fn suggested_name(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let name = truncate(stem.trim().trim_start_matches('.').trim(), 180).trim_end();
+    if name.is_empty() {
+        "New Workbench".into()
+    } else {
+        name.into()
+    }
+}
+
+fn ensure_child(parent: &Directory, name: &Path) -> io::Result<(Directory, bool)> {
+    let created = match parent.mkdir(name) {
+        Ok(()) => {
+            parent.sync()?;
+            true
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(error) => return Err(error),
+    };
+    parent.child(name).map(|dir| (dir, created))
+}
+
+pub fn discover(index: &LibraryIndex, scope: &Scope) -> Result<Vec<Listing>, String> {
+    let mounts = Mounts::read().map_err(text)?;
+    let root = match scope.work_root(&mounts, false) {
+        Ok(Some(root)) => root,
+        unavailable => {
+            if scope.root.to_str().is_some() {
+                index.discover_workbenches(&scope.root, &[]).map_err(text)?;
+            }
+            return unavailable.map(|_| Vec::new());
+        }
+    };
+    let mut discovered = Vec::new();
+    for entry in std::fs::read_dir(root.pinned()).map_err(text)? {
+        let entry = entry.map_err(text)?;
+        let name = entry.file_name();
+        let path = scope.root.join(&name);
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir())
+            || is_hidden(&name)
+            || scope.library_root(&path).is_err()
+        {
+            continue;
+        }
+        let Ok(dir) = root.child(Path::new(&name)) else {
+            continue;
+        };
+        let info = dir.folder().map_err(text)?;
+        let mut count = 0;
+        walk(scope, &dir, info.dev, |_| count += 1);
+        discovered.push((info, count));
+    }
+    root.verify(&mounts)?;
+    discovered.sort_by(|(a, _), (b, _)| a.path.cmp(&b.path));
+    let folders: Vec<_> = discovered
+        .iter()
+        .map(|(folder, _)| folder.clone())
+        .collect();
+    let registered = index
+        .discover_workbenches(&scope.root, &folders)
+        .map_err(text)?;
+    Ok(registered
+        .into_iter()
+        .zip(discovered)
+        .map(|(workbench, (_, count))| Listing { workbench, count })
+        .collect())
+}
+
+pub fn images(scope: &Scope, workbench: &Workbench) -> Result<Vec<PathBuf>, String> {
+    let mounts = Mounts::read().map_err(text)?;
+    let dir = verified_workbench(scope, workbench, &mounts)?;
+    let mut images = Vec::new();
+    walk(scope, &dir, workbench.folder.dev, |path| images.push(path));
+    dir.verify(&mounts)?;
+    images.sort();
+    Ok(images)
+}
+
+fn walk(scope: &Scope, dir: &Directory, dev: u64, mut image: impl FnMut(PathBuf)) {
+    let mut pending = vec![dir.path.clone()];
+    while let Some(path) = pending.pop() {
+        let relative = path
+            .strip_prefix(&dir.path)
+            .expect("walk stays in the Workbench");
+        let Ok(current) = dir.below(relative) else {
+            continue;
+        };
+        let Ok(entries) = std::fs::read_dir(current.pinned()) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if is_hidden(&name)
+                || name.to_str().is_none()
+                || current.is_mountpoint(Path::new(&name))
+            {
+                continue;
+            }
+            let path = current.path.join(&name);
+            if scope
+                .disabled
+                .iter()
+                .any(|disabled| path.starts_with(disabled))
+            {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() && may_descend_into(&entry, Some(dev)) {
+                pending.push(path);
+            } else if kind.is_file()
+                && LibraryManager::is_image(&path)
+                && entry.metadata().is_ok_and(|meta| meta.dev() == dev)
+            {
+                image(path);
+            }
+        }
+    }
+}
+
+fn verified_workbench(
+    scope: &Scope,
+    workbench: &Workbench,
+    mounts: &Mounts,
+) -> Result<Directory, String> {
+    let path = &workbench.folder.path;
+    if path.parent() != Some(scope.root.as_path()) {
+        return Err("The Workbench is outside the active Work folder".into());
+    }
+    let dir = scope.directory(path, mounts)?;
+    if dir.folder().map_err(text)? != workbench.folder {
+        return Err(format!("Workbench folder changed: {}", path.display()));
+    }
+    Ok(dir)
+}
+
+pub fn create_subfolder(
+    scope: &Scope,
+    workbench: &Workbench,
+    name: &str,
+) -> Result<PathBuf, String> {
+    let mounts = Mounts::read().map_err(text)?;
+    let dir = verified_workbench(scope, workbench, &mounts)?;
+    let name = Path::new(folder_name(name)?);
+    let path = dir.path.join(name);
+    scope.library_root(&path)?;
+    dir.verify(&mounts)?;
+    dir.mkdir(name)
+        .map_err(|error| format!("Could not create {}: {error}", path.display()))?;
+    dir.sync().map_err(text)?;
+    dir.verify(&mounts)?;
+    Ok(path)
+}

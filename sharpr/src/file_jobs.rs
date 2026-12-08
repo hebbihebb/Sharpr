@@ -17,6 +17,7 @@ use gtk4::prelude::FileExt;
 
 use crate::library_index::LibraryIndex;
 use crate::tags::TagDatabase;
+use crate::workbench::{self, Destination, Scope, Sent};
 
 pub enum Job {
     Trash(Vec<PathBuf>),
@@ -43,6 +44,20 @@ pub enum Job {
     Replace(Vec<crate::upgrade::Pair>),
     /// Undo of a `Replace`.
     UndoReplace(Vec<crate::upgrade::Replaced>),
+    SendToWork {
+        paths: Vec<PathBuf>,
+        scope: Scope,
+        destination: Destination,
+    },
+    UndoSendToWork {
+        scope: Scope,
+        sent: Vec<Sent>,
+    },
+    WorkbenchSubfolder {
+        scope: Scope,
+        workbench: workbench::Workbench,
+        name: String,
+    },
 }
 
 impl Job {
@@ -52,7 +67,13 @@ impl Job {
             Job::Trash(paths)
             | Job::Restore(paths)
             | Job::Move { paths, .. }
-            | Job::Copy { paths, .. } => paths.clone(),
+            | Job::Copy { paths, .. }
+            | Job::SendToWork { paths, .. } => paths.clone(),
+            Job::UndoSendToWork { sent, .. } => sent
+                .iter()
+                .flat_map(|file| [file.placed.clone(), file.original.clone()])
+                .collect(),
+            Job::WorkbenchSubfolder { workbench, .. } => vec![workbench.folder.path.clone()],
             Job::Rename { path, .. } | Job::Duplicate(path) => vec![path.clone()],
             Job::TrashCopies(groups) => groups
                 .iter()
@@ -91,6 +112,7 @@ pub struct Report {
     pub replaced: Vec<crate::upgrade::Replaced>,
     /// Whether Wallslæd took the changed paths; `None` when none were sent.
     pub relinked: Option<bool>,
+    pub sent: Vec<Sent>,
 }
 
 pub enum Event {
@@ -140,6 +162,7 @@ pub fn run(
     let total = match &job {
         Job::Replace(pairs) => pairs.len(),
         Job::UndoReplace(done) => done.len(),
+        Job::UndoSendToWork { sent, .. } => sent.len(),
         _ => job.paths().len(),
     };
     let mut step = |report: &mut Report, path: &Path, outcome: Result<Option<PathBuf>, String>| {
@@ -233,6 +256,60 @@ pub fn run(
                         }
                     }
                 }
+            }
+        }
+        Job::SendToWork {
+            paths,
+            scope,
+            destination,
+        } => {
+            let stores = stores();
+            let mut batch = stores
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|(index, tags)| {
+                    workbench::SendBatch::new(index, tags, &scope, destination)
+                });
+            for path in paths {
+                if cancelled() {
+                    report.cancelled = true;
+                    break;
+                }
+                let outcome = batch
+                    .as_mut()
+                    .map_err(|error| error.clone())
+                    .and_then(|batch| batch.send_to_work(&path))
+                    .map(|sent| {
+                        let placed = sent.placed.clone();
+                        report.sent.push(sent);
+                        Some(placed)
+                    });
+                step(&mut report, &path, outcome);
+            }
+        }
+        Job::UndoSendToWork { scope, sent } => {
+            for file in sent.iter().rev() {
+                if cancelled() {
+                    report.cancelled = true;
+                    break;
+                }
+                let outcome = stores().and_then(|(index, tags)| {
+                    workbench::undo_send_to_work(&index, &tags, &scope, file)
+                        .map(|()| Some(file.original.clone()))
+                });
+                step(&mut report, &file.placed, outcome);
+            }
+        }
+        Job::WorkbenchSubfolder {
+            scope,
+            workbench,
+            name,
+        } => {
+            if cancelled() {
+                report.cancelled = true;
+            } else {
+                let outcome = workbench::create_subfolder(&scope, &workbench, &name).map(Some);
+                step(&mut report, &workbench.folder.path, outcome);
             }
         }
         Job::Replace(pairs) => {

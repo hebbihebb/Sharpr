@@ -19,7 +19,9 @@ mod imp {
     use super::*;
 
     #[derive(Default)]
-    pub struct SharprApplication {}
+    pub struct SharprApplication {
+        data_lock: std::cell::OnceCell<std::sync::Arc<std::fs::File>>,
+    }
 
     #[glib::object_subclass]
     impl ObjectSubclass for SharprApplication {
@@ -41,6 +43,35 @@ mod imp {
                 return;
             }
 
+            if self.data_lock.get().is_none() {
+                let lock = crate::db_version::lock_data_dir(&crate::db_version::data_dir());
+                match lock {
+                    Ok(lock) => {
+                        let _ = self.data_lock.set(lock);
+                    }
+                    Err(error) => {
+                        let message = format!("Sharpr could not open its data folder. {error}");
+                        eprintln!("{message}");
+                        let error_window = gtk4::ApplicationWindow::builder()
+                            .application(&*app)
+                            .title("Sharpr Data Folder")
+                            .resizable(false)
+                            .default_width(440)
+                            .build();
+                        let problem = gtk4::Label::builder()
+                            .label(&message)
+                            .wrap(true)
+                            .margin_top(16)
+                            .margin_bottom(16)
+                            .margin_start(16)
+                            .margin_end(16)
+                            .build();
+                        error_window.set_child(Some(&problem));
+                        error_window.present();
+                        return;
+                    }
+                }
+            }
             let window = SharprWindow::new(app.upcast_ref::<libadwaita::Application>());
             window.present();
             #[cfg(feature = "bench-script")]

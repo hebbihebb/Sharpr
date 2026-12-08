@@ -8,7 +8,7 @@ impl SharprWindow {
     /// turned edit buckets off. A copy saved outside the library would be
     /// hidden there, so its pair is left out and the user is told.
     pub(crate) fn add_edit_copies(&self, kind: EditKind, pairs: Vec<(PathBuf, PathBuf)>) {
-        let (enabled, index, library_id, roots, disabled, scope) = {
+        let (enabled, index, library_id, roots, disabled, scope, work_scope) = {
             let st = self.imp().state.borrow();
             (
                 st.settings.edit_buckets,
@@ -17,6 +17,7 @@ impl SharprWindow {
                 st.settings.library_roots(),
                 st.disabled_folders.clone(),
                 st.scope.clone(),
+                self.workbench_scope(),
             )
         };
         let (Some(index), Some(library_id)) = (index, library_id) else {
@@ -29,12 +30,7 @@ impl SharprWindow {
             !filter_paths_for_library(vec![path.clone()], &roots, &disabled).is_empty()
         };
         let outside = pairs.iter().filter(|(_, copy)| !inside(copy)).count();
-        let paths: Vec<PathBuf> = pairs
-            .into_iter()
-            .filter(|(_, copy)| inside(copy))
-            .flat_map(|(original, copy)| [original, copy])
-            .filter(|path| inside(path))
-            .collect();
+        let pairs: Vec<_> = pairs.into_iter().filter(|(_, copy)| inside(copy)).collect();
         let name = kind.bucket_name();
         if outside > 0 {
             self.add_toast(libadwaita::Toast::new(&format!(
@@ -46,11 +42,28 @@ impl SharprWindow {
                 }
             )));
         }
-        if paths.is_empty() {
+        if pairs.is_empty() {
             return;
         }
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
+            // Validate only when a copy is under the configured Work path.
+            // An unavailable default must not change ordinary Edits behavior.
+            let work = pairs
+                .iter()
+                .any(|(_, copy)| copy.starts_with(&work_scope.root))
+                && work_scope.validate().is_ok();
+            let paths: Vec<_> = pairs
+                .into_iter()
+                .filter(|(_, copy)| !work || !copy.starts_with(&work_scope.root))
+                .flat_map(|(original, copy)| [original, copy])
+                .filter(|path| {
+                    !filter_paths_for_library(vec![path.clone()], &roots, &disabled).is_empty()
+                })
+                .collect();
+            if paths.is_empty() {
+                return;
+            }
             let result = crate::buckets::add_edit_copies(&index, &library_id, kind, &paths);
             let _ = tx.send_blocking(result);
         });

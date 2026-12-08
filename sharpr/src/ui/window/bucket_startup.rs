@@ -3,7 +3,7 @@ use super::*;
 
 impl SharprWindow {
     pub(super) fn start_bucket_upgrade(&self) {
-        let (index, tags) = {
+        let (index, tags, library) = {
             let state = self.app_state();
             let state = state.borrow();
             if !state.bucket_migration_pending {
@@ -14,7 +14,8 @@ impl SharprWindow {
                     .library_index
                     .clone()
                     .expect("pending upgrade has an index"),
-                state.tags.clone().expect("pending upgrade has tags"),
+                state.tags.clone(),
+                state.settings.active_library_id.clone(),
             )
         };
         let stack = self
@@ -25,7 +26,7 @@ impl SharprWindow {
             .expect("startup runs after the content stack is built");
         let status = libadwaita::StatusPage::builder()
             .title("Preparing library…")
-            .description("Checking and upgrading buckets. Your images stay unchanged.")
+            .description("Checking buckets and Workbenches. Your images stay unchanged.")
             .build();
         let spinner = gtk4::Spinner::new();
         spinner.start();
@@ -44,16 +45,43 @@ impl SharprWindow {
         glib::idle_add_local_once(move || {
             let Some(window) = weak.upgrade() else { return };
             let operation = window.app_state().borrow().ops.add("Preparing buckets…");
+            let scope = window.workbench_scope();
             let (tx, rx) = async_channel::bounded(1);
             std::thread::spawn(move || {
                 let backups = dirs::data_local_dir()
                     .unwrap_or_else(|| PathBuf::from("."))
                     .join("sharpr/backups");
-                let _ = tx.send_blocking(crate::buckets::migrate(&index, &tags, &backups));
+                let result = match &tags {
+                    Some(tags) => crate::buckets::migrate(&index, tags, &backups).map(|_| ()),
+                    None => match index.is_membership_migrated() {
+                        Ok(true) => Ok(()),
+                        Ok(false) => {
+                            Err("The tag database is needed to upgrade bucket membership".into())
+                        }
+                        Err(error) => Err(error.to_string()),
+                    },
+                }
+                .and_then(|()| index.migrate_workbenches());
+                let notices = if result.is_ok() {
+                    if let Some(library) = library {
+                        let _ = index.assign_orphan_collections(&library);
+                    }
+                    crate::workbench::interrupted_moves(&index, &scope, tags.as_deref())
+                        .unwrap_or_else(|error| {
+                            vec![format!(
+                                "Could not check interrupted Workbench moves: {error}"
+                            )]
+                        })
+                } else {
+                    Vec::new()
+                };
+                let _ = tx.send_blocking((result, notices));
             });
             let weak = window.downgrade();
             glib::MainContext::default().spawn_local(async move {
-                let result = rx.recv().await.unwrap_or_else(|_| Err("Bucket upgrade worker stopped".into()));
+                let (result, notices) = rx.recv().await.unwrap_or_else(|_| {
+                    (Err("Library upgrade worker stopped".into()), Vec::new())
+                });
                 let Some(window) = weak.upgrade() else { return };
                 let error = result.err();
                 {
@@ -84,7 +112,13 @@ impl SharprWindow {
                 let folder = window.app_state().borrow().settings.last_folder.clone()
                     .or_else(|| window.imp().sidebar.borrow().as_ref().and_then(|s| s.first_folder_path()));
                 if let (Some(folder), Some(open)) = (folder, window.imp().open_folder_cb.borrow().clone()) { open(folder); }
+                for message in notices {
+                    let toast = libadwaita::Toast::new(&message);
+                    toast.set_timeout(0);
+                    window.add_toast(toast);
+                }
                 window.library_scope_changed();
+                window.refresh_workbenches();
             });
         });
     }

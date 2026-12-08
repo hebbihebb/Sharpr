@@ -17,7 +17,10 @@ use crate::library_index::LibraryIndex;
 /// read for hashing are dropped from the page cache afterwards, so a pass
 /// over the library doesn't push out data the viewer and filmstrip need.
 pub fn hash_file(path: &Path) -> std::io::Result<String> {
-    let mut file = std::fs::File::open(path)?;
+    hash_open_file(std::fs::File::open(path)?)
+}
+
+pub fn hash_open_file(mut file: std::fs::File) -> std::io::Result<String> {
     let mut hasher = twox_hash::XxHash3_128::new();
     let mut buffer = vec![0u8; 1 << 20];
     loop {

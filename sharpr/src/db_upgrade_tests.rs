@@ -64,6 +64,7 @@ fn old_library_index_keeps_its_rows_including_the_unsaved_log() {
     {
         let (index, _) = crate::library_index::LibraryIndex::open_at(&path).unwrap();
         assert!(index.is_membership_migrated().unwrap());
+        index.migrate_workbenches().unwrap();
         let members = index.bucket_members(&[1, 2]).unwrap();
         assert_eq!(members.len(), 3);
         assert!(members.iter().any(|member| {
@@ -74,7 +75,7 @@ fn old_library_index_keeps_its_rows_including_the_unsaved_log() {
     }
     check(
         &path,
-        2,
+        3,
         &[
             ("folders", 2),
             ("images", 3),
@@ -84,6 +85,7 @@ fn old_library_index_keeps_its_rows_including_the_unsaved_log() {
             ("file_fingerprints", 3),
             ("image_detail", 2),
             ("bucket_members", 3),
+            ("workbenches", 0),
         ],
     );
     std::fs::remove_dir_all(dir).unwrap();

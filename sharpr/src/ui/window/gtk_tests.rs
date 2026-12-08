@@ -4585,14 +4585,28 @@ fn check_bucket_upgrade(fail_backup: bool) {
         window.close();
         return;
     }
-    let backup = std::fs::read_dir(backups)
+    let backup_paths: Vec<_> = std::fs::read_dir(backups)
         .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    assert!(backup.join("library-index.sqlite").is_file());
-    assert!(backup.join("tags.sqlite3").is_file());
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    let backup_for = |prefix: &str| {
+        backup_paths
+            .iter()
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with(prefix)
+            })
+            .unwrap_or_else(|| panic!("missing backup for {prefix}"))
+    };
+    let bucket_backup = backup_for("before-bucket-membership-");
+    assert!(bucket_backup.join("library-index.sqlite").is_file());
+    assert!(bucket_backup.join("tags.sqlite3").is_file());
+    assert!(backup_for("before-workbench-v3-")
+        .join("library-index.sqlite")
+        .is_file());
     window.close();
 }
 
@@ -6925,5 +6939,200 @@ fn filmstrip_stays_responsive_while_measuring_detail() {
         measuring <= held * 2 + std::time::Duration::from_millis(60),
         "measuring stalled browsing: {measuring:?} against {held:?}"
     );
+    window.close();
+}
+
+#[test]
+#[ignore = "requires isolated GSettings/data directories and a graphical session"]
+fn workbench_send_browse_subfolder_compare_and_undo() {
+    let root = isolated_fixture("workbench-flow");
+    let origin = root.join("Wallpapers");
+    let work = root.join("Work");
+    std::fs::create_dir_all(&origin).unwrap();
+    let original = origin.join("Iceland.png");
+    image::RgbImage::from_pixel(160, 90, image::Rgb([200, 40, 40]))
+        .save(&original)
+        .unwrap();
+    let bytes = std::fs::read(&original).unwrap();
+    let nested = work.join("Handmade/tool/output.png");
+    std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+    image::RgbImage::from_pixel(160, 90, image::Rgb([40, 80, 200]))
+        .save(&nested)
+        .unwrap();
+    let nested_bytes = std::fs::read(&nested).unwrap();
+    gtk4::init().unwrap();
+    libadwaita::init().unwrap();
+    crate::register_resources();
+    libadwaita::StyleManager::default().set_color_scheme(libadwaita::ColorScheme::ForceDark);
+    let mut settings = AppSettings::load();
+    settings.libraries.clear();
+    settings
+        .add_library("Work test", root.clone(), FolderMode::DrillDown)
+        .unwrap();
+    settings.set_active_library_last_folder(Some(origin.clone()));
+    let app = libadwaita::Application::builder()
+        .application_id("io.github.hebbihebb.Sharpr.GtkTest")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = SharprWindow::new(&app);
+    window.set_default_size(1024, 600);
+    window.present();
+    pump_until(|| window.is_mapped() && window.app_state().borrow().library.image_count() == 1);
+
+    let find_sheet = |title: &str| {
+        gtk4::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|child| child.downcast::<gtk4::Window>().ok())
+            .find(|child| child.is_visible() && child.title().as_deref() == Some(title))
+    };
+    let click = |parent: &gtk4::Widget, label: &str| {
+        find_widgets::<gtk4::Button>(parent)
+            .into_iter()
+            .find(|button| button.label().as_deref() == Some(label))
+            .unwrap_or_else(|| panic!("missing button {label}"))
+            .emit_clicked();
+    };
+    // With the default outside this fixture, first use explains the choice.
+    let viewer = window.imp().viewer.borrow().clone().unwrap();
+    viewer.grab_focus();
+    assert!(window_shortcut(&window, "<Control><Shift>w"));
+    pump_until(|| find_sheet("Choose Work Folder").is_some());
+    find_sheet("Choose Work Folder").unwrap().close();
+    settings.set_workbench_root(&work).unwrap();
+    // The live settings object reads the same GSettings key.
+    assert!(window_shortcut(&window, "<Control><Shift>w"));
+    pump_until(|| find_sheet("Send to Work").is_some());
+    let picker = find_sheet("Send to Work").unwrap();
+    let choices = find_widgets::<gtk4::DropDown>(picker.upcast_ref());
+    choices[0].set_selected(1);
+    let captures = root.with_extension("captures");
+    std::fs::create_dir(&captures).unwrap();
+    screenshot_widget(
+        &picker,
+        picker.upcast_ref(),
+        &captures.join("send-picker.png"),
+    );
+    click(picker.upcast_ref(), "Move Image");
+    let placed = work.join("Handmade/originals/Iceland.png");
+    pump_until(|| placed.is_file() && !original.exists());
+    assert_eq!(std::fs::read(&placed).unwrap(), bytes);
+
+    let sidebar = window.imp().sidebar.borrow().clone().unwrap();
+    let list = &sidebar.imp().workbench_list;
+    pump_until(|| {
+        find_widgets::<gtk4::Label>(list.upcast_ref())
+            .iter()
+            .any(|label| label.text() == "2")
+    });
+    let row = list.row_at_index(0).unwrap();
+    list.emit_by_name::<()>("row-activated", &[&row]);
+    pump_until(|| {
+        let state = window.app_state();
+        let state = state.borrow();
+        matches!(state.scope, ViewScope::Workbench(_))
+            && state.library.index_of_path(&nested).is_some()
+            && state.library.index_of_path(&placed).is_some()
+    });
+    window
+        .imp()
+        .presentation_outer_split
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .set_show_sidebar(true);
+    settle(350);
+    screenshot(&window, &captures.join("work-sidebar-1024.png"));
+    window.set_default_size(1600, 900);
+    pump_until(|| window.width() == 1600);
+    settle(150);
+    screenshot(&window, &captures.join("work-sidebar-1600.png"));
+
+    let tool = |name: &str| {
+        find_widgets::<gtk4::Button>(sidebar.upcast_ref())
+            .into_iter()
+            .find(|button| button.tooltip_text().as_deref() == Some(name))
+            .unwrap()
+    };
+    assert!(
+        matches!(window.app_state().borrow().scope, ViewScope::Workbench(_)),
+        "revealing or resizing the sidebar must preserve Workbench navigation"
+    );
+    tool("Compare Workbench images").emit_clicked();
+    pump_until(|| window.app_state().borrow().scope == ViewScope::Compare);
+    window.exit_compare_mode(Vec::new());
+    assert!(matches!(
+        window.app_state().borrow().scope,
+        ViewScope::Workbench(_)
+    ));
+
+    tool("Add Subfolder").emit_clicked();
+    let sheet = find_sheet("Add Subfolder").unwrap();
+    let entry = find_widgets::<gtk4::Entry>(sheet.upcast_ref()).remove(0);
+    entry.set_text("upscaled");
+    click(sheet.upcast_ref(), "Create");
+    pump_until(|| work.join("Handmade/upscaled").is_dir());
+    let undo = || {
+        find_widgets::<gtk4::Button>(window.upcast_ref())
+            .into_iter()
+            .find(|button| button.label().as_deref() == Some("Undo") && button.is_mapped())
+    };
+    pump_until(|| undo().is_some());
+    undo().unwrap().emit_clicked();
+    pump_until(|| original.exists() && !placed.exists());
+    assert_eq!(std::fs::read(&original).unwrap(), bytes);
+    assert_eq!(std::fs::read(&nested).unwrap(), nested_bytes);
+    assert!(work.join("Handmade/upscaled").is_dir());
+
+    // The same real D35 entry points used outside Work leave the Work
+    // outputs unbucketed. The outside suite remains a separate parity check.
+    let outputs = work.join("Handmade/upscaled");
+    let index = window.app_state().borrow().library_index.clone().unwrap();
+    window.start_export(
+        vec![nested.clone()],
+        crate::export::batch::ExportOptions {
+            format: crate::export::OutputFormat::Png,
+            destination: outputs.clone(),
+            lossless: true,
+            quality: 90,
+            fit: None,
+        },
+    );
+    pump_until(|| std::fs::read_dir(&outputs).unwrap().count() == 1);
+    window.duplicate_file(nested.clone());
+    let duplicate = nested.with_file_name("output (copy).png");
+    pump_until(|| {
+        window
+            .app_state()
+            .borrow()
+            .library
+            .index_of_path(&duplicate)
+            .is_some()
+    });
+    {
+        let state = window.app_state();
+        let mut state = state.borrow_mut();
+        let mut export = state.settings.webp_export.clone();
+        export.dir = Some(outputs.clone());
+        state.settings.set_webp_export(export);
+    }
+    window.present_copy_dialog(crate::ui::filmstrip::CopyKind::Crop, vec![nested.clone()]);
+    pump_until(|| window.crop_session().is_some());
+    let crop = window.crop_session().unwrap();
+    crop.set_rect(crate::export::CropRect {
+        x: 16,
+        y: 9,
+        width: 128,
+        height: 72,
+    });
+    crop.save();
+    pump_until(|| std::fs::read_dir(&outputs).unwrap().count() == 2);
+    settle(500);
+    assert!(!index
+        .list_collections()
+        .unwrap()
+        .iter()
+        .any(|bucket| bucket.name == crate::buckets::EDITS_BUCKET));
+    assert_eq!(std::fs::read(&nested).unwrap(), nested_bytes);
     window.close();
 }
