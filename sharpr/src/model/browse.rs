@@ -1,4 +1,156 @@
 //! Wallpaper filters use displayed pixel dimensions, not resolution labels.
+//! Whole-library search also says how each result relates to Work (D55, D57):
+//! a quiet label for context, a warning for a near-duplicate left beside its
+//! original, and `rejected/` last.
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use crate::library_index::WorkbenchRecords;
+use crate::workbench::outside_moves::Finding;
+
+/// How a search result relates to Work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cue {
+    /// The short label on its thumbnail.
+    pub label: String,
+    /// A sentence for the tooltip.
+    pub detail: String,
+    /// Something to sort out, not just context.
+    pub warning: bool,
+}
+
+fn context(label: String, detail: &str) -> Cue {
+    Cue {
+        detail: format!("{detail} {label}"),
+        label,
+        warning: false,
+    }
+}
+
+/// The name of the Workbench `path` is in (empty for a file directly in
+/// Work), or `None` outside Work.
+fn workbench_name(work: &Path, path: &Path) -> Option<String> {
+    let relative = path.strip_prefix(work).ok()?;
+    let mut parts = relative.components();
+    let first = parts.next()?;
+    Some(
+        parts
+            .next()
+            .map(|_| first.as_os_str().to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    )
+}
+
+/// Whether `path` is in a `rejected/` folder inside Work.
+pub fn is_rejected(work: &Path, path: &Path) -> bool {
+    path.strip_prefix(work)
+        .ok()
+        .and_then(Path::parent)
+        .is_some_and(|folders| {
+            folders
+                .components()
+                .any(|part| part.as_os_str().eq_ignore_ascii_case("rejected"))
+        })
+}
+
+fn in_work(name: &str) -> String {
+    if name.is_empty() {
+        "In Work".into()
+    } else {
+        format!("In Work/{name}")
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// The cues for `shown`, from what is already known: nothing is hashed, and
+/// the only files looked at are copies a fingerprint says are still in Work.
+pub fn work_cues(
+    shown: &[PathBuf],
+    work: &Path,
+    records: &WorkbenchRecords,
+    fingerprints: &HashMap<String, (u64, i64, String)>,
+    findings: &[Finding],
+) -> HashMap<PathBuf, Cue> {
+    let hash_of = |path: &Path| {
+        fingerprints
+            .get(path.to_string_lossy().as_ref())
+            .map(|(_, _, hash)| hash.as_str())
+    };
+    let mut copies: HashMap<&str, Vec<&Path>> = HashMap::new();
+    for (path, (_, _, hash)) in fingerprints {
+        let path = Path::new(path);
+        if path.starts_with(work) {
+            copies.entry(hash).or_default().push(path);
+        }
+    }
+    let name_of = |id: i64| {
+        records
+            .workbenches
+            .iter()
+            .find(|workbench| workbench.id == id)
+            .map(|workbench| file_name(&workbench.folder.path))
+    };
+    let mut near: HashMap<&Path, String> = HashMap::new();
+    for finding in findings {
+        near.insert(
+            &finding.winner,
+            format!(
+                "Looks like an edit of {} beside it",
+                file_name(&finding.original)
+            ),
+        );
+        near.entry(&finding.original).or_insert_with(|| {
+            format!(
+                "{} beside it looks like an edit of this",
+                file_name(&finding.winner)
+            )
+        });
+    }
+    shown
+        .iter()
+        .filter_map(|path| {
+            let cue = if let Some(detail) = near.get(path.as_path()) {
+                Cue {
+                    label: "Near-duplicate here".into(),
+                    detail: detail.clone(),
+                    warning: true,
+                }
+            } else if let Some(name) = workbench_name(work, path) {
+                context(in_work(&name), "This file is")
+            } else if let Some(name) = records
+                .links
+                .iter()
+                .find(|link| {
+                    link.sent_home_path == *path
+                        || hash_of(path) == Some(link.winner_fingerprint.as_str())
+                })
+                .and_then(|link| name_of(link.workbench_id))
+            {
+                context(format!("Work: {name}"), "Its other versions are in")
+            } else {
+                let copy = hash_of(path)
+                    .and_then(|hash| copies.get(hash))?
+                    .iter()
+                    .filter(|copy| copy.is_file())
+                    .min()?;
+                let name = workbench_name(work, copy)?;
+                let place = if name.is_empty() {
+                    "Work".to_string()
+                } else {
+                    format!("Work/{name}")
+                };
+                context(format!("Copy in {place}"), "An identical file:")
+            };
+            Some((path.clone(), cue))
+        })
+        .collect()
+}
+
 #[derive(Default)]
 pub(crate) struct DimensionCache {
     entries: std::collections::HashMap<std::path::PathBuf, CachedDimensions>,
@@ -80,5 +232,103 @@ mod tests {
             compare_aspects(Some((16, 9)), Some((4, 3)), true, false),
             std::cmp::Ordering::Less
         );
+    }
+}
+
+#[cfg(test)]
+mod work_tests {
+    use super::*;
+    use crate::library_index::StoredWorkbenchLink;
+    use crate::workbench::{Folder, Workbench};
+
+    #[test]
+    fn rejected_means_a_rejected_folder_inside_work() {
+        let work = Path::new("/p/Work");
+        for path in [
+            "/p/Work/sea/rejected/a.png",
+            "/p/Work/sea/flux/Rejected/a.png",
+            "/p/Work/rejected/a.png",
+        ] {
+            assert!(is_rejected(work, Path::new(path)), "{path}");
+        }
+        for path in [
+            "/p/Work/sea/rejected.png",
+            "/p/Work/sea/a.png",
+            "/p/rejected/a.png",
+        ] {
+            assert!(!is_rejected(work, Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn cues_tell_work_files_links_copies_and_near_duplicates_apart() {
+        let dir = std::env::temp_dir().join(format!("sharpr-cues-{}", std::process::id()));
+        let work = dir.join("Work");
+        std::fs::create_dir_all(work.join("sea")).unwrap();
+        let copy = work.join("sea/copy.png");
+        std::fs::write(&copy, b"x").unwrap();
+        let walls = dir.join("Wallpapers");
+        let [linked, copied, near, original, plain] = [
+            "linked.png",
+            "copied.png",
+            "tower-final.png",
+            "tower.png",
+            "plain.png",
+        ]
+        .map(|name| walls.join(name));
+        let rejected = work.join("sea/rejected/no.png");
+        let records = WorkbenchRecords {
+            workbenches: vec![Workbench {
+                id: 7,
+                folder: Folder {
+                    path: work.join("sea"),
+                    dev: 1,
+                    ino: 2,
+                    birth: String::new(),
+                },
+            }],
+            links: vec![StoredWorkbenchLink {
+                sent_home_path: linked.clone(),
+                winner_fingerprint: "w".into(),
+                workbench_id: 7,
+                original_path: walls.join("old.png"),
+                created_at: 0,
+            }],
+            ..WorkbenchRecords::default()
+        };
+        let print = |path: &Path, hash: &str| {
+            (
+                path.to_string_lossy().into_owned(),
+                (1u64, 1i64, hash.to_string()),
+            )
+        };
+        let fingerprints = HashMap::from([print(&copy, "c"), print(&copied, "c")]);
+        let findings = [Finding {
+            winner: near.clone(),
+            original: original.clone(),
+            winner_fingerprint: "n".into(),
+            original_fingerprint: "o".into(),
+            workbenches: Vec::new(),
+            copy_in_work: None,
+        }];
+        let shown = [
+            copy.clone(),
+            rejected.clone(),
+            linked.clone(),
+            copied.clone(),
+            near.clone(),
+            original.clone(),
+            plain.clone(),
+        ];
+        let cues = work_cues(&shown, &work, &records, &fingerprints, &findings);
+        let label = |path: &Path| cues.get(path).map(|cue| (cue.label.as_str(), cue.warning));
+        assert_eq!(label(&copy), Some(("In Work/sea", false)));
+        assert_eq!(label(&rejected), Some(("In Work/sea", false)));
+        assert_eq!(label(&linked), Some(("Work: sea", false)));
+        assert_eq!(label(&copied), Some(("Copy in Work/sea", false)));
+        assert_eq!(label(&near), Some(("Near-duplicate here", true)));
+        assert_eq!(label(&original), Some(("Near-duplicate here", true)));
+        assert_eq!(label(&plain), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

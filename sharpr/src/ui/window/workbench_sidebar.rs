@@ -202,7 +202,14 @@ impl SharprWindow {
     }
 
     pub(super) fn selected_workbench(&self) -> Option<Workbench> {
-        let ViewScope::Workbench(id) = self.imp().state.borrow().scope else {
+        let scope = self.imp().state.borrow().scope.clone();
+        self.opened_workbench(&scope)
+    }
+
+    /// The opened Workbench `scope` names. Table Mode covers the window's
+    /// own scope, so it passes the one it was entered from.
+    pub(super) fn opened_workbench(&self, scope: &ViewScope) -> Option<Workbench> {
+        let &ViewScope::Workbench(id) = scope else {
             return None;
         };
         self.imp()
@@ -386,6 +393,8 @@ impl SharprWindow {
                 });
                 load_virtual_async(&win.app_state(), &paths);
                 win.present_browse_paths(preferred.as_deref());
+                // Watch its folders, even with no images in it yet.
+                win.schedule_view_look(root_watch::VIEW_AFTER_ROWS, true);
                 after(&win);
             },
         );
@@ -936,7 +945,7 @@ fn sidebar_button(icon: &str, title: &str) -> gtk4::Button {
     button
 }
 
-fn sheet(parent: &SharprWindow, title: &str) -> (gtk4::Window, gtk4::Box, gtk4::Box) {
+pub(super) fn sheet(parent: &SharprWindow, title: &str) -> (gtk4::Window, gtk4::Box, gtk4::Box) {
     let window = gtk4::Window::builder()
         .title(title)
         .transient_for(parent)

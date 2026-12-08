@@ -40,6 +40,7 @@ mod edit_buckets;
 mod file_jobs_controller;
 mod library_root;
 pub(crate) mod mode_header;
+mod outside_notice;
 mod rename_sheet;
 mod root_watch;
 mod workbench_sidebar;
@@ -503,6 +504,7 @@ mod imp {
         /// The file-operations worker, started by the first file action.
         pub(super) file_jobs: RefCell<Option<crate::file_jobs::Worker>>,
         pub(super) workbenches: workbench_sidebar::Controller,
+        pub(super) outside_moves: outside_notice::Controller,
         /// Files in a queued or running file job.
         pub(super) file_jobs_pending: RefCell<std::collections::HashSet<PathBuf>>,
         /// Which side panels Compare hid, to show them again.
@@ -571,6 +573,7 @@ mod imp {
                 crop_preparing: Cell::new(false),
                 file_jobs: RefCell::new(None),
                 workbenches: Default::default(),
+                outside_moves: Default::default(),
                 file_jobs_pending: RefCell::new(Default::default()),
                 review_panels: Cell::new(None),
                 compare_done: RefCell::new(None),
@@ -3089,6 +3092,7 @@ impl SharprWindow {
         }
         self.imp().browse_snapshot.borrow_mut().take();
         *self.imp().browse_options.borrow_mut() = Default::default();
+        self.set_search_cues(Default::default());
         self.show_search_status(None);
         self.rebuild_search_chips();
         let next_gen = self.imp().inline_search_generation.get().wrapping_add(1);

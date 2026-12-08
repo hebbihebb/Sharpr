@@ -244,6 +244,8 @@ mod imp {
         /// membership so binding a row needs no database query.
         pub path_colors: RefCell<Option<HashMap<PathBuf, String>>>,
         pub path_colors_generation: Cell<u64>,
+        /// Whole-library search: how each shown image relates to Work.
+        pub search_cues: RefCell<HashMap<PathBuf, crate::model::browse::Cue>>,
         pub cached_index: RefCell<Option<Arc<crate::library_index::LibraryIndex>>>,
         pub last_scroll_value: Cell<f64>,
         pub last_buffer_scan_time: Cell<Option<std::time::Instant>>,
@@ -306,6 +308,7 @@ mod imp {
                 bucket_collections: RefCell::new(Vec::new()),
                 path_colors: RefCell::new(None),
                 path_colors_generation: Cell::new(0),
+                search_cues: Default::default(),
                 cached_index: RefCell::new(None),
                 last_scroll_value: Cell::new(0.0),
                 last_buffer_scan_time: Cell::new(None),
@@ -574,9 +577,23 @@ impl FilmstripPane {
             badge.set_margin_bottom(5);
             badge.set_visible(false);
 
+            // Search's quiet note on how the image relates to Work (D55). It
+            // lies over the picture, so rows keep their height.
+            let cue = gtk4::Label::new(None);
+            cue.set_widget_name("search-cue");
+            cue.set_halign(gtk4::Align::Start);
+            cue.set_valign(gtk4::Align::Start);
+            cue.set_margin_start(5);
+            cue.set_margin_top(5);
+            cue.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            cue.set_max_width_chars(20);
+            cue.add_css_class("filmstrip-search-cue");
+            cue.set_visible(false);
+
             overlay.set_child(Some(&picture));
             overlay.add_overlay(&index_label);
             overlay.add_overlay(&badge);
+            overlay.add_overlay(&cue);
 
             let filename_label = gtk4::Label::new(None);
             filename_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
@@ -608,6 +625,7 @@ impl FilmstripPane {
                 list_item.set_data("fs-picture", picture.clone());
                 list_item.set_data("fs-index-label", index_label.clone());
                 list_item.set_data("fs-badge", badge.clone());
+                list_item.set_data("fs-cue", cue.clone());
                 list_item.set_data("fs-filename-label", filename_label.clone());
                 list_item.set_data("fs-item-box", item_box.clone());
             }
@@ -774,6 +792,15 @@ impl FilmstripPane {
                 }
             }
 
+            let cue = unsafe {
+                list_item
+                    .data::<gtk4::Label>("fs-cue")
+                    .map(|label| label.as_ref().clone())
+            };
+            if let (Some(label), Some(widget)) = (cue, widget_weak_bind.upgrade()) {
+                show_cue(&label, widget.imp().search_cues.borrow().get(&entry.path()));
+            }
+
             filename_label.set_text(&entry.filename());
             index_label.set_text(&(list_item.position() + 1).to_string());
 
@@ -849,6 +876,12 @@ impl FilmstripPane {
                     .map(|p| p.as_ref().clone())
                 {
                     label.set_text("");
+                }
+                if let Some(label) = list_item
+                    .data::<gtk4::Label>("fs-cue")
+                    .map(|p| p.as_ref().clone())
+                {
+                    show_cue(&label, None);
                 }
             }
         });
@@ -1301,6 +1334,11 @@ impl FilmstripPane {
 
     pub fn refresh_virtual(&self) {
         self.refresh();
+    }
+
+    /// The cues rows show as they are bound; set before the results are.
+    pub fn set_search_cues(&self, cues: HashMap<PathBuf, crate::model::browse::Cue>) {
+        *self.imp().search_cues.borrow_mut() = cues;
     }
 
     /// Runs `change`, which adds rows to the store, without announcing the
@@ -2106,6 +2144,17 @@ fn collection_action_paths(widget: &FilmstripPane, clicked_path: &Path) -> Vec<P
             }
         })
         .unwrap_or_else(|| vec![clicked_path.to_path_buf()])
+}
+
+fn show_cue(label: &gtk4::Label, cue: Option<&crate::model::browse::Cue>) {
+    label.set_visible(cue.is_some());
+    label.set_text(cue.map_or("", |cue| &cue.label));
+    label.set_tooltip_text(cue.map(|cue| cue.detail.as_str()));
+    if cue.is_some_and(|cue| cue.warning) {
+        label.add_css_class("warning-cue");
+    } else {
+        label.remove_css_class("warning-cue");
+    }
 }
 
 fn list_item_path(list_item: &gtk4::ListItem) -> Option<PathBuf> {

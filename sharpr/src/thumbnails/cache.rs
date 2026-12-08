@@ -15,12 +15,16 @@ use std::path::{Path, PathBuf};
 pub fn thumbnail_cache_path(source_path: &Path) -> Option<PathBuf> {
     let metadata = std::fs::metadata(source_path).ok()?;
     let modified = metadata.modified().ok()?;
-    let modified = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    // A file dated before 1970 is cached too, under a key of its own.
+    let (before_1970, modified) = match modified.duration_since(std::time::UNIX_EPOCH) {
+        Ok(since) => ("", since),
+        Err(earlier) => ("m", earlier.duration()),
+    };
 
     let cache_dir = thumbnail_cache_dir()?;
     let path_hash = stable_path_hash(source_path);
     let filename = format!(
-        "{path_hash:016x}-{}-{}-{}.png",
+        "{path_hash:016x}-{}-{before_1970}{}-{}.png",
         metadata.len(),
         modified.as_secs(),
         modified.subsec_nanos()
@@ -144,6 +148,24 @@ mod tests {
             cache_v1, cache_v2,
             "cache path must change when file content (size) changes"
         );
+    }
+
+    #[test]
+    fn a_file_dated_before_1970_or_far_ahead_is_still_cached() {
+        let _guard = env_lock().lock().unwrap();
+        let path = temp_file_path();
+        std::fs::write(&path, b"old").unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        let day = std::time::Duration::from_secs(86_400);
+        file.set_modified(std::time::UNIX_EPOCH - day).unwrap();
+        let before = thumbnail_cache_path(&path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + day).unwrap();
+        let after = thumbnail_cache_path(&path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + day * 47_000)
+            .unwrap();
+        assert!(thumbnail_cache_path(&path).is_some());
+        let _ = std::fs::remove_file(&path);
+        assert_ne!(before, after);
     }
 
     #[test]

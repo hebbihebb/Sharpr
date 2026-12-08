@@ -568,6 +568,60 @@ impl LibraryManager {
         self.reindex_from(index);
     }
 
+    /// Forgets everything decoded from `path` after it was edited outside
+    /// Sharpr; `fresh` is what a worker has read from it since. Nothing is
+    /// read here.
+    pub fn refresh_edited(&mut self, path: &Path, fresh: &CachedImageData, modified: Option<i64>) {
+        self.forget_decoded(path);
+        self.metadata_cache
+            .insert(path.to_path_buf(), fresh.clone());
+        if let Some(entry) = self.index_of_path(path).and_then(|i| self.entry_at(i)) {
+            reset_edited_entry(&entry, fresh, modified);
+        }
+    }
+
+    fn forget_decoded(&mut self, path: &Path) {
+        self.active_thumbnail_cache.remove(path);
+        self.thumbnail_cache.remove(path);
+        if let Some(pos) = self.cache_order.iter().position(|p| p == path) {
+            self.cache_order.remove(pos);
+        }
+    }
+
+    /// Adds images that arrived in a view listed in path order (a Workbench
+    /// and its subfolders), leaving the rows and the selection already there.
+    /// Returns how many were added.
+    pub fn insert_arrived(&mut self, rows: &[(PathBuf, CachedImageData)]) -> usize {
+        let mut added = 0;
+        for (path, data) in rows {
+            if self.path_to_index.contains_key(path) {
+                continue;
+            }
+            self.removed_paths.remove(path);
+            self.metadata_cache.insert(path.clone(), data.clone());
+            let entry = ImageEntry::new(path.clone());
+            entry.set_file_size(data.file_size);
+            if let Some((width, height)) = data.dimensions {
+                entry.set_dimensions(width, height);
+            }
+            let (mut at, mut high) = (0, self.store.n_items());
+            while at < high {
+                let middle = at + (high - at) / 2;
+                match self.entry_at(middle) {
+                    Some(existing) if existing.path() > *path => high = middle,
+                    _ => at = middle + 1,
+                }
+            }
+            self.store.insert(at, &entry);
+            self.reindex_from(at);
+            if self.selected_index.is_some_and(|selected| selected >= at) {
+                self.selected_index = self.selected_index.map(|selected| selected + 1);
+            }
+            added += 1;
+        }
+        added
+    }
+
     /// Drop all cached decode state for `path` so the next load uses fresh bytes.
     pub fn invalidate_path_caches(&mut self, path: &Path) {
         self.active_thumbnail_cache.remove(path);
@@ -1072,6 +1126,17 @@ pub fn compare_entries(order: SortOrder, a: &ImageEntry, b: &ImageEntry) -> std:
             detail: b.detail_short_side(),
         },
     )
+}
+
+/// Clears what an edit made stale on a row; its thumbnail is asked for again.
+pub fn reset_edited_entry(entry: &ImageEntry, fresh: &CachedImageData, modified: Option<i64>) {
+    entry.set_thumbnail_failed(false);
+    entry.set_thumbnail(None::<Texture>);
+    entry.set_file_size(fresh.file_size);
+    let (width, height) = fresh.dimensions.unwrap_or((0, 0));
+    entry.set_dimensions(width, height);
+    entry.set_modified_secs(modified);
+    entry.set_detail_short_side(None);
 }
 
 /// Where `new` goes among `len` rows already in `order`: after any that

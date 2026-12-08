@@ -682,12 +682,20 @@ impl SharprWindow {
             },
             "Undoing Send Home…".into(),
             |win, report| {
+                // A linked edit that never moved stays where it is shown.
+                let stayed = |old: &PathBuf, new: &Option<PathBuf>| new.as_ref() == Some(old);
                 let removed = report
                     .done
                     .iter()
+                    .filter(|(old, new)| !stayed(old, new))
                     .map(|(old, _)| old.clone())
                     .collect::<Vec<_>>();
-                let restored = new_paths(&report);
+                let restored = report
+                    .done
+                    .iter()
+                    .filter(|(old, new)| !stayed(old, new))
+                    .filter_map(|(_, new)| new.clone())
+                    .collect::<Vec<_>>();
                 win.table_file_presence(&restored, true);
                 win.drop_paths_from_view(&removed);
                 win.show_new_files(restored, |_| {});
@@ -710,7 +718,7 @@ impl SharprWindow {
         );
     }
 
-    fn refresh_workbench_after_job(&self) {
+    pub(super) fn refresh_workbench_after_job(&self) {
         let scope = self.imp().state.borrow().scope.clone();
         if let ViewScope::Collection(id) = scope {
             self.refresh_bucket_if_members_changed(id);

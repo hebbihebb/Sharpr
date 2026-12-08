@@ -89,6 +89,8 @@ pub struct SentHome {
     pub db_outcome: SendHomeDbOutcome,
     pub made_originals: bool,
     pub made_retired_winners: bool,
+    /// The Workbench folder was made for this move.
+    pub made_workbench: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -479,6 +481,7 @@ pub(super) fn send_home_with(
             db_outcome,
             made_originals: false,
             made_retired_winners: false,
+            made_workbench: false,
         });
     }
 
@@ -806,6 +809,7 @@ pub(super) fn send_home_with(
         db_outcome,
         made_originals,
         made_retired_winners,
+        made_workbench: false,
     })
 }
 
@@ -820,7 +824,12 @@ pub fn undo_send_home(
     let mounts = Mounts::read().map_err(text)?;
     let wb_dir = verified_workbench(scope, &sent.workbench, &mounts)?;
 
-    let mut to_reverse: Vec<&MovedFile> = vec![&sent.winner];
+    // A winner already moved home by hand was only linked: it stays put.
+    let winner_moved = sent.winner.from != sent.winner.to;
+    let mut to_reverse: Vec<&MovedFile> = Vec::new();
+    if winner_moved {
+        to_reverse.push(&sent.winner);
+    }
     if let Some(orig) = &sent.retired_original {
         to_reverse.push(orig);
     }
@@ -916,10 +925,15 @@ pub fn undo_send_home(
             wb_dir.remove_empty(&dir);
         }
     }
+    if sent.made_workbench {
+        if let Some(root) = scope.work_root(&mounts, false)? {
+            root.remove_empty(&wb_dir);
+        }
+    }
     Ok(())
 }
 
-fn free_name_in(
+pub(super) fn free_name_in(
     index: &LibraryIndex,
     tags: &TagDatabase,
     scope: &Scope,

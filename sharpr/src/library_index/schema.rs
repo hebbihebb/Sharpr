@@ -96,6 +96,16 @@ pub(super) fn initialize_schema(conn: &Connection) -> rusqlite::Result<()> {
             ON bucket_members(fingerprint);
         CREATE INDEX IF NOT EXISTS idx_bucket_members_path
             ON bucket_members(last_path);
+
+        -- Pictures the user chose to keep both of when asked about a
+        -- near-duplicate in one folder (item 48): user data.
+        CREATE TABLE IF NOT EXISTS workbench_kept_pairs (
+            fp_a TEXT NOT NULL,
+            fp_b TEXT NOT NULL,
+            folder TEXT NOT NULL,
+            dismissed_at INTEGER NOT NULL,
+            PRIMARY KEY (fp_a, fp_b, folder)
+        );
         ",
     )?;
     conn.execute(

@@ -1,6 +1,6 @@
 # Workbenches and the Sorting Canvas
 
-Approved direction for Sharpr's next evolution (user, December 7, 2026; decisions D50–D57 in `product.md`). **Status:** Items 46 (Workbench folders, schema v3, Send to Work, Work sidebar) and 49a (Table Mode canvas core) are integrated on `feature/workbench-canvas`; items 47, 48 and 50 follow. `ROADMAP.md` holds the order (Work Order items 41–50). The research behind it is in `docs/research/workbenches/`: `concepts.md` and `canvas-design.md` (Gemini 4 Neon, interaction design), `systems-feasibility.md` and `plan-critique.md` (GPT-6.2 Sol), and `canvas-prototype.html`, the clickable prototype the user tried and accepted. Where those disagree with this file, this file wins.
+Approved direction for Sharpr's next evolution (user, December 7, 2026; decisions D50–D57 in `product.md`). **Status:** Items 46 (Workbench folders, schema v3, Send to Work, Work sidebar) and 49a (Table Mode canvas core) are integrated on `feature/workbench-canvas`; items 47 and 48 are built on top; item 50 follows. `ROADMAP.md` holds the order (Work Order items 41–50). The research behind it is in `docs/research/workbenches/`: `concepts.md` and `canvas-design.md` (Gemini 4 Neon, interaction design), `systems-feasibility.md` and `plan-critique.md` (GPT-6.2 Sol), and `canvas-prototype.html`, the clickable prototype the user tried and accepted. Where those disagree with this file, this file wins.
 
 ## The problem
 
@@ -35,7 +35,9 @@ Sharpr uses the Pictures directory's `Work/` folder by default. On first use, a 
 
 **Flow.** From a pile or a selection: Compare (`Ctrl+Shift+C`) and back to the same board state; Crop, Rename, Trash with Undo, Show Similar, Send Home. Files arriving from outside land in an **Arrived** tray; files deleted outside leave quietly.
 
-**Outside moves.** If the user moves a winner out of `Work/` with a file manager and leaves its original beside it, Sharpr flags the same-folder near-duplicate and offers **Move original to Work & link** or **Keep both**.
+**Outside moves.** If the user moves a winner out of `Work/` with a file manager and leaves its original beside it, Sharpr flags the same-folder near-duplicate and offers **Move original to Work & link** or **Keep both**. Only pictures a Workbench knows about are asked about. Until visual search has indexed both, only names that say so (`tower` and `tower-final`) count, so a renamed edit is found once indexing reaches it. If Work still holds an identical copy, the notice says so and leaves it alone.
+
+**Live changes.** An open Workbench follows the disk: new images in any subfolder appear, edits saved in place (Krita, GIMP) refresh their thumbnail and viewer, and deleted files leave. Partial downloads and files still being written wait until they are complete.
 
 **Search.** Workbench files appear in whole-library search with the relationship explained: a near-duplicate in the same folder is flagged as a problem; a related image elsewhere (such as its Workbench) is shown as useful context.
 

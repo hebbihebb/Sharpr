@@ -2,7 +2,7 @@ use gtk4::gio;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::quality::{scorer, QualityScore};
@@ -878,6 +878,15 @@ impl ViewerPane {
         imp.error_label.set_visible(false);
         self.reset_zoom();
         *imp.current_path.borrow_mut() = None;
+    }
+
+    /// Reads the shown image again after it was edited outside Sharpr.
+    pub fn reload_if_shown(&self, path: &Path) {
+        if self.imp().current_path.borrow().as_deref() != Some(path) {
+            return;
+        }
+        *self.imp().current_path.borrow_mut() = None;
+        self.load_image(path.to_path_buf());
     }
 
     /// Load and display a full-resolution image from `path`.

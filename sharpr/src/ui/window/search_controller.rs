@@ -10,6 +10,8 @@ pub(super) struct BrowseResult {
     /// The shown results that match strongly: file-name matches, and
     /// visual results that clear `STRONG_RESULT`.
     strong: Vec<PathBuf>,
+    /// How whole-library results relate to Work.
+    cues: std::collections::HashMap<PathBuf, crate::model::browse::Cue>,
 }
 
 #[derive(Clone)]
@@ -69,6 +71,8 @@ struct RankedSnapshot {
     /// Each measured candidate's real-detail short side (D48), for that sort.
     detail_sides: std::collections::HashMap<PathBuf, u32>,
     order: crate::model::library::SortOrder,
+    /// Candidates in a `rejected/` folder of Work, which come last (D57).
+    rejected: std::collections::HashSet<PathBuf>,
 }
 
 impl RankedSnapshot {
@@ -78,7 +82,8 @@ impl RankedSnapshot {
     /// Every strong match is in the first block. `limit` grows by one page
     /// per "Show More", starting at one page, and controls only weak results.
     /// With no strong visual match the closest images show at once, closest
-    /// first, so a search never comes back empty.
+    /// first, so a search never comes back empty. Rejected images (D57)
+    /// follow every other image shown.
     fn page(&self, limit: usize) -> BrowseResult {
         let (strong, weak): (Vec<&PathBuf>, Vec<&PathBuf>) = self
             .visual
@@ -95,8 +100,25 @@ impl RankedSnapshot {
         } else {
             limit.saturating_sub(crate::visual_search::search::PAGE)
         };
-        let mut paths = self.sorted(good.clone());
-        paths.extend(weak.iter().take(weak_shown).map(|path| (*path).clone()));
+        let rejected = |path: &PathBuf| self.rejected.contains(path);
+        let (good_last, good_first): (Vec<PathBuf>, Vec<PathBuf>) =
+            good.iter().cloned().partition(rejected);
+        let (weak_last, weak_first): (Vec<&PathBuf>, Vec<&PathBuf>) =
+            weak.iter().copied().partition(|path| rejected(path));
+        let mut paths = self.sorted(good_first);
+        paths.extend(
+            weak_first
+                .iter()
+                .take(weak_shown)
+                .map(|path| (*path).clone()),
+        );
+        paths.extend(self.sorted(good_last));
+        paths.extend(
+            weak_last
+                .iter()
+                .take(weak_shown.saturating_sub(weak_first.len()))
+                .map(|path| (*path).clone()),
+        );
         let mut summary = self.summary.clone();
         if let VisualSummary::Ranked { more, sorted, .. } = &mut summary {
             *more = weak.len() > weak_shown;
@@ -106,6 +128,7 @@ impl RankedSnapshot {
             paths,
             visual: Some(summary),
             strong: good,
+            cues: Default::default(),
         }
     }
 
@@ -543,7 +566,16 @@ impl SharprWindow {
     }
 
     /// Shows the chip bar while it has chips or suggestions to offer.
-    fn sync_search_chip_bar(&self) {
+    pub(super) fn set_search_cues(
+        &self,
+        cues: std::collections::HashMap<PathBuf, crate::model::browse::Cue>,
+    ) {
+        if let Some(filmstrip) = self.imp().filmstrip.borrow().as_ref() {
+            filmstrip.set_search_cues(cues);
+        }
+    }
+
+    pub(super) fn sync_search_chip_bar(&self) {
         let has_chips = {
             let options = self.imp().browse_options.borrow();
             !options.chips.is_empty() || options.similar.is_some()
@@ -561,7 +593,8 @@ impl SharprWindow {
             .as_ref()
             .is_some_and(|status| status.bar.is_visible());
         if let Some(bar) = self.imp().search_chip_bar.borrow().as_ref() {
-            bar.set_reveal_child(has_chips || has_suggestions || has_status);
+            let has_notice = self.outside_notice_visible();
+            bar.set_reveal_child(has_chips || has_suggestions || has_status || has_notice);
         }
     }
 
@@ -634,6 +667,7 @@ impl SharprWindow {
                 crate::model::search_query::Chip::Not(_)
                     | crate::model::search_query::Chip::Without(_)
                     | crate::model::search_query::Chip::WithoutStrictly(_)
+                    | crate::model::search_query::Chip::NotWork
             ) {
                 pill.add_css_class("negative");
             }
@@ -849,6 +883,7 @@ impl SharprWindow {
             .store(generation, std::sync::atomic::Ordering::Relaxed);
         let options = self.imp().browse_options.borrow().clone();
         if query.trim().is_empty() && !options.has_filters() && !sort_only {
+            self.set_search_cues(Default::default());
             self.show_search_status(None);
             self.restore_browse_view();
             return;
@@ -886,6 +921,12 @@ impl SharprWindow {
         let searcher = self.imp().visual_searcher.borrow().clone();
         let visual_limit = self.imp().visual_limit.get();
         let snapshot_query = query.clone();
+        let work = self.app_state().borrow().settings.workbench_root();
+        let findings = self.outside_move_findings();
+        let cue_sources = (options.whole_library)
+            .then(|| index.clone())
+            .flatten()
+            .map(|index| (index, work.clone(), findings));
         let (tx, rx) = async_channel::bounded(1);
         let expected_query = query.clone();
         let canceled = self.imp().browse_generation.clone();
@@ -901,6 +942,9 @@ impl SharprWindow {
                     }
                     // The sort order is part of the key: a new order sorts again.
                     let snapshot_key = (session, snapshot_query, order);
+                    let rejected = |path: &Path| {
+                        options.whole_library && crate::model::browse::is_rejected(&work, path)
+                    };
                     if extend && options.similar.is_none() {
                         if let Some(snapshot) = &cache.ranked {
                             if snapshot.key == snapshot_key {
@@ -924,6 +968,15 @@ impl SharprWindow {
                             .into_iter()
                             .filter(|p| !path_is_disabled(p, &disabled))
                             .collect()
+                    };
+                    // `-work` leaves out the Work folder (D57).
+                    let candidates: Vec<PathBuf> = if chips.hides_work() {
+                        candidates
+                            .into_iter()
+                            .filter(|path| !path.starts_with(&work))
+                            .collect()
+                    } else {
+                        candidates
                     };
                     // Words go to visual search when it can run; otherwise,
                     // and for file names, they match names.
@@ -1086,6 +1139,7 @@ impl SharprWindow {
                             &fingerprints,
                             searcher.as_ref(),
                             &superseded,
+                            &rejected,
                         );
                     }
                     let prepared = match visual {
@@ -1094,7 +1148,9 @@ impl SharprWindow {
                             crate::model::library::sort_raw_entries_with(&mut raw, order, &|p| {
                                 detail_sides.get(p).copied()
                             });
+                            raw.sort_by_key(|entry| rejected(&entry.path));
                             return Ok(BrowseResult {
+                                cues: Default::default(),
                                 strong: Vec::new(),
                                 paths: raw.into_iter().map(|r| r.path).collect(),
                                 visual: match other {
@@ -1144,6 +1200,7 @@ impl SharprWindow {
                         visual.push(path);
                     }
                     let snapshot = RankedSnapshot {
+                        rejected: entries.keys().filter(|p| rejected(p)).cloned().collect(),
                         key: snapshot_key,
                         summary: VisualSummary::Ranked {
                             name_matches: by_name.len(),
@@ -1166,6 +1223,21 @@ impl SharprWindow {
                     cache.ranked = Some(snapshot);
                     Ok(page)
                 })();
+                let mut result = result;
+                if let (Ok(result), Some((index, work, findings))) = (&mut result, &cue_sources) {
+                    // Without these the results simply show no cues.
+                    if let (Ok(records), Ok(fingerprints)) =
+                        (index.workbench_records(work), index.cached_fingerprints())
+                    {
+                        result.cues = crate::model::browse::work_cues(
+                            &result.paths,
+                            work,
+                            &records,
+                            &fingerprints,
+                            findings,
+                        );
+                    }
+                }
                 result
             }),
         );
@@ -1189,8 +1261,10 @@ impl SharprWindow {
                     paths,
                     visual,
                     strong,
+                    cues,
                 }) => {
                     *win.imp().search_strong.borrow_mut() = strong;
+                    win.set_search_cues(cues);
                     win.show_search_status(visual.as_ref());
                     let selected = win
                         .imp()
@@ -1272,6 +1346,7 @@ fn similar_result(
     fingerprints: &std::collections::HashMap<String, (u64, i64, String)>,
     searcher: Option<&crate::visual_search::search::Searcher>,
     superseded: &dyn Fn() -> bool,
+    rejected: &dyn Fn(&Path) -> bool,
 ) -> Result<BrowseResult, String> {
     use crate::visual_search::similar::Level;
     let current = |path: &Path, stamp: (u64, i64)| {
@@ -1289,6 +1364,7 @@ fn similar_result(
         })
         .collect();
     let alone = |visual| BrowseResult {
+        cues: Default::default(),
         strong: Vec::new(),
         paths: vec![target.to_path_buf()],
         visual: Some(visual),
@@ -1403,12 +1479,15 @@ fn similar_result(
             break;
         }
     }
+    // Rejected images (D57) come after every other result.
+    listed.sort_by_key(|path| rejected(path));
     let found = listed.len();
     let more = found > limit;
     listed.truncate(limit);
     let mut paths = vec![target.to_path_buf()];
     paths.extend(listed);
     Ok(BrowseResult {
+        cues: Default::default(),
         strong: Vec::new(),
         paths,
         visual: Some(summary(Some(found), copies_left_out, more)),
@@ -1623,6 +1702,7 @@ impl SharprWindow {
         chip_bar.append(&search_chips);
         chip_bar.append(&search_suggestions);
         chip_bar.append(&search_status);
+        chip_bar.append(&self.build_outside_notice());
         *self.imp().search_status.borrow_mut() = Some(SearchStatus {
             bar: search_status,
             label: search_status_label,
@@ -1732,7 +1812,24 @@ mod tests {
             entries,
             detail_sides: std::collections::HashMap::new(),
             order: SortOrder::NameAsc,
+            rejected: Default::default(),
         }
+    }
+
+    #[test]
+    fn rejected_results_come_after_every_other_result() {
+        let path = |n: &str| PathBuf::from(format!("/l/{n}.jpg"));
+        // "z" is a strong match and "b" a weak one; both were rejected.
+        let mut ranked = snapshot(&["z", "y"]);
+        ranked.rejected = [path("z"), path("b")].into();
+        let page = ranked.page(2 * crate::visual_search::search::PAGE);
+        assert_eq!(
+            page.paths,
+            ["m-tower", "y", "a", "x", "z", "b"].map(path).to_vec()
+        );
+        // The first page holds no weak results, rejected ones included.
+        let first = ranked.page(crate::visual_search::search::PAGE);
+        assert_eq!(first.paths, ["m-tower", "y", "z"].map(path).to_vec());
     }
 
     fn names(page: &BrowseResult) -> Vec<String> {
@@ -1763,7 +1860,8 @@ mod tests {
             names(&BrowseResult {
                 paths: strong,
                 visual: None,
-                strong: vec![]
+                strong: vec![],
+                cues: Default::default(),
             }),
             ["a", "m-tower", "z"]
         );

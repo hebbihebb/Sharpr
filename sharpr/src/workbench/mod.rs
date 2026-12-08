@@ -1,6 +1,8 @@
 //! Folder discovery, recursive browsing and exclusive moves for Workbenches.
 mod fs;
 mod moves;
+pub mod outside_moves;
+pub mod reconcile;
 mod send_home;
 #[cfg(test)]
 mod tests;
@@ -16,7 +18,7 @@ use crate::model::LibraryManager;
 pub use moves::{interrupted_moves, undo_send_to_work, SendBatch};
 pub use send_home::{
     plan_send_home, relink_pairs_for_send_home, send_home, undo_send_home,
-    validate_send_home_filename, SendHomePlan, SendHomeRequest, SentHome,
+    validate_send_home_filename, MovedFile, SendHomePlan, SendHomeRequest, SentHome,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -227,7 +229,7 @@ pub fn discover(index: &LibraryIndex, scope: &Scope) -> Result<Vec<Listing>, Str
         };
         let info = dir.folder().map_err(text)?;
         let mut count = 0;
-        walk(scope, &dir, info.dev, |_| count += 1);
+        walk(scope, &dir, info.dev, |_| count += 1, |_| {});
         discovered.push((info, count));
     }
     root.verify(&mounts)?;
@@ -250,10 +252,34 @@ pub fn images(scope: &Scope, workbench: &Workbench) -> Result<Vec<PathBuf>, Stri
     let mounts = Mounts::read().map_err(text)?;
     let dir = verified_workbench(scope, workbench, &mounts)?;
     let mut images = Vec::new();
-    walk(scope, &dir, workbench.folder.dev, |path| images.push(path));
+    walk(
+        scope,
+        &dir,
+        workbench.folder.dev,
+        |path| images.push(path),
+        |_| {},
+    );
     dir.verify(&mounts)?;
     images.sort();
     Ok(images)
+}
+
+/// `images`, plus every subfolder, for watching an open Workbench.
+pub fn tree(scope: &Scope, workbench: &Workbench) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+    let mounts = Mounts::read().map_err(text)?;
+    let dir = verified_workbench(scope, workbench, &mounts)?;
+    let (mut images, mut folders) = (Vec::new(), Vec::new());
+    walk(
+        scope,
+        &dir,
+        workbench.folder.dev,
+        |path| images.push(path),
+        |path| folders.push(path.to_path_buf()),
+    );
+    dir.verify(&mounts)?;
+    images.sort();
+    folders.sort();
+    Ok((images, folders))
 }
 
 /// Counts visible images inside `workbench` without allocating a path list.
@@ -261,12 +287,18 @@ pub fn image_count(scope: &Scope, workbench: &Workbench) -> Result<usize, String
     let mounts = Mounts::read().map_err(text)?;
     let dir = verified_workbench(scope, workbench, &mounts)?;
     let mut count = 0;
-    walk(scope, &dir, workbench.folder.dev, |_| count += 1);
+    walk(scope, &dir, workbench.folder.dev, |_| count += 1, |_| {});
     dir.verify(&mounts)?;
     Ok(count)
 }
 
-fn walk(scope: &Scope, dir: &Directory, dev: u64, mut image: impl FnMut(PathBuf)) {
+fn walk(
+    scope: &Scope,
+    dir: &Directory,
+    dev: u64,
+    mut image: impl FnMut(PathBuf),
+    mut folder: impl FnMut(&Path),
+) {
     let mut pending = vec![dir.path.clone()];
     while let Some(path) = pending.pop() {
         let relative = path
@@ -298,6 +330,7 @@ fn walk(scope: &Scope, dir: &Directory, dev: u64, mut image: impl FnMut(PathBuf)
                 continue;
             };
             if kind.is_dir() && may_descend_into(&entry, Some(dev)) {
+                folder(&path);
                 pending.push(path);
             } else if kind.is_file()
                 && LibraryManager::is_image(&path)

@@ -7456,3 +7456,202 @@ fn send_home_readout_link_reopen_and_undo() {
     assert_eq!(std::fs::read(&in_orig).unwrap(), orig_bytes);
     window.close();
 }
+
+/// Work Order item 48: an open Workbench follows the disk (arrivals in a new
+/// subfolder, edits in place, deletions), whole-library search labels Work
+/// files with rejected ones last, `-work` leaves them out, and an edit moved
+/// home by hand is offered, linked and undone.
+#[test]
+#[ignore = "requires isolated GSettings/data directories and a graphical session"]
+fn work_follows_the_disk_and_search_knows_it() {
+    let root = isolated_fixture("live-work");
+    let walls = root.join("Wallpapers");
+    let work = root.join("Work");
+    let bench = work.join("tower");
+    let picture = |path: &Path, shade: u8, size: (u32, u32)| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        image::RgbImage::from_pixel(size.0, size.1, image::Rgb([shade, 90, 200 - shade]))
+            .save(path)
+            .unwrap();
+    };
+    let original = walls.join("tower.png");
+    picture(&original, 20, (160, 90));
+    let rejected = bench.join("rejected/a-tower.png");
+    picture(&rejected, 60, (160, 90));
+    let candidate = bench.join("tower-try.png");
+    picture(&candidate, 100, (160, 90));
+    let original_bytes = std::fs::read(&original).unwrap();
+
+    gtk4::init().unwrap();
+    libadwaita::init().unwrap();
+    crate::register_resources();
+    libadwaita::StyleManager::default().set_color_scheme(libadwaita::ColorScheme::ForceDark);
+    let mut settings = AppSettings::load();
+    settings.libraries.clear();
+    settings
+        .add_library("LiveWork", root.clone(), FolderMode::DrillDown)
+        .unwrap();
+    settings.set_workbench_root(&work).unwrap();
+    settings.set_active_library_last_folder(Some(walls.clone()));
+    let app = libadwaita::Application::builder()
+        .application_id("io.github.hebbihebb.Sharpr.LiveWorkTest")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = SharprWindow::new(&app);
+    window.set_default_size(1280, 800);
+    window.present();
+    let state = window.app_state();
+    pump_until(|| {
+        let state = window.imp().state.borrow();
+        window.is_mapped() && state.library.image_count() == 1 && !state.bucket_migration_pending
+    });
+    let index = state.borrow().library_index.clone().unwrap();
+    let fingerprinted = |path: &Path| {
+        index
+            .cached_fingerprints()
+            .unwrap()
+            .contains_key(path.to_str().unwrap())
+    };
+
+    // The open Workbench takes an image made in a subfolder made with it.
+    let scope = window.workbench_scope();
+    let listed = crate::workbench::discover(&index, &scope).unwrap();
+    let workbench = listed[0].workbench.clone();
+    window.open_workbench_by_id(workbench.id);
+    let shown = || {
+        let state = state.borrow();
+        (0..state.library.image_count())
+            .filter_map(|i| state.library.entry_at(i))
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>()
+    };
+    pump_until(|| shown().len() == 2);
+    settle(800);
+    let arrived = bench.join("seedvr.v2/deep/arrived.png");
+    picture(&arrived, 140, (160, 90));
+    // A download still in progress is not an image yet.
+    std::fs::write(bench.join("half.png.crdownload"), b"half").unwrap();
+    pump_until(|| shown().contains(&arrived));
+    assert_eq!(shown().len(), 3);
+
+    // An edit in place replaces what was read from the old bytes.
+    let dimensions = |path: &Path| {
+        let state = state.borrow();
+        let at = state.library.index_of_path(path)?;
+        state.library.entry_at(at)?.dimensions()
+    };
+    pump_until(|| dimensions(&candidate) == Some((160, 90)));
+    settle(800);
+    // Table Mode covers the Workbench, which is still followed.
+    assert!(window_shortcut(&window, "<Alt>t"));
+    assert!(window.table_active());
+    let during_table = bench.join("while-sorting.png");
+    picture(&during_table, 120, (160, 90));
+    pump_until(|| shown().contains(&during_table));
+    picture(&candidate, 100, (320, 200));
+    pump_until(|| dimensions(&candidate) == Some((320, 200)));
+    assert!(window_shortcut(&window, "<Alt>t"));
+    pump_until(|| !window.table_active());
+    // The filmstrip's thumbnail is made again from the new bytes.
+    let thumbnail_shape = |path: &Path| {
+        let state = state.borrow();
+        let at = state.library.index_of_path(path)?;
+        let texture = state.library.entry_at(at)?.thumbnail()?;
+        Some(texture.width() * 10 / texture.height())
+    };
+    pump_until(|| thumbnail_shape(&candidate) == Some(16));
+    std::fs::remove_file(&during_table).unwrap();
+    pump_until(|| !shown().contains(&during_table));
+
+    // A deleted dot-named folder takes its rows with it.
+    std::fs::remove_dir_all(bench.join("seedvr.v2")).unwrap();
+    pump_until(|| shown().len() == 2);
+
+    // An edit made in Work is fingerprinted there, then moved home by hand.
+    let made = bench.join("tower-final.png");
+    picture(&made, 180, (320, 180));
+    window.request_fingerprints();
+    pump_until(|| fingerprinted(&made) && fingerprinted(&original));
+    let winner = walls.join("tower-final.png");
+    std::fs::rename(&made, &winner).unwrap();
+    let notice = || {
+        find_widgets::<gtk4::Box>(window.upcast_ref())
+            .into_iter()
+            .find(|b| b.widget_name() == "outside-move-notice")
+            .unwrap()
+    };
+    window.open_workbench_by_id(workbench.id);
+    window.request_fingerprints();
+    pump_until(|| fingerprinted(&winner));
+    window.check_outside_moves();
+    pump_until(|| notice().is_visible() && notice().is_mapped());
+
+    // Whole-library search: Work files are labelled and rejected ones last.
+    window.show_inline_search();
+    let whole = window.imp().search_whole_library.borrow().clone().unwrap();
+    whole.set_active(true);
+    let entry = window.imp().inline_search_entry.borrow().clone().unwrap();
+    entry.set_text("tower");
+    pump_until(|| shown().len() == 4);
+    assert_eq!(shown().last(), Some(&rejected), "{:?}", shown());
+    let cues = || {
+        let filmstrip = window.imp().filmstrip.borrow().clone().unwrap();
+        find_widgets::<gtk4::Label>(filmstrip.upcast_ref())
+            .into_iter()
+            .filter(|label| label.widget_name() == "search-cue" && label.is_visible())
+            .map(|label| label.text().to_string())
+            .collect::<Vec<_>>()
+    };
+    pump_until(|| cues().iter().any(|cue| cue == "In Work/tower"));
+    assert!(
+        cues().iter().any(|cue| cue == "Near-duplicate here"),
+        "{:?}",
+        cues()
+    );
+    settle(800);
+    if let Ok(dir) = std::env::var("SHARPR_SCREENSHOT_DIR") {
+        screenshot(&window, &Path::new(&dir).join("work-search.png"));
+    }
+
+    // `-work` becomes a chip and leaves everything in Work out.
+    entry.set_text("tower -work ");
+    pump_until(|| shown().len() == 2);
+    assert!(shown().iter().all(|path| path.starts_with(&walls)));
+    window.close_browse_search();
+    pump_until(|| cues().is_empty());
+
+    // Move the original to Work and link it; Undo puts it back.
+    window.open_workbench_by_id(workbench.id);
+    window.check_outside_moves();
+    pump_until(|| notice().is_visible() && notice().is_mapped());
+    let button = |label: &str| {
+        find_widgets::<gtk4::Button>(window.upcast_ref())
+            .into_iter()
+            .find(|b| b.label().as_deref() == Some(label) && b.is_mapped())
+    };
+    pump_until(|| button("Move original to Work & link").is_some());
+    button("Move original to Work & link")
+        .unwrap()
+        .emit_clicked();
+    let moved = bench.join("originals/tower.png");
+    pump_until(|| moved.is_file() && !original.exists() && button("Undo").is_some());
+    assert_eq!(std::fs::read(&moved).unwrap(), original_bytes);
+    assert!(winner.is_file());
+    assert_eq!(
+        index
+            .workbench_link_for_path(&winner)
+            .unwrap()
+            .unwrap()
+            .workbench
+            .id,
+        workbench.id
+    );
+    pump_until(|| !notice().is_visible() && shown().contains(&moved));
+    button("Undo").unwrap().emit_clicked();
+    pump_until(|| original.is_file() && !moved.exists());
+    assert_eq!(std::fs::read(&original).unwrap(), original_bytes);
+    assert!(winner.is_file());
+    assert!(index.workbench_link_for_path(&winner).unwrap().is_none());
+    window.close();
+}

@@ -12,6 +12,8 @@ use crate::quality::QualityClass;
 
 mod identity;
 pub use identity::{MemberRecord, MemberRow};
+mod outside_moves;
+pub use outside_moves::WorkbenchRecords;
 mod schema;
 mod workbench;
 use crate::db_version::{BUCKET_MEMBERSHIP_VERSION, PRE_MEMBERSHIP_VERSION, WORKBENCH_VERSION};

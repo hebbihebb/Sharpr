@@ -740,3 +740,285 @@ fn replace_with_upgrade_carries_and_undoes_workbench_link_and_missing_work_hides
         .unwrap();
     assert!(!link_missing.available);
 }
+
+// ---- Edits moved home by hand (item 48) ----
+
+use super::outside_moves::{detect, link_original, Finding, LinkRequest, LinkTarget};
+use crate::copies::Readers;
+use crate::visual_search::search::Vectors;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+impl Fixture {
+    /// What a fingerprint pass would record for `path`.
+    fn fingerprint(&self, path: &Path) -> String {
+        let (size, mtime) = crate::fingerprint::file_stamp(&fs::metadata(path).unwrap());
+        let hash = crate::fingerprint::hash_file(path).unwrap();
+        self.index
+            .store_fingerprints(&[(path.to_path_buf(), size, mtime, hash.clone())])
+            .unwrap();
+        hash
+    }
+
+    fn make_workbench(&self, name: &str) -> Workbench {
+        fs::create_dir_all(self.scope.root.join(name)).unwrap();
+        discover(&self.index, &self.scope)
+            .unwrap()
+            .into_iter()
+            .map(|listing| listing.workbench)
+            .find(|workbench| workbench.folder.path.ends_with(name))
+            .unwrap()
+    }
+
+    /// An edit made in `Work/<bench>`, fingerprinted there, then moved by a
+    /// file manager into `Wallpapers/`.
+    fn moved_edit(&self, bench: &str, name: &str, bytes: &[u8]) -> PathBuf {
+        let made = self.source(&format!("Work/{bench}/{name}"), bytes);
+        self.fingerprint(&made);
+        let home = self.scope.library_roots[0].join("Wallpapers").join(name);
+        fs::create_dir_all(home.parent().unwrap()).unwrap();
+        fs::rename(&made, &home).unwrap();
+        self.fingerprint(&home);
+        home
+    }
+
+    fn findings_with(&self, vectors: &[(&str, [f32; 2])]) -> Vec<Finding> {
+        let vectors: Vectors = Arc::new(
+            vectors
+                .iter()
+                .map(|(hash, vector)| (hash.to_string(), vector.to_vec()))
+                .collect::<HashMap<_, _>>(),
+        );
+        let read = Readers {
+            size_of: &|_| None,
+            tiny: &|_| Some(vec![0; 3]),
+            canceled: &|| false,
+            progress: &|_, _| {},
+        };
+        detect(&self.index, &self.scope, &|| vectors.clone(), &read).unwrap()
+    }
+
+    fn findings(&self) -> Vec<Finding> {
+        self.findings_with(&[])
+    }
+
+    fn link(&self, finding: &Finding, target: LinkTarget) -> Result<SentHome, String> {
+        link_original(
+            &self.index,
+            &self.tags,
+            &LinkRequest {
+                scope: self.scope.clone(),
+                finding: finding.clone(),
+                target,
+            },
+        )
+    }
+}
+
+#[test]
+fn a_moved_edit_beside_its_original_is_found_by_name_and_linked_with_undo() {
+    let f = Fixture::new();
+    let bench = f.make_workbench("tower");
+    let original = f.source("Wallpapers/tower.jpg", b"original bytes");
+    f.fingerprint(&original);
+    let winner = f.moved_edit("tower", "tower-upscaled.png", b"edited bytes");
+    let bucket = f.bucket(&[&original]);
+
+    let findings = f.findings();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    let finding = &findings[0];
+    assert_eq!((&finding.winner, &finding.original), (&winner, &original));
+    assert_eq!(finding.workbenches, vec![bench.clone()]);
+    assert_eq!(finding.copy_in_work, None);
+
+    let sent = f
+        .link(finding, LinkTarget::Existing(bench.clone()))
+        .unwrap();
+    let placed = bench.folder.path.join("originals/tower.jpg");
+    assert!(!original.exists());
+    assert_eq!(fs::read(&placed).unwrap(), b"original bytes");
+    assert_eq!(fs::read(&winner).unwrap(), b"edited bytes");
+    assert_eq!(f.members(bucket), vec![winner.clone()]);
+    let link = f.index.workbench_link_for_path(&winner).unwrap().unwrap();
+    assert_eq!(link.workbench.id, bench.id);
+    assert_eq!(link.link.original_path, original);
+    assert!(f.index.pending_workbench_moves().unwrap().is_empty());
+    assert!(f.findings().is_empty(), "linked pairs are not asked again");
+
+    undo_send_home(&f.index, &f.tags, &f.scope, &sent).unwrap();
+    assert_eq!(fs::read(&original).unwrap(), b"original bytes");
+    assert_eq!(fs::read(&winner).unwrap(), b"edited bytes");
+    assert!(!placed.exists());
+    assert!(bench.folder.path.is_dir());
+    assert!(!bench.folder.path.join("originals").exists());
+    assert_eq!(f.members(bucket), vec![original.clone()]);
+    assert!(f.index.workbench_link_for_path(&winner).unwrap().is_none());
+    assert_eq!(f.findings().len(), 1, "undone, so it is asked again");
+}
+
+#[test]
+fn vectors_decide_over_names_and_pictures_unrelated_to_work_are_never_flagged() {
+    let f = Fixture::new();
+    f.make_workbench("harbour");
+    let original = f.source("Wallpapers/harbour.jpg", b"original");
+    let winner = f.moved_edit("harbour", "ChatGPT Image 4.png", b"edit");
+    let (a, b) = (f.fingerprint(&original), f.fingerprint(&winner));
+    // The names share nothing: without vectors there is no honest guess.
+    assert!(f.findings().is_empty());
+    let alike = f.findings_with(&[(a.as_str(), [1.0, 0.0]), (b.as_str(), [1.0, 0.0])]);
+    assert_eq!(alike.len(), 1);
+    assert_eq!((&alike[0].winner, &alike[0].original), (&winner, &original));
+
+    // Related names that look nothing alike are not flagged.
+    let f = Fixture::new();
+    f.make_workbench("pier");
+    let original = f.source("Wallpapers/pier.jpg", b"original");
+    let winner = f.moved_edit("pier", "pier-final.png", b"edit");
+    let (a, b) = (f.fingerprint(&original), f.fingerprint(&winner));
+    assert!(f
+        .findings_with(&[(a.as_str(), [1.0, 0.0]), (b.as_str(), [0.0, 1.0])])
+        .is_empty());
+
+    // Variants that never had anything to do with Work stay unremarked.
+    let f = Fixture::new();
+    for (name, bytes) in [("sea.jpg", b"one"), ("sea-final.jpg", b"two")] {
+        let path = f.source(&format!("Wallpapers/{name}"), bytes);
+        f.fingerprint(&path);
+    }
+    assert!(f.findings().is_empty());
+}
+
+#[test]
+fn keep_both_is_remembered_for_that_pair_even_after_a_rename() {
+    let f = Fixture::new();
+    f.make_workbench("dune");
+    let original = f.source("Wallpapers/dune.jpg", b"original");
+    f.fingerprint(&original);
+    let winner = f.moved_edit("dune", "dune-final.png", b"edit");
+    let finding = f.findings().remove(0);
+    f.index
+        .keep_both_images(
+            &finding.winner_fingerprint,
+            &finding.original_fingerprint,
+            winner.parent().unwrap(),
+        )
+        .unwrap();
+    assert!(f.findings().is_empty());
+    let renamed = winner.with_file_name("dune-final-2.png");
+    fs::rename(&winner, &renamed).unwrap();
+    f.fingerprint(&renamed);
+    assert!(f.findings().is_empty());
+    // A third variant is its own question.
+    let third = f.moved_edit("dune", "dune-relight.png", b"another edit");
+    let findings = f.findings();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].winner, third);
+}
+
+#[test]
+fn a_copy_taken_out_of_work_is_reported_and_the_work_copy_is_left_alone() {
+    let f = Fixture::new();
+    let bench = f.make_workbench("reef");
+    let original = f.source("Wallpapers/reef.jpg", b"original");
+    f.fingerprint(&original);
+    let inside = f.source("Work/reef/reef-final.png", b"edit");
+    f.fingerprint(&inside);
+    let outside = f.source("Wallpapers/reef-final.png", b"edit");
+    f.fingerprint(&outside);
+    let finding = f.findings().remove(0);
+    assert_eq!(finding.winner, outside);
+    assert_eq!(finding.copy_in_work, Some(inside.clone()));
+    f.link(&finding, LinkTarget::Existing(bench)).unwrap();
+    assert_eq!(fs::read(&inside).unwrap(), b"edit");
+    assert_eq!(fs::read(&outside).unwrap(), b"edit");
+}
+
+#[test]
+fn several_possible_workbenches_are_all_offered() {
+    let f = Fixture::new();
+    let first = f.make_workbench("one");
+    let second = f.make_workbench("two");
+    let original = f.source("Wallpapers/cliff.jpg", b"original");
+    f.fingerprint(&original);
+    let copy = f.source("Work/two/cliff-final.png", b"edit");
+    f.fingerprint(&copy);
+    f.moved_edit("one", "cliff-final.png", b"edit");
+    let finding = f.findings().remove(0);
+    let ids: Vec<i64> = finding.workbenches.iter().map(|w| w.id).collect();
+    assert_eq!(ids, vec![first.id, second.id]);
+}
+
+#[test]
+fn linking_with_no_workbench_makes_one_and_undo_takes_it_away_again() {
+    let f = Fixture::new();
+    let original = f.source("Wallpapers/glacier.jpg", b"original");
+    f.fingerprint(&original);
+    let winner = f.source("Wallpapers/glacier-final.png", b"edit");
+    f.fingerprint(&winner);
+    let finding = Finding {
+        winner: winner.clone(),
+        original: original.clone(),
+        winner_fingerprint: f.fingerprint(&winner),
+        original_fingerprint: f.fingerprint(&original),
+        workbenches: Vec::new(),
+        copy_in_work: None,
+    };
+    let sent = f.link(&finding, LinkTarget::New).unwrap();
+    let made = f.scope.root.join("glacier");
+    assert!(made.join("originals/glacier.jpg").is_file());
+    undo_send_home(&f.index, &f.tags, &f.scope, &sent).unwrap();
+    assert!(original.is_file() && winner.is_file());
+    assert!(!made.exists());
+}
+
+#[test]
+fn a_changed_or_disabled_pair_is_not_touched() {
+    let f = Fixture::new();
+    let bench = f.make_workbench("moor");
+    let original = f.source("Wallpapers/moor.jpg", b"original");
+    f.fingerprint(&original);
+    f.moved_edit("moor", "moor-final.png", b"edit");
+    let finding = f.findings().remove(0);
+
+    let mut disabled = f.scope.clone();
+    disabled.disabled = vec![original.parent().unwrap().to_path_buf()];
+    let read = Readers {
+        size_of: &|_| None,
+        tiny: &|_| None,
+        canceled: &|| false,
+        progress: &|_, _| {},
+    };
+    assert!(detect(&f.index, &disabled, &|| Default::default(), &read)
+        .unwrap()
+        .is_empty());
+
+    fs::write(&original, b"saved over").unwrap();
+    assert!(f.findings().is_empty(), "stale until fingerprinted again");
+    assert!(f
+        .link(&finding, LinkTarget::Existing(bench.clone()))
+        .is_err());
+    assert_eq!(fs::read(&original).unwrap(), b"saved over");
+    assert!(!bench.folder.path.join("originals").exists());
+}
+
+#[test]
+fn a_work_image_edited_in_place_keeps_its_bucket() {
+    let f = Fixture::new();
+    let path = f.source("Work/fog/fog.png", b"before");
+    let old = f.fingerprint(&path);
+    let bucket = f
+        .index
+        .create_collection("test", None, "Keep", &[], None, None)
+        .unwrap()
+        .id;
+    f.index
+        .add_bucket_members(bucket, &[(path.clone(), Some(old))])
+        .unwrap();
+    fs::write(&path, b"after").unwrap();
+    let (size, mtime) = crate::fingerprint::file_stamp(&fs::metadata(&path).unwrap());
+    let new = crate::fingerprint::hash_file(&path).unwrap();
+    f.index.record_edit(&path, size, mtime, &new).unwrap();
+    let members = f.index.bucket_members(&[bucket]).unwrap();
+    assert_eq!(members[0].last_path, path);
+    assert_eq!(members[0].fingerprint.as_deref(), Some(new.as_str()));
+}

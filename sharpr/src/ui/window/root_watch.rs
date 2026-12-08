@@ -2,21 +2,35 @@
 //! image made outside Sharpr, or a destination folder made in the Move to
 //! Folder chooser. File-system events from the roots and the folders the
 //! sidebar lists, plus a look when the window gets the focus back, ask for
-//! one debounced pass: the sidebar lists the folders again, the fingerprint
-//! and visual-search passes are requested, and images that appeared in the
-//! open folder are added to it. Roots on a network are left to the focus
-//! look, since polling them would cost more than it gives. Nothing here
-//! touches a file.
-use std::collections::HashMap;
+//! one debounced pass: the sidebar lists the folders again and the
+//! fingerprint and visual-search passes are requested. Roots on a network are
+//! left to the focus look, since polling them would cost more than it gives.
+//!
+//! A second, quicker pass reconciles the images being shown with the disk
+//! (`workbench::reconcile`): edits made in place, images that arrived in the
+//! open folder or Workbench (including its subfolders) and images that are
+//! gone. Every read happens on a worker. Nothing here touches a file.
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use super::*;
+use crate::workbench::reconcile::{self, Changes, Look, Tracker, Watched};
 
 /// Quiet time after the last event before the pass runs, so a copy of many
 /// files or a download that keeps growing is one pass.
 const QUIET: Duration = Duration::from_millis(1500);
 /// A steady stream of events still gets a pass this often.
 const LONGEST_WAIT: Duration = Duration::from_secs(10);
+/// While every event is inside Work, where generators write hundreds of
+/// images, the open Workbench is kept current by the view pass and the
+/// whole-library pass can wait.
+const LONGEST_WAIT_IN_WORK: Duration = Duration::from_secs(30);
+/// Quiet time before the shown images are looked at again, and how often a
+/// steady stream of events still gets a look.
+const VIEW_QUIET: Duration = Duration::from_millis(400);
+const VIEW_LONGEST_WAIT: Duration = Duration::from_secs(1);
+/// New rows are looked at soon, to remember the version each one has.
+pub(super) const VIEW_AFTER_ROWS: Duration = Duration::from_millis(250);
 /// A file job knows exactly what it changed, so it need not wait long.
 const AFTER_FILE_JOB: Duration = Duration::from_millis(300);
 /// Getting the focus back looks again, but not more often than this.
@@ -33,30 +47,74 @@ pub(super) struct RootWatch {
     last_pass: Option<Instant>,
     /// The window lost the focus since it last had it.
     away: bool,
+    /// Every event since the last pass was inside Work.
+    only_work: bool,
+    view: ViewWatch,
+    /// Names that may be new folders, waiting for a worker to say.
+    maybe_folders: Vec<PathBuf>,
 }
 
-/// Whether an event on `path` (and `other`, where a file was renamed or moved
-/// into view) can add or remove a folder or an image. Hidden names are
-/// ignored, as the folder scan skips them; a file that is not an image only
-/// counts if it is a folder that just appeared. A removed folder with a dot
-/// in its name is not told from a removed file, so it waits for the focus look.
-fn is_relevant(
-    event: gio::FileMonitorEvent,
-    path: &Path,
-    other: Option<&Path>,
-    is_dir: impl Fn(&Path) -> bool,
-) -> bool {
+#[derive(Default)]
+struct ViewWatch {
+    tracker: Tracker,
+    timer: Option<glib::SourceId>,
+    first_asked: Option<Instant>,
+    /// The next look lists the folders too, not only the shown rows.
+    list: bool,
+    running: bool,
+    /// Monitors on the open Workbench and its subfolders.
+    monitors: HashMap<PathBuf, gio::FileMonitor>,
+}
+
+/// What a file-system event can mean, judged by names alone: nothing here
+/// reads the disk, as it runs on the GTK thread for every event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Meaning {
+    Nothing,
+    /// An image is being written; look again once it is quiet.
+    Writing,
+    /// An image appeared, finished being written, or went.
+    Images,
+    /// A name that is a new folder only a worker can tell.
+    MaybeNewFolder,
+    /// A name that went, which was a folder if Sharpr knows it as one.
+    MaybeGoneFolder,
+}
+
+/// Judges an event on `path` (and `other`, where a file was renamed or moved
+/// into view). Hidden names are ignored, as the folder scan skips them.
+fn meaning(event: gio::FileMonitorEvent, path: &Path, other: Option<&Path>) -> Meaning {
     use gio::FileMonitorEvent as Event;
-    let appears = match event {
-        Event::Created | Event::MovedIn | Event::Renamed => true,
-        Event::Deleted | Event::MovedOut | Event::ChangesDoneHint => false,
-        _ => return false,
+    let visible = |path: &Path| {
+        path.file_name()
+            .is_some_and(|name| !crate::model::walk::is_hidden(name))
     };
-    let counts = |path: &Path| {
-        let hidden = path.file_name().is_none_or(crate::model::walk::is_hidden);
-        !hidden && (LibraryManager::is_image(path) || (appears && is_dir(path)))
-    };
-    counts(path) || other.is_some_and(counts)
+    let image = |path: &Path| visible(path) && LibraryManager::is_image(path);
+    if event == Event::Changed {
+        return if image(path) {
+            Meaning::Writing
+        } else {
+            Meaning::Nothing
+        };
+    }
+    let appears = matches!(event, Event::Created | Event::MovedIn | Event::Renamed);
+    let goes = matches!(event, Event::Deleted | Event::MovedOut | Event::Renamed);
+    if !appears && !goes && event != Event::ChangesDoneHint {
+        return Meaning::Nothing;
+    }
+    if image(path) || other.is_some_and(image) {
+        return Meaning::Images;
+    }
+    // A rename's new name is what appeared.
+    let candidate = other.unwrap_or(path);
+    let folder_like = visible(candidate) && !reconcile::is_unfinished_name(candidate);
+    if appears && folder_like {
+        Meaning::MaybeNewFolder
+    } else if goes && visible(path) {
+        Meaning::MaybeGoneFolder
+    } else {
+        Meaning::Nothing
+    }
 }
 
 impl SharprWindow {
@@ -70,6 +128,15 @@ impl SharprWindow {
                 }
             });
         }
+        let store = self.app_state().borrow().library.store.clone();
+        let weak = self.downgrade();
+        store.connect_items_changed(move |_, _, _, added| {
+            if added > 0 {
+                if let Some(window) = weak.upgrade() {
+                    window.schedule_view_look(VIEW_AFTER_ROWS, false);
+                }
+            }
+        });
         self.connect_is_active_notify(|window| {
             let mut watch = window.imp().root_watch.borrow_mut();
             if !window.is_active() {
@@ -95,7 +162,12 @@ impl SharprWindow {
         if let Some(timer) = watch.timer.take() {
             timer.remove();
         }
-        let delay = if first.elapsed() >= LONGEST_WAIT {
+        let longest = if watch.only_work {
+            LONGEST_WAIT_IN_WORK
+        } else {
+            LONGEST_WAIT
+        };
+        let delay = if first.elapsed() >= longest {
             Duration::ZERO
         } else {
             delay
@@ -107,6 +179,7 @@ impl SharprWindow {
                 let mut watch = window.imp().root_watch.borrow_mut();
                 watch.timer = None;
                 watch.first_asked = None;
+                watch.only_work = false;
                 watch.last_pass = Some(Instant::now());
             }
             window.roots_changed();
@@ -121,66 +194,457 @@ impl SharprWindow {
         }
         self.library_scope_changed();
         self.refresh_table_files();
-        self.add_images_found_in_open_folder();
+        self.schedule_view_look(Duration::ZERO, true);
     }
 
-    /// Lists the open folder on a worker and adds the images the view does not
-    /// have, the way a file job's results are added: no reload, selection and
-    /// scheduler untouched.
-    fn add_images_found_in_open_folder(&self) {
-        let folder = {
+    /// Asks for a look at the shown images after `delay` of quiet. `list`
+    /// also looks for arrivals in the open folder or Workbench.
+    pub(super) fn schedule_view_look(&self, delay: Duration, list: bool) {
+        let mut watch = self.imp().root_watch.borrow_mut();
+        let view = &mut watch.view;
+        view.list |= list;
+        let first = *view.first_asked.get_or_insert_with(Instant::now);
+        if let Some(timer) = view.timer.take() {
+            timer.remove();
+        }
+        let delay = delay.min(VIEW_LONGEST_WAIT.saturating_sub(first.elapsed()));
+        let weak = self.downgrade();
+        view.timer = Some(glib::timeout_add_local_once(delay, move || {
+            let Some(window) = weak.upgrade() else { return };
+            {
+                let mut watch = window.imp().root_watch.borrow_mut();
+                watch.view.timer = None;
+                watch.view.first_asked = None;
+            }
+            window.look_at_view();
+        }));
+    }
+
+    /// The view being shown, or `None` when it must not be touched now.
+    fn watched_view(&self) -> Option<(ViewScope, Watched)> {
+        let (scope, folder, loading) = {
             let st = self.imp().state.borrow();
-            match &st.scope {
-                ViewScope::Folder(folder)
-                    if st.library.current_folder.as_deref() == Some(folder.as_path())
-                        && !st.library.is_loading_folder() =>
-                {
-                    folder.clone()
-                }
-                _ => return,
+            let scope = self
+                .table_browse_scope()
+                .unwrap_or_else(|| st.scope.clone());
+            (
+                scope,
+                st.library.current_folder.clone(),
+                st.library.is_loading_folder(),
+            )
+        };
+        // Compare holds its two images; a folder being loaded lists itself.
+        if scope == ViewScope::Compare || loading {
+            return None;
+        }
+        // Search results only lose or refresh rows.
+        let searching = self.imp().browse_snapshot.borrow().is_some();
+        let watched = match &scope {
+            ViewScope::Folder(path) if !searching && folder.as_ref() == Some(path) => {
+                Watched::Folder(path.clone())
+            }
+            ViewScope::Workbench(_) if !searching => match self.opened_workbench(&scope) {
+                Some(workbench) => Watched::Workbench(self.workbench_scope(), workbench),
+                None => Watched::Rows,
+            },
+            _ => Watched::Rows,
+        };
+        Some((scope, watched))
+    }
+
+    fn shown_paths(&self) -> Vec<PathBuf> {
+        let st = self.imp().state.borrow();
+        (0..st.library.image_count())
+            .filter_map(|index| st.library.entry_at(index))
+            .map(|entry| entry.path())
+            .collect()
+    }
+
+    fn look_at_view(&self) {
+        self.refresh_outside_notice();
+        // A job knows what it changed; look once it is done.
+        let busy = !self.imp().file_jobs_pending.borrow().is_empty();
+        if busy || self.imp().root_watch.borrow().view.running {
+            self.schedule_view_look(VIEW_QUIET, false);
+            return;
+        }
+        let Some((scope, watched)) = self.watched_view() else {
+            return;
+        };
+        // A Workbench not watched yet is listed to find its folders.
+        let unwatched = match &watched {
+            Watched::Workbench(_, workbench) => !self
+                .imp()
+                .root_watch
+                .borrow()
+                .view
+                .monitors
+                .contains_key(&workbench.folder.path),
+            _ => {
+                self.drop_view_monitors();
+                false
             }
         };
+        let list = {
+            let mut watch = self.imp().root_watch.borrow_mut();
+            watch.view.running = true;
+            std::mem::take(&mut watch.view.list) || unwatched
+        };
+        let shown = self.shown_paths();
         let (tx, rx) = async_channel::bounded(1);
-        let listing = folder.clone();
+        let looking = shown.clone();
+        let target = watched.clone();
         let spawned = std::thread::Builder::new()
-            .name("open-folder-listing".into())
+            .name("view-reconcile".into())
             .spawn(move || {
-                let images: Vec<PathBuf> = std::fs::read_dir(&listing)
+                let _ = tx.send_blocking(reconcile::look(&looking, &target, list));
+            });
+        if spawned.is_err() {
+            self.imp().root_watch.borrow_mut().view.running = false;
+            return;
+        }
+        let weak = self.downgrade();
+        glib::MainContext::default().spawn_local(async move {
+            let look = rx.recv().await;
+            let Some(window) = weak.upgrade() else { return };
+            window.imp().root_watch.borrow_mut().view.running = false;
+            let Ok(look) = look else { return };
+            if window.watched_view().map(|(now, _)| now) != Some(scope.clone()) {
+                window.schedule_view_look(VIEW_QUIET, list);
+                return;
+            }
+            window.apply_look(&scope, &watched, &shown, look, list);
+        });
+    }
+
+    fn apply_look(
+        &self,
+        scope: &ViewScope,
+        watched: &Watched,
+        shown: &[PathBuf],
+        look: Look,
+        listed: bool,
+    ) {
+        let changes =
+            self.imp()
+                .root_watch
+                .borrow_mut()
+                .view
+                .tracker
+                .observe(shown, &look, Instant::now());
+        let Changes {
+            changed,
+            arrived,
+            removed,
+            again,
+        } = changes;
+        // A folder first seen may have received images before its monitor:
+        // look once more.
+        let mut again_listing = again && listed;
+        if let Watched::Workbench(_, workbench) = watched {
+            if listed && look.listed_ok {
+                let mut folders = look.folders.clone();
+                folders.push(workbench.folder.path.clone());
+                again_listing |= self.watch_view_folders(folders);
+            }
+        }
+        let still_shown = |paths: Vec<PathBuf>| -> Vec<PathBuf> {
+            let st = self.imp().state.borrow();
+            paths
+                .into_iter()
+                .filter(|path| st.library.index_of_path(path).is_some())
+                .collect()
+        };
+        let removed = still_shown(removed);
+        if !removed.is_empty() && !matches!(scope, ViewScope::Collection(_)) {
+            self.table_file_presence(&removed, false);
+            self.drop_paths_from_view(&removed);
+        }
+        let changed = still_shown(changed);
+        if !changed.is_empty() {
+            self.refresh_edited_images(changed);
+        }
+        if !arrived.is_empty() {
+            self.table_file_presence(&arrived, true);
+            match watched {
+                Watched::Folder(_) => self.show_new_files(arrived.clone(), |_| {}),
+                Watched::Workbench(_, workbench) => {
+                    self.add_arrived_to_workbench(workbench.id, arrived.clone());
+                }
+                Watched::Rows => {}
+            }
+        }
+        if matches!(watched, Watched::Workbench(..)) && !(arrived.is_empty() && removed.is_empty())
+        {
+            self.refresh_workbenches();
+        }
+        if again || again_listing {
+            self.schedule_view_look(reconcile::SETTLE + Duration::from_millis(20), again_listing);
+        }
+    }
+
+    /// Monitors the open Workbench's folders. `true` if one is newly watched.
+    fn watch_view_folders(&self, folders: Vec<PathBuf>) -> bool {
+        let wanted: HashSet<PathBuf> = folders.into_iter().collect();
+        let missing: Vec<PathBuf> = {
+            let mut watch = self.imp().root_watch.borrow_mut();
+            watch.view.monitors.retain(|folder, monitor| {
+                let keep = wanted.contains(folder);
+                if !keep {
+                    monitor.cancel();
+                }
+                keep
+            });
+            wanted
+                .into_iter()
+                .filter(|folder| !watch.view.monitors.contains_key(folder))
+                .collect()
+        };
+        let mut added = false;
+        for folder in missing {
+            if let Some(monitor) = self.monitor_folder(&folder) {
+                self.imp()
+                    .root_watch
+                    .borrow_mut()
+                    .view
+                    .monitors
+                    .insert(folder, monitor);
+                added = true;
+            }
+        }
+        added
+    }
+
+    fn drop_view_monitors(&self) {
+        for (_, monitor) in self.imp().root_watch.borrow_mut().view.monitors.drain() {
+            monitor.cancel();
+        }
+    }
+
+    /// Reads edited images again on a worker, then replaces what was decoded
+    /// from their old bytes: filmstrip, viewer and table. A Work image keeps
+    /// its buckets, which a re-link would otherwise give to a copy of the old
+    /// bytes. The passes run again afterwards.
+    fn refresh_edited_images(&self, paths: Vec<PathBuf>) {
+        if let Some(service) = self.imp().fingerprints.borrow().as_ref() {
+            service.invalidate();
+        }
+        let (index, work) = {
+            let st = self.imp().state.borrow();
+            (st.library_index.clone(), st.settings.workbench_root())
+        };
+        let (tx, rx) = async_channel::bounded(1);
+        let spawned = std::thread::Builder::new()
+            .name("edited-images".into())
+            .spawn(move || {
+                let mut cache = rustc_hash::FxHashMap::default();
+                let read: Vec<_> = paths
                     .into_iter()
-                    .flatten()
-                    .filter_map(Result::ok)
-                    .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-                    .map(|entry| entry.path())
-                    .filter(|path| {
-                        LibraryManager::is_image(path)
-                            && path
-                                .file_name()
-                                .is_some_and(|name| !crate::model::walk::is_hidden(name))
+                    .map(|path| {
+                        let data = LibraryManager::cached_image_data_static(&path, &mut cache);
+                        let meta = std::fs::metadata(&path).ok();
+                        let modified = meta.as_ref().map(std::os::unix::fs::MetadataExt::mtime);
+                        if let (Some(index), Some(meta), true) =
+                            (&index, &meta, path.starts_with(&work))
+                        {
+                            let (size, mtime_ns) = crate::fingerprint::file_stamp(meta);
+                            let recorded = crate::fingerprint::hash_file(&path)
+                                .map_err(|error| error.to_string())
+                                .and_then(|hash| {
+                                    index
+                                        .record_edit(&path, size, mtime_ns, &hash)
+                                        .map_err(|error| error.to_string())
+                                });
+                            if let Err(error) = recorded {
+                                crate::bench_warn!(
+                                    "reconcile.record_edit.fail",
+                                    serde_json::json!({"error": error}),
+                                );
+                            }
+                        }
+                        (path, data, modified)
                     })
                     .collect();
-                let _ = tx.send_blocking(images);
+                let _ = tx.send_blocking(read);
             });
         if spawned.is_err() {
             return;
         }
         let weak = self.downgrade();
         glib::MainContext::default().spawn_local(async move {
-            let Ok(listed) = rx.recv().await else { return };
+            let Ok(read) = rx.recv().await else { return };
             let Some(window) = weak.upgrade() else { return };
-            let new: Vec<PathBuf> = {
-                let st = window.imp().state.borrow();
-                if st.scope != ViewScope::Folder(folder.clone()) {
-                    return;
+            let comparing = window.imp().state.borrow().scope == ViewScope::Compare;
+            for (path, data, modified) in &read {
+                window
+                    .imp()
+                    .state
+                    .borrow_mut()
+                    .library
+                    .refresh_edited(path, data, *modified);
+                // The rows kept for when a search closes are other objects.
+                if let Some(snapshot) = window.imp().browse_snapshot.borrow().as_ref() {
+                    for entry in snapshot.entries.iter().filter(|e| e.path() == *path) {
+                        crate::model::library::reset_edited_entry(entry, data, *modified);
+                    }
                 }
-                listed
-                    .into_iter()
-                    .filter(|path| st.library.index_of_path(path).is_none())
-                    .filter(|path| !window.imp().file_jobs_pending.borrow().contains(path))
-                    .collect()
-            };
-            if !new.is_empty() {
-                window.show_new_files(new, |_| {});
+                let filmstrip = window.imp().filmstrip.borrow().clone();
+                if let Some(filmstrip) = filmstrip {
+                    filmstrip.mark_thumbnail_ready(path);
+                }
+                let viewer = window.imp().viewer.borrow().clone();
+                if let (Some(viewer), false) = (viewer, comparing) {
+                    viewer.reload_if_shown(path);
+                }
             }
+            window.refresh_table_files();
+            window.library_scope_changed();
+        });
+    }
+
+    /// Adds images that arrived in the open Workbench to its rows, without
+    /// reloading it, and hands them on.
+    fn add_arrived_to_workbench(&self, workbench_id: i64, paths: Vec<PathBuf>) {
+        let (tx, rx) = async_channel::bounded(1);
+        let spawned = std::thread::Builder::new()
+            .name("arrived-rows".into())
+            .spawn(move || {
+                let mut cache = rustc_hash::FxHashMap::default();
+                let rows: Vec<_> = paths
+                    .into_iter()
+                    .map(|path| {
+                        let data = LibraryManager::cached_image_data_static(&path, &mut cache);
+                        (path, data)
+                    })
+                    .collect();
+                let _ = tx.send_blocking(rows);
+            });
+        if spawned.is_err() {
+            return;
+        }
+        let weak = self.downgrade();
+        glib::MainContext::default().spawn_local(async move {
+            let Ok(rows) = rx.recv().await else { return };
+            let Some(window) = weak.upgrade() else { return };
+            let open = ViewScope::Workbench(workbench_id);
+            if window.watched_view().map(|(scope, _)| scope) != Some(open)
+                || window.imp().browse_snapshot.borrow().is_some()
+            {
+                return;
+            }
+            let Some(filmstrip) = window.imp().filmstrip.borrow().clone() else {
+                return;
+            };
+            let (added, was_empty) = {
+                let state = window.app_state();
+                let mut st = state.borrow_mut();
+                let was_empty = st.library.image_count() == 0;
+                let added = filmstrip.with_quiet_selection(|| st.library.insert_arrived(&rows));
+                (added, was_empty)
+            };
+            if added == 0 {
+                return;
+            }
+            filmstrip.rows_added();
+            if was_empty {
+                window.app_state().borrow_mut().library.selected_index = Some(0);
+                filmstrip.navigate_to(0);
+                let viewer = window.imp().viewer.borrow().clone();
+                if let Some(viewer) = viewer {
+                    viewer.load_image(rows[0].0.clone());
+                }
+            }
+            let paths: Vec<PathBuf> = rows.into_iter().map(|(path, _)| path).collect();
+            window.workbench_arrived_paths(workbench_id, &paths);
+        });
+    }
+
+    /// New images in the open Workbench, already in its rows. Table Mode's
+    /// Arrived tray takes them from here.
+    pub(super) fn workbench_arrived_paths(&self, _workbench_id: i64, _paths: &[PathBuf]) {
+        self.refresh_table_files();
+    }
+
+    fn monitor_folder(&self, folder: &Path) -> Option<gio::FileMonitor> {
+        let monitor = gio::File::for_path(folder)
+            .monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE)
+            .ok()?;
+        let weak = self.downgrade();
+        monitor.connect_changed(move |_, file, other, event| {
+            let Some(path) = file.path() else { return };
+            let other = other.and_then(|other| other.path());
+            if let Some(window) = weak.upgrade() {
+                window.file_event(event, &path, other.as_deref());
+            }
+        });
+        Some(monitor)
+    }
+
+    fn file_event(&self, event: gio::FileMonitorEvent, path: &Path, other: Option<&Path>) {
+        match meaning(event, path, other) {
+            Meaning::Nothing => {}
+            // Still being written: the passes wait for it to finish.
+            Meaning::Writing => self.schedule_view_look(VIEW_QUIET, true),
+            Meaning::Images => self.files_changed(path),
+            Meaning::MaybeNewFolder => self.check_maybe_folder(other.unwrap_or(path).to_path_buf()),
+            Meaning::MaybeGoneFolder => {
+                let known = {
+                    let watch = self.imp().root_watch.borrow();
+                    watch.monitors.contains_key(path) || watch.view.monitors.contains_key(path)
+                } || self
+                    .shown_paths()
+                    .iter()
+                    .any(|shown| shown.starts_with(path));
+                if known {
+                    self.files_changed(path);
+                }
+            }
+        }
+    }
+
+    fn files_changed(&self, path: &Path) {
+        if let Some(service) = self.imp().fingerprints.borrow().as_ref() {
+            service.invalidate();
+        }
+        let in_work = path.starts_with(self.app_state().borrow().settings.workbench_root());
+        {
+            let mut watch = self.imp().root_watch.borrow_mut();
+            watch.only_work = in_work && (watch.first_asked.is_none() || watch.only_work);
+        }
+        self.schedule_view_look(VIEW_QUIET, true);
+        self.schedule_roots_changed(QUIET);
+    }
+
+    /// Asks a worker which of the names that appeared are folders, in one
+    /// batch however many arrive together.
+    fn check_maybe_folder(&self, path: PathBuf) {
+        let first = {
+            let mut watch = self.imp().root_watch.borrow_mut();
+            watch.maybe_folders.push(path);
+            watch.maybe_folders.len() == 1
+        };
+        if !first {
+            return;
+        }
+        let weak = self.downgrade();
+        glib::timeout_add_local_once(Duration::from_millis(200), move || {
+            let Some(window) = weak.upgrade() else { return };
+            let names = std::mem::take(&mut window.imp().root_watch.borrow_mut().maybe_folders);
+            let (tx, rx) = async_channel::bounded(1);
+            let spawned = std::thread::Builder::new()
+                .name("new-folders".into())
+                .spawn(move || {
+                    let _ = tx.send_blocking(names.into_iter().find(|name| name.is_dir()));
+                });
+            if spawned.is_err() {
+                return;
+            }
+            let weak = window.downgrade();
+            glib::MainContext::default().spawn_local(async move {
+                if let (Ok(Some(folder)), Some(window)) = (rx.recv().await, weak.upgrade()) {
+                    window.files_changed(&folder);
+                }
+            });
         });
     }
 
@@ -253,35 +717,28 @@ impl SharprWindow {
                 .is_some_and(|root| watch.local_roots.get(root).copied().unwrap_or(false))
         };
         let wanted: Vec<PathBuf> = wanted.into_iter().filter(local).collect();
-        let mut watch = self.imp().root_watch.borrow_mut();
-        watch.monitors.retain(|folder, monitor| {
-            let keep = wanted.contains(folder);
-            if !keep {
-                monitor.cancel();
-            }
-            keep
-        });
-        for folder in wanted {
-            if watch.monitors.contains_key(&folder) {
-                continue;
-            }
-            let monitor = gio::File::for_path(&folder)
-                .monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE);
-            let Ok(monitor) = monitor else { continue };
-            let weak = self.downgrade();
-            monitor.connect_changed(move |_, file, other, event| {
-                let Some(path) = file.path() else { return };
-                let other = other.and_then(|other| other.path());
-                if is_relevant(event, &path, other.as_deref(), Path::is_dir) {
-                    if let Some(window) = weak.upgrade() {
-                        if let Some(service) = window.imp().fingerprints.borrow().as_ref() {
-                            service.invalidate();
-                        }
-                        window.schedule_roots_changed(QUIET);
-                    }
+        let missing: Vec<PathBuf> = {
+            let mut watch = self.imp().root_watch.borrow_mut();
+            watch.monitors.retain(|folder, monitor| {
+                let keep = wanted.contains(folder);
+                if !keep {
+                    monitor.cancel();
                 }
+                keep
             });
-            watch.monitors.insert(folder, monitor);
+            wanted
+                .into_iter()
+                .filter(|folder| !watch.monitors.contains_key(folder))
+                .collect()
+        };
+        for folder in missing {
+            if let Some(monitor) = self.monitor_folder(&folder) {
+                self.imp()
+                    .root_watch
+                    .borrow_mut()
+                    .monitors
+                    .insert(folder, monitor);
+            }
         }
     }
 
@@ -291,6 +748,7 @@ impl SharprWindow {
         if let Some(service) = self.imp().fingerprints.borrow().as_ref() {
             service.invalidate();
         }
+        self.imp().root_watch.borrow_mut().only_work = false;
         self.schedule_roots_changed(AFTER_FILE_JOB);
     }
 }
@@ -300,43 +758,45 @@ mod tests {
     use super::*;
     use gio::FileMonitorEvent as Event;
 
-    fn never(_: &Path) -> bool {
-        false
+    fn one(event: Event, path: &str) -> Meaning {
+        meaning(event, Path::new(path), None)
     }
 
     #[test]
-    fn images_and_new_folders_count_and_everything_else_does_not() {
-        let is_dir = |path: &Path| path.ends_with("Trip 2024.05");
-        let a = |event, path: &str| is_relevant(event, Path::new(path), None, is_dir);
-        assert!(a(Event::Created, "/r/new.png"));
-        assert!(a(Event::MovedIn, "/r/new.JPG"));
-        assert!(a(Event::Deleted, "/r/old.webp"));
-        assert!(a(Event::ChangesDoneHint, "/r/download.jpg"));
-        assert!(a(Event::Created, "/r/Trip 2024.05"), "a folder appeared");
-        assert!(
-            !a(Event::Deleted, "/r/Trip 2024.05"),
-            "a gone folder looks like a gone file"
+    fn images_count_and_possible_folders_are_left_to_a_worker() {
+        assert_eq!(one(Event::Created, "/r/new.png"), Meaning::Images);
+        assert_eq!(one(Event::MovedIn, "/r/new.JPG"), Meaning::Images);
+        assert_eq!(one(Event::Deleted, "/r/old.webp"), Meaning::Images);
+        assert_eq!(
+            one(Event::ChangesDoneHint, "/r/download.jpg"),
+            Meaning::Images
         );
-        assert!(!a(Event::Created, "/r/notes.txt"));
-        assert!(!a(Event::Created, "/r/.hidden.png"), "hidden");
-        assert!(!a(Event::Created, "/r/.cache"), "hidden folder");
-        assert!(!a(Event::Changed, "/r/new.png"), "still being written");
-        assert!(!a(Event::AttributeChanged, "/r/new.png"));
+        assert_eq!(one(Event::Changed, "/r/edit.png"), Meaning::Writing);
+        assert_eq!(
+            one(Event::Created, "/r/Trip 2024.05"),
+            Meaning::MaybeNewFolder
+        );
+        // A folder with a dot in its name that went is not mistaken for a file.
+        assert_eq!(
+            one(Event::Deleted, "/r/seedvr.v2"),
+            Meaning::MaybeGoneFolder
+        );
+        assert_eq!(one(Event::Created, "/r/.hidden.png"), Meaning::Nothing);
+        assert_eq!(one(Event::Created, "/r/.cache"), Meaning::Nothing);
+        assert_eq!(one(Event::AttributeChanged, "/r/new.png"), Meaning::Nothing);
+        for partial in ["/r/a.png.crdownload", "/r/a.png.part", "/r/a.tmp"] {
+            assert_eq!(one(Event::Created, partial), Meaning::Nothing, "{partial}");
+            assert_eq!(one(Event::Changed, partial), Meaning::Nothing, "{partial}");
+        }
     }
 
     #[test]
     fn a_rename_counts_when_either_name_does() {
-        assert!(is_relevant(
-            Event::Renamed,
-            Path::new("/r/a.tmp"),
-            Some(Path::new("/r/a.png")),
-            never
-        ));
-        assert!(!is_relevant(
-            Event::Renamed,
-            Path::new("/r/a.tmp"),
-            Some(Path::new("/r/b.tmp")),
-            never
-        ));
+        let renamed =
+            |from: &str, to: &str| meaning(Event::Renamed, Path::new(from), Some(Path::new(to)));
+        assert_eq!(renamed("/r/a.tmp", "/r/a.png"), Meaning::Images);
+        assert_eq!(renamed("/r/a.png", "/r/a.bak"), Meaning::Images);
+        assert_eq!(renamed("/r/old", "/r/new"), Meaning::MaybeNewFolder);
+        assert_eq!(renamed("/r/a.tmp", "/r/b.tmp"), Meaning::MaybeGoneFolder);
     }
 }
