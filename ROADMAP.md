@@ -54,17 +54,17 @@ The product vision, firm requirements, workflows, UX principles, non-goals, and 
 
 ## Work Order
 
-Agents work in T3 Code. The lead agent (the session the user talks to) owns each item end to end and may delegate research, design, review and implementation to Claude, Codex (GPT) or Gemini models; it combines and verifies their results and hands the user one decision. The model and effort column is a suggestion for whoever builds the item. Each item runs on its own branch (or delegated worktree); a different provider reviews significant diffs; nothing merges, pushes or deploys without the user's acceptance (AGENTS.md).
+Agents work in T3 Code. The lead agent (the session the user talks to) owns each item end to end and may delegate research, design, review and implementation to Claude, Codex (GPT) or Gemini models; it combines and verifies their results and hands the user one decision. Each item runs on its own branch (or delegated worktree); a different provider reviews significant diffs; nothing merges, pushes or deploys without the user's acceptance (AGENTS.md).
 
 A brief states **Goal** (what must work), **Done when** (the evidence that ends the task) and **Guardrails** (what must not be damaged, plus what the agent cannot find out itself). Numbers are ids; the row order is the work order. Update this table when an item finishes or the order changes.
 
 **Standing rule (user, December 7, 2026):** no change may degrade Sharpr's current performance or abilities, and large features are proven by research and a prototype before a complicated implementation.
 
-| # | Task | Model, effort |
-| --- | --- | --- |
-| 21 | Split `SharprWindow::setup` and `filmstrip::build_ui`, piecemeal. Three extractions merged (`setup` about 2,050 → 1,465 lines); paused for a planning session with the user before any filmstrip work | Opus medium |
-| 24 | Non-UTF-8 paths. **Skipped for now by the user, October 19, 2026** | Opus high |
-| 37 | Finish leaving Libadwaita, piece by piece (D46, D58): item 36 (dark only), toasts (`ReceiptLine`), `AdwShortcutsDialog` (`KeysSheet`), filmstrip `AdwStatusPage` (`EmptyState`) and Work modal sheets (`SheetHost`) shipped in D58. Remaining Libadwaita parts to replace one by one: Preferences, Export/Rename dialogs, confirmation alerts, split views/breakpoints, and StyleManager high-contrast hook | Opus medium |
+| # | Task |
+| --- | --- |
+| 21 | Split `SharprWindow::setup` and `filmstrip::build_ui`, piecemeal. Three extractions merged (`setup` about 2,050 → 1,465 lines); paused for a planning session with the user before any filmstrip work |
+| 24 | Non-UTF-8 paths. **Skipped for now by the user, October 19, 2026** |
+| 37 | Finish leaving Libadwaita, piece by piece (D46, D58): item 36 (dark only), toasts (`ReceiptLine`), `AdwShortcutsDialog` (`KeysSheet`), filmstrip `AdwStatusPage` (`EmptyState`) and Work modal sheets (`SheetHost`) shipped in D58. Remaining Libadwaita parts to replace one by one: Preferences, Export/Rename dialogs, confirmation alerts, split views/breakpoints, and StyleManager high-contrast hook |
 
 ## Item Briefs
 
