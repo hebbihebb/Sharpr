@@ -6,3 +6,9 @@ gtk = { max-threads = 1 }
 [[profile.default.overrides]]
 filter = 'test(gtk_tests)'
 test-group = 'gtk'
+
+# Where libheif has no HEIC encoder these tests say what they left out; show it
+# even when they pass.
+[[profile.default.overrides]]
+filter = 'test(avif_and_heic)'
+success-output = "immediate"

@@ -1106,12 +1106,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         for (mime, name) in [("image/avif", "green.avif"), ("image/heif", "green.heic")] {
             let path = dir.join(name);
-            crate::visual_search::prepare::encode_with_glycin(
-                mime,
-                &path,
-                (1600, 900),
-                [20, 200, 40],
-            );
+            crate::visual_search::prepare::write_green_heif(mime, &path);
             let cache_path = thumbnail_cache_path(&path);
             let result = generate_thumbnail(&path).unwrap_or_else(|| panic!("{name}"));
             if let Some(cache_path) = cache_path {

@@ -967,12 +967,7 @@ mod tests {
     fn avif_and_heic_decode_with_their_size() {
         for (mime, name) in [("image/avif", "avif"), ("image/heif", "heic")] {
             let path = test_path("green").with_extension(name);
-            crate::visual_search::prepare::encode_with_glycin(
-                mime,
-                &path,
-                (1600, 900),
-                [20, 200, 40],
-            );
+            crate::visual_search::prepare::write_green_heif(mime, &path);
             let full = decode_image(&path, Tier::Full).unwrap();
             assert_eq!((full.width, full.height), (1600, 900), "{name}");
             let middle = ((450 * 1600 + 800) * 4) as usize;
