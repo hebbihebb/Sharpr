@@ -284,6 +284,31 @@ Don't guess on paper—and don't commit to a full rewrite before testing the two
 
 ---
 
+## 9. Measured Results (December 8, 2026 — Work Order Item 45)
+
+Both spikes were built in release mode on `gigabyte` and measured on `petabyte` (Fedora 45, AMD Radeon 780M iGPU on Mesa RADV 26.2.8 inside a private headless Mutter Wayland compositor) over the exact same 500 real library images (`.tmp/canvas-spike/images.txt`) and 5 large 53–77 MB Peek images (`.tmp/canvas-spike/large.txt`), following `.tmp/canvas-spike/protocol.md`.
+
+| Metric | Gate | GTK4 (`spike/canvas-gtk`, Radeon Vulkan) | Rune (`spike/canvas-rune`, Radeon Vulkan) |
+| --- | --- | --- | --- |
+| First full frame (500 cards, warm disk cache) | — | **155 ms** | 2,681 ms |
+| Frame work p50 / p95 / max | p95 ≤ 16.6 ms | **1.00 / 1.79 / 13.80 ms** (60 Hz interval p50 16.66 ms) — **Pass** | 8.33 / 9.10 / 18.78 ms (120 Hz interval) — **Pass** |
+| Stalls ≥ 50 ms (phases 2–5) | 0 | **0** — **Pass** | **0** — **Pass** |
+| Snapshot / draw CPU median (~100 visible) | ≤ 2.5 ms | **0.27 ms** — **Pass** | 0.81 ms — **Pass** |
+| LOD 160 → 512 ms median | ≤ 180 ms | **33.5 ms** — **Pass** | 44.0 ms — **Pass** |
+| LOD 512 → 1600 ms median | — | **50.3 ms** | 294.3 ms |
+| Peak RSS above idle (board, phases 1–5) | ≤ +220 MiB | **+186.1 MiB** (133.7 → 319.9 MiB) — **Pass** | +233.3 MiB (104.0 → 337.3 MiB; +526.3 MiB with Peek) — **Fail** |
+| RSS 2 s after leaving board | ≤ +15 MiB | +79.1 MiB (212.8 vs 133.7 MiB) — **Fail** | +94.1 MiB (198.1 vs 104.0 MiB) — **Fail** |
+| Release binary size | — | **20.4 MB** (full Sharpr app) | 52.9 MB (spike alone) |
+| Clean / incremental build on `gigabyte` | — | ~138 s clean (full Sharpr) | 103.6 s clean / 0.55 s incremental |
+
+**Notes for a future re-check (6–12 months):**
+- **GPU & renderer differences on GTK4:** on the AMD Radeon 780M iGPU (Vulkan, matching Rune), GTK4 passed 5 of 6 gates including the 220 MiB board RSS gate (+186.1 MiB). On the NVIDIA RTX 4060 dGPU under Vulkan (`GskVulkanRenderer`), NVIDIA's Vulkan driver mapped GPU memory into RSS (+966 MiB peak), while OpenGL (`GskGLRenderer`) kept RSS to +293 MiB on NVIDIA and +220.0 MiB on Radeon.
+- **Post-exit RSS (+79.1 MiB GTK4 vs +94.1 MiB Rune):** both frameworks retained ~80–94 MiB of Vulkan driver / glibc arena memory 2 s after dropping all textures. In the GTK4 spike, `malloc_trim(0)` also ran before the post-`leave()` empty frame flushed GSK's Vulkan texture references; item 49 should trim after the post-leave frame and re-measure.
+- **Rune findings:** Rune's 120 Hz pacing and headless agent tooling (`--snap`, `--tree`, `--script`) worked well, and Wayland file drag-out to Nautilus plus the portal folder picker passed on Fedora. However, Rune failed both RSS gates (already +233 MiB before Peek, +526 MiB with Peek), had 4,723 commits in 3 months with breaking API removals, left clipboard copy and inbound drag-in unverified, and would require offline Flatpak vendoring.
+- **Recommendation (December 8, 2026):** Keep **GTK4** for Workbenches and Table Mode (items 46–50). Re-run this protocol in 6–12 months if Rune stabilizes its API, Linux clipboard/DnD, and large-image memory profile.
+
+---
+
 ## Sources & Evidence Checked
 - **Sharpr codebase & docs:** [`CURRENT_TASKS.md`](../../CURRENT_TASKS.md), [`ROADMAP.md`](../../ROADMAP.md), [`product.md`](../reference/product.md), [`architecture.md`](../reference/architecture.md), [`design.md`](../reference/design.md), [`ui-gtk.md`](../reference/ui-gtk.md), [`workbenches.md`](../reference/workbenches.md), [`strata-design-and-agent-setup.md`](strata-design-and-agent-setup.md), [`Cargo.toml`](../../sharpr/Cargo.toml), and [`gtk-offscreen.py`](../../tools/gtk-offscreen.py).
 - **Strata (`lgse/strata`):** PR `#2788` (*"feat!: replace GTK4 interface with Rune"*), Rune parity plan/issues (`#2158`, `#2160`, `#2555`), and historical GTK4 issues (`#1679`, `#1958`, `#2106`, `#2175`).
