@@ -258,6 +258,17 @@ impl BrowseOptions {
 }
 
 impl SharprWindow {
+    pub(super) fn browse_has_search(&self) -> bool {
+        self.imp().browse_options.borrow().has_filters()
+            || self.imp().browse_snapshot.borrow().is_some()
+            || self
+                .imp()
+                .inline_search_entry
+                .borrow()
+                .as_ref()
+                .is_some_and(|entry| !entry.text().trim().is_empty())
+    }
+
     /// A bucket write is independent of the user's current search. Re-read
     /// membership, then rerun the latest inputs without clearing them or
     /// publishing an older worker's unfiltered snapshot.
@@ -320,6 +331,8 @@ impl SharprWindow {
                     &state.disabled_folders,
                 )
             };
+            window.imp().state.borrow_mut().bucket_members =
+                Some((id, paths.iter().cloned().collect()));
             window.capture_browse_view();
             if let Some(snapshot) = window.imp().browse_snapshot.borrow_mut().as_mut() {
                 let old: HashMap<_, _> = snapshot

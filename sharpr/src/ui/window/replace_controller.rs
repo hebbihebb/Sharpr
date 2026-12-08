@@ -74,7 +74,7 @@ impl SharprWindow {
     /// Finds the originals of the upgraded images in `source` on a worker,
     /// then shows what was found.
     pub(crate) fn replace_originals(&self, source: UpgradeSource) {
-        if file_actions_blocked(self.upcast_ref()) {
+        if !self.browse_live() {
             return;
         }
         let (index, roots, disabled) = {
@@ -85,6 +85,23 @@ impl SharprWindow {
                 st.disabled_folders.clone(),
             )
         };
+        let allowed = match &source {
+            UpgradeSource::Folder(folder) => {
+                crate::buckets::visible(folder, &roots, &disabled)
+                    && self.work_path_kind(folder) == WorkPathKind::Ordinary
+            }
+            UpgradeSource::Paths(paths) => paths
+                .iter()
+                .all(|path| crate::buckets::visible(path, &roots, &disabled)),
+            UpgradeSource::Bucket(_) => true,
+        };
+        if !allowed {
+            self.add_toast(libadwaita::Toast::new(
+                "Choose images from an enabled library folder",
+            ));
+            return;
+        }
+        let ticket = self.browse_ticket();
         let Some(index) = index else {
             self.add_toast(libadwaita::Toast::new("The library index is unavailable"));
             return;
@@ -107,6 +124,10 @@ impl SharprWindow {
                 .await
                 .unwrap_or_else(|_| Err("The search stopped unexpectedly".into()));
             let Some(window) = weak.upgrade() else { return };
+            if !window.browse_reply_is_current(&ticket) {
+                operation.complete();
+                return;
+            }
             match result {
                 Ok(found) => {
                     operation.complete();
@@ -224,11 +245,26 @@ impl SharprWindow {
             std::rc::Rc::new(picks)
         };
         alert.add_response("cancel", "Cancel");
-        let reviewable = paired + choose > 0 || !picks.is_empty();
-        if reviewable {
-            alert.add_response("review", "Review Pairs");
-            alert.set_response_appearance("review", libadwaita::ResponseAppearance::Suggested);
-            alert.set_default_response(Some("review"));
+        let ready = paired + choose > 0;
+        alert.add_response("review", "Review Pairs");
+        alert.set_response_appearance("review", libadwaita::ResponseAppearance::Suggested);
+        alert.set_default_response(Some("review"));
+        alert.set_response_enabled("review", ready);
+        for (_, check) in picks.iter() {
+            let buttons: Vec<_> = picks.iter().map(|(_, check)| check.downgrade()).collect();
+            let dialog = alert.downgrade();
+            check.connect_toggled(move |_| {
+                if let Some(dialog) = dialog.upgrade() {
+                    dialog.set_response_enabled(
+                        "review",
+                        ready
+                            || buttons
+                                .iter()
+                                .filter_map(glib::WeakRef::upgrade)
+                                .any(|check| check.is_active()),
+                    );
+                }
+            });
         }
         alert.set_close_response("cancel");
         let weak = self.downgrade();
@@ -275,6 +311,9 @@ impl SharprWindow {
     /// Opens Compare's replace mode on `items`; the choices come back for
     /// confirmation.
     pub(crate) fn review_upgrades(&self, items: Vec<ReviewItem>) {
+        if !self.browse_live() || items.is_empty() {
+            return;
+        }
         // Compare's survivors don't change the browsing selection here.
         *self.imp().compare_done.borrow_mut() = Some(Box::new(|_| {}));
         let weak = self.downgrade();
@@ -297,17 +336,9 @@ impl SharprWindow {
                 Decision::Replace {
                     original,
                     also_trash,
+                    new_stamp,
+                    original_stamp,
                 } => {
-                    let stamp = |p: &Path| {
-                        std::fs::metadata(p)
-                            .ok()
-                            .map(|m| crate::fingerprint::file_stamp(&m))
-                    };
-                    let (Some(new_stamp), Some(original_stamp)) =
-                        (stamp(&item.new), stamp(&original))
-                    else {
-                        continue;
-                    };
                     let mut line = format!("{} → replaces {}", name(&item.new), name(&original));
                     if !also_trash.is_empty() {
                         line.push_str(&format!(
@@ -362,6 +393,13 @@ impl SharprWindow {
     }
 
     pub(crate) fn run_replacements(&self, pairs: Vec<crate::upgrade::Pair>) {
+        if !self.allow_file_paths(pairs.iter().flat_map(|pair| {
+            [pair.new.as_path(), pair.original.as_path()]
+                .into_iter()
+                .chain(pair.also_trash.iter().map(PathBuf::as_path))
+        })) {
+            return;
+        }
         let total = pairs.len();
         let title = format!("Replacing {}…", plural(total, "original", "originals"));
         self.queue_file_job(
@@ -509,7 +547,10 @@ fn find_upgrades(
         &|| false,
     );
     let paths: Vec<PathBuf> = match source {
-        UpgradeSource::Paths(paths) => paths,
+        UpgradeSource::Paths(paths) => paths
+            .into_iter()
+            .filter(|path| crate::buckets::visible(path, roots, disabled))
+            .collect(),
         UpgradeSource::Folder(folder) => library_paths
             .iter()
             .filter(|p| p.starts_with(&folder))

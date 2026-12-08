@@ -2,12 +2,68 @@
 //! to browsing with the survivors selected.
 use super::*;
 
+#[derive(PartialEq)]
+pub(super) struct BrowseTicket {
+    scope: ViewScope,
+    folder: u64,
+    bucket: u64,
+    workbench: u64,
+    search: u64,
+    crop: u64,
+    roots: Vec<PathBuf>,
+    disabled: Vec<PathBuf>,
+}
+
 impl SharprWindow {
-    pub(super) fn compare_selection_allowed(&self) -> bool {
-        if self.visible_dialog().is_some()
-            || file_actions_blocked(self.upcast_ref())
-            || text_input_has_focus(self.upcast_ref())
-        {
+    pub(super) fn browse_ticket(&self) -> BrowseTicket {
+        let imp = self.imp();
+        let state = imp.state.borrow();
+        BrowseTicket {
+            scope: state.scope.clone(),
+            folder: state.library.load_token(),
+            bucket: imp.bucket_open_generation.get(),
+            workbench: imp.workbenches.open_generation.get(),
+            search: imp.inline_search_generation.get(),
+            crop: imp.crop_request.get(),
+            roots: state.settings.library_roots(),
+            disabled: state.disabled_folders.clone(),
+        }
+    }
+
+    pub(super) fn browse_reply_is_current(&self, ticket: &BrowseTicket) -> bool {
+        self.browse_live() && &self.browse_ticket() == ticket
+    }
+
+    pub(super) fn has_modal_sheet(&self) -> bool {
+        self.visible_dialog().is_some()
+            || gtk4::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<gtk4::Window>().ok())
+                .any(|window| {
+                    window.is_visible()
+                        && window.is_modal()
+                        && window.transient_for().as_ref() == Some(self.upcast_ref())
+                })
+    }
+
+    pub(crate) fn browse_live(&self) -> bool {
+        !self.has_modal_sheet()
+            && !file_actions_blocked(self.upcast_ref())
+            && self
+                .imp()
+                .content_stack
+                .borrow()
+                .as_ref()
+                .is_some_and(|stack| {
+                    matches!(
+                        stack.visible_child_name().as_deref(),
+                        Some("viewer" | "welcome")
+                    )
+                })
+    }
+
+    pub(super) fn browse_shortcut_allowed(&self) -> bool {
+        if !self.browse_live() || text_input_has_focus(self.upcast_ref()) {
             return false;
         }
         let mut focus = gtk4::prelude::GtkWindowExt::focus(self);
@@ -20,20 +76,16 @@ impl SharprWindow {
         true
     }
 
-    pub(super) fn compare_selected(&self) {
-        if self.visible_dialog().is_some() || file_actions_blocked(self.upcast_ref()) {
-            return;
+    pub(super) fn compare_selected(&self) -> bool {
+        if !self.browse_live() {
+            return false;
         }
-        let selection = {
-            let state = self.imp().state.borrow();
-            let paths = (0..state.library.image_count())
-                .filter_map(|index| state.library.entry_at(index))
-                .map(|entry| entry.path());
-            ordered_selection(paths, &state.selected_paths)
-        };
-        if let Some(paths) = selection {
-            self.enter_compare_mode(paths);
+        let selection = crate::ui::state::resolve_targets(&self.imp().state.borrow(), None);
+        if selection.len() < 2 {
+            return false;
         }
+        self.enter_compare_mode(selection);
+        true
     }
 
     pub(super) fn install_compare_shortcut(&self) {
@@ -45,15 +97,11 @@ impl SharprWindow {
                 let Some(window) = widget.downcast_ref::<SharprWindow>() else {
                     return glib::Propagation::Proceed;
                 };
-                if !window.compare_selection_allowed()
-                    || !window
-                        .lookup_action("compare")
-                        .is_some_and(|a| a.is_enabled())
-                {
-                    return glib::Propagation::Proceed;
+                if window.browse_shortcut_allowed() && window.compare_selected() {
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
                 }
-                gio::prelude::ActionGroupExt::activate_action(window, "compare", None);
-                glib::Propagation::Stop
             })),
         ));
         self.add_controller(shortcuts);

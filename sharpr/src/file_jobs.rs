@@ -11,7 +11,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use gtk4::prelude::FileExt;
 
@@ -160,10 +160,55 @@ pub enum Event {
 
 type FileFn = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
 
+/// Shared with workers so queued writes see the current exclusions.
+#[derive(Clone, Debug, Default)]
+pub struct DisabledPaths(Arc<RwLock<Vec<PathBuf>>>);
+
+impl DisabledPaths {
+    pub fn update(&self, paths: &[PathBuf]) {
+        *self.0.write().unwrap_or_else(|error| error.into_inner()) = paths.to_vec();
+    }
+
+    fn paths(&self) -> Vec<PathBuf> {
+        self.0
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// Worker only. Also follow an existing ancestor to catch an alias to a
+    /// disabled folder even when the requested output directory is new.
+    pub fn check<'a>(&self, paths: impl IntoIterator<Item = &'a Path>) -> Result<(), String> {
+        let disabled = self.paths();
+        if disabled.is_empty() {
+            return Ok(());
+        }
+        let canonical: Vec<_> = disabled
+            .iter()
+            .filter_map(|path| path.canonicalize().ok())
+            .collect();
+        for path in paths {
+            let resolved = path.ancestors().find_map(|ancestor| {
+                let base = ancestor.canonicalize().ok()?;
+                Some(base.join(path.strip_prefix(ancestor).ok()?))
+            });
+            if disabled.iter().any(|dir| path.starts_with(dir))
+                || resolved
+                    .as_ref()
+                    .is_some_and(|path| canonical.iter().any(|dir| path.starts_with(dir)))
+            {
+                return Err(format!("{} is inside a disabled folder", path.display()));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The stores and system calls a job uses. Tests swap the trash for a
 /// temporary directory.
 #[derive(Clone)]
 pub struct Context {
+    pub disabled: DisabledPaths,
     pub index: Option<Arc<LibraryIndex>>,
     pub tags: Option<Arc<TagDatabase>>,
     pub trash: FileFn,
@@ -175,6 +220,7 @@ pub struct Context {
 impl Context {
     pub fn new(index: Option<Arc<LibraryIndex>>, tags: Option<Arc<TagDatabase>>) -> Self {
         Self {
+            disabled: DisabledPaths::default(),
             index,
             tags,
             trash: Arc::new(|path: &Path| {
@@ -242,8 +288,9 @@ pub fn run(
                     report.cancelled = true;
                     break;
                 }
-                let outcome = stores()
-                    .and_then(|(index, tags)| move_into(&index, &tags, &path, &dest_dir).map(Some));
+                let outcome = stores().and_then(|(index, tags)| {
+                    move_into(&index, &tags, &path, &dest_dir, &ctx.disabled).map(Some)
+                });
                 step(&mut report, &path, outcome);
             }
         }
@@ -266,7 +313,10 @@ pub fn run(
                     report.cancelled = true;
                     break;
                 }
-                let outcome = crate::file_ops::copy_to_folder(&path, &dest_dir).map(Some);
+                let outcome = crate::file_ops::copy_to_folder_checked(&path, &dest_dir, &|| {
+                    ctx.disabled.check([path.as_path(), dest_dir.as_path()])
+                })
+                .map(Some);
                 step(&mut report, &path, outcome);
             }
         }
@@ -356,6 +406,8 @@ pub fn run(
                 report.cancelled = true;
             } else {
                 let winner = request.winner.clone();
+                let mut request = request;
+                request.scope.disabled.extend(ctx.disabled.paths());
                 let outcome = stores()
                     .and_then(|(index, tags)| workbench::send_home(&index, &tags, &request));
                 let outcome = outcome.map(|done| {
@@ -389,11 +441,12 @@ pub fn run(
                 step(&mut report, &original, outcome);
             }
         }
-        Job::UndoSendHome { scope, sent } => {
+        Job::UndoSendHome { mut scope, sent } => {
             if cancelled() {
                 report.cancelled = true;
             } else {
                 let from = sent.winner.to.clone();
+                scope.disabled.extend(ctx.disabled.paths());
                 let outcome = stores().and_then(|(index, tags)| {
                     workbench::undo_send_home(&index, &tags, &scope, &sent)
                         .map(|()| Some(sent.winner.from.clone()))
@@ -421,7 +474,14 @@ pub fn run(
                     report.cancelled = true;
                     break;
                 }
-                let outcome = stores()
+                let outcome = ctx
+                    .disabled
+                    .check(
+                        [pair.new.as_path(), pair.original.as_path()]
+                            .into_iter()
+                            .chain(pair.also_trash.iter().map(PathBuf::as_path)),
+                    )
+                    .and_then(|()| stores())
                     .and_then(|(index, tags)| crate::upgrade::replace(&index, &tags, pair, &fs));
                 let outcome = outcome.map(|done| {
                     let placed = done.placed.clone();
@@ -454,10 +514,22 @@ pub fn run(
                     report.cancelled = true;
                     break;
                 }
-                let outcome = stores().and_then(|(index, _)| {
-                    crate::upgrade::undo(&index, replaced, &fs)
-                        .map(|()| Some(replaced.new_from.clone()))
-                });
+                let outcome = ctx
+                    .disabled
+                    .check(
+                        [
+                            replaced.placed.as_path(),
+                            replaced.original.as_path(),
+                            replaced.new_from.as_path(),
+                        ]
+                        .into_iter()
+                        .chain(replaced.also_trashed.iter().map(PathBuf::as_path)),
+                    )
+                    .and_then(|()| stores())
+                    .and_then(|(index, _)| {
+                        crate::upgrade::undo(&index, replaced, &fs)
+                            .map(|()| Some(replaced.new_from.clone()))
+                    });
                 let undone = outcome.is_ok();
                 step(&mut report, &replaced.placed, outcome);
                 if undone {
@@ -480,6 +552,7 @@ fn move_into(
     tags: &TagDatabase,
     src: &Path,
     dest_dir: &Path,
+    disabled: &DisabledPaths,
 ) -> Result<PathBuf, String> {
     let taken = |p: &Path| {
         p.symlink_metadata().is_ok()
@@ -496,7 +569,24 @@ fn move_into(
     let mut result = Err("No unused name available".to_string());
     for _ in 0..5 {
         let dest = crate::file_ops::next_available_path(dest_dir, &stem, ext, taken);
-        result = index.relocate_file(src, &dest, tags).map(|()| dest.clone());
+        disabled.check([src, dest_dir, dest.as_path()])?;
+        result = index
+            .relocate_file_with(
+                src,
+                &dest,
+                tags,
+                |_| Ok(()),
+                || {
+                    disabled.check([src, dest.as_path()])?;
+                    crate::file_ops::rename_no_replace(src, &dest)
+                        .map_err(|error| error.to_string())
+                },
+                || {
+                    crate::file_ops::rename_no_replace(&dest, src)
+                        .map_err(|error| error.to_string())
+                },
+            )
+            .map(|()| dest.clone());
         if result.is_ok() || !taken(&dest) {
             break;
         }
@@ -613,6 +703,7 @@ mod tests {
         crate::buckets::migrate(&index, &tags, &root.join("backups")).unwrap();
         let (trash_bin, restore_bin) = (bin.clone(), bin.clone());
         let ctx = Context {
+            disabled: DisabledPaths::default(),
             index: Some(index),
             tags: Some(tags),
             trash: Arc::new(move |path| {
@@ -638,6 +729,46 @@ mod tests {
 
     fn run_all(job: Job, ctx: &Context) -> Report {
         run(job, ctx, &|| false, &mut |_, _| {})
+    }
+
+    #[test]
+    fn queued_writes_refuse_a_disabled_source_or_destination_alias() {
+        let f = fixture("disabled-writes");
+        let source = f.root.join("enabled.png");
+        let disabled = f.root.join("disabled");
+        let alias = f.root.join("alias");
+        std::fs::create_dir(&disabled).unwrap();
+        std::os::unix::fs::symlink(&disabled, &alias).unwrap();
+        write(&source, b"enabled");
+        let blocked_source = disabled.join("blocked.png");
+        write(&blocked_source, b"disabled");
+        let queued_context = f.ctx.clone();
+        f.ctx.disabled.update(std::slice::from_ref(&disabled));
+        for job in [
+            Job::Copy {
+                paths: vec![source.clone()],
+                dest_dir: alias.clone(),
+            },
+            Job::Move {
+                paths: vec![source.clone()],
+                dest_dir: alias,
+            },
+            Job::Copy {
+                paths: vec![blocked_source.clone()],
+                dest_dir: f.root.clone(),
+            },
+            Job::Move {
+                paths: vec![blocked_source.clone()],
+                dest_dir: f.root.clone(),
+            },
+        ] {
+            let report = run_all(job, &queued_context);
+            assert!(report.done.is_empty());
+            assert!(report.failed[0].1.contains("disabled folder"));
+        }
+        assert_eq!(std::fs::read(source).unwrap(), b"enabled");
+        assert_eq!(std::fs::read(blocked_source).unwrap(), b"disabled");
+        assert_eq!(std::fs::read_dir(disabled).unwrap().count(), 1);
     }
 
     #[test]

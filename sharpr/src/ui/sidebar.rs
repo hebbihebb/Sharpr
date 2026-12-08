@@ -148,6 +148,13 @@ mod imp {
 
     impl ObjectImpl for SidebarPane {
         fn dispose(&self) {
+            for list in [&self.list_box, &self.collection_list, &self.workbench_list] {
+                let mut child = list.first_child();
+                while let Some(row) = child {
+                    child = row.next_sibling();
+                    detach_row_menu(&row);
+                }
+            }
             self.toolbar_view.unparent();
         }
     }
@@ -541,6 +548,7 @@ impl SidebarPane {
         let suppressed = self.imp().suppress_folder_signal.replace(true);
         if !in_place {
             while let Some(child) = list.first_child() {
+                detach_row_menu(&child);
                 list.remove(&child);
             }
         }
@@ -841,6 +849,7 @@ impl SidebarPane {
         imp.suppress_collection_signal.set(true);
         imp.collection_list.unselect_all();
         while let Some(child) = imp.collection_list.first_child() {
+            detach_row_menu(&child);
             imp.collection_list.remove(&child);
         }
         for coll in visible_collections(collections, &imp.collapsed_collection_ids.borrow()) {
@@ -951,32 +960,43 @@ impl SidebarPane {
         row.add_controller(drop_target);
 
         let menu = gio::Menu::new();
+        let collections = self.imp().collections.borrow();
+        let nonempty = collections
+            .iter()
+            .any(|bucket| bucket.id == id && bucket.item_count > 0);
+        if nonempty {
+            let open = gio::Menu::new();
+            append_target(&open, "Open on Table", "win.table-bucket", &id.to_variant());
+            menu.append_section(None, &open);
+        }
         let edit_section = gio::Menu::new();
         edit_section.append(Some("Rename\u{2026}"), Some("collection.rename"));
         edit_section.append(
             Some("Change Color\u{2026}"),
             Some("collection.change-color"),
         );
+        if row.has_parent() {
+            edit_section.append(Some("Promote to Top Level"), Some("collection.promote"));
+        }
+        if row.has_parent()
+            || collections
+                .iter()
+                .any(|bucket| bucket.id != id && bucket.parent_id.is_none())
+        {
+            edit_section.append(Some("Move Bucket Into…"), Some("collection.move-into"));
+        }
         menu.append_section(None, &edit_section);
 
-        let move_section = gio::Menu::new();
-        if row.has_parent() {
-            move_section.append(Some("Promote to Top Level"), Some("collection.promote"));
+        if nonempty {
+            let replace = gio::Menu::new();
+            append_target(
+                &replace,
+                "Replace Originals From This Bucket…",
+                "win.replace-originals-in-bucket",
+                &id.to_variant(),
+            );
+            menu.append_section(None, &replace);
         }
-        move_section.append(
-            Some("Move into Bucket\u{2026}"),
-            Some("collection.move-into"),
-        );
-        menu.append_section(None, &move_section);
-
-        let replace_section = gio::Menu::new();
-        let item = gio::MenuItem::new(Some("Replace Originals With These\u{2026}"), None);
-        item.set_action_and_target_value(
-            Some("win.replace-originals-in-bucket"),
-            Some(&id.to_variant()),
-        );
-        replace_section.append_item(&item);
-        menu.append_section(None, &replace_section);
 
         let delete_section = gio::Menu::new();
         delete_section.append(Some("Delete Bucket"), Some("collection.delete"));
@@ -986,6 +1006,9 @@ impl SidebarPane {
         popover.set_has_arrow(true);
         popover.set_position(gtk4::PositionType::Right);
         popover.set_parent(row);
+        unsafe {
+            row.set_data("sidebar-menu", popover.clone());
+        }
 
         let group = gio::SimpleActionGroup::new();
 
@@ -1194,13 +1217,13 @@ impl SidebarPane {
             });
         }
 
-        let menu = gio::Menu::new();
-        menu.append(Some("Disable Folder"), Some("folder.toggle-ignore"));
-
-        let popover = gtk4::PopoverMenu::from_model(Some(&menu));
+        let popover = gtk4::PopoverMenu::from_model(None::<&gio::Menu>);
         popover.set_has_arrow(true);
         popover.set_position(gtk4::PositionType::Right);
         popover.set_parent(row);
+        unsafe {
+            row.set_data("sidebar-menu", popover.clone());
+        }
 
         let group = gio::SimpleActionGroup::new();
         let widget_weak = self.downgrade();
@@ -1223,56 +1246,20 @@ impl SidebarPane {
         let gesture = gtk4::GestureClick::new();
         gesture.set_button(0);
         gesture.set_propagation_phase(gtk4::PropagationPhase::Capture);
-        let popover_clone = popover.clone();
         let row_weak = row.downgrade();
-        let widget_weak = self.downgrade();
         gesture.connect_pressed(move |gesture, _, x, y| {
             let button = gesture.current_button();
-            let modifiers = gesture.current_event_state();
-            let ctrl_click =
-                button == 1 && modifiers.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
-            if button != 3 && !ctrl_click {
-                return;
-            }
-            gesture.set_state(gtk4::EventSequenceState::Claimed);
-
-            if let Some(row) = row_weak.upgrade() {
-                toggle_ignore.set_enabled(true);
-                // We update the menu item label dynamically
-                menu.remove_all();
-                menu.append(
-                    Some(if row.ignored() {
-                        "Enable Folder"
-                    } else {
-                        "Disable Folder"
-                    }),
-                    Some("folder.toggle-ignore"),
-                );
-                // Replace with upgrade (D49) from this folder's images.
-                let item = gio::MenuItem::new(Some("Replace Originals With These\u{2026}"), None);
-                item.set_action_and_target_value(
-                    Some("win.replace-originals-in-folder"),
-                    Some(&row.path().to_string_lossy().to_variant()),
-                );
-                menu.append_item(&item);
-                // A root can be forgotten while another remains (D41).
-                let roots = widget_weak
+            let ctrl_click = button == 1
+                && gesture
+                    .current_event_state()
+                    .contains(gtk4::gdk::ModifierType::CONTROL_MASK);
+            if (button == 3 || ctrl_click)
+                && row_weak
                     .upgrade()
-                    .map(|widget| widget.imp().library_roots.borrow().clone())
-                    .unwrap_or_default();
-                if roots.len() > 1 && roots.contains(&row.path()) {
-                    let item = gio::MenuItem::new(Some("Remove from Library"), None);
-                    item.set_action_and_target_value(
-                        Some("win.remove-library-root"),
-                        Some(&row.path().to_string_lossy().to_variant()),
-                    );
-                    menu.append_item(&item);
-                }
+                    .is_some_and(|row| popup_row_menu(row.upcast_ref(), x, y))
+            {
+                gesture.set_state(gtk4::EventSequenceState::Claimed);
             }
-
-            let rect = gtk4::gdk::Rectangle::new(x as i32, y as i32, 1, 1);
-            popover_clone.set_pointing_to(Some(&rect));
-            popover_clone.popup();
         });
         row.add_controller(gesture);
     }
@@ -1894,6 +1881,93 @@ impl CollectionRow {
     pub fn has_parent(&self) -> bool {
         self.imp().depth.get() > 0
     }
+}
+
+pub(crate) fn append_target(menu: &gio::Menu, label: &str, action: &str, target: &glib::Variant) {
+    let item = gio::MenuItem::new(Some(label), None);
+    item.set_action_and_target_value(Some(action), Some(target));
+    menu.append_item(&item);
+}
+
+pub(crate) fn valid_bucket_parent(
+    buckets: &[crate::library_index::Collection],
+    source: i64,
+    mut target: i64,
+) -> bool {
+    for _ in 0..=buckets.len() {
+        if target == source {
+            return false;
+        }
+        let Some(parent) = buckets.iter().find(|bucket| bucket.id == target) else {
+            return false;
+        };
+        let Some(id) = parent.parent_id else {
+            return true;
+        };
+        target = id;
+    }
+    false
+}
+
+pub(crate) fn detach_row_menu(row: &gtk4::Widget) {
+    if let Some(popover) = unsafe { row.steal_data::<gtk4::PopoverMenu>("sidebar-menu") } {
+        popover.unparent();
+    }
+}
+
+pub(crate) fn popup_row_menu(row: &gtk4::ListBoxRow, x: f64, y: f64) -> bool {
+    let Some(popover) = (unsafe { row.data::<gtk4::PopoverMenu>("sidebar-menu") })
+        .map(|p| unsafe { p.as_ref() }.clone())
+    else {
+        return false;
+    };
+    let Some(win) = row.root().and_downcast::<super::window::SharprWindow>() else {
+        return false;
+    };
+    if !win.browse_live() {
+        return false;
+    }
+    if let Some(folder) = row.downcast_ref::<FolderRow>() {
+        let path = folder.path();
+        let state = win.app_state();
+        let state = state.borrow();
+        let menu = gio::Menu::new();
+        if folder.ignored() || super::window::path_is_disabled(&path, &state.disabled_folders) {
+            menu.append(Some("Enable Folder"), Some("folder.toggle-ignore"));
+        } else {
+            let target = path.to_string_lossy().to_variant();
+            let open = gio::Menu::new();
+            append_target(&open, "Open on Table", "win.table-folder", &target);
+            append_target(&open, "Show in File Manager", "win.reveal-folder", &target);
+            menu.append_section(None, &open);
+            if win.work_path_kind(&path) == super::window::WorkPathKind::Ordinary {
+                let replace = gio::Menu::new();
+                append_target(
+                    &replace,
+                    "Replace Originals From This Folder…",
+                    "win.replace-originals-in-folder",
+                    &target,
+                );
+                menu.append_section(None, &replace);
+            }
+            let library = gio::Menu::new();
+            library.append(Some("Disable Folder"), Some("folder.toggle-ignore"));
+            let roots = state.settings.library_roots();
+            if roots.len() > 1 && roots.contains(&path) {
+                append_target(
+                    &library,
+                    "Remove from Library",
+                    "win.remove-library-root",
+                    &target,
+                );
+            }
+            menu.append_section(None, &library);
+        }
+        popover.set_menu_model(Some(&menu));
+    }
+    popover.set_pointing_to(Some(&gdk4::Rectangle::new(x as i32, y as i32, 1, 1)));
+    popover.popup();
+    true
 }
 
 #[cfg(test)]

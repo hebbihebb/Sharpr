@@ -423,6 +423,15 @@ pub fn duplicate_file(src: &Path) -> Result<PathBuf, String> {
 /// Copies bytes through an exclusively owned partial file, then publishes
 /// under a unique name without replacing files or following destination links.
 pub fn copy_to_folder(src: &Path, destination: &Path) -> Result<PathBuf, String> {
+    copy_to_folder_checked(src, destination, &|| Ok(()))
+}
+
+pub(crate) fn copy_to_folder_checked(
+    src: &Path,
+    destination: &Path,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    check()?;
     let stem = src
         .file_stem()
         .and_then(|s| s.to_str())
@@ -440,6 +449,7 @@ pub fn copy_to_folder(src: &Path, destination: &Path) -> Result<PathBuf, String>
     })
     .map_err(|e| e.to_string())?;
     pending.copy_from(&mut source).map_err(|e| e.to_string())?;
+    check()?;
     pending.publish().map_err(|e| e.to_string())
 }
 

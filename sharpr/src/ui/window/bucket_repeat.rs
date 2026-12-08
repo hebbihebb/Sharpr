@@ -3,10 +3,7 @@ use super::*;
 
 impl SharprWindow {
     pub(crate) fn add_to_last_bucket(&self, paths: Vec<PathBuf>) {
-        if file_actions_blocked(self.upcast_ref())
-            || self.visible_dialog().is_some()
-            || paths.is_empty()
-        {
+        if !self.browse_live() || paths.is_empty() {
             return;
         }
         let id = {
@@ -46,18 +43,8 @@ impl SharprWindow {
                 let Some(window) = widget.downcast_ref::<SharprWindow>() else {
                     return glib::Propagation::Proceed;
                 };
-                if text_input_has_focus(widget)
-                    || window.visible_dialog().is_some()
-                    || file_actions_blocked(widget)
-                {
+                if !window.browse_shortcut_allowed() {
                     return glib::Propagation::Proceed;
-                }
-                let mut focus = gtk4::prelude::GtkWindowExt::focus(window);
-                while let Some(widget) = focus {
-                    if widget.is::<gtk4::Popover>() {
-                        return glib::Propagation::Proceed;
-                    }
-                    focus = widget.parent();
                 }
                 gio::prelude::ActionGroupExt::activate_action(window, "add-last-bucket", None);
                 glib::Propagation::Stop

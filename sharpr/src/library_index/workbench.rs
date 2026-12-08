@@ -68,6 +68,7 @@ pub struct SendHomeDbOutcome {
     pub added_link: StoredWorkbenchLink,
     pub retired_origin_relative: Option<PathBuf>,
     pub inserted_origin_relative: Option<PathBuf>,
+    pub previous_origin: Option<WorkbenchOrigin>,
 }
 
 const SCHEMA: &str = "
@@ -610,7 +611,6 @@ impl LibraryIndex {
         }
         write_member_records(&tx, &removed_bucket_rows, &added_bucket_rows).map_err(text)?;
 
-        move_fingerprint_row(&tx, &commit.winner_from, &commit.sent_home_path).map_err(text)?;
         if let Some((from, to, _, _)) = &commit.moved_original {
             move_fingerprint_row(&tx, from, to).map_err(text)?;
         }
@@ -618,11 +618,33 @@ impl LibraryIndex {
             move_fingerprint_row(&tx, from, to).map_err(text)?;
         }
 
+        move_fingerprint_row(&tx, &commit.winner_from, &commit.sent_home_path).map_err(text)?;
+
         let now = now_secs();
         let mut retired_origin_relative = None;
         let mut inserted_origin_relative = None;
+        let mut previous_origin = None;
         if let Some((from, _to, relative, fp)) = &commit.moved_original {
             let folder = from.parent().unwrap_or(Path::new(""));
+            previous_origin = tx
+                .query_row(
+                    "SELECT original_path, origin_folder, original_fingerprint, retired_at, status
+                 FROM workbench_origins WHERE workbench_id = ?1 AND relative_path = ?2",
+                    params![commit.workbench_id, path_to_string(relative)],
+                    |row| {
+                        Ok(WorkbenchOrigin {
+                            workbench_id: commit.workbench_id,
+                            original_path: PathBuf::from(row.get::<_, String>(0)?),
+                            origin_folder: PathBuf::from(row.get::<_, String>(1)?),
+                            original_fingerprint: row.get(2)?,
+                            relative_path: relative.clone(),
+                            retired_at: row.get(3)?,
+                            status: row.get(4)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(text)?;
             tx.execute(
                 "INSERT OR REPLACE INTO workbench_origins
                  (workbench_id, original_path, origin_folder, original_fingerprint, relative_path, retired_at, status)
@@ -728,6 +750,7 @@ impl LibraryIndex {
             added_link,
             retired_origin_relative,
             inserted_origin_relative,
+            previous_origin,
         })
     }
 
@@ -766,6 +789,18 @@ impl LibraryIndex {
                 params![workbench_id, path_to_string(rel)],
             )
             .map_err(text)?;
+        }
+        if let Some(origin) = &outcome.previous_origin {
+            tx.execute(
+                "INSERT INTO workbench_origins
+                 (workbench_id, original_path, origin_folder, original_fingerprint, relative_path, retired_at, status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    origin.workbench_id, path_to_string(&origin.original_path),
+                    path_to_string(&origin.origin_folder), &origin.original_fingerprint,
+                    path_to_string(&origin.relative_path), origin.retired_at, &origin.status,
+                ],
+            ).map_err(text)?;
         }
         if let Some(rel) = &outcome.retired_origin_relative {
             tx.execute(

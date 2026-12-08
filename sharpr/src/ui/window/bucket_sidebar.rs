@@ -47,6 +47,10 @@ impl SharprWindow {
                 let Some(win) = window_weak.upgrade() else {
                     return;
                 };
+                if !win.browse_live() {
+                    return;
+                }
+                win.retire_other_table_source(&ViewScope::Collection(id));
                 let _ = win.bump_thumbnail_generation("collection.load");
                 win.complete_thumbnail_ops();
                 win.clear_inline_search(true);
@@ -54,7 +58,11 @@ impl SharprWindow {
                 let generation = win.imp().bucket_open_generation.get().wrapping_add(1);
                 win.imp().bucket_open_generation.set(generation);
                 win.imp().bucket_open_pending.set(Some(generation));
-                state_c.borrow_mut().scope = ViewScope::Collection(id);
+                {
+                    let mut state = state_c.borrow_mut();
+                    state.scope = ViewScope::Collection(id);
+                    state.bucket_members = None;
+                }
                 apply_scope_to_sidebar(&ViewScope::Collection(id), &sidebar_c);
                 let (index, active_roots, disabled) = {
                     let state = state_c.borrow();
@@ -106,6 +114,8 @@ impl SharprWindow {
                             Vec::new()
                         }
                     };
+                    state_c.borrow_mut().bucket_members =
+                        Some((id, paths.iter().cloned().collect()));
                     win.update_empty_title();
                     state_c.borrow_mut().selected_paths.clear();
                     load_virtual_async(&state_c, &paths);
@@ -125,6 +135,10 @@ impl SharprWindow {
                     } else {
                         viewer_c.clear();
                         toast_overlay_c.add_toast(libadwaita::Toast::new("No images in bucket"));
+                    }
+                    win.finish_table_source(&ViewScope::Collection(id));
+                    if !win.browse_live() {
+                        return;
                     }
                     // Run what was typed while the bucket was loading.
                     let query = win
@@ -253,21 +267,11 @@ impl SharprWindow {
                     let state = state_move.borrow();
                     collections_for_sidebar(&state)
                 };
-                let mut excluded_ids = vec![source_id];
-                let mut cursor = 0;
-                while cursor < excluded_ids.len() {
-                    let parent_id = excluded_ids[cursor];
-                    for child in collections
-                        .iter()
-                        .filter(|collection| collection.parent_id == Some(parent_id))
-                    {
-                        excluded_ids.push(child.id);
-                    }
-                    cursor += 1;
-                }
                 let options: Vec<(i64, String)> = flatten_collection_paths(&collections)
                     .into_iter()
-                    .filter(|(id, _)| !excluded_ids.contains(id))
+                    .filter(|(id, _)| {
+                        crate::ui::sidebar::valid_bucket_parent(&collections, source_id, *id)
+                    })
                     .collect();
                 if options.is_empty() {
                     toast_move.add_toast(libadwaita::Toast::new(
@@ -276,7 +280,7 @@ impl SharprWindow {
                     return;
                 }
 
-                let dialog = libadwaita::AlertDialog::new(Some("Move into Bucket"), None);
+                let dialog = libadwaita::AlertDialog::new(Some("Move Bucket Into"), None);
                 dialog.add_css_class("sharpr-sheet");
                 dialog.add_response("cancel", "Cancel");
                 dialog.set_close_response("cancel");
@@ -307,12 +311,16 @@ impl SharprWindow {
                 extra.append(&scroll);
                 dialog.set_extra_child(Some(&extra));
                 let reparent = reparent_from_dialog.clone();
+                let weak_dialog = dialog.downgrade();
                 list_box.connect_row_activated(move |_, row| {
                     let Some(target_id) =
                         (unsafe { row.data("collection-id").map(|p| *p.as_ref()) })
                     else {
                         return;
                     };
+                    if let Some(dialog) = weak_dialog.upgrade() {
+                        dialog.close();
+                    }
                     reparent(source_id, Some(target_id));
                 });
                 dialog.present(Some(&win));

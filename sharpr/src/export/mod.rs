@@ -209,7 +209,15 @@ pub struct CropConfig {
 }
 
 /// Writes the displayed crop as a new copy in the selected format (D47).
+#[cfg(test)]
 pub fn crop_copy(config: &CropConfig) -> Result<ResizeResult, ResizeError> {
+    crop_copy_checked(config, &|| Ok(()))
+}
+
+pub(crate) fn crop_copy_checked(
+    config: &CropConfig,
+    check: &dyn Fn() -> Result<(), ResizeError>,
+) -> Result<ResizeResult, ResizeError> {
     let format = config.format.resolve(&config.source)?;
     let extension = format.extension(&config.source);
     let target = CopyTarget {
@@ -223,6 +231,7 @@ pub fn crop_copy(config: &CropConfig) -> Result<ResizeResult, ResizeError> {
         Some(config.rectangle),
         "cropped",
         &extension,
+        check,
         |image| config.format.encode(&config.source, image, true, 100),
     )
 }
@@ -455,6 +464,7 @@ fn copy_with_encoder<F>(
     crop: Option<CropRect>,
     label: &str,
     extension: &str,
+    check: &dyn Fn() -> Result<(), ResizeError>,
     encoder: F,
 ) -> Result<ResizeResult, ResizeError>
 where
@@ -482,6 +492,7 @@ where
         }),
     );
 
+    check()?;
     std::fs::create_dir_all(&config.destination_dir).map_err(|error| {
         ResizeError::Io(format!(
             "create {}: {error}",
@@ -511,10 +522,12 @@ where
     let target = config.clone();
     let label = label.to_string();
     let extension = extension.to_string();
+    check()?;
     let mut pending =
         Pending::reserve(move |suffix| copy_candidate(&target, &label, &extension, suffix))?;
     let result = encoder(&resized).and_then(|bytes| {
         pending.write(&bytes)?;
+        check()?;
         pending.publish()
     });
     let output = match result {
@@ -1021,6 +1034,7 @@ mod tests {
                 Some(config.rectangle),
                 "cropped",
                 "webp",
+                &|| Ok(()),
                 |_| unreachable!()
             ),
             Err(ResizeError::Encode(_))
@@ -1306,9 +1320,14 @@ mod tests {
             target_height: 4,
         };
         let output = copy_candidate(&target, "cropped", "png", 0);
-        let result = copy_with_encoder(&target, Some(SIX_BY_FOUR), "cropped", "png", |_| {
-            Err(ResizeError::Encode("forced failure".into()))
-        });
+        let result = copy_with_encoder(
+            &target,
+            Some(SIX_BY_FOUR),
+            "cropped",
+            "png",
+            &|| Ok(()),
+            |_| Err(ResizeError::Encode("forced failure".into())),
+        );
         assert!(result.is_err());
         assert!(!partial_path(&output).exists());
         assert!(!output.exists(), "the reserved name is released");

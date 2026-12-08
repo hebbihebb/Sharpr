@@ -17,6 +17,7 @@ pub struct Cue {
     pub detail: String,
     /// Something to sort out, not just context.
     pub warning: bool,
+    pub linked_workbench: Option<i64>,
 }
 
 fn context(label: String, detail: &str) -> Cue {
@@ -24,6 +25,7 @@ fn context(label: String, detail: &str) -> Cue {
         detail: format!("{detail} {label}"),
         label,
         warning: false,
+        linked_workbench: None,
     }
 }
 
@@ -119,19 +121,22 @@ pub fn work_cues(
                     label: "Near-duplicate here".into(),
                     detail: detail.clone(),
                     warning: true,
+                    linked_workbench: None,
                 }
             } else if let Some(name) = workbench_name(work, path) {
                 context(in_work(&name), "This file is")
-            } else if let Some(name) = records
+            } else if let Some((id, name)) = records
                 .links
                 .iter()
                 .find(|link| {
                     link.sent_home_path == *path
                         || hash_of(path) == Some(link.winner_fingerprint.as_str())
                 })
-                .and_then(|link| name_of(link.workbench_id))
+                .and_then(|link| name_of(link.workbench_id).map(|name| (link.workbench_id, name)))
             {
-                context(format!("Work: {name}"), "Its other versions are in")
+                let mut cue = context(format!("Work: {name}"), "Its other versions are in");
+                cue.linked_workbench = Some(id);
+                cue
             } else {
                 let copy = hash_of(path)
                     .and_then(|hash| copies.get(hash))?

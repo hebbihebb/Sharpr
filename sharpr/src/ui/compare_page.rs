@@ -219,6 +219,9 @@ impl ComparePage {
         imp.epochs.set(epochs);
         imp.gates.borrow_mut()[side].clear();
         imp.previews.borrow_mut()[side] = None;
+        let mut stamps = imp.preview_stamps.get();
+        stamps[side] = None;
+        imp.preview_stamps.set(stamps);
         imp.held.borrow_mut()[side] = Held::Preview;
         imp.view.clear_texture(side);
         let mut failed = imp.failed.get();
@@ -355,18 +358,28 @@ impl ComparePage {
         let (tx, rx) = async_channel::bounded(1);
         let worker_path = job.path.clone();
         let tier = job.tier;
+        let stamp_preview = self.reviewing() && tier == Tier::Preview;
         std::thread::spawn(move || {
             #[cfg(test)]
             let _probe = probe::enter();
-            let decoded = decode_image(&worker_path, tier);
+            let stamp = || {
+                std::fs::metadata(&worker_path)
+                    .ok()
+                    .map(|m| crate::fingerprint::file_stamp(&m))
+            };
+            let before = if stamp_preview { stamp() } else { None };
+            let mut decoded = decode_image(&worker_path, tier);
+            if stamp_preview && decoded.is_ok() && (before.is_none() || before != stamp()) {
+                decoded = Err("Image changed while its preview was loading".into());
+            }
             // The summary reads the header and EXIF: off the GTK thread too.
             let text = (tier == Tier::Preview)
                 .then(|| summary(&worker_path, decoded.as_ref().ok().map(|image| image.image)));
-            let _ = tx.send_blocking((text, decoded));
+            let _ = tx.send_blocking((text, decoded, before));
         });
         let weak = self.downgrade();
         glib::MainContext::default().spawn_local(async move {
-            let Ok((text, result)) = rx.recv().await else {
+            let Ok((text, result, stamp)) = rx.recv().await else {
                 return;
             };
             let Some(page) = weak.upgrade() else { return };
@@ -388,7 +401,14 @@ impl ComparePage {
                 imp.sizes.set(sizes);
             }
             match (result, job.tier) {
-                (Ok(decoded), tier) => page.show(side, decoded, tier),
+                (Ok(decoded), tier) => {
+                    if tier == Tier::Preview {
+                        let mut stamps = imp.preview_stamps.get();
+                        stamps[side] = stamp;
+                        imp.preview_stamps.set(stamps);
+                    }
+                    page.show(side, decoded, tier);
+                }
                 (Err(message), Tier::Preview) => {
                     caption.resolution.set_text("Could not load");
                     caption.details.set_text("");
@@ -404,6 +424,9 @@ impl ComparePage {
                 (Err(_), Tier::Full) => imp.held.borrow_mut()[side] = Held::Failed,
             }
             page.mark_better();
+            if job.tier == Tier::Preview {
+                page.update_review();
+            }
         });
     }
 
@@ -651,6 +674,7 @@ mod imp {
         pub held: RefCell<[Held; 2]>,
         /// Per side: the screen-sized preview, kept to return to.
         pub previews: RefCell<[Option<gdk4::Texture>; 2]>,
+        pub preview_stamps: Cell<[Option<(u64, i64)>; 2]>,
         pub(crate) candidates: CandidateStrip,
         /// Replace mode (D49), while reviewing upgrades.
         pub(crate) review: RefCell<Option<replace::Review>>,
@@ -679,6 +703,7 @@ mod imp {
                 gates: RefCell::new(Default::default()),
                 held: RefCell::new([Held::Preview; 2]),
                 previews: RefCell::new([None, None]),
+                preview_stamps: Cell::default(),
                 candidates: CandidateStrip::default(),
                 review: RefCell::new(None),
                 replace_bar: replace::ReplaceBar::default(),

@@ -17,7 +17,7 @@ use crate::model::walk::{is_hidden, may_descend_into};
 use crate::model::LibraryManager;
 pub use moves::{interrupted_moves, undo_send_to_work, SendBatch};
 pub use send_home::{
-    plan_send_home, relink_pairs_for_send_home, send_home, undo_send_home,
+    original_filename, plan_send_home, relink_pairs_for_send_home, send_home, undo_send_home,
     validate_send_home_filename, MovedFile, SendHomePlan, SendHomeRequest, SentHome,
 };
 

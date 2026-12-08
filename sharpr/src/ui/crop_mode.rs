@@ -108,6 +108,9 @@ fn canvas_size(canvas: &crate::ui::guide_layer::GuideLayer) -> (f64, f64) {
 /// image: x, y, width, height) when given, such as the viewer's 16:9 guide
 /// (D38), or centred.
 pub fn start(window: &SharprWindow, source: PathBuf, frame: Option<(f64, f64, f64, f64)>) {
+    if !window.allow_file_paths([source.as_path()]) {
+        return;
+    }
     let Some(viewer) = window.imp_viewer() else {
         return;
     };
@@ -574,17 +577,12 @@ fn open(
             let Some(window) = window.upgrade() else {
                 return;
             };
-            let changed = std::fs::metadata(&crop.source)
-                .map(|m| crate::fingerprint::file_stamp(&m))
-                .ok()
-                != Some(crop.stamp);
-            if changed {
-                window.add_toast(libadwaita::Toast::new(
-                    "Not saved: the image changed since cropping started",
-                ));
+            let folder = destination.borrow().clone();
+            if !window.allow_file_paths([crop.source.as_path(), folder.as_path()]) {
                 return;
             }
-            let folder = destination.borrow().clone();
+            let disabled = window.write_exclusions();
+            let stamp = crop.stamp;
             let chosen_format = super::output_format::selected(&format);
             let config = CropConfig {
                 format: chosen_format,
@@ -606,7 +604,22 @@ fn open(
             let source = config.source.clone();
             let (tx, rx) = async_channel::bounded(1);
             std::thread::spawn(move || {
-                let _ = tx.send_blocking(crate::export::crop_copy(&config));
+                let check = || {
+                    disabled
+                        .check([config.source.as_path(), config.destination_dir.as_path()])
+                        .map_err(crate::export::ResizeError::Io)?;
+                    if std::fs::metadata(&config.source)
+                        .ok()
+                        .map(|m| crate::fingerprint::file_stamp(&m))
+                        != Some(stamp)
+                    {
+                        return Err(crate::export::ResizeError::Io(
+                            "The image changed since cropping started".into(),
+                        ));
+                    }
+                    Ok(())
+                };
+                let _ = tx.send_blocking(crate::export::crop_copy_checked(&config, &check));
             });
             let weak = window.downgrade();
             glib::MainContext::default().spawn_local(async move {

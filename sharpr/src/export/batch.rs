@@ -51,16 +51,29 @@ pub fn fit_within((width, height): (u32, u32), (max_w, max_h): (u32, u32)) -> (u
 /// Exports `sources` one after another. `progress(done, total)` follows
 /// each image; `canceled` is checked between images and before an image's
 /// output is kept, so cancelling never leaves a partial file.
+#[cfg(test)]
 pub fn export_images(
     sources: &[PathBuf],
     options: &ExportOptions,
     canceled: &dyn Fn() -> bool,
     progress: &dyn Fn(usize, usize),
 ) -> BatchReport {
+    export_images_checked(sources, options, canceled, progress, &|_| Ok(()))
+}
+
+pub(crate) fn export_images_checked(
+    sources: &[PathBuf],
+    options: &ExportOptions,
+    canceled: &dyn Fn() -> bool,
+    progress: &dyn Fn(usize, usize),
+    check: &dyn Fn(Option<&Path>) -> Result<(), String>,
+) -> BatchReport {
     let mut report = BatchReport::default();
-    if let Err(error) = std::fs::create_dir_all(&options.destination) {
+    if let Err(error) = check(None)
+        .and_then(|()| std::fs::create_dir_all(&options.destination).map_err(|e| e.to_string()))
+    {
         for source in sources {
-            report.failed.push((source.clone(), format!("{error}")));
+            report.failed.push((source.clone(), error.clone()));
         }
         return report;
     }
@@ -69,7 +82,7 @@ pub fn export_images(
             report.canceled = true;
             break;
         }
-        match export_one(source, options, canceled) {
+        match export_one(source, options, canceled, &|| check(Some(source))) {
             Ok(Some(output)) => {
                 report.written.push(output);
                 report.written_from.push(source.clone());
@@ -101,7 +114,9 @@ fn export_one(
     source: &Path,
     options: &ExportOptions,
     canceled: &dyn Fn() -> bool,
+    check: &dyn Fn() -> Result<(), String>,
 ) -> Result<Option<PathBuf>, String> {
+    check()?;
     let format = options.format.resolve(source).map_err(|e| e.to_string())?;
     let extension = format.extension(source);
     let image = decode_oriented(source).map_err(|e| e.to_string())?;
@@ -135,6 +150,7 @@ fn export_one(
         .unwrap_or("image")
         .to_string();
     let destination = options.destination.clone();
+    check()?;
     let mut pending = Pending::reserve(move |suffix| {
         destination.join(if suffix == 0 {
             format!("{stem}.{extension}")
@@ -148,6 +164,7 @@ fn export_one(
     if canceled() {
         return Ok(None);
     }
+    check()?;
     let output = pending.publish().map_err(|e| e.to_string())?;
     Ok(Some(output))
 }

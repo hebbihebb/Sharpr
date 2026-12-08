@@ -317,6 +317,7 @@ impl SharprWindow {
     /// whole Workbench, load its saved layout (or group it) on a worker.
     pub(super) fn table_board_opened(&self, table: &TableController, workbench: Option<Workbench>) {
         table.persist.replace(None);
+        table.deferred_layout.take();
         table.page.clear_arrived();
         table
             .load_generation
@@ -407,10 +408,18 @@ impl SharprWindow {
             move |result| {
                 let Some(win) = weak.upgrade() else { return };
                 let Some(table) = win.table() else { return };
-                if table.load_generation.get() != generation || !table.page.canvas.is_loaded() {
+                if table.load_generation.get() != generation {
                     return;
                 }
-                win.table_workbench_loaded(&table, &root, opened_at, result);
+                if table.page.canvas.is_loaded() {
+                    win.table_workbench_loaded(&table, &root, opened_at, result);
+                } else {
+                    table
+                        .deferred_layout
+                        .replace(Some(Box::new(move |win, table| {
+                            win.table_workbench_loaded(table, &root, opened_at, result);
+                        })));
+                }
             },
         );
     }
@@ -453,6 +462,15 @@ impl SharprWindow {
         let Some(id) = id else { return };
         let first_open = loaded.stored.is_none();
         if let Some(stored) = loaded.stored {
+            if canvas.edit_count() != opened_at {
+                // A late layout must neither replace edits nor let edits made
+                // against the temporary layout overwrite the saved layout.
+                table.persist.replace(None);
+                canvas.show_status(
+                    "This session keeps the edits made while the saved layout loaded".into(),
+                );
+                return;
+            }
             let layout = canvas
                 .snapshot(|board, _| persist::from_stored(board, root, &stored))
                 .map(|(layout, camera)| canvas.apply_saved(layout, camera));

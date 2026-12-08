@@ -3,7 +3,7 @@
 ## Active: UI & Usability Design Pass (D58) on `feature/ui-design-pass`
 
 Approved plan (December 8, 2026) moving Sharpr to its own darkroom-instrument standard beyond GNOME/GTK conventions (D58), eliminating scope/targeting leaks, adding prominent Table Mode entry and unified mode chrome, and introducing five plain-GTK4 darkroom components:
-- **Phase 1 (in progress):** Canon docs (D58) + action targeting (`classify_work_path`, `resolve_targets`, `browse_live`, `board_identity`), Workbench-search Table persistence fix, mode bypass & disabled-write guards, Replace safety & Send Home same-name option, rebuilt scope-aware context menus.
+- **Phase 1 (verified)** covers shared image targeting and Browse guards, scope-aware menus, Table board identity, Replace preview validation, disabled-path writes, and same-name Send Home with rollback and Undo. Gigabyte passed 452 regular tests, all 53 off-screen GTK tests, and the final nine targeted high-contrast GTK checks.
 - **Phase 2 (planned):** Prominent `Table Alt+T` filmstrip entry, `≡` View section, 26 px Filmstrip-Foot Selection Strip, streamlined `TABLE` mode bar (`Arrange ▾`, `Pile ▾`, `Done Esc`, accent hairline), unified Compare/Replace/Crop bars & keyboard fixes.
 - **Phase 3 (planned):** Table craft — Arrived tray top-right + `Place as Pile`, accessible Peek HUD, `MenuHit` empty-canvas menu, card-only `Delete`, card vs pile `Ctrl+B`, drawn pile `⋯`, keyboard pile nav & `Shift+Arrow`, high-contrast canvas palette.
 - **Phase 4 (planned):** Single `keys.rs` registry + mode-aware plain-GTK4 Keys Sheet (retiring `AdwShortcutsDialog`), wrapping manual tables & rewritten `manual.md`, bespoke monospace Receipt Line (2 keyed actions + Browse `Ctrl+Z` + `Find Copies` Undo).

@@ -1,3 +1,4 @@
+#[cfg(test)]
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -169,7 +170,8 @@ impl Knockout {
 }
 
 /// The selected paths in filmstrip order, when there are at least two.
-pub fn ordered_selection(
+#[cfg(test)]
+fn ordered_selection(
     filmstrip_paths: impl IntoIterator<Item = PathBuf>,
     selected: &HashSet<PathBuf>,
 ) -> Option<Vec<PathBuf>> {

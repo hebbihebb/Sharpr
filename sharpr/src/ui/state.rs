@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::config::AppSettings;
@@ -29,6 +29,9 @@ pub struct AppState {
     pub previous_scope: Option<ViewScope>,
     pub compare_return_target: CompareReturnTarget,
     pub disabled_folders: Vec<PathBuf>,
+    pub work_root: PathBuf,
+    pub write_exclusions: crate::file_jobs::DisabledPaths,
+    pub bucket_members: Option<(i64, HashSet<PathBuf>)>,
     pub collections: Vec<crate::library_index::Collection>,
 }
 
@@ -54,6 +57,7 @@ pub enum CompareReturnTarget {
 impl AppState {
     pub fn new(ops: crate::ops::queue::OpQueue) -> Self {
         let settings = AppSettings::load();
+        let work_root = settings.workbench_root();
         let mut library = LibraryManager::new();
         library.set_thumbnail_cache_max(settings.thumbnail_cache_max as usize);
         let (library_index, library_index_error) = match LibraryIndex::open() {
@@ -80,6 +84,8 @@ impl AppState {
         // after construction. No bulk backups or member probes run here.
         let bucket_migration_pending = library_index.is_some();
         let bucket_migration_error = None;
+        let write_exclusions = crate::file_jobs::DisabledPaths::default();
+        write_exclusions.update(&disabled_folders);
         Self {
             library,
             settings,
@@ -97,7 +103,41 @@ impl AppState {
             previous_scope: None,
             compare_return_target: CompareReturnTarget::Viewer,
             disabled_folders,
+            work_root,
+            write_exclusions,
+            bucket_members: None,
             collections: Vec::new(),
         }
     }
+}
+
+/// Resolve only live paths. A pointer action outside the selection acts on
+/// that row alone. Keyboard actions prefer the explicit selection.
+pub(crate) fn resolve_targets(state: &AppState, clicked: Option<&Path>) -> Vec<PathBuf> {
+    let enabled = |path: &Path| {
+        !state
+            .disabled_folders
+            .iter()
+            .any(|folder| path.starts_with(folder))
+    };
+    let selected = match clicked {
+        Some(path) => state.selected_paths.contains(path),
+        None => state.selection_explicit || state.selected_paths.len() > 1,
+    };
+    if selected && !state.selected_paths.is_empty() {
+        let mut paths: Vec<_> = state
+            .selected_paths
+            .iter()
+            .filter(|path| enabled(path))
+            .filter_map(|path| state.library.index_of_path(path).map(|index| (index, path)))
+            .collect();
+        paths.sort_unstable_by_key(|(index, _)| *index);
+        return paths.into_iter().map(|(_, path)| path.clone()).collect();
+    }
+    clicked
+        .map(Path::to_path_buf)
+        .or_else(|| state.library.selected_entry().map(|entry| entry.path()))
+        .filter(|path| enabled(path))
+        .into_iter()
+        .collect()
 }

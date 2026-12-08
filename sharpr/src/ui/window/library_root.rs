@@ -42,6 +42,14 @@ impl SharprWindow {
         self.add_action(&remove);
     }
 
+    pub(super) fn library_root_chooser_allowed(&self) -> bool {
+        self.browse_live()
+            || (!file_actions_blocked(self.upcast_ref())
+                && self
+                    .visible_dialog()
+                    .is_some_and(|dialog| dialog.is::<libadwaita::PreferencesDialog>()))
+    }
+
     /// A folder chooser action whose choice is checked on a worker and then
     /// handed to `apply`.
     fn add_root_chooser_action(
@@ -55,7 +63,7 @@ impl SharprWindow {
         let weak = self.downgrade();
         action.connect_activate(move |_, _| {
             let Some(window) = weak.upgrade() else { return };
-            if file_actions_blocked(window.upcast_ref()) {
+            if !window.library_root_chooser_allowed() {
                 return;
             }
             let chooser = gtk4::FileDialog::new();

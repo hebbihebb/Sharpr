@@ -2030,12 +2030,17 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
         }
     }
     let texture_bytes = state.textures.total();
-    let compare_available = !peek_open && state.session.board.selection.len() >= 2;
+    let board = &state.session.board;
+    let comparison_count = board.pile_focus.and_then(|id| board.pile(id)).map_or_else(
+        || board.selection.len(),
+        |pile| pile.members.iter().filter(|&&id| board.is_live(id)).count(),
+    );
+    let compare_available = !peek_open && (2..=50).contains(&comparison_count);
     drop(guard);
 
+    canvas.report_compare_available(compare_available);
     if !canvas.imp().spike_stats.get() {
         canvas.report_zoom(camera.zoom);
-        canvas.report_compare_available(compare_available);
         return;
     }
     let mut stats = canvas.imp().stats.borrow_mut();

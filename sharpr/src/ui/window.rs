@@ -20,7 +20,6 @@ use crate::thumbnails::ThumbnailWorker;
 use crate::ui::collection_dialogs::{
     show_change_color_dialog, show_new_collection_dialog, show_rename_collection_dialog,
 };
-use crate::ui::compare_item::ordered_selection;
 use crate::ui::filmstrip::FilmstripPane;
 use crate::ui::ops_indicator::OpsIndicator;
 use crate::ui::preferences::build_preferences_dialog;
@@ -48,6 +47,7 @@ mod workbench_sidebar;
 type CompareDone = Box<dyn FnOnce(Vec<PathBuf>)>;
 pub(crate) use compare_controller::file_actions_blocked;
 use compare_controller::is_comparing;
+pub(crate) use workbench_sidebar::WorkPathKind;
 #[cfg(test)]
 mod gtk_tests;
 mod replace_controller;
@@ -220,7 +220,7 @@ enum FolderOpenResult {
     },
 }
 
-fn path_is_disabled(path: &std::path::Path, disabled_folders: &[PathBuf]) -> bool {
+pub(crate) fn path_is_disabled(path: &std::path::Path, disabled_folders: &[PathBuf]) -> bool {
     disabled_folders
         .iter()
         .any(|folder| path.starts_with(folder))
@@ -454,6 +454,8 @@ mod imp {
         pub search_chips: RefCell<Option<gtk4::FlowBox>>,
         pub search_suggestions: RefCell<Option<gtk4::FlowBox>>,
         pub search_chip_bar: RefCell<Option<gtk4::Revealer>>,
+        /// Cached rows can be visible while the folder worker is still reconciling them.
+        pub folder_open_pending: Cell<Option<u64>>,
         pub bucket_open_generation: Cell<u64>,
         /// The bucket open whose membership is still loading. Searching then
         /// waits, because the filmstrip still shows the previous view.
@@ -540,6 +542,7 @@ mod imp {
                 search_chips: RefCell::new(None),
                 search_suggestions: RefCell::new(None),
                 search_chip_bar: RefCell::new(None),
+                folder_open_pending: Cell::new(None),
                 bucket_open_generation: Cell::new(0),
                 bucket_open_pending: Cell::new(None),
                 browse_session: Cell::new(0),
@@ -741,12 +744,42 @@ impl SharprWindow {
     /// counts progress and can cancel; cancelling keeps finished images and
     /// leaves no partial file. The summary opens the folder, or lists
     /// failures.
+    pub(crate) fn allow_file_paths<'a>(&self, paths: impl IntoIterator<Item = &'a Path>) -> bool {
+        let state = self.imp().state.borrow();
+        if let Some(path) = paths
+            .into_iter()
+            .find(|path| path_is_disabled(path, &state.disabled_folders))
+        {
+            self.add_toast(libadwaita::Toast::new(&format!(
+                "{} is inside a disabled folder",
+                path.display()
+            )));
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn write_exclusions(&self) -> crate::file_jobs::DisabledPaths {
+        let state = self.imp().state.borrow();
+        state.write_exclusions.update(&state.disabled_folders);
+        state.write_exclusions.clone()
+    }
+
     pub fn start_export(
         &self,
         sources: Vec<PathBuf>,
         options: crate::export::batch::ExportOptions,
     ) {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        if !self.allow_file_paths(
+            sources
+                .iter()
+                .map(PathBuf::as_path)
+                .chain([options.destination.as_path()]),
+        ) {
+            return;
+        }
+        let disabled = self.write_exclusions();
         let total = sources.len();
         let cancel = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicUsize::new(0));
@@ -768,11 +801,14 @@ impl SharprWindow {
                 // Export yields to browsing: lowest CPU and I/O priority.
                 #[cfg(not(test))]
                 crate::fingerprint::lower_thread_priority();
-                let report = crate::export::batch::export_images(
+                let report = crate::export::batch::export_images_checked(
                     &sources,
                     &options,
                     &|| cancel.load(Ordering::Relaxed),
                     &|finished, _| done.store(finished, Ordering::Relaxed),
+                    &|source| {
+                        disabled.check(source.into_iter().chain([options.destination.as_path()]))
+                    },
                 );
                 let _ = tx.send_blocking(report);
             });
@@ -1036,6 +1072,7 @@ impl SharprWindow {
                 st.disabled_folders.retain(|p| !path.starts_with(p));
             }
             let disabled_folders = st.disabled_folders.clone();
+            st.write_exclusions.update(&disabled_folders);
             st.settings
                 .set_active_library_ignored_folders(disabled_folders.clone());
             st.selected_paths
@@ -1299,6 +1336,7 @@ impl SharprWindow {
                     }),
                 );
                 if let Some(win) = window_weak.upgrade() {
+                    win.retire_other_table_source(&ViewScope::Folder(path.clone()));
                     let _ = win.bump_thumbnail_generation("folder.open");
                     win.complete_thumbnail_ops();
                     win.clear_inline_search(true);
@@ -1323,6 +1361,7 @@ impl SharprWindow {
                     st.scope = ViewScope::Folder(path.clone());
                 }
                 if let Some(win) = window_weak.upgrade() {
+                    win.imp().folder_open_pending.set(Some(load_token));
                     win.update_empty_title();
                 }
 
@@ -1697,6 +1736,15 @@ impl SharprWindow {
                         );
                     }
 
+                    if let Some(win) = created_window.upgrade() {
+                        if win.imp().folder_open_pending.get() == Some(load_token) {
+                            win.imp().folder_open_pending.set(None);
+                        }
+                        if is_active_folder_load(&state_rx.borrow(), &path_rx, load_token) {
+                            win.finish_table_source(&scope);
+                        }
+                    }
+
                     start_raw_dimension_hydrator(
                         raw_hydration_paths,
                         path_rx.clone(),
@@ -1789,13 +1837,17 @@ impl SharprWindow {
             let open_folder_c = open_folder.clone();
             let window = self.downgrade();
             sidebar.connect_folder_selected(move |path| {
-                if window
-                    .upgrade()
-                    .is_some_and(|w| file_actions_blocked(w.upcast_ref()))
-                {
+                let Some(window) = window.upgrade() else {
+                    return;
+                };
+                if !window.browse_live() {
                     return;
                 }
-                open_folder_c(path);
+                if let Some(bench) = window.workbench_at_folder(&path) {
+                    window.open_workbench(bench, false, |_| {});
+                } else {
+                    open_folder_c(path);
+                }
             });
         }
 
@@ -1831,7 +1883,9 @@ impl SharprWindow {
             let copies = gio::SimpleAction::new("find-duplicates", None);
             copies.connect_activate(move |_, _| {
                 if let Some(win) = window_weak.upgrade() {
-                    crate::ui::copies_dialog::present(&win);
+                    if win.browse_live() {
+                        crate::ui::copies_dialog::present(&win);
+                    }
                 }
             });
             self.add_action(&copies);
@@ -1867,6 +1921,7 @@ impl SharprWindow {
         // Populate sidebar collections on startup.
         refresh_sidebar_collections();
 
+        self.setup_sidebar_table_actions();
         self.setup_bucket_sidebar(
             &state,
             &sidebar,
@@ -2550,8 +2605,19 @@ impl SharprWindow {
             let weak = self.downgrade();
             filmstrip.connect_remove_from_collection_requested(move |paths| {
                 if let Some(win) = weak.upgrade() {
-                    let scope = win.imp().state.borrow().scope.clone();
-                    if let ViewScope::Collection(id) = scope {
+                    let bucket = {
+                        let state = win.imp().state.borrow();
+                        match (&state.scope, &state.bucket_members) {
+                            (ViewScope::Collection(id), Some((cached, members)))
+                                if cached == id
+                                    && paths.iter().all(|path| members.contains(path)) =>
+                            {
+                                Some(*id)
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let Some(id) = bucket {
                         win.change_collection_tags(id, paths, true);
                     }
                 }
@@ -2748,6 +2814,9 @@ impl SharprWindow {
                         let Ok(mut st) = state.try_borrow_mut() else {
                             return glib::Propagation::Proceed;
                         };
+                        if st.library.image_count() == 0 {
+                            return glib::Propagation::Proceed;
+                        }
                         if delta == -999999 {
                             st.library.selected_index = Some(0);
                             Some(0)
@@ -2815,60 +2884,24 @@ impl SharprWindow {
             })),
         ));
 
-        // Del — Move selected image(s) to trash (respects multi-selection).
+        // Shift+F10 and Menu follow focus before falling back to the image.
         {
-            let filmstrip_d = filmstrip.clone();
+            let strip = filmstrip.clone();
+            let viewer = viewer.clone();
             shortcuts.add_shortcut(gtk4::Shortcut::new(
-                Some(gtk4::ShortcutTrigger::parse_string("Delete").unwrap()),
+                gtk4::ShortcutTrigger::parse_string("<Shift>F10|Menu"),
                 Some(gtk4::CallbackAction::new(move |widget, _| {
-                    if text_input_has_focus(widget) || file_actions_blocked(widget) {
-                        return glib::Propagation::Proceed;
-                    }
-                    let paths = filmstrip_d.selected_paths_for_action();
-                    if paths.is_empty() {
-                        return glib::Propagation::Proceed;
-                    }
-                    let Some(window) = widget.downcast_ref::<SharprWindow>() else {
+                    let Some(win) = widget.downcast_ref::<SharprWindow>() else {
                         return glib::Propagation::Proceed;
                     };
-                    window.trash_paths(paths);
-                    glib::Propagation::Stop
-                })),
-            ));
-        }
-
-        // Shift+F10 / Menu — the current image's right-click menu (decision D21).
-        {
-            let filmstrip_m = filmstrip.clone();
-            let viewer_m = viewer.clone();
-            shortcuts.add_shortcut(gtk4::Shortcut::new(
-                Some(gtk4::ShortcutTrigger::parse_string("<Shift>F10|Menu").unwrap()),
-                Some(gtk4::CallbackAction::new(move |widget, _| {
-                    if !text_input_has_focus(widget)
-                        && !file_actions_blocked(widget)
-                        && (filmstrip_m.open_context_menu_for_current()
-                            || filmstrip_m.open_viewer_menu(
-                                &viewer_m,
-                                f64::from(viewer_m.width()) / 2.0,
-                                f64::from(viewer_m.height()) / 2.0,
-                            ))
+                    if win.browse_shortcut_allowed()
+                        && (win.open_focused_sidebar_menu()
+                            || strip.open_context_menu_for_current()
+                            || strip.open_keyboard_viewer_menu(&viewer))
                     {
-                        glib::Propagation::Stop
-                    } else {
-                        glib::Propagation::Proceed
+                        return glib::Propagation::Stop;
                     }
-                })),
-            ));
-        }
-
-        // Ctrl+I — the current image's Info panel (decision D18).
-        {
-            let viewer_i = viewer.clone();
-            shortcuts.add_shortcut(gtk4::Shortcut::new(
-                Some(gtk4::ShortcutTrigger::parse_string("<Control>i").unwrap()),
-                Some(gtk4::CallbackAction::new(move |_, _| {
-                    viewer_i.show_info();
-                    glib::Propagation::Stop
+                    glib::Propagation::Proceed
                 })),
             ));
         }
@@ -2888,108 +2921,96 @@ impl SharprWindow {
             ));
         }
 
-        // Ctrl+Shift+G — Crop Copy of the viewed image, starting on the
-        // guide; only while the guide is shown (decision D38).
-        {
-            let viewer_g = viewer.clone();
-            let window_g = self.downgrade();
+        for (trigger, apply) in [
+            (
+                "<Control>a",
+                Self::browse_select_all as fn(&Self, &FilmstripPane) -> bool,
+            ),
+            ("<Control>b", |_, strip| {
+                strip.request_add_selection_to_bucket()
+            }),
+            ("<Control>c", |_, strip| {
+                strip.selected_single_path().is_some_and(|path| {
+                    strip.copy_image_to_clipboard(&path);
+                    true
+                })
+            }),
+            ("<Control>d", |_, strip| {
+                strip.selected_single_path().is_some_and(|path| {
+                    strip.emit_duplicate_requested(path);
+                    true
+                })
+            }),
+            ("<Control>e", |_, strip| strip.request_export_selection()),
+            ("<Control>i", |_, strip| {
+                strip.selected_single_path().is_some_and(|path| {
+                    strip.request_selected_info(path);
+                    true
+                })
+            }),
+            ("<Control><Shift>s", |win, strip| {
+                strip.selected_single_path().is_some_and(|path| {
+                    let _ = gtk4::prelude::WidgetExt::activate_action(
+                        win,
+                        "win.show-similar",
+                        Some(&path.to_string_lossy().to_variant()),
+                    );
+                    true
+                })
+            }),
+            ("<Control><Shift>g", |win, strip| {
+                let explicit = win.imp().state.borrow().selection_explicit;
+                let viewed_with_guide = if explicit {
+                    None
+                } else {
+                    win.imp_viewer()
+                        .filter(ViewerPane::guide_visible)
+                        .and_then(|viewer| viewer.current_path())
+                };
+                viewed_with_guide
+                    .or_else(|| strip.selected_single_path())
+                    .is_some_and(|path| {
+                        win.present_copy_dialog(crate::ui::filmstrip::CopyKind::Crop, vec![path]);
+                        true
+                    })
+            }),
+            ("Return", |win, strip| {
+                let Some(focus) = gtk4::prelude::GtkWindowExt::focus(win) else {
+                    return false;
+                };
+                let image_focus = focus.is_ancestor(strip)
+                    || win.imp_viewer().is_some_and(|viewer| {
+                        focus == *viewer.upcast_ref::<gtk4::Widget>() || focus.is_ancestor(&viewer)
+                    });
+                image_focus
+                    && strip.selected_single_path().is_some_and(|path| {
+                        strip.open_in_default_viewer(&path);
+                        true
+                    })
+            }),
+            ("F2", |_, strip| {
+                strip.selected_single_path().is_some_and(|path| {
+                    strip.emit_rename_requested(path);
+                    true
+                })
+            }),
+            ("Delete", |win, strip| {
+                let paths = strip.selected_paths_for_action();
+                if paths.is_empty() {
+                    return false;
+                }
+                win.trash_paths(paths);
+                true
+            }),
+        ] {
+            let strip = filmstrip.clone();
             shortcuts.add_shortcut(gtk4::Shortcut::new(
-                Some(gtk4::ShortcutTrigger::parse_string("<Control><Shift>g").unwrap()),
+                gtk4::ShortcutTrigger::parse_string(trigger),
                 Some(gtk4::CallbackAction::new(move |widget, _| {
-                    if text_input_has_focus(widget)
-                        || file_actions_blocked(widget)
-                        || !viewer_g.guide_visible()
-                    {
-                        return glib::Propagation::Proceed;
-                    }
-                    let (Some(window), Some(path)) = (window_g.upgrade(), viewer_g.current_path())
-                    else {
+                    let Some(win) = widget.downcast_ref::<SharprWindow>() else {
                         return glib::Propagation::Proceed;
                     };
-                    window.present_copy_dialog(crate::ui::filmstrip::CopyKind::Crop, vec![path]);
-                    glib::Propagation::Stop
-                })),
-            ));
-        }
-
-        // Ctrl+B — add the selected images to a bucket (decision D5).
-        {
-            let filmstrip_b = filmstrip.clone();
-            shortcuts.add_shortcut(gtk4::Shortcut::new(
-                Some(gtk4::ShortcutTrigger::parse_string("<Control>b").unwrap()),
-                Some(gtk4::CallbackAction::new(move |_, _| {
-                    if filmstrip_b.request_add_selection_to_bucket() {
-                        glib::Propagation::Stop
-                    } else {
-                        glib::Propagation::Proceed
-                    }
-                })),
-            ));
-        }
-
-        // Ctrl+E — export the selection.
-        {
-            let filmstrip_e = filmstrip.clone();
-            shortcuts.add_shortcut(gtk4::Shortcut::new(
-                Some(gtk4::ShortcutTrigger::parse_string("<Control>e").unwrap()),
-                Some(gtk4::CallbackAction::new(move |widget, _| {
-                    if text_input_has_focus(widget) {
-                        return glib::Propagation::Proceed;
-                    }
-                    if filmstrip_e.request_export_selection() {
-                        glib::Propagation::Stop
-                    } else {
-                        glib::Propagation::Proceed
-                    }
-                })),
-            ));
-        }
-
-        // Ctrl+A — select every image shown (ignored while typing).
-        {
-            let filmstrip_a = filmstrip.clone();
-            shortcuts.add_shortcut(gtk4::Shortcut::new(
-                Some(gtk4::ShortcutTrigger::parse_string("<Control>a").unwrap()),
-                Some(gtk4::CallbackAction::new(move |widget, _| {
-                    if text_input_has_focus(widget) {
-                        return glib::Propagation::Proceed;
-                    }
-                    filmstrip_a.select_all();
-                    glib::Propagation::Stop
-                })),
-            ));
-        }
-
-        // F2 — Rename selected image (single-select only; ignored when text entry has focus).
-        {
-            let filmstrip_f2 = filmstrip.clone();
-            shortcuts.add_shortcut(gtk4::Shortcut::new(
-                Some(gtk4::ShortcutTrigger::parse_string("F2").unwrap()),
-                Some(gtk4::CallbackAction::new(move |widget, _| {
-                    if text_input_has_focus(widget) || file_actions_blocked(widget) {
-                        return glib::Propagation::Proceed;
-                    }
-                    if let Some(path) = filmstrip_f2.selected_single_path() {
-                        filmstrip_f2.emit_rename_requested(path);
-                        glib::Propagation::Stop
-                    } else {
-                        glib::Propagation::Proceed
-                    }
-                })),
-            ));
-        }
-
-        // Ctrl+D — Duplicate selected image (single-select only).
-        {
-            let filmstrip_dup = filmstrip.clone();
-            shortcuts.add_shortcut(gtk4::Shortcut::new(
-                Some(gtk4::ShortcutTrigger::parse_string("<Control>d").unwrap()),
-                Some(gtk4::CallbackAction::new(move |widget, _| {
-                    if file_actions_blocked(widget) {
-                        return glib::Propagation::Proceed;
-                    }
-                    if let Some(path) = filmstrip_dup.selected_single_path() {
-                        filmstrip_dup.emit_duplicate_requested(path);
+                    if win.browse_shortcut_allowed() && apply(win, &strip) {
                         glib::Propagation::Stop
                     } else {
                         glib::Propagation::Proceed
@@ -3064,6 +3085,11 @@ impl SharprWindow {
         }
 
         self.add_controller(shortcuts);
+    }
+
+    fn browse_select_all(&self, strip: &FilmstripPane) -> bool {
+        strip.select_all();
+        true
     }
 
     fn show_inline_search(&self) {
@@ -3324,12 +3350,14 @@ impl SharprWindow {
         });
         self.add_action(&toggle_presentation_action);
 
-        let guide_action = gio::SimpleAction::new("toggle-guide", None);
+        let guide_action =
+            gio::SimpleAction::new_stateful("toggle-guide", None, &false.to_variant());
         {
             let viewer_weak = viewer.downgrade();
-            guide_action.connect_activate(move |_, _| {
+            guide_action.connect_activate(move |action, _| {
                 if let Some(viewer) = viewer_weak.upgrade() {
                     viewer.toggle_guide();
+                    action.set_state(&viewer.guide_visible().to_variant());
                 }
             });
         }

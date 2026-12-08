@@ -82,7 +82,9 @@ impl SharprWindow {
             .extend(paths.iter().cloned());
         let ctx = {
             let st = self.imp().state.borrow();
-            crate::file_jobs::Context::new(st.library_index.clone(), st.tags.clone())
+            let mut ctx = crate::file_jobs::Context::new(st.library_index.clone(), st.tags.clone());
+            ctx.disabled = self.write_exclusions();
+            ctx
         };
         let (cancel, events) = self
             .imp()
@@ -532,6 +534,16 @@ impl SharprWindow {
     /// Move to Folder…: moves `paths` into `dest_dir` under free names,
     /// carrying their buckets and tags, and drops them from the view.
     pub(super) fn move_to_folder(&self, paths: Vec<PathBuf>, dest_dir: PathBuf) {
+        if !self.browse_live()
+            || !self.allow_file_paths(
+                paths
+                    .iter()
+                    .map(PathBuf::as_path)
+                    .chain([dest_dir.as_path()]),
+            )
+        {
+            return;
+        }
         let paths = self.without_pending(paths);
         if paths.is_empty() {
             return;
@@ -757,6 +769,16 @@ impl SharprWindow {
 
     /// Copy to Folder…: copies `paths` into `dest_dir`; sources are only read.
     pub(super) fn copy_to_folder(&self, paths: Vec<PathBuf>, dest_dir: PathBuf) {
+        if !self.browse_live()
+            || !self.allow_file_paths(
+                paths
+                    .iter()
+                    .map(PathBuf::as_path)
+                    .chain([dest_dir.as_path()]),
+            )
+        {
+            return;
+        }
         let paths = self.without_pending(paths);
         if paths.is_empty() {
             return;

@@ -215,13 +215,21 @@ pub fn present(window: &SharprWindow, sources: Vec<PathBuf>) {
     let window_weak = window.downgrade();
     let dialog_weak = dialog.downgrade();
     export.connect_clicked(move |_| {
-        if let Some(dialog) = dialog_weak.upgrade() {
-            dialog.close();
-        }
         let Some(window) = window_weak.upgrade() else {
             return;
         };
         let destination = folder.borrow().clone();
+        if !window.allow_file_paths(
+            sources
+                .iter()
+                .map(PathBuf::as_path)
+                .chain([destination.as_path()]),
+        ) {
+            return;
+        }
+        if let Some(dialog) = dialog_weak.upgrade() {
+            dialog.close();
+        }
         let settings = WebpExportSettings {
             dir: (destination != wallpapers_dir()).then(|| destination.clone()),
             format: super::output_format::selected(&format),

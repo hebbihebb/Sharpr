@@ -446,6 +446,8 @@ fn send_home_transfers_buckets_from_originals_links_relink_and_undoes() {
         original_in_work: plan.original_in_work.clone(),
         original_path: plan.original_path.clone(),
         earlier_winner: plan.earlier_winner.clone(),
+        use_original_name: false,
+        original_stamp: None,
         keep_both: false,
     };
     let done = send_home(&f.index, &f.tags, &req).unwrap();
@@ -511,6 +513,8 @@ fn send_home_second_winner_moves_earlier_winner_back_unless_keep_both_and_undoes
             original_in_work: plan1.original_in_work,
             original_path: plan1.original_path,
             earlier_winner: None,
+            use_original_name: false,
+            original_stamp: None,
             keep_both: false,
         },
     )
@@ -541,6 +545,8 @@ fn send_home_second_winner_moves_earlier_winner_back_unless_keep_both_and_undoes
             original_in_work: plan2.original_in_work.clone(),
             original_path: plan2.original_path.clone(),
             earlier_winner: plan2.earlier_winner.clone(),
+            use_original_name: false,
+            original_stamp: None,
             keep_both: false,
         },
     )
@@ -581,6 +587,8 @@ fn send_home_second_winner_moves_earlier_winner_back_unless_keep_both_and_undoes
             original_in_work: plan2.original_in_work,
             original_path: plan2.original_path,
             earlier_winner: plan2.earlier_winner,
+            use_original_name: false,
+            original_stamp: None,
             keep_both: true,
         },
     )
@@ -617,6 +625,8 @@ fn send_home_handmade_origin_collision_undo_guards_and_retry_after_db_failure() 
         original_in_work: None,
         original_path: None,
         earlier_winner: None,
+        use_original_name: false,
+        original_stamp: None,
         keep_both: false,
     };
     assert!(send_home(&f.index, &f.tags, &req_taken).is_err());
@@ -681,6 +691,8 @@ fn replace_with_upgrade_carries_and_undoes_workbench_link_and_missing_work_hides
             original_in_work: plan.original_in_work,
             original_path: plan.original_path,
             earlier_winner: None,
+            use_original_name: false,
+            original_stamp: None,
             keep_both: false,
         },
     )
@@ -1021,4 +1033,121 @@ fn a_work_image_edited_in_place_keeps_its_bucket() {
     let members = f.index.bucket_members(&[bucket]).unwrap();
     assert_eq!(members[0].last_path, path);
     assert_eq!(members[0].fingerprint.as_deref(), Some(new.as_str()));
+}
+
+#[test]
+fn same_name_send_home_archives_first_and_round_trips_original_and_winner() {
+    let f = Fixture::new();
+    let original = f.source("Wallpapers/Peak.png", b"untouched original");
+    let sent = f.send("Peak", &original).unwrap();
+    fs::rename(&sent.placed, &original).unwrap();
+    let winner = f.source("Work/Peak/upscaled/winner.png", b"winner bytes");
+    let bucket = f.bucket(&[&original]);
+    f.tags.add_tag(&original, "original");
+    f.tags.add_tag(&winner, "winner");
+    let plan = plan_send_home(&f.index, &f.scope, &winner).unwrap();
+    assert_eq!(plan.original_in_origin.as_ref(), Some(&original));
+    let request = SendHomeRequest {
+        scope: f.scope.clone(),
+        workbench: plan.workbench,
+        winner: winner.clone(),
+        destination_folder: plan.origin_folder.unwrap(),
+        filename: original_filename(&original, &winner).unwrap(),
+        retire_original: Some(original.clone()),
+        use_original_name: true,
+        original_stamp: plan.original_stamp,
+        original_in_work: None,
+        original_path: Some(original.clone()),
+        earlier_winner: None,
+        keep_both: false,
+    };
+
+    let rollback = super::send_home::send_home_with(&f.index, &f.tags, &request, || {
+        assert_eq!(fs::read(&original).unwrap(), b"winner bytes");
+        assert_eq!(fs::read(&sent.placed).unwrap(), b"untouched original");
+        Err("simulated commit failure".into())
+    });
+    assert_eq!(rollback.unwrap_err(), "simulated commit failure");
+    assert_eq!(fs::read(&original).unwrap(), b"untouched original");
+    assert_eq!(fs::read(&winner).unwrap(), b"winner bytes");
+    assert!(!sent.placed.exists());
+    assert_eq!(f.members(bucket), vec![original.clone()]);
+
+    let other_format = f.source("Work/Peak/upscaled/winner.webp", b"alternate winner");
+    let occupied = f.source("Wallpapers/Peak.webp", b"unrelated file");
+    let collision = SendHomeRequest {
+        winner: other_format.clone(),
+        filename: original_filename(&original, &other_format).unwrap(),
+        ..request.clone()
+    };
+    assert!(send_home(&f.index, &f.tags, &collision)
+        .unwrap_err()
+        .contains("already exists"));
+    assert_eq!(fs::read(&occupied).unwrap(), b"unrelated file");
+    assert_eq!(fs::read(&original).unwrap(), b"untouched original");
+    assert_eq!(fs::read(&other_format).unwrap(), b"alternate winner");
+
+    let store_fingerprint = |path: &Path| {
+        let (len, time) = crate::fingerprint::file_stamp(&path.metadata().unwrap());
+        let hash = crate::fingerprint::hash_file(path).unwrap();
+        f.index
+            .store_fingerprints(&[(path.to_path_buf(), len, time, hash.clone())])
+            .unwrap();
+        hash
+    };
+    let original_hash = store_fingerprint(&original);
+    let winner_hash = store_fingerprint(&winner);
+    let stored = |path: &Path| {
+        f.index
+            .cached_fingerprints()
+            .unwrap()
+            .get(path.to_str().unwrap())
+            .unwrap()
+            .2
+            .clone()
+    };
+    let done = send_home(&f.index, &f.tags, &request).unwrap();
+    assert_eq!(done.winner.to, original);
+    assert_eq!(
+        fs::read(&done.retired_original.as_ref().unwrap().to).unwrap(),
+        b"untouched original"
+    );
+    assert_eq!(fs::read(&original).unwrap(), b"winner bytes");
+    assert_eq!(stored(&original), winner_hash);
+    assert_eq!(stored(&sent.placed), original_hash);
+    assert_eq!(f.members(bucket), vec![original.clone()]);
+    assert_eq!(
+        f.tags.tags_for_path_checked(&original).unwrap(),
+        vec!["winner"]
+    );
+    assert!(
+        relink_pairs_for_send_home(&done, false).is_empty(),
+        "Wallslæd keeps the same path"
+    );
+    assert!(relink_pairs_for_send_home(&done, true).is_empty());
+    assert!(f
+        .index
+        .workbench_link_for_path(&original)
+        .unwrap()
+        .is_some());
+
+    undo_send_home(&f.index, &f.tags, &f.scope, &done).unwrap();
+    assert_eq!(fs::read(&original).unwrap(), b"untouched original");
+    assert_eq!(fs::read(&winner).unwrap(), b"winner bytes");
+    assert_eq!(stored(&original), original_hash);
+    assert_eq!(stored(&winner), winner_hash);
+    assert_eq!(
+        f.tags.tags_for_path_checked(&original).unwrap(),
+        vec!["original"]
+    );
+    assert_eq!(
+        f.tags.tags_for_path_checked(&winner).unwrap(),
+        vec!["winner"]
+    );
+    assert_eq!(f.members(bucket), vec![original.clone()]);
+    assert!(f
+        .index
+        .workbench_link_for_path(&original)
+        .unwrap()
+        .is_none());
 }

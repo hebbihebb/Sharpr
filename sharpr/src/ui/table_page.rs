@@ -368,14 +368,31 @@ impl TablePage {
             );
         } else if canvas.focused_path().is_some() {
             append(&menu, "Peek", "win.table-peek", "space");
-            append(&menu, "Send Home…", "win.send-home", "<Control><Shift>p");
+            if canvas
+                .root()
+                .and_downcast::<super::window::SharprWindow>()
+                .is_some_and(|win| win.table_can_send_home(&canvas.selection()))
+            {
+                append(&menu, "Send Home…", "win.send-home", "<Control><Shift>p");
+            }
             append(&menu, "Crop Copy…", "win.table-crop", "<Control><Shift>g");
             append(&menu, "Rename…", "win.table-rename", "F2");
-            append(&menu, "Show Similar", "win.table-similar", "");
+            append(
+                &menu,
+                "Show Similar",
+                "win.table-similar",
+                "<Control><Shift>s",
+            );
             append(&menu, "Move to Trash", "win.table-trash", "Delete");
         }
-        if canvas.selection().len() >= 2 {
-            append(&menu, "Compare", "win.table-compare", "<Control><Shift>c");
+        let count = canvas.selection().len();
+        if (2..=50).contains(&count) {
+            append(
+                &menu,
+                &format!("Compare {count}"),
+                "win.table-compare",
+                "<Control><Shift>c",
+            );
         }
         if menu.n_items() == 0 {
             return;

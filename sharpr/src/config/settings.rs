@@ -415,6 +415,11 @@ impl AppSettings {
         })
     }
 
+    pub(crate) fn connect_workbench_root_changed(&self, changed: impl Fn() + 'static) {
+        self.settings
+            .connect_changed(Some("workbench-root"), move |_, _| changed());
+    }
+
     pub fn set_workbench_root(&self, root: &Path) -> Result<(), String> {
         let root = root
             .to_str()

@@ -119,7 +119,7 @@ impl SharprWindow {
         key: gdk4::Key,
         modifiers: gdk4::ModifierType,
     ) -> glib::Propagation {
-        if self.visible_dialog().is_some() || text_input_has_focus(self.upcast_ref()) {
+        if self.has_modal_sheet() || text_input_has_focus(self.upcast_ref()) {
             return glib::Propagation::Proceed;
         }
         let mut focus = gtk4::prelude::GtkWindowExt::focus(self);

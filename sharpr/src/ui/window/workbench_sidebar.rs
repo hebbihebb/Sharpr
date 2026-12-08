@@ -5,10 +5,12 @@ use crate::workbench::{self, Destination, Listing, Workbench};
 #[derive(Default)]
 pub(super) struct Controller {
     rows: RefCell<Vec<Listing>>,
+    links: RefCell<std::collections::HashMap<PathBuf, i64>>,
     opened: RefCell<Option<Workbench>>,
     refresh_running: Cell<bool>,
     refresh_again: Cell<bool>,
-    open_generation: Cell<u64>,
+    pub(super) open_generation: Cell<u64>,
+    pub(super) open_pending: Cell<bool>,
     picker_pending: Cell<bool>,
 }
 
@@ -28,31 +30,118 @@ pub(super) fn select_scope(list: &gtk4::ListBox, scope: &ViewScope) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkPathKind {
+    Ordinary,
+    LooseInWork,
+    InWorkbench(i64),
+}
+
+fn classify_work_path<'a>(
+    path: &Path,
+    work_root: &Path,
+    workbenches: impl IntoIterator<Item = &'a Workbench>,
+) -> WorkPathKind {
+    let Ok(relative) = path.strip_prefix(work_root) else {
+        return WorkPathKind::Ordinary;
+    };
+    if relative.components().count() >= 2 {
+        for bench in workbenches {
+            if bench.folder.path.parent() == Some(work_root)
+                && path != bench.folder.path
+                && path.starts_with(&bench.folder.path)
+            {
+                return WorkPathKind::InWorkbench(bench.id);
+            }
+        }
+    }
+    WorkPathKind::LooseInWork
+}
+
 impl SharprWindow {
+    pub(crate) fn work_path_kind(&self, path: &Path) -> WorkPathKind {
+        let work = &self.imp().workbenches;
+        classify_work_path(
+            path,
+            &self.imp().state.borrow().work_root,
+            work.rows
+                .borrow()
+                .iter()
+                .map(|row| &row.workbench)
+                .chain(work.opened.borrow().iter()),
+        )
+    }
+
+    pub(crate) fn image_workbench(&self, path: &Path, allow_current: bool) -> Option<i64> {
+        if let WorkPathKind::InWorkbench(id) = self.work_path_kind(path) {
+            return (allow_current
+                || self.imp().state.borrow().scope != ViewScope::Workbench(id)
+                || self.browse_has_search())
+            .then_some(id);
+        }
+        self.imp()
+            .viewer
+            .borrow()
+            .as_ref()
+            .filter(|viewer| viewer.current_path().as_deref() == Some(path))
+            .and_then(|viewer| viewer.linked_workbench_id())
+            .or_else(|| {
+                self.imp()
+                    .filmstrip
+                    .borrow()
+                    .as_ref()
+                    .and_then(|strip| strip.search_workbench_link(path))
+            })
+            .or_else(|| self.imp().workbenches.links.borrow().get(path).copied())
+    }
+
+    pub(super) fn workbench_at_folder(&self, path: &Path) -> Option<Workbench> {
+        self.imp()
+            .workbenches
+            .rows
+            .borrow()
+            .iter()
+            .find(|row| row.workbench.folder.path == path)
+            .map(|row| row.workbench.clone())
+    }
+
     pub(super) fn workbench_scope(&self) -> workbench::Scope {
         let state = self.imp().state.borrow();
         workbench::Scope {
-            root: state.settings.workbench_root(),
+            root: state.work_root.clone(),
             library_roots: state.settings.library_roots(),
             disabled: state.disabled_folders.clone(),
         }
     }
 
     pub(super) fn setup_workbench_sidebar(&self, sidebar: &SidebarPane) {
+        let weak = self.downgrade();
+        self.imp()
+            .state
+            .borrow()
+            .settings
+            .connect_workbench_root_changed(move || {
+                let weak = weak.clone();
+                glib::idle_add_local_once(move || {
+                    let Some(win) = weak.upgrade() else { return };
+                    {
+                        let mut state = win.imp().state.borrow_mut();
+                        let root = state.settings.workbench_root();
+                        if state.work_root == root {
+                            return;
+                        }
+                        state.work_root = root;
+                    }
+                    win.imp().workbenches.links.borrow_mut().clear();
+                    win.refresh_workbenches();
+                });
+            });
         let section = &sidebar.imp().workbench_box;
         let list = &sidebar.imp().workbench_list;
         list.add_css_class("navigation-sidebar");
         list.set_activate_on_single_click(true);
         list.set_selection_mode(gtk4::SelectionMode::Single);
-        let heading = crate::ui::sidebar::section_label("Work");
-        heading.set_hexpand(true);
-        let subfolder = sidebar_button("folder-new-symbolic", "Add Subfolder");
-        let compare = sidebar_button("view-dual-symbolic", "Compare Workbench images");
-        let tools = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        tools.append(&heading);
-        tools.append(&subfolder);
-        tools.append(&compare);
-        section.append(&tools);
+        section.append(&crate::ui::sidebar::section_label("Work"));
         let scroll = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
             .propagate_natural_height(true)
@@ -60,9 +149,6 @@ impl SharprWindow {
             .child(list)
             .build();
         section.append(&scroll);
-        subfolder.set_sensitive(false);
-        compare.set_sensitive(false);
-
         let weak = self.downgrade();
         list.connect_row_activated(move |_, row| {
             let Some(win) = weak.upgrade() else { return };
@@ -82,42 +168,38 @@ impl SharprWindow {
             win.open_workbench(workbench, false, |_| {});
             row.grab_focus();
         });
-        let weak = self.downgrade();
-        subfolder.connect_clicked(move |_| {
-            let Some(win) = weak.upgrade() else { return };
-            if !file_actions_blocked(win.upcast_ref()) {
-                if let Some(workbench) = win.selected_workbench() {
-                    win.present_workbench_subfolder(workbench);
-                }
-            }
-        });
-        let weak = self.downgrade();
-        compare.connect_clicked(move |_| {
-            let Some(win) = weak.upgrade() else { return };
-            if !file_actions_blocked(win.upcast_ref()) && win.selected_workbench().is_some() {
-                let paths = {
-                    let state = win.imp().state.borrow();
-                    let explicit = state.selection_explicit;
-                    (0..state.library.image_count())
-                        .filter_map(|i| state.library.entry_at(i))
-                        .map(|entry| entry.path())
-                        .filter(|path| !explicit || state.selected_paths.contains(path))
-                        .collect::<Vec<_>>()
+        for (name, apply) in [
+            (
+                "workbench-table",
+                Self::open_workbench_table as fn(&Self, Workbench),
+            ),
+            ("workbench-subfolder", Self::present_workbench_subfolder),
+            ("workbench-compare", Self::compare_workbench),
+        ] {
+            let action = gio::SimpleAction::new(name, Some(glib::VariantTy::INT64));
+            let weak = self.downgrade();
+            action.connect_activate(move |_, param| {
+                let (Some(win), Some(id)) = (weak.upgrade(), param.and_then(|p| p.get::<i64>()))
+                else {
+                    return;
                 };
-                if paths.len() >= 2 {
-                    win.enter_compare_mode(paths);
-                } else {
-                    win.add_toast(libadwaita::Toast::new(
-                        "Select at least two images to compare",
-                    ));
+                if !win.browse_live() {
+                    return;
                 }
-            }
-        });
-        list.connect_selected_rows_changed(move |list| {
-            let selected = list.selected_row();
-            subfolder.set_sensitive(selected.is_some());
-            compare.set_sensitive(selected.is_some());
-        });
+                let bench = win
+                    .imp()
+                    .workbenches
+                    .rows
+                    .borrow()
+                    .iter()
+                    .find(|row| row.workbench.id == id)
+                    .map(|row| row.workbench.clone());
+                if let Some(bench) = bench {
+                    apply(&win, bench);
+                }
+            });
+            self.add_action(&action);
+        }
 
         let action = gio::SimpleAction::new("send-to-work", None);
         let weak = self.downgrade();
@@ -156,7 +238,7 @@ impl SharprWindow {
                 let Some(win) = widget.downcast_ref::<SharprWindow>() else {
                     return glib::Propagation::Proceed;
                 };
-                if !win.compare_selection_allowed() {
+                if !win.browse_shortcut_allowed() {
                     return glib::Propagation::Proceed;
                 }
                 win.request_send_to_work();
@@ -169,7 +251,7 @@ impl SharprWindow {
                 let Some(win) = widget.downcast_ref::<SharprWindow>() else {
                     return glib::Propagation::Proceed;
                 };
-                if !win.compare_selection_allowed() && !win.table_active() {
+                if !win.browse_shortcut_allowed() {
                     return glib::Propagation::Proceed;
                 }
                 win.request_send_home();
@@ -182,15 +264,18 @@ impl SharprWindow {
                 let Some(win) = widget.downcast_ref::<SharprWindow>() else {
                     return glib::Propagation::Proceed;
                 };
-                if !win.compare_selection_allowed() {
+                if !win.browse_shortcut_allowed() {
                     return glib::Propagation::Proceed;
                 }
-                if let Some(id) = win
+                let path = win
                     .imp()
-                    .viewer
+                    .filmstrip
                     .borrow()
                     .as_ref()
-                    .and_then(|viewer| viewer.linked_workbench_id())
+                    .and_then(FilmstripPane::selected_single_path);
+                if let Some(id) = path
+                    .as_deref()
+                    .and_then(|path| win.image_workbench(path, false))
                 {
                     win.open_workbench_by_id(id);
                     return glib::Propagation::Stop;
@@ -199,6 +284,26 @@ impl SharprWindow {
             })),
         ));
         self.add_controller(shortcuts);
+    }
+
+    fn open_workbench_table(&self, bench: Workbench) {
+        self.open_workbench(bench, false, |win| {
+            win.enter_table(Some(Default::default()))
+        });
+    }
+
+    fn compare_workbench(&self, bench: Workbench) {
+        self.open_workbench(bench, false, |win| {
+            let state = win.imp().state.borrow();
+            let paths = (0..state.library.image_count())
+                .filter_map(|i| state.library.entry_at(i))
+                .map(|entry| entry.path())
+                .collect::<Vec<_>>();
+            drop(state);
+            if paths.len() >= 2 {
+                win.enter_compare_mode(paths);
+            }
+        });
     }
 
     pub(super) fn selected_workbench(&self) -> Option<Workbench> {
@@ -248,13 +353,34 @@ impl SharprWindow {
         let expected = scope.clone();
         let weak = self.downgrade();
         workbench_worker(
-            move || workbench::discover(&index, &scope),
+            move || {
+                let listings = workbench::discover(&index, &scope)?;
+                let links = if listings.is_empty() {
+                    Default::default()
+                } else {
+                    index
+                        .workbench_records(&scope.root)
+                        .map_err(|error| error.to_string())?
+                        .links
+                        .into_iter()
+                        .filter(|link| {
+                            listings
+                                .iter()
+                                .any(|row| row.workbench.id == link.workbench_id)
+                        })
+                        .map(|link| (link.sent_home_path, link.workbench_id))
+                        .collect()
+                };
+                Ok((listings, links))
+            },
             move |result| {
                 let Some(win) = weak.upgrade() else { return };
                 let control = &win.imp().workbenches;
                 control.refresh_running.set(false);
                 if win.workbench_scope() == expected {
-                    win.render_workbenches(result.unwrap_or_default());
+                    let (listings, links) = result.unwrap_or_default();
+                    control.links.replace(links);
+                    win.render_workbenches(listings);
                 }
                 if control.refresh_again.replace(false) {
                     win.refresh_workbenches();
@@ -282,6 +408,7 @@ impl SharprWindow {
             }
         }
         while let Some(child) = list.first_child() {
+            crate::ui::sidebar::detach_row_menu(&child);
             list.remove(&child);
         }
         for listing in &listings {
@@ -302,6 +429,50 @@ impl SharprWindow {
                 .tooltip_text(name)
                 .build();
             row.set_widget_name(&format!("workbench-{}", workbench.id));
+            let menu = gio::Menu::new();
+            let target = workbench.id.to_variant();
+            let item = gio::MenuItem::new(Some("Open on Table"), None);
+            item.set_action_and_target_value(Some("win.workbench-table"), Some(&target));
+            item.set_attribute_value("accel", Some(&"<Alt>t".to_variant()));
+            menu.append_item(&item);
+            crate::ui::sidebar::append_target(
+                &menu,
+                "Add Subfolder…",
+                "win.workbench-subfolder",
+                &target,
+            );
+            if listing.count >= 2 {
+                crate::ui::sidebar::append_target(
+                    &menu,
+                    &format!("Compare Workbench ({})", listing.count),
+                    "win.workbench-compare",
+                    &target,
+                );
+            }
+            crate::ui::sidebar::append_target(
+                &menu,
+                "Show in File Manager",
+                "win.reveal-folder",
+                &workbench.folder.path.to_string_lossy().to_variant(),
+            );
+            let popover = gtk4::PopoverMenu::from_model(Some(&menu));
+            popover.set_parent(&row);
+            popover.set_position(gtk4::PositionType::Right);
+            unsafe {
+                row.set_data("sidebar-menu", popover);
+            }
+            let right_click = gtk4::GestureClick::new();
+            right_click.set_button(3);
+            let weak_row = row.downgrade();
+            right_click.connect_pressed(move |gesture, _, x, y| {
+                if weak_row
+                    .upgrade()
+                    .is_some_and(|row| crate::ui::sidebar::popup_row_menu(&row, x, y))
+                {
+                    gesture.set_state(gtk4::EventSequenceState::Claimed);
+                }
+            });
+            row.add_controller(right_click);
             list.append(&row);
         }
         let scope = self.imp().state.borrow().scope.clone();
@@ -339,7 +510,9 @@ impl SharprWindow {
         let control = &self.imp().workbenches;
         let generation = control.open_generation.get().wrapping_add(1);
         control.open_generation.set(generation);
+        control.open_pending.set(true);
         let scope = ViewScope::Workbench(workbench.id);
+        self.retire_other_table_source(&scope);
         let preferred = preserve_selection
             .then(|| {
                 self.app_state()
@@ -379,10 +552,11 @@ impl SharprWindow {
             move || workbench::images(&work_scope, &workbench),
             move |result| {
                 let Some(win) = weak.upgrade() else { return };
-                if win.imp().workbenches.open_generation.get() != generation
-                    || win.imp().state.borrow().scope != scope
-                    || win.workbench_scope() != expected
-                {
+                if win.imp().workbenches.open_generation.get() != generation {
+                    return;
+                }
+                win.imp().workbenches.open_pending.set(false);
+                if win.imp().state.borrow().scope != scope || win.workbench_scope() != expected {
                     return;
                 }
                 let paths = result.unwrap_or_else(|error| {
@@ -407,7 +581,7 @@ impl SharprWindow {
     }
 
     fn request_send_to_work(&self) {
-        if !self.compare_selection_allowed() {
+        if !self.browse_shortcut_allowed() {
             return;
         }
         let paths = self
@@ -421,7 +595,7 @@ impl SharprWindow {
     }
 
     pub(crate) fn request_send_paths(&self, paths: Vec<PathBuf>) {
-        if self.visible_dialog().is_some() || file_actions_blocked(self.upcast_ref()) {
+        if !self.browse_live() {
             return;
         }
         let Ok(index) = self.workbench_index().inspect_err(|error| {
@@ -433,7 +607,11 @@ impl SharprWindow {
             return;
         }
         let scope = self.workbench_scope();
-        if paths.iter().any(|path| path.starts_with(&scope.root)) {
+        let ticket = self.browse_ticket();
+        if paths
+            .iter()
+            .any(|path| self.work_path_kind(path) != WorkPathKind::Ordinary)
+        {
             self.add_toast(libadwaita::Toast::new(
                 "Images already in Work cannot be sent to Work",
             ));
@@ -449,7 +627,7 @@ impl SharprWindow {
             move |result| {
                 let Some(win) = weak.upgrade() else { return };
                 win.imp().workbenches.picker_pending.set(false);
-                if win.workbench_scope() != expected {
+                if !win.browse_reply_is_current(&ticket) || win.workbench_scope() != expected {
                     return;
                 }
                 match result {
@@ -523,11 +701,9 @@ impl SharprWindow {
                             return;
                         }
                         match result.and_then(|list| {
-                            win.imp()
-                                .state
-                                .borrow()
-                                .settings
-                                .set_workbench_root(&expected.root)?;
+                            let mut state = win.imp().state.borrow_mut();
+                            state.settings.set_workbench_root(&expected.root)?;
+                            state.work_root = expected.root.clone();
                             Ok(list)
                         }) {
                             Ok(list) => {
@@ -658,7 +834,7 @@ impl SharprWindow {
     }
 
     pub(super) fn open_workbench_by_id(&self, id: i64) {
-        if file_actions_blocked(self.upcast_ref()) {
+        if !self.browse_live() {
             return;
         }
         if let Some(workbench) = self
@@ -676,6 +852,7 @@ impl SharprWindow {
         let Ok(index) = self.workbench_index() else {
             return;
         };
+        let ticket = self.browse_ticket();
         let weak = self.downgrade();
         workbench_worker(
             move || {
@@ -688,6 +865,9 @@ impl SharprWindow {
             },
             move |result| {
                 let Some(win) = weak.upgrade() else { return };
+                if !win.browse_reply_is_current(&ticket) {
+                    return;
+                }
                 match result {
                     Ok(workbench) => win.open_workbench(workbench, false, |_| {}),
                     Err(error) => win.add_toast(libadwaita::Toast::new(&error)),
@@ -698,11 +878,7 @@ impl SharprWindow {
 
     fn request_send_home(&self) {
         if self.table_active() {
-            let paths = self
-                .table()
-                .map(|table| table.page.canvas.selection())
-                .unwrap_or_default();
-            self.request_send_home_paths(paths);
+            self.request_table_send_home();
             return;
         }
         let paths = self
@@ -716,12 +892,12 @@ impl SharprWindow {
     }
 
     pub(crate) fn request_send_home_paths(&self, paths: Vec<PathBuf>) {
-        if (!self.table_active() && file_actions_blocked(self.upcast_ref()))
-            || self.visible_dialog().is_some()
-        {
+        let from_table = self.table_for_action().is_some();
+        if !from_table && !self.browse_live() {
             return;
         }
-        if paths.len() != 1 {
+        if !matches!(paths.as_slice(), [path] if matches!(self.work_path_kind(path), WorkPathKind::InWorkbench(_)))
+        {
             self.add_toast(libadwaita::Toast::new(
                 "Select one image inside a Workbench to Send Home",
             ));
@@ -744,13 +920,22 @@ impl SharprWindow {
         }
         let scope = self.workbench_scope();
         let expected = scope.clone();
+        let ticket = self.browse_ticket();
         let weak = self.downgrade();
         workbench_worker(
             move || workbench::plan_send_home(&index, &scope, &winner),
             move |result| {
                 let Some(win) = weak.upgrade() else { return };
                 win.imp().workbenches.picker_pending.set(false);
-                if win.workbench_scope() != expected {
+                let matching_mode = if from_table {
+                    win.table_for_action().is_some()
+                } else {
+                    win.browse_live()
+                };
+                if !matching_mode
+                    || win.browse_ticket() != ticket
+                    || win.workbench_scope() != expected
+                {
                     return;
                 }
                 match result {
@@ -774,6 +959,27 @@ impl SharprWindow {
         let entry = name_entry("Filename");
         entry.set_text(&plan.suggested_filename);
         content.append(&entry);
+        let original_name =
+            gtk4::CheckButton::with_label("Use the original's name (original kept in originals/)");
+        if let Some(name) = plan
+            .original_in_origin
+            .as_deref()
+            .filter(|_| plan.original_stamp.is_some())
+            .and_then(|original| workbench::original_filename(original, &plan.winner))
+        {
+            content.append(&original_name);
+            let custom_name = RefCell::new(entry.text());
+            let entry = entry.clone();
+            original_name.connect_toggled(move |check| {
+                if check.is_active() {
+                    custom_name.replace(entry.text());
+                    entry.set_text(&name);
+                } else {
+                    entry.set_text(&custom_name.borrow());
+                }
+                entry.set_editable(!check.is_active());
+            });
+        }
 
         let dest_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         let dest_label = gtk4::Label::builder()
@@ -832,6 +1038,14 @@ impl SharprWindow {
             note.add_css_class("dim-label");
             content.append(&note);
             content.append(&keep_both);
+            let earlier_name = earlier_name.to_owned();
+            keep_both.connect_toggled(move |check| {
+                note.set_text(&if check.is_active() {
+                    format!("Keeps earlier winner “{earlier_name}” in this folder.")
+                } else {
+                    format!("Moves earlier winner “{earlier_name}” back into the Workbench.")
+                });
+            });
         }
 
         let send = gtk4::Button::with_label("Send Home");
@@ -844,8 +1058,17 @@ impl SharprWindow {
             let error = error.clone();
             let send = send.clone();
             let chosen_dest = chosen_dest.clone();
+            let dest_label = dest_label.clone();
             move || {
                 let value = entry.text();
+                let destination = chosen_dest.borrow();
+                let full_path = destination.as_ref().map(|folder| folder.join(value.trim()));
+                dest_label.set_tooltip_text(
+                    full_path
+                        .as_ref()
+                        .map(|path| path.to_string_lossy())
+                        .as_deref(),
+                );
                 let name_err = workbench::validate_send_home_filename(value.as_str()).err();
                 let has_dest = chosen_dest.borrow().is_some();
                 error.set_visible(name_err.is_some() && !value.is_empty());
@@ -918,6 +1141,8 @@ impl SharprWindow {
                 original_path: plan.original_path.clone(),
                 earlier_winner: plan.earlier_winner.clone(),
                 keep_both: keep_both_btn.is_active(),
+                use_original_name: original_name.is_active(),
+                original_stamp: plan.original_stamp,
             };
             sheet.close();
             win.send_home(request);
@@ -935,14 +1160,6 @@ fn workbench_name(workbench: &Workbench) -> &str {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default()
-}
-
-fn sidebar_button(icon: &str, title: &str) -> gtk4::Button {
-    let button = gtk4::Button::from_icon_name(icon);
-    button.set_tooltip_text(Some(title));
-    button.update_property(&[gtk4::accessible::Property::Label(title)]);
-    button.add_css_class("flat");
-    button
 }
 
 pub(super) fn sheet(parent: &SharprWindow, title: &str) -> (gtk4::Window, gtk4::Box, gtk4::Box) {
@@ -1038,4 +1255,34 @@ fn workbench_worker<T: Send + 'static>(
                 .unwrap_or_else(|_| Err("Workbench worker stopped".into())),
         );
     });
+}
+
+#[cfg(test)]
+mod work_path_tests {
+    use super::*;
+
+    #[test]
+    fn work_classification_requires_a_named_bench_and_component_boundary() {
+        let bench = Workbench {
+            id: 4,
+            folder: workbench::Folder {
+                path: "/Images/Work/Bench".into(),
+                dev: 1,
+                ino: 2,
+                birth: String::new(),
+            },
+        };
+        let kind = |path| classify_work_path(Path::new(path), Path::new("/Images/Work"), [&bench]);
+        assert_eq!(kind("/Images/WorkOther/image.png"), WorkPathKind::Ordinary);
+        assert_eq!(kind("/Images/Work/image.png"), WorkPathKind::LooseInWork);
+        assert_eq!(kind("/Images/Work/Bench"), WorkPathKind::LooseInWork);
+        assert_eq!(
+            kind("/Images/Work/BenchOther/picture.png"),
+            WorkPathKind::LooseInWork
+        );
+        assert_eq!(
+            kind("/Images/Work/Bench/nested/picture.png"),
+            WorkPathKind::InWorkbench(4)
+        );
+    }
 }

@@ -26,6 +26,8 @@ pub enum Decision {
     Replace {
         original: PathBuf,
         also_trash: Vec<PathBuf>,
+        new_stamp: (u64, i64),
+        original_stamp: (u64, i64),
     },
     Skip,
     KeepBoth,
@@ -197,7 +199,9 @@ impl ComparePage {
         };
         imp.counter.set_text(&format!("Image {at} of {total}"));
         imp.undo.set_sensitive(at > 1);
-        bar.replace.set_sensitive(original.is_some());
+        let ready = imp.preview_stamps.get().iter().all(Option::is_some)
+            && imp.previews.borrow().iter().all(Option::is_some);
+        bar.replace.set_sensitive(original.is_some() && ready);
         bar.note.set_text(if item.weak {
             "No strong original was found: these are only the closest weak matches. Replace only if the other image really is this one's original."
         } else if original.is_none() {
@@ -207,16 +211,34 @@ impl ComparePage {
         } else {
             "The upgrade takes the original's place and name; the original goes to the trash after you confirm."
         });
-        // Label weak matches on their own caption.
-        if item.weak {
-            let shown = imp.shown.borrow().clone();
-            for (side, path) in shown.iter().enumerate() {
-                if let Some(path) = path.as_ref().filter(|p| **p != item.new) {
-                    imp.captions[side].name.set_text(&format!(
-                        "{} · weak match",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    ));
-                }
+        let shown = imp.shown.borrow();
+        let same_name = shown[0]
+            .as_ref()
+            .zip(shown[1].as_ref())
+            .is_some_and(|(a, b)| a.file_name() == b.file_name());
+        for (side, path) in shown.iter().enumerate() {
+            if let Some(path) = path {
+                let role = if *path == item.new {
+                    "UPGRADE"
+                } else {
+                    "ORIGINAL"
+                };
+                let name = if same_name {
+                    path.display().to_string()
+                } else {
+                    path.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                let weak = if item.weak && *path != item.new {
+                    " · weak match"
+                } else {
+                    ""
+                };
+                imp.captions[side]
+                    .name
+                    .set_text(&format!("{role} · {name}{weak}"));
             }
         }
         let others: Vec<String> = item
@@ -244,7 +266,20 @@ impl ComparePage {
         let Some((item, Some(original))) = self.review_pair() else {
             return;
         };
-        let also_trash = if self.imp().replace_bar.also.is_active() && !item.weak {
+        let imp = self.imp();
+        let [Some(left), Some(right)] = imp.preview_stamps.get() else {
+            return;
+        };
+        if !imp.previews.borrow().iter().all(Option::is_some) {
+            return;
+        }
+        let upgrade_left = imp.shown.borrow()[0].as_ref() == Some(&item.new);
+        let (new_stamp, original_stamp) = if upgrade_left {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        let also_trash = if imp.replace_bar.also.is_active() && !item.weak {
             item.candidates
                 .iter()
                 .filter(|c| **c != original)
@@ -256,6 +291,8 @@ impl ComparePage {
         self.review_decide(Decision::Replace {
             original,
             also_trash,
+            new_stamp,
+            original_stamp,
         });
     }
 

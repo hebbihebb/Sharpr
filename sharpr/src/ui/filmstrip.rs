@@ -14,7 +14,8 @@ use gtk4::subclass::prelude::*;
 use crate::model::library::{SortField, SortOrder};
 use crate::model::ImageEntry;
 use crate::thumbnails::worker::WorkerRequest;
-use crate::ui::state::{AppState, ViewScope};
+use crate::ui::state::{resolve_targets, AppState, ViewScope};
+use crate::ui::window::{SharprWindow, WorkPathKind};
 
 type ImageSelectedCallback = Box<dyn Fn(u32) + 'static>;
 type TrashRequestedCallback = Box<dyn Fn(Vec<PathBuf>) + 'static>;
@@ -51,7 +52,7 @@ fn menu_item(label: &str, action: &str, accel: Option<&str>) -> gio::MenuItem {
             Some("sharpr-add-bucket-symbolic")
         }
         "filmstrip.remove-from-collection" => Some("sharpr-bucket-symbolic"),
-        "win.compare" => Some("sharpr-compare-symbolic"),
+        "filmstrip.compare" => Some("sharpr-compare-symbolic"),
         "filmstrip.crop-copy" => Some("sharpr-crop-symbolic"),
         "filmstrip.export" => Some("sharpr-export-symbolic"),
         _ => None,
@@ -66,119 +67,158 @@ fn menu_item(label: &str, action: &str, accel: Option<&str>) -> gio::MenuItem {
     item
 }
 
-fn build_context_menu_model(
-    in_collection: bool,
-    is_multi: bool,
-    last_bucket: Option<&str>,
-) -> gio::Menu {
+#[derive(Default)]
+struct ImageMenu<'a> {
+    count: usize,
+    guide: bool,
+    last_bucket: Option<&'a str>,
+    remove_bucket: Option<&'a str>,
+    send_to_work: bool,
+    send_home: bool,
+    open_workbench: Option<i64>,
+}
+
+fn build_context_menu_model(context: ImageMenu<'_>) -> gio::Menu {
     let menu = gio::Menu::new();
+    let n = context.count;
+    let single = n == 1;
+    let look = gio::Menu::new();
+    let make = gio::Menu::new();
+    let keep = gio::Menu::new();
+    let work = gio::Menu::new();
+    let file = gio::Menu::new();
+    let remove = gio::Menu::new();
+    let add = |section: &gio::Menu, label: &str, action: &str, accel: Option<&str>| {
+        section.append_item(&menu_item(label, action, accel));
+    };
 
-    let sec1 = gio::Menu::new();
-    if !is_multi {
-        sec1.append_item(&menu_item("Info", "filmstrip.info", Some("<Control>i")));
-    }
-    sec1.append_item(&menu_item(
-        "16:9 Guide",
-        "win.toggle-guide",
-        Some("<Control>g"),
-    ));
-    sec1.append_item(&menu_item(
-        "Open in Default Viewer",
-        "filmstrip.open",
-        Some("Return"),
-    ));
-    sec1.append_item(&menu_item("Show in File Manager", "filmstrip.reveal", None));
-    sec1.append_item(&menu_item(
-        "Copy to Clipboard",
-        "filmstrip.copy-to-clipboard",
-        Some("<Control>c"),
-    ));
-    menu.append_section(None, &sec1);
-
-    let image = gio::Menu::new();
-    if is_multi {
-        image.append_item(&menu_item(
-            "Compare Selected Images",
-            "win.compare",
+    if single {
+        add(&look, "Info", "filmstrip.info", Some("<Control>i"));
+        if context.guide {
+            add(&look, "16:9 Guide", "win.toggle-guide", Some("<Control>g"));
+        }
+        add(
+            &look,
+            "Copy to Clipboard",
+            "filmstrip.copy-to-clipboard",
+            Some("<Control>c"),
+        );
+        add(
+            &look,
+            "Open in Default Viewer",
+            "filmstrip.open",
+            Some("Return"),
+        );
+        add(&look, "Show in File Manager", "filmstrip.reveal", None);
+        add(
+            &make,
+            "Show Similar",
+            "filmstrip.show-similar",
+            Some("<Control><Shift>s"),
+        );
+        add(
+            &make,
+            "Crop Copy…",
+            "filmstrip.crop-copy",
+            Some("<Control><Shift>g"),
+        );
+    } else {
+        make.append_item(&menu_item(
+            &format!("Compare {n}"),
+            "filmstrip.compare",
             Some("<Control><Shift>c"),
         ));
-    } else {
-        image.append_item(&menu_item("Show Similar", "filmstrip.show-similar", None));
-        image.append_item(&menu_item("Crop Copy\u{2026}", "filmstrip.crop-copy", None));
+        make.append_item(&menu_item(
+            &format!("Put {n} on the Table"),
+            "filmstrip.table",
+            Some("<Alt>t"),
+        ));
     }
-    image.append_item(&menu_item(
-        "Export\u{2026}",
-        "filmstrip.export",
-        Some("<Control>e"),
-    ));
-    image.append_item(&menu_item(
-        "Replace Originals With These\u{2026}",
-        "filmstrip.replace-originals",
-        None,
-    ));
-    menu.append_section(None, &image);
-
-    let sec2 = gio::Menu::new();
-    sec2.append_item(&menu_item(
-        "Add to Bucket\u{2026}",
+    let export = if single {
+        "Export…".into()
+    } else {
+        format!("Export {n}…")
+    };
+    add(&make, &export, "filmstrip.export", Some("<Control>e"));
+    add(
+        &keep,
+        "Add to Bucket…",
         "filmstrip.add-to-collection",
-        None,
-    ));
-    let repeat_label = last_bucket
-        .map(|name| format!("Add to {name}"))
-        .unwrap_or_else(|| "Add to Last Bucket".into());
-    sec2.append_item(&menu_item(
-        &repeat_label,
-        "filmstrip.add-last-bucket",
-        Some("<Control><Shift>b"),
-    ));
-    if in_collection {
-        sec2.append_item(&menu_item(
-            "Remove from Bucket",
+        Some("<Control>b"),
+    );
+    if let Some(name) = context.last_bucket {
+        keep.append_item(&menu_item(
+            &format!("Add to {name}"),
+            "filmstrip.add-last-bucket",
+            Some("<Control><Shift>b"),
+        ));
+    }
+    if let Some(name) = context.remove_bucket {
+        keep.append_item(&menu_item(
+            &format!("Remove from {name}"),
             "filmstrip.remove-from-collection",
             None,
         ));
     }
-    let file_actions = gio::Menu::new();
-    file_actions.append_item(&menu_item(
-        "Copy to Folder\u{2026}",
-        "filmstrip.copy-to-folder",
-        None,
-    ));
-    file_actions.append_item(&menu_item(
-        "Move to Folder\u{2026}",
-        "filmstrip.move-to-folder",
-        None,
-    ));
-    file_actions.append_item(&menu_item(
-        "Send to Work…",
-        "filmstrip.send-to-work",
-        Some("<Control><Shift>w"),
-    ));
-    if !is_multi {
-        file_actions.append_item(&menu_item(
-            "Send Home\u{2026}",
+    if context.send_to_work {
+        add(
+            &work,
+            "Send to Work…",
+            "filmstrip.send-to-work",
+            Some("<Control><Shift>w"),
+        );
+    }
+    if context.send_home {
+        add(
+            &work,
+            "Send Home…",
             "filmstrip.send-home",
             Some("<Control><Shift>p"),
-        ));
-        file_actions.append_item(&menu_item("Rename\u{2026}", "filmstrip.rename", Some("F2")));
-        file_actions.append_item(&menu_item(
-            "Duplicate\u{2026}",
+        );
+    }
+    if let Some(id) = context.open_workbench {
+        let item = menu_item(
+            "Open Its Workbench ↗",
+            "win.open-linked-workbench",
+            Some("<Control><Shift>o"),
+        );
+        item.set_action_and_target_value(Some("win.open-linked-workbench"), Some(&id.to_variant()));
+        work.append_item(&item);
+    }
+    let file_actions = gio::Menu::new();
+    if single {
+        add(&file, "Rename…", "filmstrip.rename", Some("F2"));
+        add(
+            &file_actions,
+            "Duplicate",
             "filmstrip.duplicate",
             Some("<Control>d"),
-        ));
+        );
     }
-    sec2.append_submenu(Some("File Actions"), &file_actions);
-    menu.append_section(None, &sec2);
-
-    let sec4 = gio::Menu::new();
-    sec4.append_item(&menu_item(
-        "Move to Trash",
-        "filmstrip.trash",
-        Some("Delete"),
-    ));
-    menu.append_section(None, &sec4);
-
+    let copy = if single {
+        "Copy to Folder…".into()
+    } else {
+        format!("Copy {n} to Folder…")
+    };
+    let move_to = if single {
+        "Move to Folder…".into()
+    } else {
+        format!("Move {n} to Folder…")
+    };
+    add(&file_actions, &copy, "filmstrip.copy-to-folder", None);
+    add(&file_actions, &move_to, "filmstrip.move-to-folder", None);
+    file.append_submenu(Some("File Actions"), &file_actions);
+    let trash = if single {
+        "Move to Trash".into()
+    } else {
+        format!("Move {n} to Trash")
+    };
+    add(&remove, &trash, "filmstrip.trash", Some("Delete"));
+    for section in [look, make, keep, work, file, remove] {
+        if section.n_items() != 0 {
+            menu.append_section(None, &section);
+        }
+    }
     menu
 }
 
@@ -700,7 +740,7 @@ impl FilmstripPane {
                 let list_item = list_item_weak.upgrade()?;
                 let dragged_path = list_item_path(&list_item)?;
                 let widget = widget_weak_drag.upgrade()?;
-                let paths = collection_action_paths(&widget, &dragged_path);
+                let paths = widget.resolve_targets(Some(&dragged_path));
                 let paths_str: String = paths
                     .iter()
                     .map(|p| p.to_string_lossy().into_owned())
@@ -728,7 +768,7 @@ impl FilmstripPane {
                     return;
                 };
                 if let Some(clicked_path) = list_item_path(&list_item) {
-                    widget.open_context_menu(&popover, clicked_path);
+                    widget.open_context_menu(&popover, clicked_path, true, false);
                 }
             });
 
@@ -970,7 +1010,7 @@ impl FilmstripPane {
                     .as_ref()
                     .map(|c| c.clicked_path.clone());
                 if let Some(p) = path {
-                    launch_default_for_path(&p);
+                    widget.open_in_default_viewer(&p);
                 }
             });
         }
@@ -1069,25 +1109,34 @@ impl FilmstripPane {
         }
         group.add_action(&show_similar);
 
-        // Replace with upgrade (D49) is the window's: the images acted on.
-        let replace_originals = gio::SimpleAction::new("replace-originals", None);
-        {
-            let w = self.downgrade();
-            replace_originals.connect_activate(move |_, _| {
-                let Some(widget) = w.upgrade() else { return };
-                let paths: Option<Vec<String>> = widget.imp().menu_ctx.borrow().as_ref().map(|c| {
-                    c.action_paths
-                        .iter()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .collect()
-                });
-                if let Some(paths) = paths {
-                    let _ =
-                        widget.activate_action("win.replace-originals", Some(&paths.to_variant()));
+        for name in ["compare", "table"] {
+            let action = gio::SimpleAction::new(name, None);
+            let weak = self.downgrade();
+            action.connect_activate(move |_, _| {
+                let Some(strip) = weak.upgrade() else { return };
+                let Some(win) = strip.root().and_downcast::<SharprWindow>() else {
+                    return;
+                };
+                if !win.browse_live() {
+                    return;
+                }
+                let paths = strip
+                    .imp()
+                    .menu_ctx
+                    .borrow()
+                    .as_ref()
+                    .map(|context| context.action_paths.clone())
+                    .unwrap_or_default();
+                if paths.len() >= 2 {
+                    if name == "compare" {
+                        win.enter_compare_mode(paths);
+                    } else {
+                        win.enter_table_with_targets(paths);
+                    }
                 }
             });
+            group.add_action(&action);
         }
-        group.add_action(&replace_originals);
 
         for (name, kind) in [("crop-copy", CopyKind::Crop), ("export", CopyKind::Export)] {
             let action = gio::SimpleAction::new(name, None);
@@ -1337,6 +1386,14 @@ impl FilmstripPane {
     }
 
     /// The cues rows show as they are bound; set before the results are.
+    pub(crate) fn search_workbench_link(&self, path: &Path) -> Option<i64> {
+        self.imp()
+            .search_cues
+            .borrow()
+            .get(path)
+            .and_then(|cue| cue.linked_workbench)
+    }
+
     pub fn set_search_cues(&self, cues: HashMap<PathBuf, crate::model::browse::Cue>) {
         *self.imp().search_cues.borrow_mut() = cues;
     }
@@ -1756,42 +1813,72 @@ impl FilmstripPane {
     }
 
     /// Shows the image menu for `clicked_path` from its row's popover.
-    fn open_context_menu(&self, popover: &gtk4::PopoverMenu, clicked_path: PathBuf) {
-        let (in_collection, has_library_index) = self
-            .imp()
-            .state
-            .borrow()
-            .as_ref()
-            .map(|s| {
-                let s = s.borrow();
-                (
-                    matches!(s.scope, ViewScope::Collection(_)),
-                    s.library_index.is_some(),
-                )
-            })
-            .unwrap_or((false, false));
-        let action_paths = collection_action_paths(self, &clicked_path);
-        let is_multi = action_paths.len() > 1;
+    fn open_context_menu(
+        &self,
+        popover: &gtk4::PopoverMenu,
+        anchor: PathBuf,
+        pointer: bool,
+        from_viewer: bool,
+    ) {
+        let Some(win) = self.root().and_downcast::<SharprWindow>() else {
+            return;
+        };
+        if !win.browse_live() {
+            return;
+        }
+        let action_paths = self.resolve_targets(pointer.then_some(anchor.as_path()));
+        let Some(first) = action_paths.first() else {
+            return;
+        };
+        let single = action_paths.len() == 1;
+        let viewer = win.imp_viewer();
+        let viewer = viewer.as_ref();
+        let viewed = viewer.and_then(|viewer| viewer.current_path());
+        let guide = single && viewed.as_ref() == Some(first);
+        if let Some(action) = win
+            .lookup_action("toggle-guide")
+            .and_downcast::<gio::SimpleAction>()
+        {
+            action.set_state(
+                &viewer
+                    .is_some_and(|viewer| viewer.guide_visible())
+                    .to_variant(),
+            );
+        }
+        let state = win.app_state();
+        let state = state.borrow();
+        let last_bucket = state
+            .settings
+            .last_bucket()
+            .and_then(|id| state.collections.iter().find(|bucket| bucket.id == id));
+        let remove_bucket = match (&state.scope, &state.bucket_members) {
+            (ViewScope::Collection(id), Some((cached_id, members)))
+                if id == cached_id && action_paths.iter().all(|path| members.contains(path)) =>
+            {
+                state.collections.iter().find(|bucket| bucket.id == *id)
+            }
+            _ => None,
+        };
+        let open_workbench = single
+            .then(|| win.image_workbench(first, from_viewer))
+            .flatten();
+        popover.set_menu_model(Some(&build_context_menu_model(ImageMenu {
+            count: action_paths.len(),
+            guide,
+            last_bucket: last_bucket.map(|bucket| bucket.name.as_str()),
+            remove_bucket: remove_bucket.map(|bucket| bucket.name.as_str()),
+            send_to_work: action_paths
+                .iter()
+                .all(|path| win.work_path_kind(path) == WorkPathKind::Ordinary),
+            send_home: single && matches!(win.work_path_kind(first), WorkPathKind::InWorkbench(_)),
+            open_workbench,
+        })));
+        self.action_set_enabled("filmstrip.add-to-collection", state.library_index.is_some());
         *self.imp().menu_ctx.borrow_mut() = Some(MenuContext {
-            clicked_path,
+            clicked_path: first.clone(),
             action_paths,
         });
-        self.action_set_enabled("filmstrip.add-to-collection", has_library_index);
-        let last_name = self.imp().state.borrow().as_ref().and_then(|state| {
-            let state = state.borrow();
-            state.settings.last_bucket().and_then(|id| {
-                state
-                    .collections
-                    .iter()
-                    .find(|c| c.id == id)
-                    .map(|c| c.name.clone())
-            })
-        });
-        popover.set_menu_model(Some(&build_context_menu_model(
-            in_collection,
-            is_multi,
-            last_name.as_deref(),
-        )));
+        drop(state);
         popover.popup();
     }
 
@@ -1828,14 +1915,32 @@ impl FilmstripPane {
         };
         let popover = &viewer.imp().image_menu;
         popover.set_pointing_to(Some(&gdk4::Rectangle::new(x as i32, y as i32, 1, 1)));
-        self.open_context_menu(popover, path);
+        self.open_context_menu(popover, path, true, true);
         true
     }
 
-    /// Opens the image menu for the current image from the keyboard
+    pub(crate) fn open_keyboard_viewer_menu(&self, viewer: &super::viewer::ViewerPane) -> bool {
+        let Some(path) = self.selected_paths_for_action().into_iter().next() else {
+            return false;
+        };
+        let popover = &viewer.imp().image_menu;
+        popover.set_pointing_to(Some(&gdk4::Rectangle::new(
+            viewer.width() / 2,
+            viewer.height() / 2,
+            1,
+            1,
+        )));
+        self.open_context_menu(popover, path, false, true);
+        true
+    }
+
+    /// Opens the image menu for the effective selection from the keyboard
     /// (Shift+F10 or the Menu key). Returns false when no row is on screen.
     pub fn open_context_menu_for_current(&self) -> bool {
         if !self.is_mapped() {
+            return false;
+        }
+        if self.selected_paths_for_action().is_empty() {
             return false;
         }
         let Some(path) = self
@@ -1843,7 +1948,7 @@ impl FilmstripPane {
             .state
             .borrow()
             .as_ref()
-            .and_then(|s| s.borrow().library.selected_entry())
+            .and_then(|state| state.borrow().library.selected_entry())
             .map(|entry| entry.path())
         else {
             return false;
@@ -1870,7 +1975,7 @@ impl FilmstripPane {
                     {
                         return false;
                     }
-                    self.open_context_menu(&popover, path);
+                    self.open_context_menu(&popover, path, false, false);
                     return true;
                 }
             }
@@ -2041,30 +2146,30 @@ impl FilmstripPane {
         self.refresh_multi_selection_visuals();
     }
 
-    pub fn selected_paths_for_action(&self) -> Vec<PathBuf> {
+    fn resolve_targets(&self, clicked: Option<&Path>) -> Vec<PathBuf> {
         self.imp()
             .state
             .borrow()
             .as_ref()
-            .and_then(|s| {
-                let s = s.borrow();
-                if s.selected_paths.len() > 1
-                    || (s.selection_explicit && !s.selected_paths.is_empty())
-                {
-                    Some(s.selected_paths.iter().cloned().collect())
-                } else {
-                    s.library.selected_entry().map(|e| vec![e.path()])
-                }
-            })
+            .map(|state| resolve_targets(&state.borrow(), clicked))
             .unwrap_or_default()
     }
 
+    pub fn selected_paths_for_action(&self) -> Vec<PathBuf> {
+        self.resolve_targets(None)
+    }
+
     pub fn selected_single_path(&self) -> Option<PathBuf> {
-        self.imp()
-            .state
-            .borrow()
-            .as_ref()
-            .and_then(|s| s.borrow().library.selected_entry().map(|e| e.path()))
+        let paths = self.selected_paths_for_action();
+        (paths.len() == 1)
+            .then(|| paths.into_iter().next())
+            .flatten()
+    }
+
+    pub(crate) fn request_selected_info(&self, path: PathBuf) {
+        if let Some(cb) = self.imp().info_requested_cb.borrow().as_ref() {
+            cb(path);
+        }
     }
 
     pub fn clear_multi_selection(&self) {
@@ -2124,26 +2229,6 @@ impl FilmstripPane {
             show_multi,
         );
     }
-}
-
-/// Returns the effective set of paths for a collection action (add or remove).
-/// If `selected_paths` is non-empty and includes `clicked_path`, returns all of them.
-/// Otherwise returns just `clicked_path`.
-fn collection_action_paths(widget: &FilmstripPane, clicked_path: &Path) -> Vec<PathBuf> {
-    widget
-        .imp()
-        .state
-        .borrow()
-        .as_ref()
-        .and_then(|s| {
-            let s = s.borrow();
-            if !s.selected_paths.is_empty() && s.selected_paths.contains(clicked_path) {
-                Some(s.selected_paths.iter().cloned().collect())
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(|| vec![clicked_path.to_path_buf()])
 }
 
 fn show_cue(label: &gtk4::Label, cue: Option<&crate::model::browse::Cue>) {
@@ -2241,13 +2326,28 @@ fn sync_visible_selection_classes(
     }
 }
 
-fn launch_default_for_path(path: &Path) {
-    let uri = gio::File::for_path(path).uri();
-    let _ = gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE);
-}
-
 impl FilmstripPane {
-    fn copy_image_to_clipboard(&self, path: &Path) {
+    pub(crate) fn open_in_default_viewer(&self, path: &Path) {
+        let uri = gio::File::for_path(path).uri();
+        let window = self
+            .root()
+            .and_downcast::<SharprWindow>()
+            .map(|win| win.downgrade());
+        gio::AppInfo::launch_default_for_uri_async(
+            &uri,
+            gio::AppLaunchContext::NONE,
+            gio::Cancellable::NONE,
+            move |result| {
+                if let (Err(error), Some(win)) = (result, window.and_then(|win| win.upgrade())) {
+                    win.add_toast(libadwaita::Toast::new(&format!(
+                        "Could not open image: {error}"
+                    )));
+                }
+            },
+        );
+    }
+
+    pub(crate) fn copy_image_to_clipboard(&self, path: &Path) {
         let visible = |path: &Path| {
             self.imp().state.borrow().as_ref().is_some_and(|state| {
                 let state = state.borrow();
@@ -2318,7 +2418,7 @@ impl FilmstripPane {
     }
 }
 
-fn reveal_in_file_manager(path: &Path) {
+pub(crate) fn reveal_in_file_manager(path: &Path) {
     let uri = gio::File::for_path(path).uri().to_string();
     let parent_uri = path
         .parent()

@@ -136,7 +136,7 @@ fn window_shortcut(window: &SharprWindow, trigger: &str) -> bool {
             }
         }
     }
-    panic!("Compare shortcut is installed");
+    panic!("{trigger} shortcut is installed");
 }
 
 fn render_node(widget: &gtk4::Widget) -> Option<gtk4::gsk::RenderNode> {
@@ -2491,7 +2491,10 @@ fn guide_moves_resizes_and_crops_to_its_frame() {
     settle(300);
 
     // Hidden, the guide neither grabs presses nor crops.
-    assert!(!window_shortcut(&window, "<Control><Shift>g"));
+    assert!(window_shortcut(&window, "<Control><Shift>g"));
+    pump_until(|| window.crop_session().is_some());
+    window.crop_session().unwrap().close();
+    pump_until(|| window.crop_session().is_none());
     assert!(window_shortcut(&window, "<Control>g"));
     settle(100);
     let ((x, y, w, h), view) = viewer.guide_geometry().unwrap();
@@ -3054,6 +3057,10 @@ fn preferences_and_shortcuts_share_the_main_window() {
                 .find(|button| button.action_name().as_deref() == Some("win.choose-library-root"))
                 .expect("one root chooser shares the window action");
             assert!(root_button.is_sensitive());
+            assert!(
+                window.library_root_chooser_allowed(),
+                "Preferences may still open the shared chooser"
+            );
             settle(250);
             screenshot(
                 &window,
@@ -4462,12 +4469,24 @@ fn clipboard_decode_failure_is_reported_without_changing_the_source() {
         .save(&good)
         .unwrap();
     let original = std::fs::read(&good).unwrap();
-    viewer.load_image(good.clone());
-    assert!(strip.open_viewer_menu(&viewer, 10.0, 10.0));
-    gtk4::prelude::WidgetExt::activate_action(&strip, "filmstrip.copy-to-clipboard", None).unwrap();
-    for popover in find_widgets::<gtk4::Popover>(window.upcast_ref()) {
-        popover.popdown();
-    }
+    pump_until(|| {
+        window
+            .app_state()
+            .borrow()
+            .library
+            .index_of_path(&good)
+            .is_some()
+    });
+    let index = window
+        .app_state()
+        .borrow()
+        .library
+        .index_of_path(&good)
+        .unwrap();
+    strip.navigate_to(index);
+    pump_until(|| strip.selected_single_path().as_ref() == Some(&good));
+    viewer.grab_focus();
+    assert!(window_shortcut(&window, "<Control>c"));
     // The GTK loop delivers the worker's texture; the clipboard is readable
     // locally, without opening another application or changing any source.
     pump_until(|| {
@@ -6430,7 +6449,7 @@ fn replace_with_upgrade_full_flow() {
         "{}",
         alert.body()
     );
-    assert!(!alert.has_response("review"), "nothing to review");
+    assert!(!alert.is_response_enabled("review"), "nothing to review");
     alert.close();
     pump_until(|| window.visible_dialog().is_none());
 
@@ -6509,6 +6528,53 @@ fn replace_with_upgrade_full_flow() {
     after.sort_by(|a, b| a.last_path.cmp(&b.last_path));
     before.sort_by(|a, b| a.last_path.cmp(&b.last_path));
     assert_eq!(after, before, "bucket rows are back");
+    confirm.close();
+    pump_until(|| window.visible_dialog().is_none());
+    // A broken upgrade never enables Replace, even when the original decoded.
+    let broken = new.with_file_name("broken.png");
+    std::fs::write(&broken, b"invalid PNG").unwrap();
+    window.review_upgrades(vec![ReviewItem {
+        new: broken,
+        candidates: vec![original.clone()],
+        weak: false,
+    }]);
+    assert!(page.reviewing());
+    assert!(!page.imp().replace_bar.replace.is_sensitive());
+    pump_until(|| page.imp().captions[1].error.is_visible());
+    assert!(!page.imp().replace_bar.replace.is_sensitive());
+    page.handle_key(gdk4::Key::r, gdk4::ModifierType::empty());
+    assert!(page.reviewing());
+    page.handle_key(gdk4::Key::s, gdk4::ModifierType::empty());
+
+    // A replacement uses the stamp from the loaded preview, including if
+    // the file was edited before clicking Replace in the review.
+    window.review_upgrades(vec![ReviewItem {
+        new: new.clone(),
+        candidates: vec![original.clone()],
+        weak: false,
+    }]);
+    assert!(!page.imp().replace_bar.replace.is_sensitive());
+    pump_until(|| page.imp().replace_bar.replace.is_sensitive());
+    assert!(page.imp().captions[0]
+        .name
+        .text()
+        .starts_with("ORIGINAL · "));
+    assert!(page.imp().captions[1].name.text().starts_with("UPGRADE · "));
+    std::fs::write(&new, b"modified externally after preview").unwrap();
+    page.handle_key(gdk4::Key::r, gdk4::ModifierType::empty());
+    pump_until(|| window.visible_dialog().is_some());
+    window
+        .visible_dialog()
+        .unwrap()
+        .emit_by_name::<()>("response", &[&"replace"]);
+    assert!(!window.imp().file_jobs_pending.borrow().is_empty());
+    pump_until(|| window.imp().file_jobs_pending.borrow().is_empty());
+    assert_eq!(std::fs::read(&original).unwrap(), original_bytes);
+    assert_eq!(
+        std::fs::read(&new).unwrap(),
+        b"modified externally after preview"
+    );
+    assert!(!placed.exists());
     window.close();
 }
 
@@ -7217,7 +7283,8 @@ fn workbench_send_browse_subfolder_compare_and_undo() {
     pump_until(|| find_sheet("Choose Work Folder").is_some());
     find_sheet("Choose Work Folder").unwrap().close();
     settings.set_workbench_root(&work).unwrap();
-    // The live settings object reads the same GSettings key.
+    // Wait for the in-memory Work root to follow the settings change.
+    pump_until(|| window.workbench_scope().root == work);
     assert!(window_shortcut(&window, "<Control><Shift>w"));
     pump_until(|| find_sheet("Send to Work").is_some());
     let picker = find_sheet("Send to Work").unwrap();
@@ -7265,17 +7332,31 @@ fn workbench_send_browse_subfolder_compare_and_undo() {
     settle(150);
     screenshot(&window, &captures.join("work-sidebar-1600.png"));
 
-    let tool = |name: &str| {
-        find_widgets::<gtk4::Button>(sidebar.upcast_ref())
+    let row_menu = |name: &str| {
+        row.grab_focus();
+        assert!(window_shortcut(&window, "<Shift>F10|Menu"));
+        let popover = find_widgets::<gtk4::PopoverMenu>(row.upcast_ref())
             .into_iter()
-            .find(|button| button.tooltip_text().as_deref() == Some(name))
+            .find(|menu| menu.is_visible())
+            .unwrap();
+        let action = menu_rows(&popover.menu_model().unwrap())
+            .into_iter()
+            .find(|(label, _)| label == name)
             .unwrap()
+            .1;
+        popover.popdown();
+        action
     };
     assert!(
         matches!(window.app_state().borrow().scope, ViewScope::Workbench(_)),
         "revealing or resizing the sidebar must preserve Workbench navigation"
     );
-    tool("Compare Workbench images").emit_clicked();
+    row_menu("Compare Workbench (2)");
+    row.activate_action(
+        "win.workbench-compare",
+        Some(&window.selected_workbench().unwrap().id.to_variant()),
+    )
+    .unwrap();
     pump_until(|| window.app_state().borrow().scope == ViewScope::Compare);
     window.exit_compare_mode(Vec::new());
     assert!(matches!(
@@ -7283,7 +7364,12 @@ fn workbench_send_browse_subfolder_compare_and_undo() {
         ViewScope::Workbench(_)
     ));
 
-    tool("Add Subfolder").emit_clicked();
+    row_menu("Add Subfolder…");
+    row.activate_action(
+        "win.workbench-subfolder",
+        Some(&window.selected_workbench().unwrap().id.to_variant()),
+    )
+    .unwrap();
     let sheet = find_sheet("Add Subfolder").unwrap();
     let entry = find_widgets::<gtk4::Entry>(sheet.upcast_ref()).remove(0);
     entry.set_text("upscaled");
@@ -7410,6 +7496,37 @@ fn send_home_readout_link_reopen_and_undo() {
     }
     pump_until(|| undo_btn().is_none());
 
+    // Seed an earlier winner so the same-name sheet also previews retirement.
+    let earlier = work.join("Vestrahorn/earlier.png");
+    std::fs::copy(&in_orig, &earlier).unwrap();
+    let scope = window.workbench_scope();
+    let index = window.app_state().borrow().library_index.clone().unwrap();
+    let plan = crate::workbench::plan_send_home(&index, &scope, &earlier).unwrap();
+    let earlier_home = origin.join("Vestrahorn-earlier.png");
+    window.send_home(crate::workbench::SendHomeRequest {
+        scope,
+        workbench: plan.workbench,
+        winner: earlier,
+        destination_folder: origin.clone(),
+        filename: "Vestrahorn-earlier.png".into(),
+        retire_original: None,
+        original_in_work: plan.original_in_work,
+        original_path: plan.original_path,
+        earlier_winner: None,
+        keep_both: false,
+        use_original_name: false,
+        original_stamp: None,
+    });
+    pump_until(|| earlier_home.is_file() && undo_btn().is_some());
+    window
+        .imp()
+        .toast_overlay
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .dismiss_all();
+    pump_until(|| undo_btn().is_none());
+
     // Place an upscaled candidate in the Workbench.
     let winner = work.join("Vestrahorn/upscaled/cand.png");
     std::fs::create_dir_all(winner.parent().unwrap()).unwrap();
@@ -7417,6 +7534,9 @@ fn send_home_readout_link_reopen_and_undo() {
         .save(&winner)
         .unwrap();
     let winner_bytes = std::fs::read(&winner).unwrap();
+    // The original is back in its origin folder as well as the Work copy.
+    std::fs::copy(&in_orig, &orig).unwrap();
+    pump_until(|| matches!(window.work_path_kind(&winner), WorkPathKind::InWorkbench(_)));
 
     // Trigger Send Home sheet on the winner.
     window.request_send_home_paths(vec![winner.clone()]);
@@ -7428,16 +7548,46 @@ fn send_home_readout_link_reopen_and_undo() {
     };
     pump_until(|| find_sheet("Send Home").is_some());
     let sheet = find_sheet("Send Home").unwrap();
+    let same_name = find_widgets::<gtk4::CheckButton>(sheet.upcast_ref())
+        .into_iter()
+        .find(|check| {
+            check
+                .label()
+                .is_some_and(|name| name.starts_with("Use the original"))
+        })
+        .expect("same-name choice with a live original");
+    let keep_both = find_widgets::<gtk4::CheckButton>(sheet.upcast_ref())
+        .into_iter()
+        .find(|check| check.label().as_deref() == Some("Keep both"))
+        .unwrap();
+    let note_says = |prefix| {
+        find_widgets::<gtk4::Label>(sheet.upcast_ref())
+            .iter()
+            .any(|label| label.text().starts_with(prefix))
+    };
+    assert!(note_says("Moves earlier winner"));
+    keep_both.set_active(true);
+    assert!(note_says("Keeps earlier winner"));
+    same_name.set_active(true);
+    let filename = find_widgets::<gtk4::Entry>(sheet.upcast_ref()).remove(0);
+    assert_eq!(filename.text(), "Vestrahorn.png");
+    assert!(find_widgets::<gtk4::Label>(sheet.upcast_ref())
+        .iter()
+        .any(|label| label.tooltip_text().as_deref() == orig.to_str()));
     let send_btn = find_widgets::<gtk4::Button>(sheet.upcast_ref())
         .into_iter()
         .find(|b| b.label().as_deref() == Some("Send Home"))
         .unwrap();
     send_btn.emit_clicked();
 
-    let sent_home_path = origin.join("Vestrahorn-upscaled.png");
+    let sent_home_path = orig.clone();
     pump_until(|| sent_home_path.is_file() && !winner.exists() && undo_btn().is_some());
     assert_eq!(std::fs::read(&sent_home_path).unwrap(), winner_bytes);
     assert_eq!(std::fs::read(&in_orig).unwrap(), orig_bytes);
+
+    assert_eq!(std::fs::read(&earlier_home).unwrap(), orig_bytes);
+    let archived = work.join("Vestrahorn/originals/Vestrahorn (copy).png");
+    assert_eq!(std::fs::read(&archived).unwrap(), orig_bytes);
 
     // Load the sent-home wallpaper in the viewer and verify the readout link.
     let viewer = window.imp().viewer.borrow().clone().unwrap();
@@ -7451,7 +7601,8 @@ fn send_home_readout_link_reopen_and_undo() {
 
     // Click Undo on the Send Home toast and confirm restoration.
     undo_btn().unwrap().emit_clicked();
-    pump_until(|| winner.is_file() && !sent_home_path.exists());
+    pump_until(|| winner.is_file() && !archived.exists());
+    assert_eq!(std::fs::read(&orig).unwrap(), orig_bytes);
     assert_eq!(std::fs::read(&winner).unwrap(), winner_bytes);
     assert_eq!(std::fs::read(&in_orig).unwrap(), orig_bytes);
     window.close();
@@ -8059,5 +8210,264 @@ fn workbench_table_groups_persists_saves_bucket_and_sends_home() {
             .unwrap(),
         tags_before
     );
+    window.close();
+}
+
+#[test]
+#[ignore = "requires isolated GSettings/data directories and an off-screen GTK session"]
+fn d58_scope_targeting_and_filtered_boards() {
+    let root = isolated_fixture("d58-targeting");
+    let work = root.join("Work");
+    let bench = work.join("Bench");
+    std::fs::create_dir_all(&bench).unwrap();
+    let viewed = root.join("viewed.png");
+    let selected = root.join("selected.png");
+    let loose = work.join("loose.png");
+    let winner = bench.join("winner.png");
+    let other = bench.join("other.png");
+    for (i, path) in [&viewed, &selected, &loose, &winner, &other]
+        .into_iter()
+        .enumerate()
+    {
+        image::RgbImage::from_pixel(128, 72, image::Rgb([100 + i as u8, 50, 70]))
+            .save(path)
+            .unwrap();
+    }
+    gtk4::init().unwrap();
+    libadwaita::init().unwrap();
+    crate::register_resources();
+    let mut settings = AppSettings::load();
+    settings.libraries.clear();
+    settings
+        .add_library("D58", root.clone(), FolderMode::DrillDown)
+        .unwrap();
+    settings.set_workbench_root(&work).unwrap();
+    settings.set_active_library_last_folder(Some(root.clone()));
+    let app = libadwaita::Application::builder()
+        .application_id("io.github.hebbihebb.Sharpr.D58Test")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = SharprWindow::new(&app);
+    window.set_default_size(1500, 850);
+    window.present();
+    let state = window.app_state();
+    pump_until(|| {
+        let state = state.borrow();
+        window.is_mapped()
+            && !state.bucket_migration_pending
+            && !state.library.is_loading_folder()
+            && state.library.image_count() == 2
+            && window.workbench_at_folder(&bench).is_some()
+    });
+    let strip = window.imp().filmstrip.borrow().clone().unwrap();
+    let viewer = window.imp_viewer().unwrap();
+    let view = |path: &Path| {
+        let index = state.borrow().library.index_of_path(path).unwrap();
+        strip.navigate_to(index);
+        pump_until(|| viewer.current_path().as_deref() == Some(path));
+    };
+    view(&viewed);
+    viewer.grab_focus();
+    {
+        let mut state = state.borrow_mut();
+        state.selected_paths = [selected.clone()].into_iter().collect();
+        state.selection_explicit = true;
+    }
+    assert!(window_shortcut(&window, "F2"));
+    pump_until(|| window.visible_dialog().is_some());
+    let rename = window.visible_dialog().unwrap();
+    let entry = find_widgets::<gtk4::Entry>(rename.upcast_ref()).remove(0);
+    assert_eq!(entry.text(), "selected");
+    rename.close();
+    pump_until(|| window.visible_dialog().is_none());
+    viewer.grab_focus();
+    assert!(window_shortcut(&window, "<Control>d"));
+    pump_until(|| root.join("selected (copy).png").is_file());
+    assert!(!root.join("viewed (copy).png").exists());
+
+    load_virtual_async(
+        &state,
+        &[
+            viewed.clone(),
+            selected.clone(),
+            loose.clone(),
+            winner.clone(),
+            other.clone(),
+        ],
+    );
+    window.present_browse_paths(Some(&viewed));
+    let menu = |path: &Path| {
+        view(path);
+        assert!(strip.open_viewer_menu(&viewer, 50.0, 50.0));
+        let popover = &viewer.imp().image_menu;
+        let labels = menu_rows(&popover.menu_model().unwrap())
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect::<Vec<_>>();
+        popover.popdown();
+        labels
+    };
+    let has = |labels: &[String], text: &str| labels.iter().any(|label| label == text);
+    let labels = menu(&loose);
+    assert!(!has(&labels, "Send to Work…") && !has(&labels, "Send Home…"));
+    let labels = menu(&winner);
+    assert!(has(&labels, "Send Home…") && has(&labels, "Open Its Workbench ↗"));
+    let labels = menu(&viewed);
+    assert!(has(&labels, "Send to Work…") && has(&labels, "16:9 Guide"));
+    assert!(!labels
+        .iter()
+        .any(|label| label.contains("Replace Originals") || label.contains("Last Bucket")));
+
+    let mixed = [viewed.clone(), winner.clone()];
+    state.borrow_mut().selected_paths = mixed.iter().cloned().collect();
+    state.borrow_mut().selection_explicit = true;
+    assert!(strip.open_viewer_menu(&viewer, 50.0, 50.0));
+    let popover = &viewer.imp().image_menu;
+    let labels = menu_rows(&popover.menu_model().unwrap())
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect::<Vec<_>>();
+    for label in [
+        "Info",
+        "16:9 Guide",
+        "Copy to Clipboard",
+        "Show Similar",
+        "Rename…",
+        "Duplicate",
+        "Send Home…",
+        "Send to Work…",
+    ] {
+        assert!(!has(&labels, label), "multi-selection hid {label}");
+    }
+    assert!(has(&labels, "Compare 2") && has(&labels, "Put 2 on the Table"));
+    popover.popdown();
+    gtk4::prelude::WidgetExt::activate_action(&viewer, "filmstrip.table", None).unwrap();
+    assert!(window.table_active());
+    let table = window.table().unwrap();
+    assert!(table.persist.borrow().is_none());
+    assert_eq!(table.page.canvas.with_board(|board| board.len()), Some(2));
+    for trigger in [
+        "<Control>a",
+        "<Control>b",
+        "<Control>c",
+        "<Control>d",
+        "<Control>e",
+        "<Control>i",
+        "<Control><Shift>s",
+        "F2",
+        "Delete",
+    ] {
+        assert!(
+            !window_shortcut(&window, trigger),
+            "{trigger} belongs to Browse"
+        );
+    }
+    for action in ["find-duplicates", "choose-library-root", "add-library-root"] {
+        gio::prelude::ActionGroupExt::activate_action(&window, action, None);
+    }
+    assert!(window.visible_dialog().is_none() && window.table_active());
+    window.exit_table();
+
+    let index = state.borrow().library_index.clone().unwrap();
+    let library_id = state.borrow().settings.active_library().unwrap().id.clone();
+    let bucket = index
+        .create_collection(&library_id, None, "Targeting", &[], None, None)
+        .unwrap();
+    index
+        .add_bucket_members(bucket.id, &[(viewed.clone(), None)])
+        .unwrap();
+    window
+        .imp()
+        .refresh_sidebar_collections_cb
+        .borrow()
+        .as_ref()
+        .unwrap()();
+    pump_until(|| {
+        state
+            .borrow()
+            .collections
+            .iter()
+            .any(|row| row.id == bucket.id)
+    });
+    let sidebar = window.imp().sidebar.borrow().clone().unwrap();
+    sidebar.emit_collection_selected(bucket.id);
+    pump_until(|| {
+        window.imp().bucket_open_pending.get().is_none()
+            && state.borrow().scope == ViewScope::Collection(bucket.id)
+    });
+    assert!(state
+        .borrow()
+        .bucket_members
+        .as_ref()
+        .is_some_and(|(id, paths)| *id == bucket.id && paths.contains(&viewed)));
+
+    // Whole-library search rows can include images outside this bucket.
+    load_virtual_async(&state, &[viewed.clone(), winner.clone()]);
+    window.present_browse_paths(Some(&viewed));
+    strip.set_action_selection_to_path(&viewed);
+    let labels = menu(&viewed);
+    assert!(has(&labels, "Remove from Targeting"), "{labels:?}");
+    let labels = menu(&winner);
+    assert!(!has(&labels, "Remove from Targeting"), "{labels:?}");
+    let folder = |path: &Path| {
+        find_widgets::<crate::ui::sidebar::FolderRow>(sidebar.upcast_ref())
+            .into_iter()
+            .find(|row| row.path() == path)
+    };
+    pump_until(|| folder(&work).is_some());
+    if folder(&bench).is_none() {
+        folder(&work)
+            .unwrap()
+            .disclosure_button()
+            .unwrap()
+            .emit_clicked();
+    }
+    let folder_row = folder(&bench).expect("Workbench folder under the expanded Work row");
+    folder_row
+        .parent()
+        .and_downcast::<gtk4::ListBox>()
+        .unwrap()
+        .select_row(Some(&folder_row));
+    pump_until(|| {
+        matches!(state.borrow().scope, ViewScope::Workbench(_))
+            && state.borrow().library.image_count() == 2
+    });
+    folder_row.set_ignored(true);
+    assert!(crate::ui::sidebar::popup_row_menu(
+        folder_row.upcast_ref(),
+        4.0,
+        4.0
+    ));
+    let folder_menu = find_widgets::<gtk4::PopoverMenu>(folder_row.upcast_ref()).remove(0);
+    assert_eq!(
+        menu_rows(&folder_menu.menu_model().unwrap()),
+        vec![("Enable Folder".into(), "folder.toggle-ignore".into())]
+    );
+    folder_menu.popdown();
+    folder_row.set_ignored(false);
+
+    let mut options = window.imp().browse_options.borrow_mut();
+    options.similar = Some((winner, Default::default()));
+    drop(options);
+    viewer.grab_focus();
+    assert!(window_shortcut(&window, "<Alt>t"));
+    assert!(window.table_active());
+    assert!(
+        table.persist.borrow().is_none(),
+        "a Workbench search opens a session board"
+    );
+    window.exit_table();
+    window.imp().browse_options.borrow_mut().similar = None;
+    assert!(window_shortcut(&window, "<Alt>t"));
+    pump_until(|| table.persist.borrow().is_some());
+    window.exit_table();
+    load_virtual_async(&state, &[]);
+    window.present_browse_paths(None);
+    window.enter_presentation_mode();
+    assert!(!window_shortcut(&window, "Home"));
+    assert!(!window_shortcut(&window, "End"));
+    assert!(state.borrow().library.selected_index.is_none());
+    window.exit_presentation_mode();
     window.close();
 }
