@@ -156,6 +156,11 @@ fn build_context_menu_model(
         Some("<Control><Shift>w"),
     ));
     if !is_multi {
+        file_actions.append_item(&menu_item(
+            "Send Home\u{2026}",
+            "filmstrip.send-home",
+            Some("<Control><Shift>p"),
+        ));
         file_actions.append_item(&menu_item("Rename\u{2026}", "filmstrip.rename", Some("F2")));
         file_actions.append_item(&menu_item(
             "Duplicate\u{2026}",
@@ -1140,6 +1145,24 @@ impl FilmstripPane {
             window.request_send_paths(paths);
         });
         group.add_action(&send);
+
+        let send_home = gio::SimpleAction::new("send-home", None);
+        let weak = self.downgrade();
+        send_home.connect_activate(move |_, _| {
+            let Some(strip) = weak.upgrade() else { return };
+            let Some(window) = strip.root().and_downcast::<super::window::SharprWindow>() else {
+                return;
+            };
+            let paths = strip
+                .imp()
+                .menu_ctx
+                .borrow()
+                .as_ref()
+                .map(|context| context.action_paths.clone())
+                .unwrap_or_default();
+            window.request_send_home_paths(paths);
+        });
+        group.add_action(&send_home);
 
         let rename = gio::SimpleAction::new("rename", None);
         {

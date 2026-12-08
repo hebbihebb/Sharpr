@@ -127,6 +127,27 @@ impl SharprWindow {
             }
         });
         self.add_action(&action);
+
+        let send_home_action = gio::SimpleAction::new("send-home", None);
+        let weak = self.downgrade();
+        send_home_action.connect_activate(move |_, _| {
+            if let Some(win) = weak.upgrade() {
+                win.request_send_home();
+            }
+        });
+        self.add_action(&send_home_action);
+
+        let open_linked =
+            gio::SimpleAction::new("open-linked-workbench", Some(&i64::static_variant_type()));
+        let weak = self.downgrade();
+        open_linked.connect_activate(move |_, param| {
+            let Some(win) = weak.upgrade() else { return };
+            if let Some(id) = param.and_then(|v| v.get::<i64>()) {
+                win.open_workbench_by_id(id);
+            }
+        });
+        self.add_action(&open_linked);
+
         let shortcuts = gtk4::ShortcutController::new();
         shortcuts.set_scope(gtk4::ShortcutScope::Managed);
         shortcuts.add_shortcut(gtk4::Shortcut::new(
@@ -140,6 +161,41 @@ impl SharprWindow {
                 }
                 win.request_send_to_work();
                 glib::Propagation::Stop
+            })),
+        ));
+        shortcuts.add_shortcut(gtk4::Shortcut::new(
+            gtk4::ShortcutTrigger::parse_string("<Control><Shift>p"),
+            Some(gtk4::CallbackAction::new(|widget, _| {
+                let Some(win) = widget.downcast_ref::<SharprWindow>() else {
+                    return glib::Propagation::Proceed;
+                };
+                if !win.compare_selection_allowed() && !win.table_active() {
+                    return glib::Propagation::Proceed;
+                }
+                win.request_send_home();
+                glib::Propagation::Stop
+            })),
+        ));
+        shortcuts.add_shortcut(gtk4::Shortcut::new(
+            gtk4::ShortcutTrigger::parse_string("<Control><Shift>o"),
+            Some(gtk4::CallbackAction::new(|widget, _| {
+                let Some(win) = widget.downcast_ref::<SharprWindow>() else {
+                    return glib::Propagation::Proceed;
+                };
+                if !win.compare_selection_allowed() {
+                    return glib::Propagation::Proceed;
+                }
+                if let Some(id) = win
+                    .imp()
+                    .viewer
+                    .borrow()
+                    .as_ref()
+                    .and_then(|viewer| viewer.linked_workbench_id())
+                {
+                    win.open_workbench_by_id(id);
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
             })),
         ));
         self.add_controller(shortcuts);
@@ -588,6 +644,276 @@ impl SharprWindow {
             win.add_workbench_subfolder(workbench.clone(), name.into());
         });
         sheet.set_default_widget(Some(&create));
+        sheet.present();
+        entry.grab_focus();
+    }
+
+    pub(super) fn open_workbench_by_id(&self, id: i64) {
+        if file_actions_blocked(self.upcast_ref()) {
+            return;
+        }
+        if let Some(workbench) = self
+            .imp()
+            .workbenches
+            .rows
+            .borrow()
+            .iter()
+            .find(|listing| listing.workbench.id == id)
+            .map(|listing| listing.workbench.clone())
+        {
+            self.open_workbench(workbench, false, |_| {});
+            return;
+        }
+        let Ok(index) = self.workbench_index() else {
+            return;
+        };
+        let weak = self.downgrade();
+        workbench_worker(
+            move || {
+                index
+                    .workbench_by_id(id)
+                    .map_err(|e| e.to_string())?
+                    .filter(|(_, available)| *available)
+                    .map(|(wb, _)| wb)
+                    .ok_or_else(|| "That Workbench is no longer available".into())
+            },
+            move |result| {
+                let Some(win) = weak.upgrade() else { return };
+                match result {
+                    Ok(workbench) => win.open_workbench(workbench, false, |_| {}),
+                    Err(error) => win.add_toast(libadwaita::Toast::new(&error)),
+                }
+            },
+        );
+    }
+
+    fn request_send_home(&self) {
+        if self.table_active() {
+            let paths = self
+                .table()
+                .map(|table| table.page.canvas.selection())
+                .unwrap_or_default();
+            self.request_send_home_paths(paths);
+            return;
+        }
+        let paths = self
+            .imp()
+            .filmstrip
+            .borrow()
+            .as_ref()
+            .map(FilmstripPane::selected_paths_for_action)
+            .unwrap_or_default();
+        self.request_send_home_paths(paths);
+    }
+
+    pub(crate) fn request_send_home_paths(&self, paths: Vec<PathBuf>) {
+        if (!self.table_active() && file_actions_blocked(self.upcast_ref()))
+            || self.visible_dialog().is_some()
+        {
+            return;
+        }
+        if paths.len() != 1 {
+            self.add_toast(libadwaita::Toast::new(
+                "Select one image inside a Workbench to Send Home",
+            ));
+            return;
+        }
+        let paths = self.without_pending(paths);
+        let Some(winner) = paths.into_iter().next() else {
+            return;
+        };
+        let index = match self.workbench_index() {
+            Ok(index) => index,
+            Err(error) => {
+                self.add_toast(libadwaita::Toast::new(&error));
+                return;
+            }
+        };
+        let control = &self.imp().workbenches;
+        if control.picker_pending.replace(true) {
+            return;
+        }
+        let scope = self.workbench_scope();
+        let expected = scope.clone();
+        let weak = self.downgrade();
+        workbench_worker(
+            move || workbench::plan_send_home(&index, &scope, &winner),
+            move |result| {
+                let Some(win) = weak.upgrade() else { return };
+                win.imp().workbenches.picker_pending.set(false);
+                if win.workbench_scope() != expected {
+                    return;
+                }
+                match result {
+                    Ok(plan) => win.present_send_home_sheet(plan, expected),
+                    Err(error) => win.add_toast(libadwaita::Toast::new(&error)),
+                }
+            },
+        );
+    }
+
+    fn present_send_home_sheet(&self, plan: workbench::SendHomePlan, scope: workbench::Scope) {
+        let (sheet, content, buttons) = sheet(self, "Send Home");
+        let chosen_dest: Rc<RefCell<Option<PathBuf>>> =
+            Rc::new(RefCell::new(plan.origin_folder.clone()));
+
+        let name_label = gtk4::Label::builder().label("Filename").xalign(0.0).build();
+        name_label.add_css_class("caption");
+        name_label.add_css_class("dim-label");
+        content.append(&name_label);
+
+        let entry = name_entry("Filename");
+        entry.set_text(&plan.suggested_filename);
+        content.append(&entry);
+
+        let dest_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let dest_label = gtk4::Label::builder()
+            .xalign(0.0)
+            .ellipsize(gtk4::pango::EllipsizeMode::Middle)
+            .hexpand(true)
+            .build();
+        dest_label.add_css_class("caption");
+        match &plan.origin_folder {
+            Some(folder) => dest_label.set_text(&format!("To {}", folder.display())),
+            None => dest_label.set_text(
+                plan.origin_note
+                    .as_deref()
+                    .unwrap_or("Choose a destination folder"),
+            ),
+        }
+        dest_row.append(&dest_label);
+
+        let choose_dest = gtk4::Button::with_label("Choose…");
+        choose_dest.add_css_class("flat");
+        if plan.origin_folder.is_none() {
+            dest_row.append(&choose_dest);
+        }
+        content.append(&dest_row);
+
+        if let Some(orig) = &plan.original_in_origin {
+            let note = gtk4::Label::builder()
+                .label(format!(
+                    "Moves original “{}” into originals/.",
+                    orig.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default()
+                ))
+                .xalign(0.0)
+                .wrap(true)
+                .build();
+            note.add_css_class("caption");
+            note.add_css_class("dim-label");
+            content.append(&note);
+        }
+
+        let keep_both = gtk4::CheckButton::with_label("Keep both");
+        if let Some(earlier) = &plan.earlier_winner {
+            let earlier_name = earlier
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            let note = gtk4::Label::builder()
+                .label(format!(
+                    "Moves earlier winner “{earlier_name}” back into the Workbench."
+                ))
+                .xalign(0.0)
+                .wrap(true)
+                .build();
+            note.add_css_class("caption");
+            note.add_css_class("dim-label");
+            content.append(&note);
+            content.append(&keep_both);
+        }
+
+        let send = gtk4::Button::with_label("Send Home");
+        send.add_css_class("suggested-action");
+        buttons.append(&send);
+        let error = name_error(&content);
+
+        let update_valid = {
+            let entry = entry.clone();
+            let error = error.clone();
+            let send = send.clone();
+            let chosen_dest = chosen_dest.clone();
+            move || {
+                let value = entry.text();
+                let name_err = workbench::validate_send_home_filename(value.as_str()).err();
+                let has_dest = chosen_dest.borrow().is_some();
+                error.set_visible(name_err.is_some() && !value.is_empty());
+                error.set_text(name_err.as_deref().unwrap_or_default());
+                send.set_sensitive(name_err.is_none() && has_dest);
+            }
+        };
+        update_valid();
+        let on_change = update_valid.clone();
+        entry.connect_changed(move |_| on_change());
+
+        {
+            let sheet_weak = sheet.downgrade();
+            let chosen_dest = chosen_dest.clone();
+            let dest_label = dest_label.clone();
+            let on_pick = update_valid.clone();
+            let initial = scope.library_roots.first().cloned();
+            choose_dest.connect_clicked(move |_| {
+                let Some(sheet) = sheet_weak.upgrade() else {
+                    return;
+                };
+                let dialog = gtk4::FileDialog::builder()
+                    .title("Choose Destination Folder")
+                    .modal(true)
+                    .build();
+                if let Some(root) = &initial {
+                    dialog.set_initial_folder(Some(&gio::File::for_path(root)));
+                }
+                let chosen_dest = chosen_dest.clone();
+                let dest_label = dest_label.clone();
+                let on_pick = on_pick.clone();
+                dialog.select_folder(Some(&sheet), None::<&gio::Cancellable>, move |result| {
+                    if let Ok(Some(path)) = result.map(|f| f.path()) {
+                        dest_label.set_text(&format!("To {}", path.display()));
+                        *chosen_dest.borrow_mut() = Some(path);
+                        on_pick();
+                    }
+                });
+            });
+        }
+
+        let weak = self.downgrade();
+        let sheet_weak = sheet.downgrade();
+        let field = entry.clone();
+        let keep_both_btn = keep_both.clone();
+        let chosen_dest_submit = chosen_dest.clone();
+        send.connect_clicked(move |_| {
+            let (Some(win), Some(sheet)) = (weak.upgrade(), sheet_weak.upgrade()) else {
+                return;
+            };
+            if win.workbench_scope() != scope {
+                sheet.close();
+                return;
+            }
+            let Some(destination_folder) = chosen_dest_submit.borrow().clone() else {
+                return;
+            };
+            let filename = field.text();
+            let Ok(filename) = workbench::validate_send_home_filename(filename.as_str()) else {
+                return;
+            };
+            let request = workbench::SendHomeRequest {
+                scope: scope.clone(),
+                workbench: plan.workbench.clone(),
+                winner: plan.winner.clone(),
+                destination_folder,
+                filename: filename.to_string(),
+                retire_original: plan.original_in_origin.clone(),
+                original_in_work: plan.original_in_work.clone(),
+                original_path: plan.original_path.clone(),
+                earlier_winner: plan.earlier_winner.clone(),
+                keep_both: keep_both_btn.is_active(),
+            };
+            sheet.close();
+            win.send_home(request);
+        });
+        sheet.set_default_widget(Some(&send));
         sheet.present();
         entry.grab_focus();
     }

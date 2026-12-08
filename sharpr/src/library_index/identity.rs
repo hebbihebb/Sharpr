@@ -37,6 +37,16 @@ pub struct MemberRecord {
     pub added_at: i64,
 }
 
+/// What `replace_identity` changed in SQLite so `undo_replace_identity` can
+/// put bucket rows and Workbench links back exactly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplaceIdentity {
+    pub removed_rows: Vec<MemberRecord>,
+    pub added_rows: Vec<MemberRecord>,
+    pub removed_links: Vec<super::StoredWorkbenchLink>,
+    pub added_link: Option<super::StoredWorkbenchLink>,
+}
+
 /// Files cached with a fingerprint: `hash → [(path, size, mtime_ns)]`.
 pub type FilesByFingerprint = HashMap<String, Vec<(PathBuf, u64, i64)>>;
 
@@ -72,7 +82,7 @@ fn insert_members(
 }
 
 /// Deletes the `remove` rows and inserts the `add` rows, exactly.
-fn write_member_records(
+pub(super) fn write_member_records(
     tx: &rusqlite::Transaction<'_>,
     remove: &[MemberRecord],
     add: &[MemberRecord],
@@ -99,7 +109,7 @@ fn write_member_records(
 }
 
 /// Moves a cached fingerprint from `from` to `to`, replacing any at `to`.
-fn move_fingerprint_row(
+pub(super) fn move_fingerprint_row(
     tx: &rusqlite::Transaction<'_>,
     from: &Path,
     to: &Path,
@@ -195,6 +205,7 @@ impl LibraryIndex {
             params![path_to_string(from), path_to_string(to)],
         )
         .map_err(|e| e.to_string())?;
+        super::workbench::relocate_link_in_tx(&tx, from, to).map_err(|e| e.to_string())?;
         prepare(&tx).map_err(|e| e.to_string())?;
         move_file()?;
         if let Err(error) = tags.rename_path(from, to) {
@@ -228,7 +239,7 @@ impl LibraryIndex {
         new_from: &Path,
         placed: &Path,
         new_fingerprint: Option<&str>,
-    ) -> Result<(Vec<MemberRecord>, Vec<MemberRecord>), String> {
+    ) -> Result<ReplaceIdentity, String> {
         let text = |e: rusqlite::Error| e.to_string();
         let mut conn = self.curation_conn().map_err(text)?;
         let tx = conn
@@ -308,24 +319,35 @@ impl LibraryIndex {
         }
         write_member_records(&tx, &removed, &added).map_err(text)?;
         move_fingerprint_row(&tx, new_from, placed).map_err(text)?;
+        let (removed_links, added_link) =
+            super::workbench::replace_links_in_tx(&tx, original, also, placed, new_fingerprint)
+                .map_err(text)?;
         tx.commit().map_err(text)?;
-        Ok((removed, added))
+        Ok(ReplaceIdentity {
+            removed_rows: removed,
+            added_rows: added,
+            removed_links,
+            added_link,
+        })
     }
 
     /// Undoes `replace_identity`: the rows it added go, the rows it removed
-    /// come back as they were, and the new file's cached fingerprint
-    /// follows it back from `placed` to `new_from`.
+    /// come back as they were, any workbench links are restored, and the new
+    /// file's cached fingerprint follows it back from `placed` to `new_from`.
     pub fn undo_replace_identity(
         &self,
         placed: &Path,
         new_from: &Path,
         removed: &[MemberRecord],
         added: &[MemberRecord],
+        removed_links: &[super::StoredWorkbenchLink],
+        added_link: Option<&super::StoredWorkbenchLink>,
     ) -> rusqlite::Result<()> {
         let mut conn = self.curation_conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         write_member_records(&tx, added, removed)?;
         move_fingerprint_row(&tx, placed, new_from)?;
+        super::workbench::undo_replace_links_in_tx(&tx, removed_links, added_link)?;
         tx.commit()
     }
 

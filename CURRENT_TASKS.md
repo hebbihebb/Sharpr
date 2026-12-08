@@ -2,10 +2,11 @@
 
 ## Active: Workbench evolution (integration branch `feature/workbench-canvas`)
 
-**Lead:** Gemini 4 Neon in T3 Code (picked up from Claude Opus 5.5 on December 8; delegates builds/reviews to GPT-6.2 Sol). Builds and tests run on gigabyte (`tools/gigabyte.sh`), measurements on the laptop. Nothing merges into `main` until the user accepts.
+**Lead:** Gemini 4 Neon in T3 Code (delegating builds/reviews across Claude and Codex as available). Builds and tests run on gigabyte (`tools/gigabyte.sh`), measurements on the laptop. Nothing merges into `main` until the user accepts.
 
-- **Done on the branch:** remote build workflow (`8af60a9`); item 41 baselines (`e2adb26`, merged `1c34f04`); item 44 seam plan (no `setup()` split needed; Table Mode follows Compare's pattern); items 42+43 green `./check.sh` (`fix/green-check`, merged `0a6ad7f`: Rust 1.100.1, rusqlite 0.43 with SQLite 3.54, old-database tests, HEIC encode outside glycin's sandbox); item 45 canvas spike (**GTK4 accepted and locked in**, December 8; Rune failed to run on user's manual test); item 46 (Workbench folders, schema v3, data-dir lock, Send to Work + Undo, Work sidebar, D57 Edits-bucket exclusion); item 49a (Table Mode canvas core integrated from `spike/canvas-gtk` with minimap, Tidy/snapping, named layout Undo, session retention, Compare return target).
-- **Next:** items 47 (Send Home & links), 48 (live reconciliation, outside moves & search), and 50 (Workbench layout persistence, piles, Auto-Group, Explode, suggested labels, Save Pile as Bucket); then full `./check.sh`, GTK suite, 500-image Vulkan spike gate, and paired laptop baselines.
+- **Done on the branch:** remote build workflow (`8af60a9`); item 41 baselines (`e2adb26`, merged `1c34f04`); item 44 seam plan; items 42+43 green `./check.sh` (`0a6ad7f`); item 45 canvas spike (**GTK4 locked in**); item 46 (Workbench folders, schema v3, data-dir lock, Send to Work + Undo, Work sidebar, D57 Edits-bucket exclusion); item 49a (Table Mode canvas core integrated from `spike/canvas-gtk`); item 47 (Send Home `Ctrl+Shift+P`, editable `<stem>-<suffix>`, D57 second-winner with "Keep both", bucket transfer, Wallslæd `Relink`, D49 Replace link carry-over, `Work: <name> (N) ↗` readout link & reopen, Undo).
+- **Running:** item 50 (Workbench layout persistence, piles, similarity grouping, Auto-Group, folded `rejected/`, offline suggested labels, Save Pile as Bucket, Arrived tray UI, pile→Compare→Send Home GTK test) and item 48 (live reconciliation, Krita/GIMP in-place edit refresh, outside-moved winners, D55/D57 whole-library search `In Work/…`, `rejected/` last, `-work` filter) in parallel on Claude worktrees.
+- **Next:** integrate & cross-review 50 + 48; wire Arrived tray feed to `root_watch`; run full `./check.sh`, full GTK suite, 500-image Vulkan spike gate, and paired laptop baselines.
 
 ## Baseline (D56), December 7, 2026
 

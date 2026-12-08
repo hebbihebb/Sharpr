@@ -198,6 +198,9 @@ pub struct Replaced {
     /// Bucket rows removed and added, for Undo.
     pub removed_rows: Vec<crate::library_index::MemberRecord>,
     pub added_rows: Vec<crate::library_index::MemberRecord>,
+    /// Workbench link rows removed and added, for Undo (D52, C7).
+    pub removed_links: Vec<crate::library_index::StoredWorkbenchLink>,
+    pub added_link: Option<crate::library_index::StoredWorkbenchLink>,
 }
 
 /// File-system steps, so tests can make each one fail.
@@ -378,7 +381,7 @@ pub fn replace(
         &placed,
         new_fingerprint.as_deref(),
     );
-    let (removed_rows, added_rows) = match records {
+    let replaced_identity = match records {
         Ok(rows) => rows,
         Err(error) => {
             let mut rollback_errors = Vec::new();
@@ -411,8 +414,10 @@ pub fn replace(
         original: pair.original.clone(),
         also_trashed,
         also_failed,
-        removed_rows,
-        added_rows,
+        removed_rows: replaced_identity.removed_rows,
+        added_rows: replaced_identity.added_rows,
+        removed_links: replaced_identity.removed_links,
+        added_link: replaced_identity.added_link,
     })
 }
 
@@ -455,6 +460,8 @@ pub fn undo(index: &LibraryIndex, done: &Replaced, fs: &FileSystem) -> Result<()
             &done.new_from,
             &done.removed_rows,
             &done.added_rows,
+            &done.removed_links,
+            done.added_link.as_ref(),
         )
         .map_err(|e| format!("files restored, but bucket membership couldn't be put back: {e}"))?;
     if failed.is_empty() {

@@ -165,6 +165,7 @@ impl TablePage {
             append(&menu, "Rename pile…", "win.table-rename", "F2");
         } else if canvas.focused_path().is_some() {
             append(&menu, "Peek", "win.table-peek", "space");
+            append(&menu, "Send Home…", "win.send-home", "<Control><Shift>p");
             append(&menu, "Crop Copy…", "win.table-crop", "<Control><Shift>g");
             append(&menu, "Rename…", "win.table-rename", "F2");
             append(&menu, "Show Similar", "win.table-similar", "");

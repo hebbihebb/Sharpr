@@ -7353,3 +7353,106 @@ fn workbench_send_browse_subfolder_compare_and_undo() {
     assert_eq!(std::fs::read(&nested).unwrap(), nested_bytes);
     window.close();
 }
+
+#[test]
+#[ignore = "requires isolated GSettings/data directories and an off-screen GTK session"]
+fn send_home_readout_link_reopen_and_undo() {
+    let root = isolated_fixture("send-home-flow");
+    let origin = root.join("Wallpapers");
+    let work = root.join("Work");
+    std::fs::create_dir_all(&origin).unwrap();
+    let orig = origin.join("Vestrahorn.png");
+    image::RgbImage::from_pixel(160, 90, image::Rgb([180, 60, 40]))
+        .save(&orig)
+        .unwrap();
+    let orig_bytes = std::fs::read(&orig).unwrap();
+    gtk4::init().unwrap();
+    libadwaita::init().unwrap();
+    crate::register_resources();
+    libadwaita::StyleManager::default().set_color_scheme(libadwaita::ColorScheme::ForceDark);
+    let mut settings = AppSettings::load();
+    settings.libraries.clear();
+    settings
+        .add_library("SendHome", root.clone(), FolderMode::DrillDown)
+        .unwrap();
+    settings.set_workbench_root(&work).unwrap();
+    settings.set_active_library_last_folder(Some(origin.clone()));
+    let app = libadwaita::Application::builder()
+        .application_id("io.github.hebbihebb.Sharpr.SendHomeTest")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = SharprWindow::new(&app);
+    window.set_default_size(1024, 600);
+    window.present();
+    pump_until(|| {
+        let state = window.imp().state.borrow();
+        window.is_mapped() && state.library.image_count() == 1 && !state.bucket_migration_pending
+    });
+
+    // Send original to Work and dismiss its toast so the Send Home toast is shown next.
+    let scope = window.workbench_scope();
+    window.send_to_work(
+        vec![orig.clone()],
+        scope,
+        crate::workbench::Destination::New("Vestrahorn".into()),
+    );
+    let in_orig = work.join("Vestrahorn/originals/Vestrahorn.png");
+    pump_until(|| in_orig.is_file() && !orig.exists());
+    let undo_btn = || {
+        find_widgets::<gtk4::Button>(window.upcast_ref())
+            .into_iter()
+            .find(|b| b.label().as_deref() == Some("Undo") && b.is_mapped())
+    };
+    pump_until(|| undo_btn().is_some());
+    if let Some(overlay) = window.imp().toast_overlay.borrow().as_ref() {
+        overlay.dismiss_all();
+    }
+    pump_until(|| undo_btn().is_none());
+
+    // Place an upscaled candidate in the Workbench.
+    let winner = work.join("Vestrahorn/upscaled/cand.png");
+    std::fs::create_dir_all(winner.parent().unwrap()).unwrap();
+    image::RgbImage::from_pixel(320, 180, image::Rgb([40, 180, 90]))
+        .save(&winner)
+        .unwrap();
+    let winner_bytes = std::fs::read(&winner).unwrap();
+
+    // Trigger Send Home sheet on the winner.
+    window.request_send_home_paths(vec![winner.clone()]);
+    let find_sheet = |title: &str| {
+        gtk4::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|child| child.downcast::<gtk4::Window>().ok())
+            .find(|child| child.is_visible() && child.title().as_deref() == Some(title))
+    };
+    pump_until(|| find_sheet("Send Home").is_some());
+    let sheet = find_sheet("Send Home").unwrap();
+    let send_btn = find_widgets::<gtk4::Button>(sheet.upcast_ref())
+        .into_iter()
+        .find(|b| b.label().as_deref() == Some("Send Home"))
+        .unwrap();
+    send_btn.emit_clicked();
+
+    let sent_home_path = origin.join("Vestrahorn-upscaled.png");
+    pump_until(|| sent_home_path.is_file() && !winner.exists() && undo_btn().is_some());
+    assert_eq!(std::fs::read(&sent_home_path).unwrap(), winner_bytes);
+    assert_eq!(std::fs::read(&in_orig).unwrap(), orig_bytes);
+
+    // Load the sent-home wallpaper in the viewer and verify the readout link.
+    let viewer = window.imp().viewer.borrow().clone().unwrap();
+    viewer.load_image(sent_home_path.clone());
+    pump_until(|| viewer.linked_workbench_id().is_some());
+    let linked_id = viewer.linked_workbench_id().unwrap();
+
+    // One-key/action reopen jumps straight into the Workbench.
+    window.open_workbench_by_id(linked_id);
+    pump_until(|| window.imp().state.borrow().scope == ViewScope::Workbench(linked_id));
+
+    // Click Undo on the Send Home toast and confirm restoration.
+    undo_btn().unwrap().emit_clicked();
+    pump_until(|| winner.is_file() && !sent_home_path.exists());
+    assert_eq!(std::fs::read(&winner).unwrap(), winner_bytes);
+    assert_eq!(std::fs::read(&in_orig).unwrap(), orig_bytes);
+    window.close();
+}

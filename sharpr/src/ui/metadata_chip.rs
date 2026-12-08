@@ -23,6 +23,9 @@ mod imp {
         pub metadata_label: gtk4::Label,
         pub below_4k_label: gtk4::Label,
         pub buckets_label: gtk4::Label,
+        /// Linked Workbench readout (`Work: <name> (N) ↗`, D52).
+        pub work_link_button: gtk4::Button,
+        pub linked_workbench_id: std::cell::Cell<Option<i64>>,
         pub details: gtk4::Box,
         pub pinned: std::cell::Cell<bool>,
         pub hover_token: std::cell::Cell<u64>,
@@ -96,8 +99,17 @@ mod imp {
             buckets_label.set_max_width_chars(36);
             buckets_label.set_visible(false);
 
+            let work_link_button = gtk4::Button::new();
+            work_link_button.add_css_class("flat");
+            work_link_button.add_css_class("caption");
+            work_link_button.set_halign(gtk4::Align::Start);
+            work_link_button.set_tooltip_text(Some("Open linked Workbench (Ctrl+Shift+O)"));
+            work_link_button.set_focus_on_click(false);
+            work_link_button.set_visible(false);
+
             card.append(&first_line);
             card.append(&buckets_label);
+            card.append(&work_link_button);
 
             // Details expand within this same card.
             let quality_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
@@ -183,6 +195,8 @@ mod imp {
                 metadata_label,
                 below_4k_label,
                 buckets_label,
+                work_link_button,
+                linked_workbench_id: std::cell::Cell::new(None),
                 details,
                 pinned: std::cell::Cell::new(false),
                 hover_token: std::cell::Cell::new(0),
@@ -476,6 +490,33 @@ impl MetadataChip {
         }
     }
 
+    /// Linked Workbench readout (`Work: <name> (N) ↗`, D52); `None` hides it.
+    pub fn update_workbench_link(&self, link: Option<(i64, String, usize)>) {
+        let imp = self.imp();
+        match link {
+            Some((id, name, count)) => {
+                imp.linked_workbench_id.set(Some(id));
+                imp.work_link_button
+                    .set_label(&format!("Work: {name} ({count}) ↗"));
+                imp.work_link_button
+                    .set_action_target_value(Some(&id.to_variant()));
+                imp.work_link_button
+                    .set_action_name(Some("win.open-linked-workbench"));
+                imp.work_link_button.set_visible(true);
+            }
+            None => {
+                imp.linked_workbench_id.set(None);
+                imp.work_link_button.set_action_name(None);
+                imp.work_link_button.set_label("");
+                imp.work_link_button.set_visible(false);
+            }
+        }
+    }
+
+    pub fn linked_workbench_id(&self) -> Option<i64> {
+        self.imp().linked_workbench_id.get()
+    }
+
     /// The real-detail line (D48); `None` hides it.
     pub fn update_detail(&self, words: Option<&str>) {
         let label = &self.imp().info_detail;
@@ -512,6 +553,7 @@ impl MetadataChip {
         self.update_collections(&[]);
         self.update_duplicate_count(0);
         self.clear_close_count();
+        self.update_workbench_link(None);
         self.update_detail(None);
         imp.card.set_visible(false);
     }

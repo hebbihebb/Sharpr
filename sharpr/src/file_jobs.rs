@@ -17,7 +17,7 @@ use gtk4::prelude::FileExt;
 
 use crate::library_index::LibraryIndex;
 use crate::tags::TagDatabase;
-use crate::workbench::{self, Destination, Scope, Sent};
+use crate::workbench::{self, Destination, Scope, SendHomeRequest, Sent, SentHome};
 
 pub enum Job {
     Trash(Vec<PathBuf>),
@@ -58,6 +58,11 @@ pub enum Job {
         workbench: workbench::Workbench,
         name: String,
     },
+    SendHome(Box<SendHomeRequest>),
+    UndoSendHome {
+        scope: Scope,
+        sent: Box<SentHome>,
+    },
 }
 
 impl Job {
@@ -74,6 +79,30 @@ impl Job {
                 .flat_map(|file| [file.placed.clone(), file.original.clone()])
                 .collect(),
             Job::WorkbenchSubfolder { workbench, .. } => vec![workbench.folder.path.clone()],
+            Job::SendHome(req) => {
+                let mut paths = vec![req.winner.clone(), req.destination_path()];
+                if let Some(orig) = &req.retire_original {
+                    paths.push(orig.clone());
+                }
+                if let Some(earlier) = &req.earlier_winner {
+                    if !req.keep_both {
+                        paths.push(earlier.clone());
+                    }
+                }
+                paths
+            }
+            Job::UndoSendHome { sent, .. } => {
+                let mut paths = vec![sent.winner.to.clone(), sent.winner.from.clone()];
+                if let Some(orig) = &sent.retired_original {
+                    paths.push(orig.to.clone());
+                    paths.push(orig.from.clone());
+                }
+                if let Some(earlier) = &sent.retired_earlier_winner {
+                    paths.push(earlier.to.clone());
+                    paths.push(earlier.from.clone());
+                }
+                paths
+            }
             Job::Rename { path, .. } | Job::Duplicate(path) => vec![path.clone()],
             Job::TrashCopies(groups) => groups
                 .iter()
@@ -113,6 +142,7 @@ pub struct Report {
     /// Whether Wallslæd took the changed paths; `None` when none were sent.
     pub relinked: Option<bool>,
     pub sent: Vec<Sent>,
+    pub sent_home: Option<Box<SentHome>>,
 }
 
 pub enum Event {
@@ -163,6 +193,7 @@ pub fn run(
         Job::Replace(pairs) => pairs.len(),
         Job::UndoReplace(done) => done.len(),
         Job::UndoSendToWork { sent, .. } => sent.len(),
+        Job::SendHome(_) | Job::UndoSendHome { .. } => 1,
         _ => job.paths().len(),
     };
     let mut step = |report: &mut Report, path: &Path, outcome: Result<Option<PathBuf>, String>| {
@@ -310,6 +341,44 @@ pub fn run(
             } else {
                 let outcome = workbench::create_subfolder(&scope, &workbench, &name).map(Some);
                 step(&mut report, &workbench.folder.path, outcome);
+            }
+        }
+        Job::SendHome(request) => {
+            if cancelled() {
+                report.cancelled = true;
+            } else {
+                let winner = request.winner.clone();
+                let outcome = stores()
+                    .and_then(|(index, tags)| workbench::send_home(&index, &tags, &request));
+                let outcome = outcome.map(|done| {
+                    let placed = done.winner.to.clone();
+                    let pairs = workbench::relink_pairs_for_send_home(&done, false);
+                    if let (Some(relink), false) = (&ctx.relink, pairs.is_empty()) {
+                        report.relinked = Some(relink(&pairs));
+                    }
+                    report.sent_home = Some(Box::new(done));
+                    Some(placed)
+                });
+                step(&mut report, &winner, outcome);
+            }
+        }
+        Job::UndoSendHome { scope, sent } => {
+            if cancelled() {
+                report.cancelled = true;
+            } else {
+                let from = sent.winner.to.clone();
+                let outcome = stores().and_then(|(index, tags)| {
+                    workbench::undo_send_home(&index, &tags, &scope, &sent)
+                        .map(|()| Some(sent.winner.from.clone()))
+                });
+                let undone = outcome.is_ok();
+                step(&mut report, &from, outcome);
+                if undone {
+                    let pairs = workbench::relink_pairs_for_send_home(&sent, true);
+                    if let (Some(relink), false) = (&ctx.relink, pairs.is_empty()) {
+                        report.relinked = Some(relink(&pairs));
+                    }
+                }
             }
         }
         Job::Replace(pairs) => {

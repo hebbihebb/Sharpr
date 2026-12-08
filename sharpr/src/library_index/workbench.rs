@@ -2,10 +2,73 @@
 
 use std::path::{Path, PathBuf};
 
-use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 
+use super::identity::{move_fingerprint_row, write_member_records, MemberRecord};
 use super::{now_secs, path_to_string, LibraryIndex, BUCKET_MEMBERSHIP_VERSION, WORKBENCH_VERSION};
 use crate::workbench::{Folder, PendingMove, Workbench};
+
+/// One stored origin record for a file inside a Workbench.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkbenchOrigin {
+    pub workbench_id: i64,
+    pub original_path: PathBuf,
+    pub origin_folder: PathBuf,
+    pub original_fingerprint: String,
+    pub relative_path: PathBuf,
+    pub retired_at: Option<i64>,
+    pub status: String,
+}
+
+/// Raw row in `workbench_links`, kept whole for exact Undo.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredWorkbenchLink {
+    pub sent_home_path: PathBuf,
+    pub winner_fingerprint: String,
+    pub workbench_id: i64,
+    pub original_path: PathBuf,
+    pub created_at: i64,
+}
+
+/// Resolved link for the viewer readout (`Work: <name> (N) ↗`) and reopen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkbenchLinkInfo {
+    pub link: StoredWorkbenchLink,
+    pub workbench: Workbench,
+    pub available: bool,
+}
+
+/// Everything SQLite needs to commit a Send Home atomically once files are in place.
+#[derive(Clone, Debug)]
+pub struct SendHomeCommit {
+    pub workbench_id: i64,
+    pub winner_from: PathBuf,
+    pub sent_home_path: PathBuf,
+    pub winner_fingerprint: String,
+    /// Original's origin path (e.g. `Wallpapers/Vestrahorn.jpg`) if known.
+    pub original_path: Option<PathBuf>,
+    /// Original's path inside `<workbench>/originals/` if it is there.
+    pub original_in_work: Option<PathBuf>,
+    /// If Send Home moved the original from origin into `originals/` just now: `(from, to, rel, fp)`.
+    pub moved_original: Option<(PathBuf, PathBuf, PathBuf, String)>,
+    /// If Send Home moved an earlier winner back into the Workbench: `(from, to)`.
+    pub moved_earlier_winner: Option<(PathBuf, PathBuf)>,
+    /// Pending move receipt keys (`from_path`) to clear on commit.
+    pub clear_receipts: Vec<PathBuf>,
+}
+
+/// Exact database deltas returned by `commit_send_home` so Undo restores them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SendHomeDbOutcome {
+    pub removed_bucket_rows: Vec<MemberRecord>,
+    pub added_bucket_rows: Vec<MemberRecord>,
+    pub removed_links: Vec<StoredWorkbenchLink>,
+    pub added_link: StoredWorkbenchLink,
+    pub retired_origin_relative: Option<PathBuf>,
+    pub inserted_origin_relative: Option<PathBuf>,
+}
 
 const SCHEMA: &str = "
 CREATE TABLE workbenches (
@@ -298,6 +361,586 @@ impl LibraryIndex {
         })?;
         rows.collect()
     }
+
+    pub fn pending_workbench_move_for(&self, from: &Path) -> rusqlite::Result<Option<PendingMove>> {
+        let conn = self.conn()?;
+        if version(&conn)? < WORKBENCH_VERSION {
+            return Ok(None);
+        }
+        conn.query_row(
+            "SELECT from_path, to_path, dev, ino, fingerprint FROM workbench_pending_moves WHERE from_path = ?1",
+            [path_to_string(from)],
+            |row| {
+                Ok(PendingMove {
+                    from: PathBuf::from(row.get::<_, String>(0)?),
+                    to: PathBuf::from(row.get::<_, String>(1)?),
+                    dev: row.get::<_, i64>(2)? as u64,
+                    ino: row.get::<_, i64>(3)? as u64,
+                    fingerprint: row.get(4)?,
+                })
+            },
+        )
+        .optional()
+    }
+
+    pub fn workbench_by_id(&self, id: i64) -> rusqlite::Result<Option<(Workbench, bool)>> {
+        let conn = self.conn()?;
+        if version(&conn)? < WORKBENCH_VERSION {
+            return Ok(None);
+        }
+        conn.query_row(
+            "SELECT id, path, dev, ino, birth, available FROM workbenches WHERE id = ?1",
+            [id],
+            |row| {
+                Ok((
+                    Workbench {
+                        id: row.get(0)?,
+                        folder: Folder {
+                            path: PathBuf::from(row.get::<_, String>(1)?),
+                            dev: row.get::<_, i64>(2)? as u64,
+                            ino: row.get::<_, i64>(3)? as u64,
+                            birth: row.get(4)?,
+                        },
+                    },
+                    row.get::<_, i64>(5)? != 0,
+                ))
+            },
+        )
+        .optional()
+    }
+
+    pub fn workbench_origins(&self, workbench_id: i64) -> rusqlite::Result<Vec<WorkbenchOrigin>> {
+        let conn = self.conn()?;
+        if version(&conn)? < WORKBENCH_VERSION {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare(
+            "SELECT workbench_id, original_path, origin_folder, original_fingerprint, relative_path, retired_at, status
+             FROM workbench_origins WHERE workbench_id = ?1 ORDER BY relative_path",
+        )?;
+        let rows = stmt.query_map([workbench_id], |row| {
+            Ok(WorkbenchOrigin {
+                workbench_id: row.get(0)?,
+                original_path: PathBuf::from(row.get::<_, String>(1)?),
+                origin_folder: PathBuf::from(row.get::<_, String>(2)?),
+                original_fingerprint: row.get(3)?,
+                relative_path: PathBuf::from(row.get::<_, String>(4)?),
+                retired_at: row.get(5)?,
+                status: row.get(6)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn workbench_links_for_workbench(
+        &self,
+        workbench_id: i64,
+    ) -> rusqlite::Result<Vec<StoredWorkbenchLink>> {
+        let conn = self.conn()?;
+        if version(&conn)? < WORKBENCH_VERSION {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare(
+            "SELECT sent_home_path, winner_fingerprint, workbench_id, original_path, created_at
+             FROM workbench_links WHERE workbench_id = ?1 ORDER BY created_at DESC, sent_home_path",
+        )?;
+        let rows = stmt.query_map([workbench_id], read_link_row)?;
+        rows.collect()
+    }
+
+    /// Fast indexed lookup for the viewer readout (`Work: <name> (N) ↗`).
+    /// Never hashes on disk: checks `sent_home_path` PK first, then cached
+    /// `file_fingerprints` hash for identical copies.
+    pub fn workbench_link_for_path(
+        &self,
+        path: &Path,
+    ) -> rusqlite::Result<Option<WorkbenchLinkInfo>> {
+        let conn = self.conn()?;
+        if version(&conn)? < WORKBENCH_VERSION {
+            return Ok(None);
+        }
+        let path_str = path_to_string(path);
+        let direct = conn
+            .query_row(
+                "SELECT l.sent_home_path, l.winner_fingerprint, l.workbench_id, l.original_path, l.created_at,
+                        w.path, w.dev, w.ino, w.birth, w.available
+                 FROM workbench_links l
+                 JOIN workbenches w ON w.id = l.workbench_id
+                 WHERE l.sent_home_path = ?1",
+                [&path_str],
+                read_link_info_row,
+            )
+            .optional()?;
+        if direct.is_some() {
+            return Ok(direct);
+        }
+        conn.query_row(
+            "SELECT l.sent_home_path, l.winner_fingerprint, l.workbench_id, l.original_path, l.created_at,
+                    w.path, w.dev, w.ino, w.birth, w.available
+             FROM file_fingerprints f
+             JOIN workbench_links l ON l.winner_fingerprint = f.hash
+             JOIN workbenches w ON w.id = l.workbench_id
+             WHERE f.path = ?1
+             ORDER BY l.created_at DESC
+             LIMIT 1",
+            [&path_str],
+            read_link_info_row,
+        )
+        .optional()
+    }
+
+    pub fn commit_send_home(&self, commit: &SendHomeCommit) -> Result<SendHomeDbOutcome, String> {
+        let text = |error: rusqlite::Error| error.to_string();
+        let mut conn = self.curation_conn().map_err(text)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(text)?;
+        if version(&tx).map_err(text)? < WORKBENCH_VERSION {
+            return Err("Finish upgrading Workbenches before sending images home".into());
+        }
+        // Collect all source paths whose bucket memberships follow the new winner
+        // (winner itself, retired original in origin and/or originals/, and retired earlier winner).
+        let mut source_paths: Vec<String> = vec![
+            path_to_string(&commit.winner_from),
+            path_to_string(&commit.sent_home_path),
+        ];
+        if let Some(orig) = &commit.original_path {
+            source_paths.push(path_to_string(orig));
+        }
+        if let Some(orig_work) = &commit.original_in_work {
+            source_paths.push(path_to_string(orig_work));
+        }
+        if let Some((from, to, _, _)) = &commit.moved_original {
+            source_paths.push(path_to_string(from));
+            source_paths.push(path_to_string(to));
+        }
+        if let Some((from, to)) = &commit.moved_earlier_winner {
+            source_paths.push(path_to_string(from));
+            source_paths.push(path_to_string(to));
+        }
+        source_paths.sort();
+        source_paths.dedup();
+
+        // Also capture original's fingerprint so missing-path bucket rows follow too.
+        let mut transfer_prints: Vec<String> = Vec::new();
+        for path in [&commit.original_path, &commit.original_in_work]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(hash) = tx
+                .query_row(
+                    "SELECT hash FROM file_fingerprints WHERE path = ?1",
+                    [path_to_string(path)],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(text)?
+            {
+                if hash != commit.winner_fingerprint {
+                    transfer_prints.push(hash);
+                }
+            }
+        }
+        if let Some((_, _, _, fp)) = &commit.moved_original {
+            if fp != &commit.winner_fingerprint && !transfer_prints.contains(fp) {
+                transfer_prints.push(fp.clone());
+            }
+        }
+        if let Some((earlier_from, _)) = &commit.moved_earlier_winner {
+            if let Some(hash) = tx
+                .query_row(
+                    "SELECT hash FROM file_fingerprints WHERE path = ?1",
+                    [path_to_string(earlier_from)],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(text)?
+            {
+                if hash != commit.winner_fingerprint && !transfer_prints.contains(&hash) {
+                    transfer_prints.push(hash);
+                }
+            }
+        }
+
+        let mut removed_bucket_rows: Vec<MemberRecord> = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT collection_id, last_path, fingerprint, added_at FROM bucket_members
+                     ORDER BY collection_id, last_path",
+                )
+                .map_err(text)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(MemberRecord {
+                        collection_id: row.get(0)?,
+                        last_path: PathBuf::from(row.get::<_, String>(1)?),
+                        fingerprint: row.get(2)?,
+                        added_at: row.get(3)?,
+                    })
+                })
+                .map_err(text)?;
+            for row in rows {
+                let row = row.map_err(text)?;
+                let at_path = source_paths.contains(&path_to_string(&row.last_path));
+                let by_print = row
+                    .fingerprint
+                    .as_ref()
+                    .is_some_and(|fp| transfer_prints.contains(fp))
+                    && !row.last_path.exists();
+                if at_path || by_print {
+                    removed_bucket_rows.push(row);
+                }
+            }
+        }
+        let mut added_bucket_rows: Vec<MemberRecord> = Vec::new();
+        for row in &removed_bucket_rows {
+            match added_bucket_rows
+                .iter_mut()
+                .find(|existing| existing.collection_id == row.collection_id)
+            {
+                Some(existing) => existing.added_at = existing.added_at.min(row.added_at),
+                None => added_bucket_rows.push(MemberRecord {
+                    collection_id: row.collection_id,
+                    last_path: commit.sent_home_path.clone(),
+                    fingerprint: Some(commit.winner_fingerprint.clone()),
+                    added_at: row.added_at,
+                }),
+            }
+        }
+        write_member_records(&tx, &removed_bucket_rows, &added_bucket_rows).map_err(text)?;
+
+        move_fingerprint_row(&tx, &commit.winner_from, &commit.sent_home_path).map_err(text)?;
+        if let Some((from, to, _, _)) = &commit.moved_original {
+            move_fingerprint_row(&tx, from, to).map_err(text)?;
+        }
+        if let Some((from, to)) = &commit.moved_earlier_winner {
+            move_fingerprint_row(&tx, from, to).map_err(text)?;
+        }
+
+        let now = now_secs();
+        let mut retired_origin_relative = None;
+        let mut inserted_origin_relative = None;
+        if let Some((from, _to, relative, fp)) = &commit.moved_original {
+            let folder = from.parent().unwrap_or(Path::new(""));
+            tx.execute(
+                "INSERT OR REPLACE INTO workbench_origins
+                 (workbench_id, original_path, origin_folder, original_fingerprint, relative_path, retired_at, status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'retired')",
+                params![
+                    commit.workbench_id,
+                    path_to_string(from),
+                    path_to_string(folder),
+                    fp,
+                    path_to_string(relative),
+                    now
+                ],
+            )
+            .map_err(text)?;
+            inserted_origin_relative = Some(relative.clone());
+        } else if let Some(orig) = &commit.original_path {
+            let rel: Option<String> = tx
+                .query_row(
+                    "SELECT relative_path FROM workbench_origins
+                     WHERE workbench_id = ?1 AND original_path = ?2 AND status = 'in_work'
+                     LIMIT 1",
+                    params![commit.workbench_id, path_to_string(orig)],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(text)?;
+            if let Some(rel) = rel {
+                tx.execute(
+                    "UPDATE workbench_origins SET retired_at = ?3, status = 'retired'
+                     WHERE workbench_id = ?1 AND relative_path = ?2",
+                    params![commit.workbench_id, &rel, now],
+                )
+                .map_err(text)?;
+                retired_origin_relative = Some(PathBuf::from(rel));
+            }
+        }
+
+        // Remove any link at the destination path or the retired earlier winner.
+        let mut removed_links = Vec::new();
+        let mut link_paths = vec![path_to_string(&commit.sent_home_path)];
+        if let Some((earlier_from, _)) = &commit.moved_earlier_winner {
+            link_paths.push(path_to_string(earlier_from));
+        }
+        link_paths.sort();
+        link_paths.dedup();
+        for link_path in &link_paths {
+            if let Some(existing) = tx
+                .query_row(
+                    "SELECT sent_home_path, winner_fingerprint, workbench_id, original_path, created_at
+                     FROM workbench_links WHERE sent_home_path = ?1",
+                    [link_path],
+                    read_link_row,
+                )
+                .optional()
+                .map_err(text)?
+            {
+                tx.execute(
+                    "DELETE FROM workbench_links WHERE sent_home_path = ?1",
+                    [link_path],
+                )
+                .map_err(text)?;
+                removed_links.push(existing);
+            }
+        }
+
+        let original_ref = commit
+            .original_path
+            .as_deref()
+            .unwrap_or(&commit.winner_from);
+        let added_link = StoredWorkbenchLink {
+            sent_home_path: commit.sent_home_path.clone(),
+            winner_fingerprint: commit.winner_fingerprint.clone(),
+            workbench_id: commit.workbench_id,
+            original_path: original_ref.to_path_buf(),
+            created_at: now,
+        };
+        tx.execute(
+            "INSERT INTO workbench_links
+             (sent_home_path, winner_fingerprint, workbench_id, original_path, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                path_to_string(&added_link.sent_home_path),
+                &added_link.winner_fingerprint,
+                added_link.workbench_id,
+                path_to_string(&added_link.original_path),
+                added_link.created_at
+            ],
+        )
+        .map_err(text)?;
+
+        for from in &commit.clear_receipts {
+            tx.execute(
+                "DELETE FROM workbench_pending_moves WHERE from_path = ?1",
+                [path_to_string(from)],
+            )
+            .map_err(text)?;
+        }
+        tx.commit().map_err(text)?;
+        Ok(SendHomeDbOutcome {
+            removed_bucket_rows,
+            added_bucket_rows,
+            removed_links,
+            added_link,
+            retired_origin_relative,
+            inserted_origin_relative,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn undo_send_home(
+        &self,
+        workbench_id: i64,
+        winner_to: &Path,
+        winner_from: &Path,
+        moved_original: Option<(&Path, &Path)>,
+        moved_earlier_winner: Option<(&Path, &Path)>,
+        outcome: &SendHomeDbOutcome,
+        clear_receipts: &[PathBuf],
+    ) -> Result<(), String> {
+        let text = |error: rusqlite::Error| error.to_string();
+        let mut conn = self.curation_conn().map_err(text)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(text)?;
+        write_member_records(
+            &tx,
+            &outcome.added_bucket_rows,
+            &outcome.removed_bucket_rows,
+        )
+        .map_err(text)?;
+        move_fingerprint_row(&tx, winner_to, winner_from).map_err(text)?;
+        if let Some((from, to)) = moved_original {
+            move_fingerprint_row(&tx, to, from).map_err(text)?;
+        }
+        if let Some((from, to)) = moved_earlier_winner {
+            move_fingerprint_row(&tx, to, from).map_err(text)?;
+        }
+        if let Some(rel) = &outcome.inserted_origin_relative {
+            tx.execute(
+                "DELETE FROM workbench_origins WHERE workbench_id = ?1 AND relative_path = ?2",
+                params![workbench_id, path_to_string(rel)],
+            )
+            .map_err(text)?;
+        }
+        if let Some(rel) = &outcome.retired_origin_relative {
+            tx.execute(
+                "UPDATE workbench_origins SET retired_at = NULL, status = 'in_work'
+                 WHERE workbench_id = ?1 AND relative_path = ?2",
+                params![workbench_id, path_to_string(rel)],
+            )
+            .map_err(text)?;
+        }
+        tx.execute(
+            "DELETE FROM workbench_links WHERE sent_home_path = ?1",
+            [path_to_string(&outcome.added_link.sent_home_path)],
+        )
+        .map_err(text)?;
+        for link in &outcome.removed_links {
+            tx.execute(
+                "INSERT OR REPLACE INTO workbench_links
+                 (sent_home_path, winner_fingerprint, workbench_id, original_path, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    path_to_string(&link.sent_home_path),
+                    &link.winner_fingerprint,
+                    link.workbench_id,
+                    path_to_string(&link.original_path),
+                    link.created_at
+                ],
+            )
+            .map_err(text)?;
+        }
+        for from in clear_receipts {
+            tx.execute(
+                "DELETE FROM workbench_pending_moves WHERE from_path = ?1",
+                [path_to_string(from)],
+            )
+            .map_err(text)?;
+        }
+        tx.commit().map_err(text)
+    }
+}
+
+fn read_link_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredWorkbenchLink> {
+    Ok(StoredWorkbenchLink {
+        sent_home_path: PathBuf::from(row.get::<_, String>(0)?),
+        winner_fingerprint: row.get(1)?,
+        workbench_id: row.get(2)?,
+        original_path: PathBuf::from(row.get::<_, String>(3)?),
+        created_at: row.get(4)?,
+    })
+}
+
+fn read_link_info_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkbenchLinkInfo> {
+    let link = read_link_row(row)?;
+    let workbench = Workbench {
+        id: link.workbench_id,
+        folder: Folder {
+            path: PathBuf::from(row.get::<_, String>(5)?),
+            dev: row.get::<_, i64>(6)? as u64,
+            ino: row.get::<_, i64>(7)? as u64,
+            birth: row.get(8)?,
+        },
+    };
+    let available = row.get::<_, i64>(9)? != 0;
+    Ok(WorkbenchLinkInfo {
+        link,
+        workbench,
+        available,
+    })
+}
+
+pub(super) fn relocate_link_in_tx(
+    tx: &Transaction<'_>,
+    from: &Path,
+    to: &Path,
+) -> rusqlite::Result<()> {
+    if version(tx)? < WORKBENCH_VERSION {
+        return Ok(());
+    }
+    tx.execute(
+        "UPDATE workbench_links SET sent_home_path = ?2 WHERE sent_home_path = ?1",
+        params![path_to_string(from), path_to_string(to)],
+    )?;
+    Ok(())
+}
+
+pub(super) fn replace_links_in_tx(
+    tx: &Transaction<'_>,
+    original: &Path,
+    also: &[PathBuf],
+    placed: &Path,
+    new_fingerprint: Option<&str>,
+) -> rusqlite::Result<(Vec<StoredWorkbenchLink>, Option<StoredWorkbenchLink>)> {
+    if version(tx)? < WORKBENCH_VERSION {
+        return Ok((Vec::new(), None));
+    }
+    let mut paths: Vec<String> = std::iter::once(original)
+        .chain(also.iter().map(PathBuf::as_path))
+        .chain(std::iter::once(placed))
+        .map(path_to_string)
+        .collect();
+    paths.sort();
+    paths.dedup();
+    let mut removed = Vec::new();
+    for path in &paths {
+        if let Some(link) = tx
+            .query_row(
+                "SELECT sent_home_path, winner_fingerprint, workbench_id, original_path, created_at
+                 FROM workbench_links WHERE sent_home_path = ?1",
+                [path],
+                read_link_row,
+            )
+            .optional()?
+        {
+            tx.execute(
+                "DELETE FROM workbench_links WHERE sent_home_path = ?1",
+                [path],
+            )?;
+            removed.push(link);
+        }
+    }
+    let Some(first) = removed.first() else {
+        return Ok((Vec::new(), None));
+    };
+    let added = StoredWorkbenchLink {
+        sent_home_path: placed.to_path_buf(),
+        winner_fingerprint: new_fingerprint
+            .map(String::from)
+            .unwrap_or_else(|| first.winner_fingerprint.clone()),
+        workbench_id: first.workbench_id,
+        original_path: first.original_path.clone(),
+        created_at: first.created_at,
+    };
+    tx.execute(
+        "INSERT INTO workbench_links
+         (sent_home_path, winner_fingerprint, workbench_id, original_path, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            path_to_string(&added.sent_home_path),
+            &added.winner_fingerprint,
+            added.workbench_id,
+            path_to_string(&added.original_path),
+            added.created_at
+        ],
+    )?;
+    Ok((removed, Some(added)))
+}
+
+pub(super) fn undo_replace_links_in_tx(
+    tx: &Transaction<'_>,
+    removed_links: &[StoredWorkbenchLink],
+    added_link: Option<&StoredWorkbenchLink>,
+) -> rusqlite::Result<()> {
+    if version(tx)? < WORKBENCH_VERSION {
+        return Ok(());
+    }
+    if let Some(added) = added_link {
+        tx.execute(
+            "DELETE FROM workbench_links WHERE sent_home_path = ?1",
+            [path_to_string(&added.sent_home_path)],
+        )?;
+    }
+    for link in removed_links {
+        tx.execute(
+            "INSERT OR REPLACE INTO workbench_links
+             (sent_home_path, winner_fingerprint, workbench_id, original_path, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                path_to_string(&link.sent_home_path),
+                &link.winner_fingerprint,
+                link.workbench_id,
+                path_to_string(&link.original_path),
+                link.created_at
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 fn upsert(conn: &Connection, root: &Path, folder: &Folder) -> rusqlite::Result<i64> {

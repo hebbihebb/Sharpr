@@ -80,6 +80,8 @@ mod tests {
             also_failed: Vec::new(),
             removed_rows: Vec::new(),
             added_rows: Vec::new(),
+            removed_links: Vec::new(),
+            added_link: None,
         }
     }
 

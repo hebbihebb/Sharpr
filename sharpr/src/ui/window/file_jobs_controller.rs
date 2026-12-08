@@ -57,7 +57,7 @@ fn new_paths(report: &Report) -> Vec<PathBuf> {
 
 impl SharprWindow {
     /// Leaves out files already in a queued or running job.
-    fn without_pending(&self, paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    pub(super) fn without_pending(&self, paths: Vec<PathBuf>) -> Vec<PathBuf> {
         let pending = self.imp().file_jobs_pending.borrow();
         paths.into_iter().filter(|p| !pending.contains(p)).collect()
     }
@@ -617,6 +617,95 @@ impl SharprWindow {
                 win.show_new_files(new_paths(&report), |_| {});
                 win.refresh_workbench_after_job();
                 win.add_toast(libadwaita::Toast::new(&summary("Restored", &report, total)));
+            },
+        );
+    }
+
+    pub(super) fn send_home(&self, request: crate::workbench::SendHomeRequest) {
+        if self
+            .without_pending(vec![request.winner.clone()])
+            .is_empty()
+        {
+            return;
+        }
+        let title = format!("Sending “{}” home…", file_name(&request.winner));
+        self.queue_file_job(
+            Job::SendHome(Box::new(request)),
+            title,
+            |win, mut report| {
+                let moved = report
+                    .done
+                    .iter()
+                    .map(|(old, _)| old.clone())
+                    .collect::<Vec<_>>();
+                win.table_file_presence(&moved, false);
+                win.drop_paths_from_view(&moved);
+                win.show_new_files(new_paths(&report), |_| {});
+                win.refresh_workbench_after_job();
+                if let Some(viewer) = win.imp().viewer.borrow().as_ref() {
+                    viewer.refresh_membership();
+                }
+                let mut message = if let Some((_, error)) = report.failed.first() {
+                    error.clone()
+                } else if let Some((_, Some(dest))) = report.done.first() {
+                    format!("Sent “{}” home", file_name(dest))
+                } else {
+                    "Send Home stopped".to_string()
+                };
+                if report.relinked == Some(false) {
+                    message.push_str(" (Wallslæd not notified)");
+                }
+                let toast = libadwaita::Toast::new(&message);
+                if let Some(sent_home) = report.sent_home.take() {
+                    toast.set_priority(libadwaita::ToastPriority::High);
+                    toast.set_timeout(12);
+                    toast.set_button_label(Some("Undo"));
+                    let weak = win.downgrade();
+                    let record = RefCell::new(Some(sent_home));
+                    toast.connect_button_clicked(move |_| {
+                        if let (Some(win), Some(sent)) = (weak.upgrade(), record.take()) {
+                            win.undo_send_home(*sent);
+                        }
+                    });
+                }
+                win.add_toast(toast);
+            },
+        );
+    }
+
+    pub(super) fn undo_send_home(&self, sent: crate::workbench::SentHome) {
+        let scope = self.workbench_scope();
+        self.queue_file_job(
+            Job::UndoSendHome {
+                scope,
+                sent: Box::new(sent),
+            },
+            "Undoing Send Home…".into(),
+            |win, report| {
+                let removed = report
+                    .done
+                    .iter()
+                    .map(|(old, _)| old.clone())
+                    .collect::<Vec<_>>();
+                let restored = new_paths(&report);
+                win.table_file_presence(&restored, true);
+                win.drop_paths_from_view(&removed);
+                win.show_new_files(restored, |_| {});
+                win.refresh_workbench_after_job();
+                if let Some(viewer) = win.imp().viewer.borrow().as_ref() {
+                    viewer.refresh_membership();
+                }
+                let mut message = if let Some((_, error)) = report.failed.first() {
+                    error.clone()
+                } else if !report.done.is_empty() {
+                    "Undid Send Home".to_string()
+                } else {
+                    "Undo stopped".to_string()
+                };
+                if report.relinked == Some(false) {
+                    message.push_str(" (Wallslæd not notified)");
+                }
+                win.add_toast(libadwaita::Toast::new(&message));
             },
         );
     }

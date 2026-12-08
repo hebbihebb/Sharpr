@@ -1,6 +1,7 @@
 //! Folder discovery, recursive browsing and exclusive moves for Workbenches.
 mod fs;
 mod moves;
+mod send_home;
 #[cfg(test)]
 mod tests;
 
@@ -13,6 +14,10 @@ use crate::library_index::LibraryIndex;
 use crate::model::walk::{is_hidden, may_descend_into};
 use crate::model::LibraryManager;
 pub use moves::{interrupted_moves, undo_send_to_work, SendBatch};
+pub use send_home::{
+    plan_send_home, relink_pairs_for_send_home, send_home, undo_send_home,
+    validate_send_home_filename, SendHomePlan, SendHomeRequest, SentHome,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Folder {
@@ -249,6 +254,16 @@ pub fn images(scope: &Scope, workbench: &Workbench) -> Result<Vec<PathBuf>, Stri
     dir.verify(&mounts)?;
     images.sort();
     Ok(images)
+}
+
+/// Counts visible images inside `workbench` without allocating a path list.
+pub fn image_count(scope: &Scope, workbench: &Workbench) -> Result<usize, String> {
+    let mounts = Mounts::read().map_err(text)?;
+    let dir = verified_workbench(scope, workbench, &mounts)?;
+    let mut count = 0;
+    walk(scope, &dir, workbench.folder.dev, |_| count += 1);
+    dir.verify(&mounts)?;
+    Ok(count)
 }
 
 fn walk(scope: &Scope, dir: &Directory, dev: u64, mut image: impl FnMut(PathBuf)) {

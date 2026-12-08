@@ -74,11 +74,11 @@ A brief states **Goal** (what must work), **Done when** (the evidence that ends 
 | 43 | **Done December 7** (`fix/green-check`): glycin 3.1's seccomp filter killed x265, so HEIC Crop Copy failed natively too; HEIC is now written outside that sandbox. gigabyte has no HEIC encoder, and the tests say what they skip there | Sonnet high |
 | 44 | **Done December 7**: seam plan (`.tmp/vision/seam-plan.md`); Table Mode follows Compare's pattern, no `setup()` split needed | Opus medium |
 | 45 | **Done December 8 (GTK4 locked in)**: GTK4 vs Rune spikes measured on AMD Radeon 780M (`docs/research/gtk4-vs-rune.md` §9); user accepted GTK4 (Rune failed manual desktop launch) | Opus high |
-| 46 | Workbench folders and Send to Work (D51): schema v3, `Work/` discovery, `originals/` move with origin record and Undo, `Work` sidebar section, recursive listing, `+ Subfolder`, Compare from a Workbench | Opus high |
-| 47 | Send Home and links (D50, D52): the two-way move, naming, buckets, Wallslæd, readout link, Undo, failure cases | Opus high |
-| 48 | Live reconciliation and outside moves (D52, D55): Arrived tray feed, outside-moved winners, same-folder near-duplicate flag, search relationships | Opus medium |
-| 49 | Table Mode canvas core (D53): navigation, LOD, selection, Peek, Compare and return, card actions, built from the spike | Opus high |
-| 50 | Piles and grouping (D53, D54): piles, persistence, first-open grouping, Auto-Group, Explode, suggested labels, Save Pile as Bucket | Opus high |
+| 46 | **Done December 8** (`feature/workbench-canvas`): schema v3, data-dir lock, `Work/` discovery, `originals/` move with origin record and Undo, `Work` sidebar, recursive listing, `+ Subfolder`, Compare, D57 Edits exclusion | Sol high |
+| 47 | **Done December 8** (`feature/workbench-canvas`): Send Home (`Ctrl+Shift+P`), naming, D57 second-winner + "Keep both", buckets, Wallslæd `Relink`, D49 Replace link carry-over, `Work: … ↗` readout link + reopen, Undo | Neon high |
+| 48 | Live reconciliation and outside moves (D52, D55, D57): Arrived tray feed, Krita/GIMP in-place edit refresh, outside-moved winners, same-folder near-duplicate flag, search relationships (`In Work/…`, `rejected/` last, `-work`) | Sonnet high |
+| 49 | **Core done December 8** (`feature/workbench-canvas`, item 49a): Table Mode canvas core, navigation, LOD, selection, Peek, Compare return target, card actions, minimap, Tidy/snapping, named layout Undo, session retention | Sol high |
+| 50 | Piles and grouping (D53, D54): Workbench SQLite layout persistence, `ORIG` cues, folded piles, first-open similarity grouping, Auto-Group, Explode, suggested labels, Save Pile as Bucket, pile → Compare → Send Home workflow | Opus high |
 
 ## Item Briefs
 

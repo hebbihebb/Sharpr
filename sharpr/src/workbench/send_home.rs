@@ -1,0 +1,986 @@
+//! Send Home and its Undo (D50, D52, D57): move one chosen winner out of a
+//! Workbench to its origin folder, retire any still-present original (and by
+//! default any earlier winner from the same Workbench) back into the Workbench,
+//! transfer buckets and Wallslæd choices, and keep a durable receipt so a
+//! database failure after the file move retries without moving again.
+
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use super::fs::{Directory, Mounts};
+use super::{
+    ensure_child, text, truncate, verified_workbench, Folder, PendingMove, Scope, Workbench,
+};
+use crate::library_index::{LibraryIndex, SendHomeCommit, SendHomeDbOutcome};
+use crate::model::walk::is_hidden;
+use crate::model::LibraryManager;
+use crate::tags::TagDatabase;
+
+pub const CROSS_DRIVE_SEND_HOME: &str = "Send Home can only move images within the same drive";
+
+const RETIRED_WINNERS_DIR: &str = "retired-winners";
+
+/// Pre-flight plan built on a worker before showing the Send Home sheet.
+#[derive(Clone, Debug)]
+pub struct SendHomePlan {
+    pub workbench: Workbench,
+    pub winner: PathBuf,
+    pub suggested_filename: String,
+    /// Usable enabled local origin folder; `None` asks the user to choose one.
+    pub origin_folder: Option<PathBuf>,
+    /// Plain explanation when `origin_folder` is `None`.
+    pub origin_note: Option<String>,
+    /// Original still present in `origin_folder` (will move into `originals/`).
+    pub original_in_origin: Option<PathBuf>,
+    /// Original already inside `<workbench>/originals/`.
+    pub original_in_work: Option<PathBuf>,
+    /// Logical original path (in `origin_folder`), for naming, buckets & Wallslæd.
+    pub original_path: Option<PathBuf>,
+    /// Earlier sent-home winner from this same Workbench still in `origin_folder` (D57).
+    pub earlier_winner: Option<PathBuf>,
+}
+
+/// User-confirmed request handed to the serial `file-jobs` worker.
+#[derive(Clone, Debug)]
+pub struct SendHomeRequest {
+    pub scope: Scope,
+    pub workbench: Workbench,
+    pub winner: PathBuf,
+    pub destination_folder: PathBuf,
+    pub filename: String,
+    pub retire_original: Option<PathBuf>,
+    pub original_in_work: Option<PathBuf>,
+    pub original_path: Option<PathBuf>,
+    pub earlier_winner: Option<PathBuf>,
+    /// D57: when `true`, leave `earlier_winner` in place instead of moving it
+    /// back into the Workbench.
+    pub keep_both: bool,
+}
+
+impl SendHomeRequest {
+    pub fn destination_path(&self) -> PathBuf {
+        self.destination_folder.join(&self.filename)
+    }
+}
+
+/// One file moved during Send Home, recorded with its exact identity for Undo.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MovedFile {
+    pub from: PathBuf,
+    pub to: PathBuf,
+    pub from_folder: Folder,
+    pub to_folder: Folder,
+    pub dev: u64,
+    pub ino: u64,
+    pub fingerprint: String,
+}
+
+/// Complete record of a finished Send Home, for Undo and Wallslæd Relink.
+#[derive(Clone, Debug)]
+pub struct SentHome {
+    pub workbench: Workbench,
+    pub winner: MovedFile,
+    pub retired_original: Option<MovedFile>,
+    pub retired_earlier_winner: Option<MovedFile>,
+    /// Logical original path (used for Wallslæd Relink even if original was
+    /// already in `originals/` before Send Home).
+    pub original_path: Option<PathBuf>,
+    pub db_outcome: SendHomeDbOutcome,
+    pub made_originals: bool,
+    pub made_retired_winners: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    content: (u64, i64),
+}
+
+impl FileStamp {
+    fn read(meta: &std::fs::Metadata) -> Result<Self, String> {
+        if !meta.is_file() {
+            return Err("Choose a regular image file".into());
+        }
+        Ok(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            content: crate::fingerprint::file_stamp(meta),
+        })
+    }
+
+    fn matches(self, dir: &Directory, name: &Path) -> bool {
+        dir.entry(name).ok().and_then(|meta| Self::read(&meta).ok()) == Some(self)
+    }
+}
+
+/// Validates a user-entered Send Home filename (`<stem>-<suffix>.<ext>`).
+pub fn validate_send_home_filename(name: &str) -> Result<&str, String> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > 255 || name.starts_with('.') || name.contains(['/', '\0']) {
+        return Err("Use one visible filename up to 255 bytes".into());
+    }
+    if !LibraryManager::is_image(Path::new(name)) {
+        return Err("Keep an image file extension".into());
+    }
+    Ok(name)
+}
+
+/// Proposes `<original stem>-<suffix>.<ext>` using the winner's Workbench
+/// subfolder or filename hint.
+pub fn propose_filename(
+    workbench_path: &Path,
+    winner: &Path,
+    original_path: Option<&Path>,
+) -> String {
+    let winner_ext = winner
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .filter(|ext| !ext.is_empty())
+        .unwrap_or("png");
+    let winner_stem = winner
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("image");
+    let base_stem = original_path
+        .and_then(|path| path.file_stem())
+        .and_then(|stem| stem.to_str())
+        .or_else(|| workbench_path.file_name().and_then(|name| name.to_str()))
+        .unwrap_or(winner_stem);
+    let base_stem = base_stem.trim().trim_start_matches('.').trim();
+    let base_stem = if base_stem.is_empty() {
+        "image"
+    } else {
+        base_stem
+    };
+
+    let suffix = infer_suffix(workbench_path, winner, base_stem);
+    let max_stem = 240usize.saturating_sub(suffix.len() + winner_ext.len() + 2);
+    let stem = truncate(base_stem, max_stem.max(16)).trim_end();
+    format!("{stem}-{suffix}.{winner_ext}")
+}
+
+fn infer_suffix(workbench_path: &Path, winner: &Path, base_stem: &str) -> String {
+    let subfolder = winner
+        .strip_prefix(workbench_path)
+        .ok()
+        .and_then(|rel| rel.parent())
+        .and_then(|parent| {
+            parent
+                .components()
+                .rev()
+                .find_map(|c| c.as_os_str().to_str())
+        })
+        .filter(|name| {
+            !name.is_empty()
+                && !name.eq_ignore_ascii_case("originals")
+                && !name.eq_ignore_ascii_case(RETIRED_WINNERS_DIR)
+        });
+    if let Some(folder) = subfolder {
+        let cleaned = sanitize_suffix(folder);
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    if let Some(stem) = winner.file_stem().and_then(|s| s.to_str()) {
+        let lower = stem.to_ascii_lowercase();
+        for hint in [
+            "upscaled", "upscale", "seedvr", "chatgpt", "relight", "flux", "sdxl", "krita", "gimp",
+            "edited", "final",
+        ] {
+            if lower.contains(hint) {
+                return hint.to_string();
+            }
+        }
+        // If winner already starts with "<base_stem>-<rest>", reuse <rest>.
+        let prefix = format!("{}-", base_stem.to_ascii_lowercase());
+        if lower.starts_with(&prefix) {
+            let rest = sanitize_suffix(&stem[prefix.len()..]);
+            if !rest.is_empty() {
+                return rest;
+            }
+        }
+    }
+    "final".to_string()
+}
+
+fn sanitize_suffix(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if (ch == '-' || ch == '_' || ch.is_whitespace()) && !out.is_empty() && !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+/// Plans Send Home for a single image inside a Workbench.
+pub fn plan_send_home(
+    index: &LibraryIndex,
+    scope: &Scope,
+    winner: &Path,
+) -> Result<SendHomePlan, String> {
+    scope.library_root(winner)?;
+    if !winner.starts_with(&scope.root) {
+        return Err("Send Home only works on an image inside Work".into());
+    }
+    let rel = winner
+        .strip_prefix(&scope.root)
+        .map_err(|_| "Image is not inside the active Work folder".to_string())?;
+    let wb_name = rel
+        .components()
+        .next()
+        .and_then(|c| c.as_os_str().to_str())
+        .ok_or_else(|| "Image must live inside a Workbench folder".to_string())?;
+    let wb_path = scope.root.join(wb_name);
+    if winner == wb_path || !LibraryManager::is_image(winner) {
+        return Err("Choose a single image inside a Workbench".into());
+    }
+    let mounts = Mounts::read().map_err(text)?;
+    let wb_dir = scope.directory(&wb_path, &mounts)?;
+    let wb_folder = wb_dir.folder().map_err(text)?;
+    let workbench = index
+        .register_workbench(&scope.root, &wb_folder)
+        .map_err(text)?;
+
+    let origins = index.workbench_origins(workbench.id).map_err(text)?;
+    // Prefer an origin whose original_path matches the winner's stem, otherwise
+    // the first recorded origin for this Workbench.
+    let winner_stem = winner
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let chosen_origin = origins
+        .iter()
+        .find(|origin| {
+            origin
+                .original_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|stem| {
+                    let s = stem.to_ascii_lowercase();
+                    !s.is_empty() && winner_stem.starts_with(&s)
+                })
+        })
+        .or_else(|| origins.first());
+
+    let (origin_folder, origin_note, original_path, original_in_origin, original_in_work) =
+        if let Some(origin) = chosen_origin {
+            let folder_ok = scope.directory(&origin.origin_folder, &mounts).is_ok();
+            let in_work_path = workbench.folder.path.join(&origin.relative_path);
+            let in_work = in_work_path.is_file().then_some(in_work_path);
+            if folder_ok {
+                let in_origin = origin
+                    .original_path
+                    .is_file()
+                    .then(|| origin.original_path.clone());
+                (
+                    Some(origin.origin_folder.clone()),
+                    None,
+                    Some(origin.original_path.clone()),
+                    in_origin,
+                    in_work,
+                )
+            } else {
+                (
+                    None,
+                    Some(format!(
+                        "Original folder {} is unavailable. Choose a destination folder.",
+                        origin.origin_folder.display()
+                    )),
+                    Some(origin.original_path.clone()),
+                    None,
+                    in_work,
+                )
+            }
+        } else {
+            (
+                None,
+                Some("This Workbench has no recorded origin folder. Choose a destination.".into()),
+                None,
+                None,
+                None,
+            )
+        };
+
+    // Detect an earlier winner sent home from this same Workbench still sitting
+    // in the usable origin folder (D57, C5).
+    let earlier_winner = origin_folder.as_ref().and_then(|dest| {
+        index
+            .workbench_links_for_workbench(workbench.id)
+            .ok()?
+            .into_iter()
+            .find(|link| {
+                link.sent_home_path.parent() == Some(dest.as_path())
+                    && link.sent_home_path != winner
+                    && link.sent_home_path.is_file()
+            })
+            .map(|link| link.sent_home_path)
+    });
+
+    let suggested_filename =
+        propose_filename(&workbench.folder.path, winner, original_path.as_deref());
+
+    Ok(SendHomePlan {
+        workbench,
+        winner: winner.to_path_buf(),
+        suggested_filename,
+        origin_folder,
+        origin_note,
+        original_in_origin,
+        original_in_work,
+        original_path,
+        earlier_winner,
+    })
+}
+
+/// Computes Wallslæd `(old, new)` relink pairs for a finished Send Home or Undo.
+pub fn relink_pairs_for_send_home(done: &SentHome, undo: bool) -> Vec<(PathBuf, PathBuf)> {
+    let mut pairs = Vec::new();
+    if undo {
+        if let Some(earlier) = &done.retired_earlier_winner {
+            if done.winner.to != earlier.from {
+                pairs.push((done.winner.to.clone(), earlier.from.clone()));
+            }
+        } else if let Some(orig) = &done.retired_original {
+            if done.winner.to != orig.from {
+                pairs.push((done.winner.to.clone(), orig.from.clone()));
+            }
+        } else if let Some(orig) = &done.original_path {
+            if done.winner.to != *orig {
+                pairs.push((done.winner.to.clone(), orig.clone()));
+            }
+        }
+        return pairs;
+    }
+    if let Some(earlier) = &done.retired_earlier_winner {
+        if earlier.from != done.winner.to {
+            pairs.push((earlier.from.clone(), done.winner.to.clone()));
+        }
+    }
+    if let Some(orig) = &done.original_path {
+        if *orig != done.winner.to && !pairs.iter().any(|(old, _)| old == orig) {
+            pairs.push((orig.clone(), done.winner.to.clone()));
+        }
+    }
+    pairs
+}
+
+/// Executes Send Home atomically with rollback on failure and retry-link
+/// recovery if a previous run died after the filesystem move (C2).
+pub fn send_home(
+    index: &LibraryIndex,
+    tags: &TagDatabase,
+    request: &SendHomeRequest,
+) -> Result<SentHome, String> {
+    send_home_with(index, tags, request, || Ok(()))
+}
+
+pub(super) fn send_home_with(
+    index: &LibraryIndex,
+    tags: &TagDatabase,
+    request: &SendHomeRequest,
+    after_moves: impl FnOnce() -> Result<(), String>,
+) -> Result<SentHome, String> {
+    let scope = &request.scope;
+    let filename = validate_send_home_filename(&request.filename)?;
+    scope.library_root(&request.winner)?;
+    scope.library_root(&request.destination_folder)?;
+    let winner_to = request.destination_folder.join(filename);
+    scope.library_root(&winner_to)?;
+    if winner_to.starts_with(&scope.root) {
+        return Err("Choose a destination folder outside Work".into());
+    }
+    if !request.winner.starts_with(&request.workbench.folder.path) {
+        return Err("The chosen image is not inside this Workbench".into());
+    }
+
+    let mounts = Mounts::read().map_err(text)?;
+    let wb_dir = verified_workbench(scope, &request.workbench, &mounts)?;
+    let winner_parent = request
+        .winner
+        .parent()
+        .ok_or("Winner has no parent folder")?;
+    let winner_src_dir = scope.directory(winner_parent, &mounts)?;
+    let winner_src_name = Path::new(request.winner.file_name().ok_or("Winner has no filename")?);
+    if is_hidden(winner_src_name.as_os_str()) || !LibraryManager::is_image(&request.winner) {
+        return Err("Choose a visible image file to send home".into());
+    }
+    let dest_dir = scope.directory(&request.destination_folder, &mounts)?;
+    let dest_name = Path::new(filename);
+
+    // Check for C2 retry-after-DB-failure: the winner is already at `winner_to`
+    // with a matching durable receipt and absent at `request.winner`.
+    let retry_winner = match winner_src_dir.entry(winner_src_name) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if let Some(pending) = index
+                .pending_workbench_move_for(&request.winner)
+                .map_err(text)?
+            {
+                if pending.to == winner_to {
+                    let open = dest_dir.open_file(dest_name).map_err(text)?;
+                    let stamp = FileStamp::read(&open.metadata().map_err(text)?)?;
+                    let fp = crate::fingerprint::hash_open_file(open).map_err(text)?;
+                    if (stamp.dev, stamp.ino) == (pending.dev, pending.ino)
+                        && fp == pending.fingerprint
+                    {
+                        Some((stamp, fp))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    if let Some((winner_stamp, winner_fp)) = retry_winner {
+        // Complete the DB link without moving the file again (C2).
+        let commit = SendHomeCommit {
+            workbench_id: request.workbench.id,
+            winner_from: request.winner.clone(),
+            sent_home_path: winner_to.clone(),
+            winner_fingerprint: winner_fp.clone(),
+            original_path: request.original_path.clone(),
+            original_in_work: request.original_in_work.clone(),
+            moved_original: None,
+            moved_earlier_winner: None,
+            clear_receipts: vec![request.winner.clone()],
+        };
+        let db_outcome = index.commit_send_home(&commit)?;
+        return Ok(SentHome {
+            workbench: request.workbench.clone(),
+            winner: MovedFile {
+                from: request.winner.clone(),
+                to: winner_to,
+                from_folder: winner_src_dir.folder().map_err(text)?,
+                to_folder: dest_dir.folder().map_err(text)?,
+                dev: winner_stamp.dev,
+                ino: winner_stamp.ino,
+                fingerprint: winner_fp,
+            },
+            retired_original: None,
+            retired_earlier_winner: None,
+            original_path: request.original_path.clone(),
+            db_outcome,
+            made_originals: false,
+            made_retired_winners: false,
+        });
+    }
+
+    // Normal preflight: open and hash the winner; verify same mount/drive.
+    let winner_file = winner_src_dir.open_file(winner_src_name).map_err(text)?;
+    let winner_stamp = FileStamp::read(&winner_file.metadata().map_err(text)?)?;
+    let dest_folder_info = dest_dir.folder().map_err(text)?;
+    if winner_stamp.dev != dest_folder_info.dev || winner_src_dir.mount != dest_dir.mount {
+        return Err(CROSS_DRIVE_SEND_HOME.into());
+    }
+    let winner_fp = crate::fingerprint::hash_open_file(winner_file).map_err(text)?;
+
+    // Reject occupied destination or retained bucket/tag tombstone (C9).
+    match dest_dir.entry(dest_name) {
+        Ok(_) => return Err(format!("A file already exists at {}", winner_to.display())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    if index.retains_bucket_path(&winner_to).map_err(text)?
+        || !tags.tags_for_path_checked(&winner_to)?.is_empty()
+    {
+        return Err(format!(
+            "Sharpr still keeps buckets or tags for {}; choose another name",
+            winner_to.display()
+        ));
+    }
+
+    // Preflight optional retire_original (when original still sits in origin).
+    let retire_orig_plan = if let Some(orig_path) = &request.retire_original {
+        if orig_path.parent() == Some(request.destination_folder.as_path()) {
+            let orig_name = Path::new(orig_path.file_name().ok_or("Original has no filename")?);
+            match dest_dir.open_file(orig_name) {
+                Ok(file) => {
+                    let stamp = FileStamp::read(&file.metadata().map_err(text)?)?;
+                    let fp = crate::fingerprint::hash_open_file(file).map_err(text)?;
+                    Some((orig_path.clone(), orig_name.to_path_buf(), stamp, fp))
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.to_string()),
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Preflight optional earlier_winner retirement (D57 C5).
+    let retire_earlier_plan = if !request.keep_both {
+        if let Some(earlier_path) = &request.earlier_winner {
+            if earlier_path.parent() == Some(request.destination_folder.as_path())
+                && Some(earlier_path.as_path()) != request.retire_original.as_deref()
+            {
+                let earlier_name = Path::new(
+                    earlier_path
+                        .file_name()
+                        .ok_or("Earlier winner has no filename")?,
+                );
+                match dest_dir.open_file(earlier_name) {
+                    Ok(file) => {
+                        let stamp = FileStamp::read(&file.metadata().map_err(text)?)?;
+                        let fp = crate::fingerprint::hash_open_file(file).map_err(text)?;
+                        Some((earlier_path.clone(), earlier_name.to_path_buf(), stamp, fp))
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(error.to_string()),
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Prepare destination subdirectories inside the Workbench if needed.
+    let (originals_dir, made_originals) = if retire_orig_plan.is_some() {
+        let (dir, made) = ensure_child(&wb_dir, Path::new("originals")).map_err(text)?;
+        (Some(dir), made)
+    } else {
+        (None, false)
+    };
+    let (retired_dir, made_retired_winners) = if retire_earlier_plan.is_some() {
+        let (dir, made) = ensure_child(&wb_dir, Path::new(RETIRED_WINNERS_DIR)).map_err(text)?;
+        (Some(dir), made)
+    } else {
+        (None, false)
+    };
+
+    let orig_dest = match (&retire_orig_plan, &originals_dir) {
+        (Some((orig_path, _, _, _)), Some(dir)) => {
+            Some(free_name_in(index, tags, scope, dir, orig_path)?)
+        }
+        _ => None,
+    };
+    let earlier_dest = match (&retire_earlier_plan, &retired_dir) {
+        (Some((earlier_path, _, _, _)), Some(dir)) => {
+            Some(free_name_in(index, tags, scope, dir, earlier_path)?)
+        }
+        _ => None,
+    };
+
+    // Stage durable move receipts BEFORE touching the filesystem (C2).
+    let mut receipts: Vec<PathBuf> = Vec::new();
+    let stage = |from: &Path, to: &Path, stamp: FileStamp, fp: &str| -> Result<(), String> {
+        index
+            .stage_workbench_move(&PendingMove {
+                from: from.to_path_buf(),
+                to: to.to_path_buf(),
+                dev: stamp.dev,
+                ino: stamp.ino,
+                fingerprint: fp.to_string(),
+            })
+            .map_err(text)
+    };
+    stage(&request.winner, &winner_to, winner_stamp, &winner_fp)?;
+    receipts.push(request.winner.clone());
+    if let (Some((from, _, stamp, fp)), Some((_, to))) = (&retire_orig_plan, &orig_dest) {
+        stage(from, to, *stamp, fp)?;
+        receipts.push(from.clone());
+    }
+    if let (Some((from, _, stamp, fp)), Some((_, to))) = (&retire_earlier_plan, &earlier_dest) {
+        stage(from, to, *stamp, fp)?;
+        receipts.push(from.clone());
+    }
+
+    // Move 1: winner -> destination_folder/filename.
+    winner_src_dir.verify(&mounts)?;
+    dest_dir.verify(&mounts)?;
+    if !winner_stamp.matches(&winner_src_dir, winner_src_name) {
+        clear_receipts_best_effort(index, &receipts);
+        return Err(format!(
+            "Image changed before it could be sent home: {}",
+            request.winner.display()
+        ));
+    }
+    if let Err(error) = winner_src_dir.rename(winner_src_name, &dest_dir, dest_name) {
+        clear_receipts_best_effort(index, &receipts);
+        return Err(match error.raw_os_error() {
+            Some(libc::EXDEV) => CROSS_DRIVE_SEND_HOME.into(),
+            Some(libc::EEXIST) => format!("A file already exists at {}", winner_to.display()),
+            _ => format!("Could not move {}: {error}", request.winner.display()),
+        });
+    }
+
+    let rollback_winner = || {
+        let _ = dest_dir.rename(dest_name, &winner_src_dir, winner_src_name);
+        let _ = dest_dir.sync();
+        let _ = winner_src_dir.sync();
+    };
+
+    // Move 2: optional original -> originals/<free_name>.
+    let mut moved_orig_info: Option<(MovedFile, PathBuf)> = None;
+    if let (Some((from, orig_name, stamp, fp)), Some(dir), Some((to_name, to_path))) =
+        (&retire_orig_plan, &originals_dir, &orig_dest)
+    {
+        if !stamp.matches(&dest_dir, orig_name) {
+            rollback_winner();
+            cleanup_dirs(
+                &wb_dir,
+                originals_dir.as_ref(),
+                made_originals,
+                retired_dir.as_ref(),
+                made_retired_winners,
+            );
+            clear_receipts_best_effort(index, &receipts);
+            return Err(format!(
+                "Original changed before it could move into originals/: {}",
+                from.display()
+            ));
+        }
+        if let Err(error) = dest_dir.rename(orig_name, dir, to_name) {
+            rollback_winner();
+            cleanup_dirs(
+                &wb_dir,
+                originals_dir.as_ref(),
+                made_originals,
+                retired_dir.as_ref(),
+                made_retired_winners,
+            );
+            clear_receipts_best_effort(index, &receipts);
+            return Err(format!(
+                "Could not move original {} into originals/: {error}",
+                from.display()
+            ));
+        }
+        let rel = to_path
+            .strip_prefix(&wb_dir.path)
+            .expect("originals is inside Workbench")
+            .to_path_buf();
+        moved_orig_info = Some((
+            MovedFile {
+                from: from.clone(),
+                to: to_path.clone(),
+                from_folder: dest_folder_info.clone(),
+                to_folder: dir.folder().map_err(text)?,
+                dev: stamp.dev,
+                ino: stamp.ino,
+                fingerprint: fp.clone(),
+            },
+            rel,
+        ));
+    }
+
+    // Move 3: optional earlier winner -> retired-winners/<free_name> (D57).
+    let mut moved_earlier_info: Option<MovedFile> = None;
+    if let (Some((from, earlier_name, stamp, fp)), Some(dir), Some((to_name, to_path))) =
+        (&retire_earlier_plan, &retired_dir, &earlier_dest)
+    {
+        if !stamp.matches(&dest_dir, earlier_name)
+            || dest_dir.rename(earlier_name, dir, to_name).is_err()
+        {
+            if let (
+                Some((ref m, _)),
+                Some(orig_dir),
+                Some((orig_to_name, _)),
+                Some((_, orig_from_name, _, _)),
+            ) = (
+                &moved_orig_info,
+                &originals_dir,
+                &orig_dest,
+                &retire_orig_plan,
+            ) {
+                let _ = orig_dir.rename(orig_to_name, &dest_dir, orig_from_name);
+                let _ = m;
+            }
+            rollback_winner();
+            cleanup_dirs(
+                &wb_dir,
+                originals_dir.as_ref(),
+                made_originals,
+                retired_dir.as_ref(),
+                made_retired_winners,
+            );
+            clear_receipts_best_effort(index, &receipts);
+            return Err(format!(
+                "Could not move earlier winner {} back into the Workbench",
+                from.display()
+            ));
+        }
+        moved_earlier_info = Some(MovedFile {
+            from: from.clone(),
+            to: to_path.clone(),
+            from_folder: dest_folder_info.clone(),
+            to_folder: dir.folder().map_err(text)?,
+            dev: stamp.dev,
+            ino: stamp.ino,
+            fingerprint: fp.clone(),
+        });
+    }
+
+    // Sync directories so moves are durable.
+    let _ = winner_src_dir.sync();
+    let _ = dest_dir.sync();
+    if let Some(dir) = &originals_dir {
+        let _ = dir.sync();
+    }
+    if let Some(dir) = &retired_dir {
+        let _ = dir.sync();
+    }
+
+    // Update legacy tags (path-keyed) cleanly.
+    let mut tag_renames: Vec<(PathBuf, PathBuf)> =
+        vec![(request.winner.clone(), winner_to.clone())];
+    if let Some((ref m, _)) = moved_orig_info {
+        tag_renames.push((m.from.clone(), m.to.clone()));
+    }
+    if let Some(ref m) = moved_earlier_info {
+        tag_renames.push((m.from.clone(), m.to.clone()));
+    }
+    let mut applied_tags: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (from, to) in &tag_renames {
+        if let Err(error) = tags.rename_path(from, to) {
+            for (a, b) in applied_tags.iter().rev() {
+                let _ = tags.rename_path(b, a);
+            }
+            return Err(format!(
+                "Files moved, but legacy tags could not update: {error}"
+            ));
+        }
+        applied_tags.push((from.clone(), to.clone()));
+    }
+
+    // Hook for fault-injection tests (C2: simulate crash / DB error after file moves).
+    after_moves()?;
+
+    let commit = SendHomeCommit {
+        workbench_id: request.workbench.id,
+        winner_from: request.winner.clone(),
+        sent_home_path: winner_to.clone(),
+        winner_fingerprint: winner_fp.clone(),
+        original_path: request.original_path.clone(),
+        original_in_work: request.original_in_work.clone(),
+        moved_original: moved_orig_info.as_ref().map(|(m, rel)| {
+            (
+                m.from.clone(),
+                m.to.clone(),
+                rel.clone(),
+                m.fingerprint.clone(),
+            )
+        }),
+        moved_earlier_winner: moved_earlier_info
+            .as_ref()
+            .map(|m| (m.from.clone(), m.to.clone())),
+        clear_receipts: receipts,
+    };
+    let db_outcome = index.commit_send_home(&commit)?;
+
+    Ok(SentHome {
+        workbench: request.workbench.clone(),
+        winner: MovedFile {
+            from: request.winner.clone(),
+            to: winner_to,
+            from_folder: winner_src_dir.folder().map_err(text)?,
+            to_folder: dest_folder_info,
+            dev: winner_stamp.dev,
+            ino: winner_stamp.ino,
+            fingerprint: winner_fp,
+        },
+        retired_original: moved_orig_info.map(|(m, _)| m),
+        retired_earlier_winner: moved_earlier_info,
+        original_path: request.original_path.clone(),
+        db_outcome,
+        made_originals,
+        made_retired_winners,
+    })
+}
+
+/// Undoes Send Home: verifies every moved file is unchanged and every vacated
+/// slot is still empty before moving anything back (C3).
+pub fn undo_send_home(
+    index: &LibraryIndex,
+    tags: &TagDatabase,
+    scope: &Scope,
+    sent: &SentHome,
+) -> Result<(), String> {
+    let mounts = Mounts::read().map_err(text)?;
+    let wb_dir = verified_workbench(scope, &sent.workbench, &mounts)?;
+
+    let mut to_reverse: Vec<&MovedFile> = vec![&sent.winner];
+    if let Some(orig) = &sent.retired_original {
+        to_reverse.push(orig);
+    }
+    if let Some(earlier) = &sent.retired_earlier_winner {
+        to_reverse.push(earlier);
+    }
+    let mut checks: Vec<(&MovedFile, Directory, Directory, PathBuf, PathBuf)> = Vec::new();
+    for moved in to_reverse {
+        scope.library_root(&moved.from)?;
+        scope.library_root(&moved.to)?;
+        let cur_dir = scope.directory(moved.to.parent().ok_or("Missing folder")?, &mounts)?;
+        let orig_dir = scope.directory(moved.from.parent().ok_or("Missing folder")?, &mounts)?;
+        if cur_dir.folder().map_err(text)? != moved.to_folder
+            || orig_dir.folder().map_err(text)? != moved.from_folder
+        {
+            return Err("Undo could not run because one of the folders changed".into());
+        }
+        let cur_name = PathBuf::from(moved.to.file_name().ok_or("Missing filename")?);
+        let orig_name = PathBuf::from(moved.from.file_name().ok_or("Missing filename")?);
+        let open = cur_dir.open_file(&cur_name).map_err(|_| {
+            format!(
+                "Undo stopped because {} is no longer there",
+                moved.to.display()
+            )
+        })?;
+        let stamp = FileStamp::read(&open.metadata().map_err(text)?)?;
+        if (stamp.dev, stamp.ino) != (moved.dev, moved.ino)
+            || crate::fingerprint::hash_open_file(open).map_err(text)? != moved.fingerprint
+        {
+            return Err(format!(
+                "Undo stopped because {} has changed",
+                moved.to.display()
+            ));
+        }
+        match orig_dir.entry(&orig_name) {
+            Ok(_) => {
+                return Err(format!(
+                    "Undo stopped because {} is now occupied",
+                    moved.from.display()
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        checks.push((moved, cur_dir, orig_dir, cur_name, orig_name));
+    }
+
+    // Move files back in reverse order; roll back any already-moved file on error.
+    let mut moved_indices: Vec<usize> = Vec::new();
+    for (idx, (moved, cur_dir, orig_dir, cur_name, orig_name)) in checks.iter().enumerate() {
+        if let Err(error) = cur_dir.rename(cur_name, orig_dir, orig_name) {
+            for &prev in moved_indices.iter().rev() {
+                let (_, c_dir, o_dir, c_name, o_name) = &checks[prev];
+                let _ = o_dir.rename(o_name, c_dir, c_name);
+            }
+            return Err(format!(
+                "Undo could not restore {}: {error}",
+                moved.from.display()
+            ));
+        }
+        moved_indices.push(idx);
+    }
+    for (_, cur_dir, orig_dir, _, _) in &checks {
+        let _ = cur_dir.sync();
+        let _ = orig_dir.sync();
+    }
+
+    for (moved, _, _, _, _) in &checks {
+        let _ = tags.rename_path(&moved.to, &moved.from);
+    }
+
+    index.undo_send_home(
+        sent.workbench.id,
+        &sent.winner.to,
+        &sent.winner.from,
+        sent.retired_original
+            .as_ref()
+            .map(|m| (m.from.as_path(), m.to.as_path())),
+        sent.retired_earlier_winner
+            .as_ref()
+            .map(|m| (m.from.as_path(), m.to.as_path())),
+        &sent.db_outcome,
+        &[],
+    )?;
+
+    if sent.made_originals {
+        if let Ok(dir) = wb_dir.child(Path::new("originals")) {
+            wb_dir.remove_empty(&dir);
+        }
+    }
+    if sent.made_retired_winners {
+        if let Ok(dir) = wb_dir.child(Path::new(RETIRED_WINNERS_DIR)) {
+            wb_dir.remove_empty(&dir);
+        }
+    }
+    Ok(())
+}
+
+fn free_name_in(
+    index: &LibraryIndex,
+    tags: &TagDatabase,
+    scope: &Scope,
+    dir: &Directory,
+    source: &Path,
+) -> Result<(PathBuf, PathBuf), String> {
+    let name = source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("Source has no UTF-8 filename")?;
+    let (stem, extension) = name.rsplit_once('.').unwrap_or((name, ""));
+    let stem = truncate(stem, 180);
+    for counter in 0..10_000 {
+        let candidate = match counter {
+            0 => name.to_string(),
+            1 if !extension.is_empty() => format!("{stem} (copy).{extension}"),
+            1 => format!("{stem} (copy)"),
+            n if !extension.is_empty() => format!("{stem} (copy {n}).{extension}"),
+            n => format!("{stem} (copy {n})"),
+        };
+        let candidate = PathBuf::from(candidate);
+        let path = dir.path.join(&candidate);
+        scope.library_root(&path)?;
+        match dir.entry(&candidate) {
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        if !index.retains_bucket_path(&path).map_err(text)?
+            && tags.tags_for_path_checked(&path)?.is_empty()
+        {
+            return Ok((candidate, path));
+        }
+    }
+    Err(format!(
+        "No unused filename available in {}",
+        dir.path.display()
+    ))
+}
+
+fn cleanup_dirs(
+    wb_dir: &Directory,
+    originals: Option<&Directory>,
+    made_originals: bool,
+    retired: Option<&Directory>,
+    made_retired: bool,
+) {
+    if made_originals {
+        if let Some(dir) = originals {
+            wb_dir.remove_empty(dir);
+        }
+    }
+    if made_retired {
+        if let Some(dir) = retired {
+            wb_dir.remove_empty(dir);
+        }
+    }
+}
+
+fn clear_receipts_best_effort(index: &LibraryIndex, receipts: &[PathBuf]) {
+    for from in receipts {
+        let _ = index.clear_workbench_move(from);
+    }
+}

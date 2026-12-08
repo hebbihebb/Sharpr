@@ -315,6 +315,7 @@ impl SharprWindow {
             gdk4::Key::Escape => self.exit_table(),
             gdk4::Key::c if ctrl && shift => self.table_compare(),
             gdk4::Key::g if ctrl && shift => self.table_crop(),
+            gdk4::Key::p if ctrl && shift => self.request_send_home_paths(canvas.selection()),
             gdk4::Key::s if ctrl && shift => self.table_similar(),
             gdk4::Key::F2 if !ctrl => self.table_rename(),
             gdk4::Key::Delete if !ctrl && !shift => self.table_trash(),

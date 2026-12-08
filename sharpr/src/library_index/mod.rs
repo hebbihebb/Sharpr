@@ -16,6 +16,7 @@ mod schema;
 mod workbench;
 use crate::db_version::{BUCKET_MEMBERSHIP_VERSION, PRE_MEMBERSHIP_VERSION, WORKBENCH_VERSION};
 use schema::initialize_schema;
+pub use workbench::{SendHomeCommit, SendHomeDbOutcome, StoredWorkbenchLink};
 
 const LEGACY_SCHEMA_META_VERSION: &str = "3";
 
