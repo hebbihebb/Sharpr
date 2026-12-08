@@ -2,6 +2,9 @@
 targets = ["x86_64-unknown-linux-gnu"]
 
 [advisories]
+# Stated so that different cargo-deny releases judge the same crates: newer ones
+# default to reporting unmaintained crates only when they are direct dependencies.
+unmaintained = "all"
 ignore = [
     # paste (unmaintained) is a build-time proc-macro of glycin's common crates;
     # upstream has no replacement yet.

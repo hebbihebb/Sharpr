@@ -169,6 +169,18 @@ fn glycin_error(error: &impl std::fmt::Display, format: &str) -> String {
     }
 }
 
+/// Where glycin must write `mime` outside its usual sandbox: HEIC, natively.
+/// x265, which libheif writes HEIC with, pins its worker threads with
+/// `sched_setaffinity` through libnuma, and glycin 3.1's seccomp filter kills
+/// the loader for that call. The encoder is only given the pixel buffer built
+/// by `encode_heif`; no file is parsed, and reading images stays sandboxed.
+/// Inside Flatpak the sandbox is Flatpak's and stays. Remove this once the
+/// `glycin` crate allows the call (4.x does).
+fn encoder_sandbox(mime: &str) -> Option<glycin::SandboxSelector> {
+    (mime == "image/heif" && !Path::new("/.flatpak-info").exists())
+        .then_some(glycin::SandboxSelector::NotSandboxed)
+}
+
 /// `image` encoded as `mime` (AVIF or HEIC) by glycin at its highest
 /// quality, as 8-bit RGB, or RGBA when it has transparency.
 pub(crate) fn encode_heif(mime: &'static str, image: &DynamicImage) -> Result<Vec<u8>, String> {
@@ -182,6 +194,9 @@ pub(crate) fn encode_heif(mime: &'static str, image: &DynamicImage) -> Result<Ve
         let mut creator = glycin::Creator::new(mime.into())
             .await
             .map_err(|e| glycin_error(&e, mime))?;
+        if let Some(sandbox) = encoder_sandbox(mime) {
+            creator.sandbox_selector(sandbox);
+        }
         creator
             .add_frame(width, height, format, pixels)
             .map_err(|e| e.to_string())?;
@@ -268,15 +283,37 @@ pub(crate) fn encode_with_glycin(
     (width, height): (u32, u32),
     rgb: [u8; 3],
 ) {
-    let pixels: Vec<u8> = rgb.repeat((width * height) as usize);
-    let bytes = gtk4::glib::MainContext::new().block_on(async move {
-        let mut creator = glycin::Creator::new(mime.into()).await.unwrap();
-        creator
-            .add_frame(width, height, glycin::MemoryFormat::R8g8b8, pixels)
-            .unwrap();
-        creator.create().await.unwrap().data_full().unwrap()
-    });
+    let image = image::RgbImage::from_pixel(width, height, image::Rgb(rgb));
+    let bytes = encode_heif(mime, &DynamicImage::ImageRgb8(image)).unwrap();
     std::fs::write(path, bytes).unwrap();
+}
+
+/// Whether an `encode_heif` error is libheif saying it has no encoder for the
+/// format, as on Ubuntu without `libheif-plugin-x265` for HEIC.
+#[cfg(test)]
+pub(crate) fn lacks_encoder(error: &str) -> bool {
+    error.contains("EditingError")
+        && error.contains("glycin-heif")
+        && error.contains("UnsupportedFileType")
+}
+
+/// Writes the 1600×900 green AVIF or HEIC that the decoding tests open. Where
+/// libheif can't write HEIC, the checked-in copy keeps its decoding covered.
+#[cfg(test)]
+pub(crate) fn write_green_heif(mime: &'static str, path: &Path) {
+    let image = image::RgbImage::from_pixel(1600, 900, image::Rgb([20, 200, 40]));
+    match encode_heif(mime, &DynamicImage::ImageRgb8(image)) {
+        Ok(bytes) => std::fs::write(path, bytes).unwrap(),
+        Err(e) if mime == "image/heif" && lacks_encoder(&e) => {
+            eprintln!("NOTE: libheif has no HEIC encoder here; decoding the checked-in HEIC.");
+            std::fs::write(
+                path,
+                include_bytes!("../../tests/assets/green-1600x900.heic"),
+            )
+            .unwrap();
+        }
+        Err(e) => panic!("{mime}: {e}"),
+    }
 }
 
 #[cfg(test)]
@@ -321,7 +358,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         for (mime, name) in [("image/avif", "green.avif"), ("image/heif", "green.heic")] {
             let path = dir.join(name);
-            encode_with_glycin(mime, &path, (1600, 900), [20, 200, 40]);
+            write_green_heif(mime, &path);
             let png = prepare_png(&path).unwrap();
             let image = image::load_from_memory(&png).unwrap().into_rgb8();
             assert_eq!(image.dimensions(), (768, 432), "{name}");

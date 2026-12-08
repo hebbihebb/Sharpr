@@ -4,8 +4,8 @@
 
 **Lead:** Claude Opus 5.5 in T3 Code. Builds and tests run on gigabyte (`tools/gigabyte.sh`), measurements on the laptop. Nothing merges into `main` until the user accepts.
 
-- **Done on the branch:** remote build workflow (`8af60a9`); item 41 baselines (`e2adb26`, merged `1c34f04`); item 44 seam plan (no `setup()` split needed; Table Mode follows Compare's pattern).
-- **Running:** items 42+43 green `./check.sh` (`fix/green-check`); item 45 canvas spikes, GTK4 (`spike/canvas-gtk`) and Rune (`spike/canvas-rune`) side by side, same protocol (user's choice, December 7).
+- **Done on the branch:** remote build workflow (`8af60a9`); item 41 baselines (`e2adb26`, merged `1c34f04`); item 44 seam plan (no `setup()` split needed; Table Mode follows Compare's pattern); items 42+43 green `./check.sh` (`fix/green-check`: Rust 1.100.1, rusqlite 0.43 with SQLite 3.54, old-database tests, HEIC encode outside glycin's sandbox).
+- **Running:** item 45 canvas spikes, GTK4 (`spike/canvas-gtk`) and Rune (`spike/canvas-rune`) side by side, same protocol (user's choice, December 7).
 - **Next:** the user picks the canvas framework from the spike numbers; then 46–50.
 
 ## Baseline (D56), December 7, 2026
@@ -45,13 +45,15 @@ Batch two passed batch one's limits on 227 of 228 comparisons (the other: 142 ms
 - Peak memory is 3–4 GB in this session.
 - `cargo deny` now also flags `serde_json` (RUSTSEC-2026-0649, -0650 and a `RUSTSEC-0000-0000` entry), besides RUSTSEC-2026-0459.
 
-**Checks:** `cargo build`, clippy with all features, 361 of 365 tests (the four known AVIF/HEIC ones fail), all 47 GTK tests, machete. `cargo deny` fails on the advisories above.
+**Checks (at `336c175`):** `cargo build`, clippy with all features, 361 of 365 tests (the four known AVIF/HEIC ones fail), all 47 GTK tests, machete. `cargo deny` fails on the advisories above. Items 42+43 fixed the four tests and the advisories.
 
 **Parity gaps** (manual steps in the checklist): bucket nesting in the interface; visual-search ranking without the model variables; WebP output with transparency; AVIF and HEIC (their tests verify nothing until item 43); Undo after Find Copies; Wallslæd delivery.
 
 **Not measured:** the desktop's graphics-card renderer; input handling before the shortcut; a cold operating-system file cache; startup during indexing (indexing starts later); HEIC browsing; graphics memory.
 
 `feature/remote-build` moves compilation, functional checks and native release builds to gigabyte. See [Remote builds on gigabyte](docs/reference/development.md#remote-builds-on-gigabyte). Item 41 and the canvas performance gates still run on petabyte.
+
+**Items 42 and 43 (December 7):** committed on `fix/green-check`, from `feature/workbench-canvas`; not merged or deployed. `./check.sh` passes on gigabyte and the locked build, clippy, machete and deny pass on petabyte, both with the pinned Rust 1.100.1; a probe on petabyte confirms HEIC is written again. Still to do: compare with item 41's baselines, and try a HEIC Crop Copy after the next deploy.
 
 ## Recently accepted and merged
 

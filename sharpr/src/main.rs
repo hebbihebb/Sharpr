@@ -3,6 +3,8 @@ mod bench;
 mod buckets;
 mod config;
 mod copies;
+#[cfg(test)]
+mod db_upgrade_tests;
 mod db_version;
 mod detail;
 mod detail_index;

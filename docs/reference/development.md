@@ -5,8 +5,8 @@ Commands for building, running, testing, and packaging Sharpr. Run them from `sh
 ## Setup
 
 - **Fedora packages:** `gtk4-devel`, `libadwaita-devel` (Libadwaita ≥ 1.8 for the shortcuts sheet), `pkg-config`, `gcc`. Pango ≥ 1.56 is required for application-font loading (already supplied by current Fedora and GNOME 50).
-- **Rust:** `rust-toolchain.toml` selects stable. The package declares 1.94 as its minimum.
-- **Cargo tools:** `cargo-nextest`, `cargo-deny`, `cargo-machete`.
+- **Rust:** `rust-toolchain.toml` pins 1.100.1, so every machine builds, formats and lints alike; install it with `rustup toolchain install 1.100.1 --component rustfmt,clippy`. `Cargo.toml` still declares 1.94 as the package's minimum (the Flatpak uses its SDK's own Rust and ignores the pin). To move the pin, install the new version on both machines and fix what its clippy reports in the same change.
+- **Cargo tools:** `cargo-nextest`, `cargo-deny`, `cargo-machete`. Their versions may differ between machines; `deny.toml` states the settings whose defaults have changed.
 - **Flatpak builds:** `flatpak-builder` and `flatpak-cargo-generator` (in `~/.local/bin`).
 
 ## Build And Run
@@ -70,6 +70,8 @@ cargo nextest run <name-filter>       # targeted tests
 ```
 
 `check.sh` runs clippy with `--all-features` for the features present in the current checkout.
+
+AVIF and HEIC tests write and read through the system's glycin loaders and libheif plugins. Where libheif has no HEIC encoder (gigabyte has no `libheif-plugin-x265`), the three decoding tests read the checked-in `tests/assets/green-1600x900.heic` and say so, and the crop test skips its HEIC half with a `SKIPPED` line; only that exact "no encoder" error is excused. If a loader dies with "zbus i/o error", look for a `SIGSYS` entry in `coredumpctl list`: glycin's seccomp filter stopped a system call (the loader's "Setting process memory limit" line is normal).
 
 Visual-search tests that need the real model are ignored by default. Point them at the files with `SHARPR_TEST_MODEL_DIR` (the folder holding both GGUF files) and `SHARPR_LLAMA_SERVER`:
 - `visual_search_ranks_by_content` (GTK): indexes four synthetic images in an isolated library and checks the ranking. Without the variables it checks only the file-name fallback.
@@ -194,6 +196,8 @@ flatpak-cargo-generator ../Cargo.lock -o cargo-sources.json   # whenever Cargo.l
 bash build-flatpak.sh                                         # build and install, with bounded memory
 flatpak run io.github.hebbihebb.Sharpr
 ```
+
+On petabyte the `flatpak-cargo-generator` script has not found its module since the system moved to Python 3.15; until it is reinstalled, run it as `PYTHONPATH=~/.local/lib/python3.14/site-packages flatpak-cargo-generator ../Cargo.lock -o cargo-sources.json`.
 
 A shareable bundle is named from `Cargo.toml`, the one version source:
 

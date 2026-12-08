@@ -134,8 +134,10 @@ fn png_bytes(source: &Path, image: &DynamicImage) -> Result<Vec<u8>, ResizeError
         if sixteen {
             let data: Vec<_> = image
                 .as_bytes()
-                .chunks_exact(2)
-                .flat_map(|v| u16::from_ne_bytes([v[0], v[1]]).to_be_bytes())
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .flat_map(|v| u16::from_ne_bytes(*v).to_be_bytes())
                 .collect();
             writer
                 .write_image_data(&data)

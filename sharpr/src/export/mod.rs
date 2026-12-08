@@ -806,7 +806,16 @@ mod tests {
         }));
         for (mime, extension) in [("image/avif", "avif"), ("image/heif", "heic")] {
             let source = dir.join(format!("source.{extension}"));
-            let bytes = crate::visual_search::prepare::encode_heif(mime, &pixels).unwrap();
+            let bytes = match crate::visual_search::prepare::encode_heif(mime, &pixels) {
+                Ok(bytes) => bytes,
+                // Cropping writes the source's format, so there is nothing to
+                // check where libheif can't write it.
+                Err(e) if crate::visual_search::prepare::lacks_encoder(&e) => {
+                    eprintln!("SKIPPED {extension} crop: libheif has no {extension} encoder here.");
+                    continue;
+                }
+                Err(e) => panic!("{mime}: {e}"),
+            };
             std::fs::write(&source, &bytes).unwrap();
             assert_eq!(oriented_source_dimensions(&source).unwrap(), (128, 64));
             let result = crop_copy(&CropConfig {

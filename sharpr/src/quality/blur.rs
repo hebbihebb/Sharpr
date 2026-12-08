@@ -11,7 +11,9 @@ pub fn laplacian_variance(rgba: &[u8], width: u32, height: u32) -> f64 {
     }
 
     let luma: Vec<f32> = rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|p| 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32)
         .collect();
 

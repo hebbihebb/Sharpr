@@ -50,13 +50,14 @@ async-channel = "2"
 
 # Serialisation (config, cache)
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 
 dirs = "5"
 rustc-hash = "1.1"
 r2d2 = "0.8"
-r2d2_sqlite = "0.24"
-rusqlite = { version = "0.31", features = ["bundled"] }
+# The bundled SQLite must stay at 3.54.0 or newer (RUSTSEC-2026-0459).
+r2d2_sqlite = "0.38"
+rusqlite = { version = "0.43", features = ["bundled"] }
 rayon = "1"
 itoa = "1"
 # Content fingerprints for file identity (ROADMAP Phase 4): xxh3-128, MIT,

@@ -1302,7 +1302,7 @@ fn collection_children(collections: &[Collection]) -> HashMap<Option<i64>, Vec<C
             .push(collection.clone());
     }
     for children in by_parent.values_mut() {
-        children.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        children.sort_by_cached_key(|c| c.name.to_lowercase());
     }
     by_parent
 }
