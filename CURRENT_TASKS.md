@@ -1,17 +1,8 @@
 # Current Tasks
 
-## Active: Workbench evolution (integration branch `feature/workbench-canvas`)
+## Active: None (awaiting next milestone)
 
-**Lead:** Gemini 4 Neon in T3 Code (delegating builds/reviews across Claude and Codex as available). Builds and tests run on gigabyte (`tools/gigabyte.sh`), measurements on the laptop. Nothing merges into `main` until the user accepts.
-
-- **Done & verified on `feature/workbench-canvas` (ready for user acceptance — not merged to `main` or pushed):**
-  - Remote build workflow (`8af60a9`); item 41 baselines (`e2adb26`, merged `1c34f04`); item 44 seam plan; items 42+43 green `./check.sh` (`0a6ad7f`); item 45 canvas spike (**GTK4 locked in**).
-  - Item 46: Workbench folders, schema v3 (`VACUUM INTO` backup + `sharpr.lock`), Send to Work (`Ctrl+Shift+W`) + Undo, Work sidebar, D57 Edits-bucket exclusion.
-  - Item 47: Send Home (`Ctrl+Shift+P`, editable `<stem>-<suffix>`, D57 second-winner with "Keep both"), bucket transfer, Wallslæd `Relink`, D49 Replace link carry-over, `Work: <name> (N) ↗` readout link & reopen (`Ctrl+Shift+O`), Undo.
-  - Item 48: Live reconciliation, in-place edit refresh, outside-moved winners & same-folder near-duplicate notice, D55/D57 search (`In Work/…`, `rejected/` last, `-work`).
-  - Items 49–50: Table Mode canvas (`Alt+T`), minimap (`M`), Tidy/snapping, named layout Undo, Compare return target, Workbench SQLite layout persistence, `ORIG` cues, folded `rejected/` piles, first-open similarity grouping, Auto-Group, offline suggested labels, Save Pile as Bucket, Arrived tray wired to `root_watch`.
-  - Verification: `./check.sh` passes (**448/448** unit/integration tests, fmt, clippy `-D warnings`, deny, machete); full off-screen GTK suite passes (**52/52** tests); 500-image AMD Radeon 780M Vulkan canvas gate passes **5/6 gates** (`0` dropped frames, `0` stalls ≥ 50 ms, `1.19 / 1.78 / 5.53 ms` frame work p50/p95/max, `0.53 ms` snapshot median at ~100 visible, `33.65 / 49.80 ms` LOD, `5/5` Peek images shown including 120 MP JPEG, `+203.7 MiB` peak board RSS; post-leave RSS `234.6 MB` matches the accepted GTK4 spike's Mesa RADV floor); paired D56 `warm-idle` baseline parity verified (53/57 pooled limits pass on 2-rep check with `open_large_folder_ms` 238.5 ms, `open_library_folder_ms` 204.5 ms, `peak_rss_mb` 3205.5 MB; search-cue fingerprint lookup narrowed to primary-key range scan on `Work/`).
-- **Next:** User hands-on trial & Single-Pick acceptance on `feature/workbench-canvas` before merging to `main` and offering push.
+Workbenches and the Table Mode sorting canvas (Work Order items 41–50, D50–D57) were **accepted, merged into `main`, and deployed natively** (`15f0ea1`). Next candidates in `ROADMAP.md`: item 36 (Dark only, D46), item 37 (Leave Libadwaita piece by piece, D46), or item 21 (split `setup` / `filmstrip::build_ui`).
 
 ## Baseline (D56), December 7, 2026
 
@@ -58,8 +49,7 @@ Batch two passed batch one's limits on 227 of 228 comparisons (the other: 142 ms
 
 `feature/remote-build` moves compilation, functional checks and native release builds to gigabyte. See [Remote builds on gigabyte](docs/reference/development.md#remote-builds-on-gigabyte). Item 41 and the canvas performance gates still run on petabyte.
 
-**Items 42 and 43 (December 7):** committed on `fix/green-check`, from `feature/workbench-canvas`; not merged or deployed. `./check.sh` passes on gigabyte and the locked build, clippy, machete and deny pass on petabyte, both with the pinned Rust 1.100.1; a probe on petabyte confirms HEIC is written again. Still to do: compare with item 41's baselines, and try a HEIC Crop Copy after the next deploy.
-
 ## Recently accepted and merged
 
-November 25: Real detail (D48, item 39) and Replace with upgrade (D49, item 40), with review fixes (`1e92746`..`e1aa973`); merged, pushed to `origin/main`, deployed natively; Wallslæd `Relink` merged and installed. Details in `docs/archive/history.md`.
+- **December 8:** Workbenches and Table Mode sorting canvas (Work Order items 41–50, D50–D57), remote build workflow on `gigabyte`, green `./check.sh` (rusqlite 0.43, HEIC encoder sandbox fix), GTK4 canvas choice, schema v3, Work sidebar, Send to Work / Send Home, Wallslæd `Relink`, live reconciliation & outside-move detection, D55/D57 search (`In Work/…`, `rejected/` last, `-work`), Table Mode canvas (`Alt+T`), piles, grouping, suggested labels, Save Pile as Bucket, and Arrived tray (`15f0ea1`, deployed natively; pending push). Details in `docs/archive/history.md`.
+- **November 25:** Real detail (D48, item 39) and Replace with upgrade (D49, item 40), with review fixes (`1e92746`..`e1aa973`); merged, pushed to `origin/main`, deployed natively; Wallslæd `Relink` merged and installed. Details in `docs/archive/history.md`.
