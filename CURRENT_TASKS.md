@@ -2,7 +2,7 @@
 
 ## Active: None (awaiting next milestone)
 
-The **UI & Usability Design Pass (D58)** was **accepted, merged into `main`, and deployed natively** (`56e5844`). Next candidates in `ROADMAP.md`: item 37 (finish leaving Libadwaita piece by piece: Preferences, Export, confirmation alerts, split views, style manager) or item 21 (split `setup` / `filmstrip::build_ui`).
+The **UI & Usability Design Pass (D58)** was **accepted, merged into `main`, pushed, and deployed natively** (`56e5844`). Next in `ROADMAP.md`: item 51 (paired D56 performance check of D58, which was verified with tests and screenshots only), then item 37 (finish leaving Libadwaita piece by piece).
 
 ## Baseline (D56), December 7, 2026
 
@@ -41,7 +41,7 @@ Batch two passed batch one's limits on 227 of 228 comparisons (the other: 142 ms
 - Peak memory is 3–4 GB in this session.
 - `cargo deny` now also flags `serde_json` (RUSTSEC-2026-0649, -0650 and a `RUSTSEC-0000-0000` entry), besides RUSTSEC-2026-0459.
 
-**Checks (at `336c175`):** `cargo build`, clippy with all features, 361 of 365 tests (the four known AVIF/HEIC ones fail), all 47 GTK tests, machete. `cargo deny` fails on the advisories above. Items 42+43 fixed the four tests and the advisories.
+**Checks (at `336c175`):** `cargo build`, clippy with all features, 361 of 365 tests (the four known AVIF/HEIC ones fail), all 47 GTK tests, machete. `cargo deny` fails on the advisories above. Items 42+43 fixed the four tests and the advisories; at the D58 merge (`56e5844`) `./check.sh` passed 458/458 and the off-screen GTK suite 64/64.
 
 **Parity gaps** (manual steps in the checklist): bucket nesting in the interface; visual-search ranking without the model variables; WebP output with transparency; AVIF and HEIC (their tests verify nothing until item 43); Undo after Find Copies; Wallslæd delivery.
 
@@ -51,6 +51,6 @@ Batch two passed batch one's limits on 227 of 228 comparisons (the other: 142 ms
 
 ## Recently accepted and merged
 
-- **December 8 (D58):** UI & Usability Design Pass across 5 phases (`56e5844`, deployed natively; pending push) — Sharpr's own darkroom-instrument standard beyond GNOME/GTK conventions, unified action targeting & scope-aware context menus, same-name Send Home, prominent `Table Alt+T` entry & 26 px Selection Strip, streamlined `TABLE` / `COMPARE` / `REPLACE` / `CROP` mode bars with accent hairline, top-right Arrived tray + `Place as Pile`, accessible Peek HUD, single `keys.rs` registry + mode-aware Keys Sheet retiring `AdwShortcutsDialog`, monospace Receipt Line retiring all Libadwaita toasts (with `Open` + `Undo` + Browse `Ctrl+Z` + `Find Copies` Undo), in-window Work sheets, scoped monospace empty states, dark-only enforcement (item 36 complete), and square 4 px window controls. Details in `docs/archive/history.md`.
-- **December 8:** Workbenches and Table Mode sorting canvas (Work Order items 41–50, D50–D57), remote build workflow on `gigabyte`, green `./check.sh` (rusqlite 0.43, HEIC encoder sandbox fix), GTK4 canvas choice, schema v3, Work sidebar, Send to Work / Send Home, Wallslæd `Relink`, live reconciliation & outside-move detection, D55/D57 search (`In Work/…`, `rejected/` last, `-work`), Table Mode canvas (`Alt+T`), piles, grouping, suggested labels, Save Pile as Bucket, and Arrived tray (`15f0ea1`, deployed natively; pending push). Details in `docs/archive/history.md`.
+- **December 8 (D58):** UI & Usability Design Pass across 5 phases (`56e5844`, deployed natively, pushed) — Sharpr's own darkroom-instrument standard beyond GNOME/GTK conventions, unified action targeting & scope-aware context menus, same-name Send Home, prominent `Table Alt+T` entry & 26 px Selection Strip, streamlined `TABLE` / `COMPARE` / `REPLACE` / `CROP` mode bars with accent hairline, top-right Arrived tray + `Place as Pile`, accessible Peek HUD, single `keys.rs` registry + mode-aware Keys Sheet retiring `AdwShortcutsDialog`, monospace Receipt Line retiring all Libadwaita toasts (with `Open` + `Undo` + Browse `Ctrl+Z` + `Find Copies` Undo), in-window Work sheets, scoped monospace empty states, dark-only enforcement (item 36 complete), and square 4 px window controls. Details in `docs/archive/history.md`.
+- **December 8:** Workbenches and Table Mode sorting canvas (Work Order items 41–50, D50–D57), remote build workflow on `gigabyte`, green `./check.sh` (rusqlite 0.43, HEIC encoder sandbox fix), GTK4 canvas choice, schema v3, Work sidebar, Send to Work / Send Home, Wallslæd `Relink`, live reconciliation & outside-move detection, D55/D57 search (`In Work/…`, `rejected/` last, `-work`), Table Mode canvas (`Alt+T`), piles, grouping, suggested labels, Save Pile as Bucket, and Arrived tray (`15f0ea1`, deployed natively, pushed). Details in `docs/archive/history.md`.
 - **November 25:** Real detail (D48, item 39) and Replace with upgrade (D49, item 40), with review fixes (`1e92746`..`e1aa973`); merged, pushed to `origin/main`, deployed natively; Wallslæd `Relink` merged and installed. Details in `docs/archive/history.md`.

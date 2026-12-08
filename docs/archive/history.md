@@ -63,6 +63,43 @@ Builds used an isolated target, leaving the user's existing launcher binary unch
 
 The evening of October 12, a product-design interview with the user corrected the direction. Manual tagging is no longer a core feature to repair. Visual search plus typed filters should replace tags for finding images, and buckets remain the hand-curated way to keep them. The approved vision and decision log (D1–D19) are in `docs/reference/product.md`. The roadmap was restructured into Phases 0–9: new phases for file identity and buckets, cleanup, and Compare, and tags frozen until visual search passes its evaluation. No code changed.
 
+## October 2026: architecture decision (continue, refactor where touched, no V2)
+
+Moved here from `ROADMAP.md` on December 8, 2026; the roadmap keeps the decision and its revisit triggers. The figures are as of October 2026 (by December the code had grown to about 85,000 lines).
+
+**Options compared:**
+- **Continue unchanged:** risky because `window.rs` keeps growing.
+- **Incremental refactor:** chosen.
+- **Clean minimal V2** that reuses selected components: rejected.
+
+**Evidence from the code:**
+
+- **Size:**
+  - about 25,600 lines total
+  - about 3,300 lines of tests
+  - about 1,200 lines compiled out with `#[cfg(any())]`
+  - about 21,000 lines of production code
+- **Where the complexity is concentrated:**
+  - `ui/window.rs` has about 5,000 lines (one 2,117-line `setup()`), imports 30 modules, and has 153 commits, 53 of them fixes.
+  - The GTK-free services (index, tags, export, JXL, metadata, quality, duplicates, bench, and config; about 4,200 lines) are cleanly separable already.
+- **The parts the user values most carry the most embedded knowledge.** Filmstrip, thumbnails, `LibraryManager`, and viewer total about 5,500 lines, with 89 fix or performance commits covering stale generations, folder-switch hitches, placeholder handoff, and duplicate-open stalls. A V2 would either port this code almost verbatim, which makes it a refactor with extra steps, or rediscover those fixes.
+- **User data pins the persistence design either way.** A V2 must read the same two databases (legacy columns, tag-backed buckets, path keys) and the same GSettings schema, or ship a migration importer. That importer is new data-loss risk, not less.
+- **Every real defect found is local:** tag pruning, unchecked rename, bucket tag removal, worker self-send, and GTK-thread lookups. None comes from the architecture. Sharpr's architecture (GTK main thread, worker threads, channels, generation counters, SQLite) is what a V2 would choose again.
+- **Hidden costs a V2 adds:**
+  - a parity gap while the user keeps using V1
+  - two apps that could write the same data
+  - about 130 tests to rebuild
+  - packaging and identity work done again
+  - an agent-driven rewrite that tends to grow in scope
+
+**What this meant in practice:**
+- Delete dead code (Phase 1).
+- Add schema versioning (Phase 1).
+- Move each area out of `window.rs` into `ui/window/` controllers when a phase changes it.
+- Retiring tags (Phase 5) removes a whole UI layer instead of rewriting it.
+- Do not run a separate refactor phase or feature freeze.
+- Target: no new feature logic in `setup()`, and by Phase 10 no function longer than about 500 lines in the areas phases touched.
+
 ## October 2026: Phase 0 complete
 
 Phase 0 finished on October 12.

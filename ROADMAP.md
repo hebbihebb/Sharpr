@@ -1,6 +1,6 @@
 # Sharpr Roadmap
 
-This is the only roadmap. `CURRENT_TASKS.md` tracks the active work. When a milestone finishes, summarize it in `docs/archive/history.md` and delete it from this file. Phases 0–10 and Work Order items 1–50 (except open items 21, 24, 36, 37) are finished; their summaries are in `docs/archive/history.md` and their full text is in git history.
+This is the only roadmap. `CURRENT_TASKS.md` tracks the active work. When a milestone finishes, summarize it in `docs/archive/history.md` and delete it from this file. Phases 0–10 and Work Order items 1–50 are finished or set aside (item 21 is in the Backlog, item 24 under Considered, Not Planned), except open item 37; their summaries are in `docs/archive/history.md` and their full text is in git history.
 
 ## Direction
 
@@ -11,44 +11,11 @@ The product vision, firm requirements, workflows, UX principles, non-goals, and 
 - **Prepare:** crop and batch export, PNG by default with WebP and Original choices (D47); real detail (D48) and Replace with upgrade (D49).
 - **Curate & iterate:** Workbenches (`Work/`), Send to Work / Send Home, live reconciliation, and the GTK4 Table Mode sorting canvas (D50–D57, accepted December 8, 2026; reference in `docs/reference/workbenches.md`).
 - **Hand off:** heavy image work stays in external tools.
-- **Next:** Dark-only (item 36), leaving Libadwaita piece by piece (item 37), and optional backlog items below.
+- **Next:** check that the D58 design pass kept D56 performance (item 51), then leaving Libadwaita piece by piece (item 37), and optional backlog items below.
 
 ## Architecture Decision: Continue, Refactor Where Touched, No V2
 
-**Decided:** October 2026. Revisit only if one of the triggers below fires.
-
-**Options compared:**
-- **Continue unchanged:** risky because `window.rs` keeps growing.
-- **Incremental refactor:** chosen.
-- **Clean minimal V2** that reuses selected components: rejected.
-
-**Evidence from the code:**
-
-- **Size:**
-  - about 25,600 lines total
-  - about 3,300 lines of tests
-  - about 1,200 lines compiled out with `#[cfg(any())]`
-  - about 21,000 lines of production code
-- **Where the complexity is concentrated:**
-  - `ui/window.rs` has about 5,000 lines (one 2,117-line `setup()`), imports 30 modules, and has 153 commits, 53 of them fixes.
-  - The GTK-free services (index, tags, export, JXL, metadata, quality, duplicates, bench, and config; about 4,200 lines) are cleanly separable already.
-- **The parts the user values most carry the most embedded knowledge.** Filmstrip, thumbnails, `LibraryManager`, and viewer total about 5,500 lines, with 89 fix or performance commits covering stale generations, folder-switch hitches, placeholder handoff, and duplicate-open stalls. A V2 would either port this code almost verbatim, which makes it a refactor with extra steps, or rediscover those fixes.
-- **User data pins the persistence design either way.** A V2 must read the same two databases (legacy columns, tag-backed buckets, path keys) and the same GSettings schema, or ship a migration importer. That importer is new data-loss risk, not less.
-- **Every real defect found is local:** tag pruning, unchecked rename, bucket tag removal, worker self-send, and GTK-thread lookups. None comes from the architecture. Sharpr's architecture (GTK main thread, worker threads, channels, generation counters, SQLite) is what a V2 would choose again.
-- **Hidden costs a V2 adds:**
-  - a parity gap while the user keeps using V1
-  - two apps that could write the same data
-  - about 130 tests to rebuild
-  - packaging and identity work done again
-  - an agent-driven rewrite that tends to grow in scope
-
-**What this means in practice:**
-- Delete dead code (Phase 1).
-- Add schema versioning (Phase 1).
-- Move each area out of `window.rs` into `ui/window/` controllers when a phase changes it.
-- Retiring tags (Phase 5) removes a whole UI layer instead of rewriting it.
-- Do not run a separate refactor phase or feature freeze.
-- Target: no new feature logic in `setup()`, and by Phase 10 no function longer than about 500 lines in the areas phases touched.
+**Decided:** October 2026 (evidence and options in `docs/archive/history.md`). Sharpr is refactored where work touches it: areas move out of `window.rs` into `ui/window/` controllers, no new feature logic goes into `setup()`, and there is no separate refactor phase, feature freeze or rewrite.
 
 **Revisit triggers:** a fix requires replacing the thumbnail scheduler or `LibraryManager` wholesale, or GTK/Libadwaita changes force a broad UI rewrite anyway.
 
@@ -62,23 +29,17 @@ A brief states **Goal** (what must work), **Done when** (the evidence that ends 
 
 | # | Task |
 | --- | --- |
-| 21 | Split `SharprWindow::setup` and `filmstrip::build_ui`, piecemeal. Three extractions merged (`setup` about 2,050 → 1,465 lines); paused for a planning session with the user before any filmstrip work |
-| 24 | Non-UTF-8 paths. **Skipped for now by the user, October 19, 2026** |
-| 37 | Finish leaving Libadwaita, piece by piece (D46, D58): item 36 (dark only), toasts (`ReceiptLine`), `AdwShortcutsDialog` (`KeysSheet`), filmstrip `AdwStatusPage` (`EmptyState`) and Work modal sheets (`SheetHost`) shipped in D58. Remaining Libadwaita parts to replace one by one: Preferences, Export/Rename dialogs, confirmation alerts, split views/breakpoints, and StyleManager high-contrast hook |
+| 51 | Check that the D58 design pass kept D56 performance: paired baseline run, before D58 against after |
+| 37 | Finish leaving Libadwaita, piece by piece (D46, D58). Shipped in D58: item 36 (dark only), toasts (`ReceiptLine`), `AdwShortcutsDialog` (`KeysSheet`), filmstrip `AdwStatusPage` (`EmptyState`) and Work modal sheets (`SheetHost`). Still on Libadwaita (December 8): Preferences, Export/Rename and collection dialogs, Find Copies, Library Overview, Help window, About dialog, confirmation alerts (`AlertDialog`), two remaining `StatusPage`s, split views/breakpoints (`OverlaySplitView`), the StyleManager high-contrast hook, and the `adw::Application` itself, which most off-screen GTK tests also start |
 
 ## Item Briefs
 
 Open items only.
 
-**21. Split `SharprWindow::setup` and `filmstrip::build_ui`, piecemeal.** Paused: the user wants a planning session first, since the next steps reach the filmstrip.
-- **Goal:** the two long functions become readable pieces with no change in behaviour.
-- **Done when:** one extraction per commit, the GTK suite green after each.
-- **Guardrails:** do not touch the factory or scheduling paths. Commit a short plan first. After a few extractions, stop and ask the user whether to continue.
-
-**24. Non-UTF-8 paths.**
-- **Goal:** a file whose name is not valid UTF-8 is listed, opened, renamed and kept in a bucket.
-- **Done when:** one such file survives each of those in a test.
-- **Guardrails:** schema changes are additive, so add a byte column beside the text one. Low value: **ask the user before starting.**
+**51. D56 performance check of D58.** D58 was verified with tests and screenshots only.
+- **Goal:** know whether the D58 design pass slowed Sharpr down.
+- **Done when:** a paired `tools/baseline.py` run (`--binary before=… --binary after=…`), release builds of `e4f0e0b` (before D58) and `56e5844` (D58 merged), all four variants, is compared against the limits in `CURRENT_TASKS.md` → Baseline, and the result is recorded there. A lone failing metric is rerun once before it counts; a confirmed regression becomes its own fix item.
+- **Guardrails:** measurement only, no code changes. Run on petabyte (performance stays on petabyte).
 
 ## Backlog
 
@@ -97,12 +58,14 @@ Optional. Pick something up when work touches that area, or the user asks.
 - Learning the user's taste from Wallslæd likes and "never show" choices (user, November 25). Wallslæd records no view or skip history today, so it would first have to.
 - An "Open in Sharpr" item in Wallslæd's menu (user, November 25). It would reopen D34 (Sharpr is library-only).
 - Replace with upgrade across drives (D49): today a pair on another filesystem is skipped; a copy-then-trash path would need its own safety design.
+- Split `SharprWindow::setup` (about 1,355 lines) and `filmstrip::build_ui` (about 550) into readable pieces with no change in behaviour (formerly Work Order item 21; moved to the Backlog by the user, December 8). Do it where work already touches that code: one extraction per commit with the GTK suite green after each, and leave the factory and scheduling paths alone. Agree the filmstrip part with the user first.
 
 ### Considered, Not Planned
 
 Ideas weighed and set aside, with the reason, so they aren't proposed again without new facts.
 
 - **Tuning Find Copies** (Work Order item 12, October 19). Dropped by the user: it works well enough, and tuning needs hand-picked missed and false examples.
+- **Non-UTF-8 file names** (Work Order item 24). Dropped by the user, December 8: low value, and it would need an additive byte column beside every text path column.
 
 - **Running the embedding model on another machine** (a LAN server or an internet API, October 14). It would break the offline invariant and would need a decision-log entry. Images would leave the machine, and a remote model can't prove which files it runs, so mismatched vectors could mix into the index. GPU indexing on the laptop covered the speed need. If it ever comes back: LAN only, opt-in, and checked against a reference image.
 - **Shorter vectors** (256 of the 768 numbers, Matryoshka truncation). The whole index is about 18 MB, too small for the saving to be worth the lost accuracy.
