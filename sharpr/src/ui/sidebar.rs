@@ -59,6 +59,8 @@ mod imp {
         pub list_box: gtk4::ListBox,
         pub collection_list: gtk4::ListBox,
         pub bucket_box: gtk4::Box,
+        pub workbench_box: gtk4::Box,
+        pub workbench_list: gtk4::ListBox,
         pub active_library_label: gtk4::Label,
         pub folder_selected_cb: RefCell<Option<FolderSelectedCallback>>,
         pub folder_ignored_changed_cb: RefCell<Option<FolderIgnoredChangedCallback>>,
@@ -101,6 +103,8 @@ mod imp {
                 list_box: gtk4::ListBox::new(),
                 collection_list: gtk4::ListBox::new(),
                 bucket_box: gtk4::Box::new(gtk4::Orientation::Vertical, 0),
+                workbench_box: gtk4::Box::new(gtk4::Orientation::Vertical, 0),
+                workbench_list: gtk4::ListBox::new(),
                 active_library_label: gtk4::Label::new(None),
                 folder_selected_cb: RefCell::new(None),
                 folder_ignored_changed_cb: RefCell::new(None),
@@ -148,7 +152,26 @@ mod imp {
         }
     }
 
-    impl WidgetImpl for SidebarPane {}
+    impl WidgetImpl for SidebarPane {
+        fn focus(&self, direction: gtk4::DirectionType) -> bool {
+            let sidebar = self.obj();
+            let entering = sidebar
+                .root()
+                .and_then(|root| root.focus())
+                .is_none_or(|focus| !focus.is_ancestor(&*sidebar));
+            // Revealing a collapsed sidebar assigns focus to the first list
+            // by default. That list selects the focused folder and opens it.
+            if entering
+                && self
+                    .workbench_list
+                    .selected_row()
+                    .is_some_and(|row| row.grab_focus())
+            {
+                return true;
+            }
+            self.parent_focus(direction)
+        }
+    }
 }
 
 glib::wrapper! {
@@ -291,6 +314,7 @@ impl SidebarPane {
         vbox.append(&scroll);
         imp.bucket_box.append(&collections_header);
         imp.bucket_box.append(&imp.collection_list);
+        vbox.append(&imp.workbench_box);
         vbox.append(&imp.bucket_box);
 
         imp.toolbar_view.set_content(Some(&vbox));
@@ -378,9 +402,11 @@ impl SidebarPane {
             if widget.imp().folder_generation.get() != generation {
                 return;
             }
-            let on_a_folder =
-                matches!(state.borrow().scope, crate::ui::state::ViewScope::Folder(_));
-            if !on_a_folder && widget.imp().list_box.selected_row().is_none() {
+            let browsing = matches!(
+                state.borrow().scope,
+                crate::ui::state::ViewScope::Folder(_) | crate::ui::state::ViewScope::Workbench(_)
+            );
+            if !browsing && widget.imp().list_box.selected_row().is_none() {
                 if let Some(path) = widget.preferred_initial_folder_path() {
                     widget.select_folder(&path);
                     widget.emit_folder_selected(path);
@@ -496,9 +522,26 @@ impl SidebarPane {
         *self.imp().ignored_folders.borrow_mut() = ignored_folders.to_vec();
         let added = rows_added(&previous, entries).filter(|_| grow_in_place);
         let in_place = added.is_some();
+        let list = &self.imp().list_box;
+        let selected = list
+            .selected_row()
+            .and_downcast::<FolderRow>()
+            .map(|row| row.path());
+        let root = self.root();
+        let had_focus = !in_place
+            && root
+                .as_ref()
+                .and_then(|root| root.focus())
+                .is_some_and(|focus| focus.is_ancestor(list));
+        if had_focus {
+            if let Some(root) = &root {
+                root.set_focus(None::<&gtk4::Widget>);
+            }
+        }
+        let suppressed = self.imp().suppress_folder_signal.replace(true);
         if !in_place {
-            while let Some(child) = self.imp().list_box.first_child() {
-                self.imp().list_box.remove(&child);
+            while let Some(child) = list.first_child() {
+                list.remove(&child);
             }
         }
         let added: HashSet<usize> = added.into_iter().flatten().collect();
@@ -529,8 +572,15 @@ impl SidebarPane {
             );
             row.set_ignored(row_is_ignored(&row.path(), ignored_folders));
             self.attach_folder_row_menu(&row);
-            self.imp().list_box.insert(&row, index as i32);
+            list.insert(&row, index as i32);
+            if !in_place && selected.as_deref() == Some(row.path().as_path()) && !row.ignored() {
+                list.select_row(Some(&row));
+                if had_focus {
+                    row.grab_focus();
+                }
+            }
         }
+        self.imp().suppress_folder_signal.set(suppressed);
     }
 
     fn set_folder_tree(&self, tree: &[FolderNode], ignored_folders: &[PathBuf]) {
@@ -648,7 +698,7 @@ impl SidebarPane {
         );
     }
 
-    fn clear_folder_selection(&self) {
+    pub(crate) fn clear_folder_selection(&self) {
         self.imp().suppress_folder_signal.set(true);
         self.imp().list_box.unselect_all();
         self.imp().suppress_folder_signal.set(false);
@@ -1257,7 +1307,7 @@ fn set_bold_label_text(label: &gtk4::Label, text: &str) {
     label.set_markup(&format!("<b>{escaped}</b>"));
 }
 
-fn section_label(text: &str) -> gtk4::Label {
+pub(crate) fn section_label(text: &str) -> gtk4::Label {
     let lbl = gtk4::Label::new(Some(text));
     lbl.add_css_class("caption-heading");
     lbl.set_halign(gtk4::Align::Start);

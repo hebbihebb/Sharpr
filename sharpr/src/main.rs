@@ -29,6 +29,7 @@ mod ui;
 mod upgrade;
 mod visual_search;
 mod wallslaed;
+mod workbench;
 
 use app::SharprApplication;
 use gtk4::{gio, prelude::*};

@@ -9,6 +9,53 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
 
+pub const PRE_MEMBERSHIP_VERSION: i64 = 1;
+pub const BUCKET_MEMBERSHIP_VERSION: i64 = 2;
+pub const WORKBENCH_VERSION: i64 = 3;
+
+pub fn data_dir() -> std::path::PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("sharpr")
+}
+
+/// Keep the file in place after unlocking. Unlinking it would let another
+/// process lock a fresh inode while a process still holds the old one.
+pub fn lock_data_dir(dir: &Path) -> std::io::Result<std::sync::Arc<std::fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+    static LOCKS: OnceLock<
+        Mutex<std::collections::HashMap<std::path::PathBuf, Weak<std::fs::File>>>,
+    > = OnceLock::new();
+    std::fs::create_dir_all(dir)?;
+    let dir = dir.canonicalize()?;
+    let mut locks = LOCKS.get_or_init(Default::default).lock().unwrap();
+    if let Some(lock) = locks.get(&dir).and_then(Weak::upgrade) {
+        return Ok(lock);
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join("sharpr.lock"))?;
+    file.try_lock().map_err(|error| {
+        let error = std::io::Error::from(error);
+        let message = if error.kind() == std::io::ErrorKind::WouldBlock {
+            format!("Another Sharpr process is using {}", dir.display())
+        } else {
+            format!("Could not lock {}. {error}", dir.display())
+        };
+        std::io::Error::new(error.kind(), message)
+    })?;
+    let file = Arc::new(file);
+    locks.insert(dir, Arc::downgrade(&file));
+    Ok(file)
+}
+
 /// Fails without writing anything when the database at `path` was stamped
 /// with a schema version newer than `supported`. A missing file is fine.
 pub fn ensure_not_newer(path: &Path, supported: i64, label: &str) -> rusqlite::Result<()> {
@@ -56,6 +103,30 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("test.sqlite")
+    }
+
+    #[test]
+    fn workbench_data_lock_refuses_a_second_owner_and_isolated_dirs_can_open() {
+        let path = temp_db("locked");
+        let dir = path.parent().unwrap();
+        let contender = std::fs::File::create(dir.join("sharpr.lock")).unwrap();
+        contender.try_lock().unwrap();
+        let error = crate::library_index::LibraryIndex::open_at(&path)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("Another Sharpr process"));
+        assert!(!path.exists());
+
+        let other = temp_db("unrelated");
+        assert!(crate::library_index::LibraryIndex::open_at(&other).is_ok());
+        drop(contender);
+        let (index, _) = crate::library_index::LibraryIndex::open_at(&path).unwrap();
+        let descriptor = std::fs::File::open(dir.join("sharpr.lock")).unwrap();
+        assert!(descriptor.try_lock().is_err());
+        drop(index);
+        descriptor.try_lock().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(other.parent().unwrap()).unwrap();
     }
 
     #[test]

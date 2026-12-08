@@ -99,8 +99,9 @@ pub(super) fn initialize_schema(conn: &Connection) -> rusqlite::Result<()> {
         ",
     )?;
     conn.execute(
-        "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?1)",
-        params![super::SCHEMA_VERSION],
+        "INSERT INTO schema_meta (key, value) VALUES ('schema_version', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE schema_meta.value != excluded.value",
+        params![super::LEGACY_SCHEMA_META_VERSION],
     )?;
     Ok(())
 }

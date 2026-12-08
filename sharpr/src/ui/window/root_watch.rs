@@ -66,6 +66,7 @@ impl SharprWindow {
             sidebar.connect_folders_scanned(move || {
                 if let Some(window) = weak.upgrade() {
                     window.sync_root_monitors();
+                    window.refresh_workbenches();
                 }
             });
         }

@@ -72,7 +72,10 @@ impl SharprWindow {
         on_done: impl FnOnce(&SharprWindow, Report) + 'static,
     ) {
         let paths = job.paths();
-        let total = paths.len();
+        let total = match &job {
+            Job::UndoSendToWork { sent, .. } => sent.len(),
+            _ => paths.len(),
+        };
         self.imp()
             .file_jobs_pending
             .borrow_mut()
@@ -195,6 +198,18 @@ impl SharprWindow {
         created: Vec<PathBuf>,
         after: impl FnOnce(&SharprWindow) + 'static,
     ) {
+        if let Some(workbench) = self.selected_workbench() {
+            if created
+                .iter()
+                .any(|path| path.starts_with(&workbench.folder.path))
+            {
+                self.open_workbench(workbench, true, after);
+                self.refresh_workbenches();
+            } else {
+                after(self);
+            }
+            return;
+        }
         let target = {
             let st = self.imp().state.borrow();
             let scope = self
@@ -536,6 +551,111 @@ impl SharprWindow {
             win.destination_changed();
             win.add_toast(libadwaita::Toast::new(&summary("Moved", &report, total)));
         });
+    }
+
+    pub(super) fn send_to_work(
+        &self,
+        paths: Vec<PathBuf>,
+        scope: crate::workbench::Scope,
+        destination: crate::workbench::Destination,
+    ) {
+        let paths = self.without_pending(paths);
+        if paths.is_empty() {
+            return;
+        }
+        let total = paths.len();
+        self.queue_file_job(
+            Job::SendToWork {
+                paths,
+                scope,
+                destination,
+            },
+            "Sending to Work…".into(),
+            move |win, mut report| {
+                let moved: Vec<_> = report.done.iter().map(|(path, _)| path.clone()).collect();
+                win.drop_paths_from_view(&moved);
+                win.refresh_workbench_after_job();
+                let message = if report.failed.is_empty() && !report.cancelled {
+                    format!("Sent {} to Work", files_text(report.done.len()))
+                } else {
+                    summary("Sent to Work", &report, total)
+                };
+                let toast = libadwaita::Toast::new(&message);
+                if !report.sent.is_empty() {
+                    toast.set_priority(libadwaita::ToastPriority::High);
+                    toast.set_timeout(12);
+                    toast.set_button_label(Some("Undo"));
+                    let weak = win.downgrade();
+                    let sent = RefCell::new(std::mem::take(&mut report.sent));
+                    toast.connect_button_clicked(move |_| {
+                        if let Some(win) = weak.upgrade() {
+                            win.undo_send_to_work(sent.take());
+                        }
+                    });
+                }
+                win.add_toast(toast);
+            },
+        );
+    }
+
+    fn undo_send_to_work(&self, sent: Vec<crate::workbench::Sent>) {
+        if sent.is_empty() {
+            return;
+        }
+        let scope = self.workbench_scope();
+        let total = sent.len();
+        self.queue_file_job(
+            Job::UndoSendToWork { scope, sent },
+            "Undoing Send to Work…".into(),
+            move |win, report| {
+                let removed = report
+                    .done
+                    .iter()
+                    .map(|(old, _)| old.clone())
+                    .collect::<Vec<_>>();
+                win.drop_paths_from_view(&removed);
+                win.show_new_files(new_paths(&report), |_| {});
+                win.refresh_workbench_after_job();
+                win.add_toast(libadwaita::Toast::new(&summary("Restored", &report, total)));
+            },
+        );
+    }
+
+    fn refresh_workbench_after_job(&self) {
+        let scope = self.imp().state.borrow().scope.clone();
+        if let ViewScope::Collection(id) = scope {
+            self.refresh_bucket_if_members_changed(id);
+        }
+        self.destination_changed();
+        self.refresh_workbenches();
+        self.refresh_open_workbench();
+    }
+
+    pub(super) fn add_workbench_subfolder(
+        &self,
+        workbench: crate::workbench::Workbench,
+        name: String,
+    ) {
+        let scope = self.workbench_scope();
+        self.queue_file_job(
+            Job::WorkbenchSubfolder {
+                scope,
+                workbench,
+                name,
+            },
+            "Creating subfolder…".into(),
+            |win, report| {
+                if let Some((_, error)) = report.failed.first() {
+                    win.add_toast(libadwaita::Toast::new(error));
+                } else if let Some((_, Some(path))) = report.done.first() {
+                    win.add_toast(libadwaita::Toast::new(&format!(
+                        "Created “{}”",
+                        file_name(path)
+                    )));
+                    win.destination_changed();
+                }
+            },
+        );
     }
 
     /// Copy to Folder…: copies `paths` into `dest_dir`; sources are only read.

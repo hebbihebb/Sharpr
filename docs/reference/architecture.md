@@ -18,7 +18,7 @@ The October 2026 browsing and copy modules are committed in the Phase 0 checkpoi
 | `library_overview.rs`, `ui/library_overview.rs` | The Library Overview: library size and formats, below-4K count, disabled folders, fingerprints and exact copies, buckets, and visual-search progress. Gathered on a worker when the window opens and again every 30 seconds while it is open (one count at a time; the Library group says when); a gathering error shows in each row. Visual-search coverage counts AVIF/HEIC that need a missing glycin HEIF loader apart from unreadable images. |
 | `fingerprint.rs` | Content fingerprints (xxh3-128) and the background pass service (GTK-free) |
 | `ui/look.rs`, `palette.rs`, `data/style.css`, `ui/fonts.rs` | One stylesheet/provider, shared palette/drawing tokens and the embedded JetBrains Mono fonts. Fonts are registered once on GTK's Pango font map from anonymous `memfd` files; their handles stay alive on the UI thread, with `CLOEXEC` so inference children do not inherit them. |
-| `ui/sidebar.rs` | Folder tree and buckets (the Tags page was removed on 2026-10-13, D20) |
+| `ui/sidebar.rs` | Folder tree, Work and buckets (the Tags page was removed on 2026-10-13, D20) |
 | `table/`, `ui/table/`, `ui/table_page.rs`, `ui/window/table_controller.rs` | Table Mode (D53, D57) uses stable card IDs, a spatial grid, a camera, piles and layout history. One GtkSnapshot canvas draws everything in a plain GTK page. The window controller owns the browse return state and one retained board. Compare carries an explicit Table return target. |
 | `ui/export_dialog.rs`, `ui/crop_mode.rs`, `ui/crop_view.rs`, `export/batch.rs` | Phase 6 output: the "Export…" dialog and its background batch job, and Crop Copy in the viewer at full size, with zoom and pan (`crop_view.rs` is the pure view geometry; a full-resolution decode for zooming in runs on a worker) |
 | `ui/state.rs` | `AppState` (`Rc<RefCell<_>>`, GTK thread only) and `ViewScope` |
@@ -26,7 +26,8 @@ The October 2026 browsing and copy modules are committed in the Phase 0 checkpoi
 | `model/browse.rs` | Pure aspect, resolution, and orientation filter and sort logic |
 | `thumbnails/` | Visible and preload worker pools, and the memory and disk thumbnail caches. AVIF and HEIC/HEIF thumbnails decode through glycin's HEIF loader (`prepare::decode_with_glycin`, upright and size-checked), since the `image` crate reads neither (Work Order item 30) |
 | `image_pipeline/` | Viewer preview, metadata, and a lazy serial clipboard decoder with one coalesced pending request |
-| `library_index/` | SQLite index of folders, images, and buckets (`schema.rs` sets up new databases) |
+| `library_index/` | SQLite index of folders, images and buckets. Workbench schema v3 adds origin records, move receipts, links, camera, card layouts and piles. |
+| `workbench/`, `ui/window/workbench_sidebar.rs` | Work folder validation and identity-based discovery, recursive browsing, subfolders, and Send to Work with Undo. The sidebar discovers and counts images on a worker. |
 | `tags/db.rs` | SQLite manual tags and sharpness store |
 | `export/` | PNG-default crop copies and batch export with WebP/Original choices with safe output reservation, and crop geometry |
 | `copies.rs`, `ui/copies_dialog.rs` | Phase 7 "Find Copies…", over the images in view: exact copies by fingerprint, and resized or converted copies by visual-search vectors (cosine ≥ 0.95, the same aspect, and matching 32×32 colour versions, made once per image from the thumbnail cache where possible, in parallel and cancellable; every member is then checked directly against the copy to keep), then review and confirmed trash, which skips files changed since the review (`copies::verify`) |
@@ -38,6 +39,12 @@ The October 2026 browsing and copy modules are committed in the Phase 0 checkpoi
 | `config/settings.rs` | GSettings wrapper. Keys for removed features stay declared but are not used. |
 | `bench.rs` | Structured JSONL event log (see `development.md`) |
 | `visual_search/` | Visual search (Phase 5, GTK-free): model files (`files`), `llama-server` children and their loopback client (`runtime`), image preparation (`prepare`), the vector file (`store`), background indexing (`index`), query ranking (`search`), and Show Similar (`similar`, D44: candidates ranked by their stored vectors' closeness to one image's, from the searcher's loaded vectors with no query server; the browse worker applies the nested Exact / Close / Similar levels with `copies::version_of` for versions and `similar::close_cutoff` for pictures that stand out, and `ui/window/similar_controller.rs` runs it as a search chip; Info's close count, item 29, uses the same rule through `similar::counts_as_close`) |
+
+## Workbench persistence
+
+The primary application holds an exclusive `sharpr.lock` in its data directory, covering the library, legacy tags and visual search stores. The v2 bucket migration runs first for older indexes. The v3 upgrade verifies a SQLite backup of the v2 index, including the count of every existing table, before stamping v3 in the schema transaction. Opening a newer index uses the read-only version check.
+
+Send to Work runs on the serial file-jobs worker. It pins both directories and uses descriptor-relative exclusive rename on the same mount. Each file gets a durable move receipt before the rename. The index transaction moves bucket and fingerprint records and saves the origin or reverses it on Undo. An index or tags error tries to restore the original path exclusively. If a move was interrupted after the file moved and before commit, the next launch reports the recorded on-disk location. A hand-renamed Workbench retains its ID by device and inode, with filesystem birth time checked when available. Missing workbenches retain their rows and board data.
 
 ## Threading
 

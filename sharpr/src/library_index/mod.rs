@@ -13,15 +13,11 @@ use crate::quality::QualityClass;
 mod identity;
 pub use identity::{MemberRecord, MemberRow};
 mod schema;
+mod workbench;
+use crate::db_version::{BUCKET_MEMBERSHIP_VERSION, PRE_MEMBERSHIP_VERSION, WORKBENCH_VERSION};
 use schema::initialize_schema;
 
-const SCHEMA_VERSION: &str = "3";
-/// Version recorded in `PRAGMA user_version`; see `crate::db_version`. The
-/// older `schema_meta.schema_version` value is still written but never read.
-const USER_VERSION: i64 = 2;
-/// Stamped until bucket membership has moved to its own table. Version 2
-/// keeps older builds, which edit buckets through tags, from writing to it.
-const PRE_MEMBERSHIP_VERSION: i64 = 1;
+const LEGACY_SCHEMA_META_VERSION: &str = "3";
 
 #[derive(Clone, Debug)]
 pub struct Collection {
@@ -63,6 +59,9 @@ pub struct IndexedImage {
 
 pub struct LibraryIndex {
     pool: Pool<SqliteConnectionManager>,
+    path: Option<PathBuf>,
+    curation_read_only: std::sync::atomic::AtomicBool,
+    _data_lock: Option<std::sync::Arc<std::fs::File>>,
     dimensions: std::sync::Mutex<crate::model::browse::DimensionCache>,
 }
 
@@ -123,16 +122,23 @@ fn sort_indexed(
 
 impl LibraryIndex {
     pub fn open() -> rusqlite::Result<(Self, usize)> {
-        let dir = dirs::data_local_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("sharpr");
-        std::fs::create_dir_all(&dir).ok();
-        Self::open_at(&dir.join("library-index.sqlite"))
+        Self::open_at(&crate::db_version::data_dir().join("library-index.sqlite"))
     }
 
     pub(crate) fn open_at(path: &Path) -> rusqlite::Result<(Self, usize)> {
         let started = std::time::Instant::now();
-        crate::db_version::ensure_not_newer(path, USER_VERSION, "library index")?;
+        crate::db_version::ensure_not_newer(path, WORKBENCH_VERSION, "library index")?;
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let data_lock = crate::db_version::lock_data_dir(dir).map_err(|error| {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+                Some(error.to_string()),
+            )
+        })?;
+        crate::db_version::ensure_not_newer(path, WORKBENCH_VERSION, "library index")?;
         let manager = SqliteConnectionManager::file(path).with_init(|conn| {
             configure_connection(conn)?;
             Ok(())
@@ -144,7 +150,7 @@ impl LibraryIndex {
             invalidate_legacy_quality_labels(&conn)?;
             ensure_collection_schema(&conn)?;
             let version = if identity::membership_migrated(&conn)? {
-                USER_VERSION
+                BUCKET_MEMBERSHIP_VERSION
             } else {
                 PRE_MEMBERSHIP_VERSION
             };
@@ -160,6 +166,9 @@ impl LibraryIndex {
         Ok((
             Self {
                 pool,
+                path: Some(path.to_path_buf()),
+                curation_read_only: Default::default(),
+                _data_lock: Some(data_lock),
                 dimensions: Default::default(),
             },
             interrupted_count,
@@ -591,7 +600,7 @@ impl LibraryIndex {
     }
 
     pub fn assign_orphan_collections(&self, library_id: &str) -> rusqlite::Result<()> {
-        let conn = self.conn()?;
+        let conn = self.curation_conn()?;
         conn.execute(
             "UPDATE collections SET library_id = ?1 WHERE library_id = ''",
             params![library_id],
@@ -688,7 +697,7 @@ impl LibraryIndex {
             }
         }
         self.ensure_bucket_tag_free(&normalize_collection_tag(name), None)?;
-        let conn = self.conn()?;
+        let conn = self.curation_conn()?;
         insert_collection(
             &conn, library_id, parent_id, name, extra_tags, color, icon_name,
         )
@@ -703,7 +712,7 @@ impl LibraryIndex {
         }
 
         {
-            let conn = self.conn()?;
+            let conn = self.curation_conn()?;
             if let Some(id) = conn
                 .query_row(
                     "SELECT id FROM collections WHERE name = ?1",
@@ -721,7 +730,7 @@ impl LibraryIndex {
     }
 
     pub fn add_to_collection_by_id(&self, path: &Path, collection_id: i64) -> rusqlite::Result<()> {
-        let conn = self.conn()?;
+        let conn = self.curation_conn()?;
         conn.execute(
             "INSERT OR IGNORE INTO collection_items (collection_id, image_path, added_at)
              VALUES (?1, ?2, ?3)",
@@ -743,7 +752,7 @@ impl LibraryIndex {
             return Ok(());
         }
 
-        let conn = self.conn()?;
+        let conn = self.curation_conn()?;
         conn.execute(
             "INSERT OR IGNORE INTO collection_items (collection_id, image_path, added_at)
              SELECT collection_id, ?2, ?3
@@ -797,7 +806,7 @@ impl LibraryIndex {
         self.ensure_bucket_tag_free(&primary_tag, Some(id))?;
         let mut extra_tags = normalize_collection_tags(extra_tags);
         extra_tags.retain(|tag| tag != &primary_tag);
-        let conn = self.conn()?;
+        let conn = self.curation_conn()?;
         conn.execute(
             "UPDATE collections
              SET name = ?2,
@@ -825,7 +834,7 @@ impl LibraryIndex {
         if ids.is_empty() {
             return Ok(());
         }
-        let mut conn = self.conn()?;
+        let mut conn = self.curation_conn()?;
         let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached("DELETE FROM collections WHERE id = ?1")?;
@@ -870,7 +879,7 @@ impl LibraryIndex {
             return Ok(());
         }
         let now = now_secs();
-        let conn = self.conn()?;
+        let conn = self.curation_conn()?;
         conn.execute(
             "UPDATE collections
              SET parent_id = ?2, updated_at = ?3
@@ -885,7 +894,7 @@ impl LibraryIndex {
     }
 
     pub fn touch_collection(&self, collection_id: i64) -> rusqlite::Result<()> {
-        let conn = self.conn()?;
+        let conn = self.curation_conn()?;
         conn.execute(
             "UPDATE collections SET updated_at = ?2 WHERE id = ?1",
             params![collection_id, now_secs()],
@@ -955,6 +964,19 @@ impl LibraryIndex {
     }
 
     // ---- Pipeline CRUD ----
+
+    fn curation_conn(&self) -> rusqlite::Result<PooledConnection<SqliteConnectionManager>> {
+        if self
+            .curation_read_only
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY),
+                Some("Bucket changes are unavailable until the Workbench upgrade succeeds".into()),
+            ));
+        }
+        self.conn()
+    }
 
     fn conn(&self) -> rusqlite::Result<PooledConnection<SqliteConnectionManager>> {
         let started = std::time::Instant::now();
@@ -1104,6 +1126,7 @@ fn path_is_ignored(path: &Path, ignored_folders: &[PathBuf]) -> bool {
 }
 
 fn configure_connection(conn: &Connection) -> rusqlite::Result<()> {
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -1255,6 +1278,9 @@ impl LibraryIndex {
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
         Ok(Self {
             pool,
+            path: None,
+            curation_read_only: Default::default(),
+            _data_lock: None,
             dimensions: Default::default(),
         })
     }
@@ -1271,6 +1297,9 @@ impl LibraryIndex {
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
         Ok(Self {
             pool,
+            path: None,
+            curation_read_only: Default::default(),
+            _data_lock: None,
             dimensions: Default::default(),
         })
     }
@@ -1825,7 +1854,7 @@ mod tests {
             assert_eq!(version, PRE_MEMBERSHIP_VERSION);
         }
         let conn = Connection::open(&path).unwrap();
-        conn.pragma_update(None, "user_version", USER_VERSION + 1)
+        conn.pragma_update(None, "user_version", WORKBENCH_VERSION + 1)
             .unwrap();
         drop(conn);
         let before = std::fs::read(&path).unwrap();

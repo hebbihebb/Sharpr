@@ -42,6 +42,7 @@ mod library_root;
 pub(crate) mod mode_header;
 mod rename_sheet;
 mod root_watch;
+mod workbench_sidebar;
 /// Gets Compare's survivors when someone else opened it (Find Copies).
 type CompareDone = Box<dyn FnOnce(Vec<PathBuf>)>;
 pub(crate) use compare_controller::file_actions_blocked;
@@ -71,7 +72,12 @@ pub type OpenFolderCallback = Rc<dyn Fn(PathBuf)>;
 pub type RefreshCollectionsCallback = Rc<dyn Fn()>;
 
 pub(super) fn apply_scope_to_sidebar(scope: &ViewScope, sidebar: &SidebarPane) {
+    workbench_sidebar::select_scope(&sidebar.imp().workbench_list, scope);
     match scope {
+        ViewScope::Workbench(_) => {
+            sidebar.clear_folder_selection();
+            sidebar.clear_collection_selection();
+        }
         ViewScope::Folder(path) => {
             sidebar.select_folder(path);
         }
@@ -496,6 +502,7 @@ mod imp {
         pub crop_preparing: Cell<bool>,
         /// The file-operations worker, started by the first file action.
         pub(super) file_jobs: RefCell<Option<crate::file_jobs::Worker>>,
+        pub(super) workbenches: workbench_sidebar::Controller,
         /// Files in a queued or running file job.
         pub(super) file_jobs_pending: RefCell<std::collections::HashSet<PathBuf>>,
         /// Which side panels Compare hid, to show them again.
@@ -563,6 +570,7 @@ mod imp {
                 crop_request: Cell::new(0),
                 crop_preparing: Cell::new(false),
                 file_jobs: RefCell::new(None),
+                workbenches: Default::default(),
                 file_jobs_pending: RefCell::new(Default::default()),
                 review_panels: Cell::new(None),
                 compare_done: RefCell::new(None),
@@ -1863,6 +1871,8 @@ impl SharprWindow {
             &toast_overlay,
             refresh_sidebar_collections.clone(),
         );
+
+        self.setup_workbench_sidebar(&sidebar);
 
         // Dragging to a bucket changes tags transactionally in a worker.
         {

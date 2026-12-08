@@ -36,6 +36,7 @@ pub struct AppState {
 pub enum ViewScope {
     Folder(PathBuf),
     Collection(i64),
+    Workbench(i64),
     Duplicates,
     #[default]
     Search,
@@ -75,12 +76,9 @@ impl AppState {
                 (None, Some(message))
             }
         };
-        if let (Some(index), Some(library)) = (&library_index, settings.active_library()) {
-            let _ = index.assign_orphan_collections(&library.id);
-        }
         // The window starts the backed-up membership upgrade on a worker
         // after construction. No bulk backups or member probes run here.
-        let bucket_migration_pending = library_index.is_some() && tags.is_some();
+        let bucket_migration_pending = library_index.is_some();
         let bucket_migration_error = None;
         Self {
             library,

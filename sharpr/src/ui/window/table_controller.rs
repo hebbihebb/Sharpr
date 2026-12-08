@@ -146,7 +146,10 @@ impl SharprWindow {
                 })
                 .collect();
             let members = (multi
-                || !matches!(state.scope, ViewScope::Folder(_) | ViewScope::Collection(_)))
+                || !matches!(
+                    state.scope,
+                    ViewScope::Folder(_) | ViewScope::Collection(_) | ViewScope::Workbench(_)
+                ))
             .then(|| images.iter().map(|(path, _)| path.clone()).collect());
             let source = Source {
                 library: state

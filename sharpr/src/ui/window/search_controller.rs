@@ -482,6 +482,7 @@ impl SharprWindow {
             match self.imp().state.borrow().scope {
                 ViewScope::Folder(_) => "No images in this folder",
                 ViewScope::Collection(_) => "No images in this bucket",
+                ViewScope::Workbench(_) => "No images in this Workbench",
                 _ => "No images",
             }
         };

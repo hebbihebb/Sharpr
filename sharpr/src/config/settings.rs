@@ -406,6 +406,24 @@ impl AppSettings {
         let _ = self.settings.set_boolean("edit-buckets", enabled);
     }
 
+    pub fn workbench_root(&self) -> PathBuf {
+        string_path(&self.settings, "workbench-root").unwrap_or_else(|| {
+            dirs::picture_dir()
+                .or_else(|| dirs::home_dir().map(|home| home.join("Pictures")))
+                .unwrap_or_default()
+                .join("Work")
+        })
+    }
+
+    pub fn set_workbench_root(&self, root: &Path) -> Result<(), String> {
+        let root = root
+            .to_str()
+            .ok_or("Use a folder with a valid UTF-8 name")?;
+        self.settings
+            .set_string("workbench-root", root)
+            .map_err(|error| error.to_string())
+    }
+
     pub fn set_library_root(&mut self, path: Option<PathBuf>) {
         self.library_root = path;
         let value = self

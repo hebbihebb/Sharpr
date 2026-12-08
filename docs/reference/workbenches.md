@@ -1,6 +1,6 @@
 # Workbenches and the Sorting Canvas
 
-Approved direction for Sharpr's next evolution (user, December 7, 2026; decisions D50–D56 in `product.md`). The accepted GTK4 canvas is integrated on the item 49a branch. See `CURRENT_TASKS.md` for integration progress. This file says what will be built and why; `ROADMAP.md` holds the order (Work Order items 41–50). The research behind it is in `docs/research/workbenches/`: `concepts.md` and `canvas-design.md` (Gemini 4 Neon, interaction design), `systems-feasibility.md` and `plan-critique.md` (GPT-6.2 Sol), and `canvas-prototype.html`, the clickable prototype the user tried and accepted. Where those disagree with this file, this file wins.
+Approved direction for Sharpr's next evolution (user, December 7, 2026; decisions D50–D57 in `product.md`). **Status:** Items 46 (Workbench folders, schema v3, Send to Work, Work sidebar) and 49a (Table Mode canvas core) are integrated on `feature/workbench-canvas`; items 47, 48 and 50 follow. `ROADMAP.md` holds the order (Work Order items 41–50). The research behind it is in `docs/research/workbenches/`: `concepts.md` and `canvas-design.md` (Gemini 4 Neon, interaction design), `systems-feasibility.md` and `plan-critique.md` (GPT-6.2 Sol), and `canvas-prototype.html`, the clickable prototype the user tried and accepted. Where those disagree with this file, this file wins.
 
 ## The problem
 
@@ -14,6 +14,14 @@ Sharpr finds and judges images well, but the middle of the wallpaper round trip 
 - **Link:** Sharpr's database remembers which Workbench and which original a sent-home image came from. The readout shows `Work: Vestrahorn (11) ↗`, and one key reopens the Workbench. Links live only in `library-index.sqlite`, never in file metadata. A missing Workbench quietly hides the link.
 - **Table Mode** (`Alt+T`): a full-window, zoomable, pannable dark canvas (the sidebar and filmstrip step aside, as for Compare and Crop) for sorting a Workbench, or temporarily any folder, bucket, search result or selection.
 - **Pile:** a visible framed group on the canvas. Piles belong to their board; a bucket is created only through an explicit **Save Pile as Bucket…**.
+
+## Using Workbench folders
+
+Work lists direct subfolders of the Work folder, including folders made in a file manager. A row opens the Workbench's images recursively, across all of its subfolders. Its count uses the same rules as the listing. The Work header has controls to add a subfolder and compare two or more images.
+
+Select images and choose **Send to Work…** in File Actions, or press **Ctrl+Shift+W**. Choose a new or existing Workbench. For several images, you can also create one Workbench per image. Sharpr keeps each original's filename where possible and chooses an unused name if that name is taken. Undo on the notice moves the originals and their bucket membership back. If the original path has been taken or the Workbench copy has changed, Undo leaves the files in place.
+
+Sharpr uses the Pictures directory's `Work/` folder by default. On first use, a default outside an enabled local library root prompts for a Work folder. Sharpr remembers the chosen folder in `workbench-root`. Symlinks, nested mounts, disabled folders and names Sharpr cannot represent as UTF-8 are unavailable for this workflow.
 
 ## Behaviour
 
