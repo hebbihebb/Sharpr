@@ -1,8 +1,8 @@
-# Sharpr GTK And Libadwaita Reference
+# Sharpr GTK4 Reference
 
 ## Design Direction
 
-Sharpr should feel like a calm, fast, precise review desk with its own look. How it looks is `design.md` (D46: heading fully off Libadwaita, dark only); the workflows and the eight UX principles are in `product.md`:
+Sharpr should feel like a calm, fast, precise darkroom instrument with its own look and interaction model. How it looks and behaves is `design.md` (D46: heading fully off Libadwaita, dark only; D58: GNOME HIG and Libadwaita UI conventions are no longer a constraint); the workflows and the eight UX principles are in `product.md`:
 - find
 - curate in buckets
 - prepare wallpapers
@@ -29,7 +29,7 @@ This file covers how to build them in GTK.
 - Phase 9 expands Info inside the same readout card after a short hover. Leaving collapses it; clicking or Ctrl+I pins it until Escape or another click. Clearing/changing the image retires delayed hovers. No second popover appears.
 - Ctrl+Shift+B repeats the last successful bucket destination, scoped to the library and persisted additively. The image menu names that destination. Picker, drag/drop and repeat use the same background membership writer; successful writes refresh the sidebar, badges and current image's membership summary.
 - Destructive or broad actions need confirmation that states their effect. These include deleting a tag, deleting a bucket, trashing files, and bulk tag removal. When an action affects buckets, name them.
-- Every background failure surfaces as a toast or dialog. Never let a failed read look like an empty result.
+- Every background failure surfaces as a receipt line (or inline where it happened) or dialog. Never let a failed read look like an empty result.
 - Copy dialogs keep the oriented source aspect ratio by default. Crop defaults to a movable 16:9 selection. PNG output disables the quality control.
 - The operation indicator is informational and does not navigate anywhere.
 - Every meaningful icon-only control needs an accessible name or tooltip.
@@ -48,12 +48,12 @@ See `architecture.md`. In UI code this means:
 - Use Sharpr's tokens in `sharpr/data/style.css` (`design.md`), not colour literals or new Adwaita variables. Sharpr is dark only (D46); overlays must stay readable in dark and high contrast.
 - Support the 1024 × 600 logical-pixel minimum window size.
 
-## Approved Look (D26–D27)
+## Current Implementation And Transitional Widgets (D26–D27, D46, D58)
 
-- Libadwaita supplies adaptive sheets, theme/accent handling, and toasts. Sharpr's shared stylesheet is `sharpr/data/style.css`; `sharpr/src/ui/look.rs` owns its single provider and validated dynamic colour rules; the main window has `.sharpr` and `.sharpr-mono-all`.
+- Sharpr's shared stylesheet is `sharpr/data/style.css`; `sharpr/src/ui/look.rs` owns its single provider and validated dynamic colour rules; the main window has `.sharpr` and `.sharpr-mono-all`. Remaining Libadwaita widgets (Preferences, Export dialog, split views, confirmation alerts, style manager high-contrast hook) are transitional until replaced piece by piece (D46, Roadmap item 37).
 - `sharpr/data/fonts/` contains the official JetBrains Mono v2.304 variable fonts and OFL licence, embedded in GResource. `ui/fonts.rs` registers them once with Pango (≥ 1.56), using process-owned anonymous files held open for later font reads. No desktop font installation or user-cache extraction is needed. CSS prefers `JetBrains Mono`; the platform monospace face remains a fallback. About includes the font licence.
-- Preferences and Keyboard Shortcuts are `AdwPreferencesDialog` and `AdwShortcutsDialog` sheets presented in the main window. They inherit its font and use `.sharpr-sheet` for compact rows and headers. Keep the existing `win.show-preferences` and `win.show-help-overlay` actions.
-- Quick pickers use popovers and dismiss on click-away. Preferences and other editing sheets use their own close controls and Escape.
+- Keyboard Shortcuts uses Sharpr's plain-GTK4 mode-aware **Keys Sheet** (`ui/keys.rs`, `ui/keys_sheet.rs`, keeping `win.show-help-overlay`). Preferences still uses transitional `AdwPreferencesDialog` styled with `.sharpr-sheet` (keeping `win.show-preferences`).
+- Quick pickers use popovers and dismiss on click-away. In-window `.sharpr-sheet` forms (Rename, Keys Sheet, Send to Work, Send Home) share focus containment, Escape dismissal, and a unified modal gate alongside remaining Adwaita dialogs.
 - Export uses plain GTK format/option controls (D47) in the existing compact `AdwDialog` with `.sharpr-sheet`, sharing the main window's native surface. Keep that same form mapped throughout Select/Cancel in the native folder chooser; never recreate a grabbing popup on return. D25's click-away cancellation uses the earlier window capture handler, scoped to export and removed when the sheet closes. Cancel, Escape and the close button also cancel; only Export starts work.
 - One Sort and Filter menu adds the same removable chips as typing filter words. The old independent Filter popover and its separate filtering state are removed; chip matching is the single filtering path. Displayed dimension caching and aspect sorting remain on the browse worker.
 
@@ -85,7 +85,7 @@ See `architecture.md`. In UI code this means:
 
 ## Shared style, image actions and Help (D33)
 
-- `data/style.css` holds all static rules, with theme-derived surfaces and neutral image canvases. `palette.rs` is the single bucket palette and drawing-token source. `look.rs` appends only parsed/canonicalized user-colour rules to the same provider. No widget installs its own provider. High contrast adds a class from StyleManager, including explicit OSD edges and readable secondary text. GTK's [CSS variables](https://docs.gtk.org/gtk4/css-properties.html) and Libadwaita's [appearance support](https://gnome.pages.gitlab.gnome.org/libadwaita/doc/1-latest/styles-and-appearance.html) supply the platform behavior.
+- `data/style.css` holds all static rules, with Sharpr tokens and neutral image canvases. `palette.rs` is the single bucket palette and drawing-token source. `look.rs` appends only parsed/canonicalized user-colour rules to the same provider. No widget installs its own provider. High contrast adds `.sharpr-high-contrast` (including explicit OSD edges, readable secondary text, and canvas palette switching); StyleManager is used solely as a transitional high-contrast signal until replaced.
 - Namespaced symbolic SVGs are embedded under the icon resource path; `data/icons/README.md` records original source and CC0 licence. Standard actions keep system icons. Thumbnail placeholders and hover/press feedback are static CSS, with no scheduler change or animation.
 - The viewer's right-click menu uses the filmstrip's exact menu builder, context and SimpleActionGroup. Its popover is explicitly unparented on viewer disposal. Shift+F10/Menu falls back to the viewer when the current filmstrip row is unavailable, including fullscreen. File actions remain guarded during review/crop.
 - Preferences keeps root/GPU settings. The retired overlay/cache controls leave their settings stored; the readout is contextual regardless of the legacy metadata-visible value. Index/fingerprint status lives in Library Overview. Main menu → Help offers Shortcuts, Guide, About and the two legacy tag maintenance actions, reusing existing actions and their confirmation/backup behavior.

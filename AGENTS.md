@@ -16,7 +16,7 @@ Project-specific instructions for Sharpr (shared workflow, Single-Pick Validatio
 
 ## Product & Scope
 
-Sharpr is a fast, offline Linux app for finding, curating, and preparing wallpaper-grade images (Rust, GTK4, SQLite; moving gradually off Libadwaita and running dark-only per D46). Preserve the viewer, filmstrip navigation, folders, and fingerprint-keyed buckets.
+Sharpr is a fast, offline Linux app for finding, curating, and preparing wallpaper-grade images (Rust, GTK4, SQLite; moving off Libadwaita, dark-only per D46, with its own darkroom-instrument standard per D58). Preserve the viewer, filmstrip navigation, folders, and fingerprint-keyed buckets.
 
 - **Established:** viewer, filmstrip, folders, multi-root libraries, fingerprint buckets, visual search (`src/visual_search/`), Show Similar, typed filters, Compare, duplicates, Crop Copy & batch export (PNG default, explicit WebP/Original, D47), JPEG XL/AVIF/HEIC decoding, explicit trash with Undo.
 - **Retired:** manual tags (D1; UI removed in Phase 5; `tags.sqlite3` rows stay intact and follow renames/moves; Main menu → Help → Library Maintenance → "Turn Tags into Buckets…"), quality views (replaced by resolution filters), Resize Copy, Survey (D43). Add no tag UI.
@@ -35,7 +35,7 @@ Sharpr is a fast, offline Linux app for finding, curating, and preparing wallpap
 
 ## Project Rules & Git
 
-- Prefer extending proven code to rewriting it; extract focused controllers only when already touching that area. Check GTK, GNOME, and existing crates before adding infrastructure, and justify every new dependency (packaging, Flatpak, maintenance cost).
+- Prefer extending proven code to rewriting it; extract focused controllers only when already touching that area. Check GTK4 capabilities, existing Sharpr components, and existing crates before adding infrastructure, and justify every new dependency (packaging, Flatpak, maintenance cost). GNOME HIG and Libadwaita UI conventions are not required (D58); `docs/reference/design.md` is the interaction and visual standard.
 - Work spanning sessions keeps its plan and progress in `CURRENT_TASKS.md` (keep under one page). A correction given twice belongs here.
 - **State vocabulary:** *planned*, *implemented*, *verified*, *accepted*, *committed*, *merged*, *deployed*.
 - **Branches:** `feature/<name>`, `fix/<name>`, or `codex/<name>` from `main`; `CURRENT_TASKS.md` names the active one. Never delete archive branches (`preserve/october-12-wip`, `visual-search-trial-wip`, `look-prototype`) without approval. On acceptance, fast-forward/rebase into `main` and delete the branch. Unpushed fix commits may be amended.
