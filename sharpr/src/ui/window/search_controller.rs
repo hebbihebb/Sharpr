@@ -237,6 +237,9 @@ pub(crate) struct BrowseSnapshot {
     pub entries: Vec<ImageEntry>,
     pub selected: Option<PathBuf>,
     pub action_selection: std::collections::HashSet<PathBuf>,
+    /// Whether that selection was chosen on purpose, so clearing a search
+    /// brings back the Selection Strip and its targets as they were.
+    pub selection_explicit: bool,
     pub scroll: f64,
     pub sort_order: crate::model::library::SortOrder,
     pub members_changed: bool,
@@ -457,6 +460,7 @@ impl SharprWindow {
             entries,
             selected,
             action_selection: st.selected_paths.clone(),
+            selection_explicit: st.selection_explicit,
             scroll,
             sort_order: st.sort_order,
             members_changed: false,
@@ -494,6 +498,7 @@ impl SharprWindow {
                 .into_iter()
                 .filter(|p| st.library.index_of_path(p).is_some())
                 .collect();
+            st.selection_explicit = snapshot.selection_explicit && !st.selected_paths.is_empty();
         }
         if let Some(sidebar) = self.imp().sidebar.borrow().as_ref() {
             apply_scope_to_sidebar(&snapshot.scope, sidebar);
@@ -510,21 +515,180 @@ impl SharprWindow {
         }
     }
 
-    /// Picks the filmstrip's empty-state title for what is being shown.
-    pub(super) fn update_empty_title(&self) {
-        let title = if self.imp().browse_snapshot.borrow().is_some() {
-            "No matching images"
-        } else {
-            match self.imp().state.borrow().scope {
-                ViewScope::Folder(_) => "No images in this folder",
-                ViewScope::Collection(_) => "No images in this bucket",
-                ViewScope::Workbench(_) => "No images in this Workbench",
-                _ => "No images",
-            }
-        };
-        if let Some(filmstrip) = self.imp().filmstrip.borrow().as_ref() {
-            filmstrip.set_empty_title(title);
+    /// The name the user knows the scope by: a folder's or bucket's name,
+    /// a Workbench's folder name.
+    pub(super) fn scope_name(&self, scope: &ViewScope) -> Option<String> {
+        match scope {
+            ViewScope::Folder(folder) => Some(
+                folder
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| folder.display().to_string()),
+            ),
+            ViewScope::Collection(id) => self
+                .imp()
+                .state
+                .borrow()
+                .collections
+                .iter()
+                .find(|bucket| bucket.id == *id)
+                .map(|bucket| bucket.name.clone()),
+            ViewScope::Workbench(_) => self
+                .selected_workbench()
+                .map(|bench| workbench_sidebar::workbench_name(&bench).to_string()),
+            _ => None,
         }
+    }
+
+    /// What the filmstrip says when it has no rows, for what is being
+    /// shown: loading, empty, a failed read, or no index (D58, principle 6).
+    pub(super) fn empty_state_now(&self) -> crate::ui::filmstrip::EmptyState {
+        use crate::ui::filmstrip::EmptyState;
+        let imp = self.imp();
+        let scope = imp.state.borrow().scope.clone();
+        let name = self.scope_name(&scope);
+        let searching = imp.browse_snapshot.borrow().is_some();
+        if searching {
+            let options = imp.browse_options.borrow();
+            let snapshot_scope = imp
+                .browse_snapshot
+                .borrow()
+                .as_ref()
+                .map(|snapshot| snapshot.scope.clone());
+            let place = if options.whole_library {
+                "the whole library".to_string()
+            } else {
+                snapshot_scope
+                    .and_then(|scope| self.scope_name(&scope))
+                    .unwrap_or_else(|| "this view".into())
+            };
+            if let Some(note) = imp.search_index_note.borrow().clone() {
+                return EmptyState::NoIndex {
+                    title: format!("No matches in {place}"),
+                    detail: note,
+                };
+            }
+            if let Some((path, _)) = &options.similar {
+                let image = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                return EmptyState::Empty {
+                    title: format!("Nothing like {image} in {place}"),
+                    detail: (!options.whole_library)
+                        .then(|| "Whole library looks further".to_string()),
+                };
+            }
+            return EmptyState::Empty {
+                title: format!("No matches in {place}"),
+                detail: Some("Fewer words or filters find more".into()),
+            };
+        }
+        match scope {
+            ViewScope::Folder(_) => {
+                let name = name.unwrap_or_else(|| "this folder".into());
+                if imp.folder_open_pending.get().is_some() {
+                    EmptyState::Loading(format!("Opening {name}…"))
+                } else {
+                    EmptyState::Empty {
+                        title: format!("No images in {name}"),
+                        detail: None,
+                    }
+                }
+            }
+            ViewScope::Collection(id) => {
+                let name = name.unwrap_or_else(|| "This bucket".into());
+                let failed = imp
+                    .bucket_open_error
+                    .borrow()
+                    .as_ref()
+                    .filter(|(bucket, _)| *bucket == id)
+                    .map(|(_, error)| error.clone());
+                if let Some(error) = failed {
+                    EmptyState::Failed {
+                        title: format!("Could not read {name}"),
+                        detail: error,
+                    }
+                } else if imp.bucket_open_pending.get().is_some() {
+                    EmptyState::Loading(format!("Opening {name}…"))
+                } else {
+                    // An empty bucket has nothing to add again: no Ctrl+B hint.
+                    EmptyState::Empty {
+                        title: format!("{name} is empty · drag images here"),
+                        detail: None,
+                    }
+                }
+            }
+            ViewScope::Workbench(id) => {
+                let name = name.unwrap_or_else(|| "This Workbench".into());
+                let failed = imp
+                    .workbenches
+                    .open_error
+                    .borrow()
+                    .as_ref()
+                    .filter(|(bench, _)| *bench == id)
+                    .map(|(_, error)| error.clone());
+                if let Some(error) = failed {
+                    EmptyState::Failed {
+                        title: format!("Could not read {name}"),
+                        detail: error,
+                    }
+                } else if imp.workbenches.open_pending.get() {
+                    EmptyState::Loading(format!("Opening {name}…"))
+                } else {
+                    EmptyState::Empty {
+                        title: format!(
+                            "{name} is empty · files saved into its folders appear here"
+                        ),
+                        detail: None,
+                    }
+                }
+            }
+            _ => EmptyState::Empty {
+                title: "No images".into(),
+                detail: None,
+            },
+        }
+    }
+
+    /// The search box names what it searches (D58): `Search Mountains:
+    /// describe, or 4k png 16:9…`, or the whole library when that box is
+    /// ticked. Long names are cut so the hint fits the box.
+    pub(super) fn update_search_placeholder(&self) {
+        let Some(entry) = self.imp().inline_search_entry.borrow().clone() else {
+            return;
+        };
+        let whole = self
+            .imp()
+            .search_whole_library
+            .borrow()
+            .as_ref()
+            .is_some_and(|button| button.is_active());
+        let scope = self
+            .imp()
+            .browse_snapshot
+            .borrow()
+            .as_ref()
+            .map(|snapshot| snapshot.scope.clone())
+            .unwrap_or_else(|| self.imp().state.borrow().scope.clone());
+        let place = if whole {
+            Some("whole library".to_string())
+        } else {
+            self.scope_name(&scope)
+        };
+        let text = search_placeholder(place.as_deref());
+        if entry.placeholder_text().as_deref() != Some(text.as_str()) {
+            entry.set_placeholder_text(Some(&text));
+        }
+    }
+
+    /// Puts the empty state for what is shown on the filmstrip.
+    pub(super) fn update_empty_title(&self) {
+        let state = self.empty_state_now();
+        if let Some(filmstrip) = self.imp().filmstrip.borrow().as_ref() {
+            filmstrip.set_empty_state(state);
+        }
+        self.update_search_placeholder();
     }
 
     pub(super) fn present_browse_paths(&self, preferred: Option<&Path>) {
@@ -617,6 +781,7 @@ impl SharprWindow {
         let Some(container) = self.imp().search_suggestions.borrow().clone() else {
             return;
         };
+        let refocus = self.release_focus_in(container.upcast_ref());
         while let Some(child) = container.first_child() {
             container.remove(&child);
         }
@@ -648,6 +813,9 @@ impl SharprWindow {
             }
         }
         self.sync_search_chip_bar();
+        if refocus {
+            self.refocus_search(container.upcast_ref());
+        }
     }
 
     /// Shows one chip per typed filter. The label turns the chip back into a
@@ -656,6 +824,9 @@ impl SharprWindow {
         let Some(container) = self.imp().search_chips.borrow().clone() else {
             return;
         };
+        // Never remove a focused chip (ui-gtk.md): GTK would hand the focus
+        // on to the sidebar, which opens a folder.
+        let refocus = self.release_focus_in(container.upcast_ref());
         while let Some(child) = container.first_child() {
             container.remove(&child);
         }
@@ -747,6 +918,38 @@ impl SharprWindow {
                 win.run_scoped_search(query);
             });
         }
+        if refocus {
+            self.refocus_search(container.upcast_ref());
+        }
+    }
+
+    /// Lets go of the keyboard focus when it is inside `container`, before
+    /// its children are removed; true when it did.
+    fn release_focus_in(&self, container: &gtk4::Widget) -> bool {
+        let inside = gtk4::prelude::GtkWindowExt::focus(self)
+            .is_some_and(|focus| focus == *container || focus.is_ancestor(container));
+        if inside {
+            gtk4::prelude::GtkWindowExt::set_focus(self, None::<&gtk4::Widget>);
+        }
+        inside
+    }
+
+    /// Gives the focus back after a rebuild of `container`: its first
+    /// focusable child, else the search box, else the filmstrip.
+    fn refocus_search(&self, container: &gtk4::Widget) {
+        if container.is_mapped() && container.child_focus(gtk4::DirectionType::TabForward) {
+            return;
+        }
+        let entry = self.imp().inline_search_entry.borrow().clone();
+        if let Some(entry) = entry.filter(|entry| entry.is_mapped()) {
+            entry.set_can_focus(true);
+            entry.grab_focus();
+            entry.set_position(-1);
+            return;
+        }
+        if let Some(filmstrip) = self.imp().filmstrip.borrow().clone() {
+            filmstrip.take_focus();
+        }
     }
 
     pub(super) fn run_scoped_search(&self, query: String) {
@@ -773,6 +976,19 @@ impl SharprWindow {
             return;
         };
         let text = summary.map(visual_summary_text);
+        // Nothing found without the visual index reads as "not indexed",
+        // not as an empty result (principle 6).
+        let note = match summary {
+            Some(VisualSummary::Unavailable(reason)) => Some(format!(
+                "Visual search unavailable · file names only. {}",
+                reason.trim_end_matches('.')
+            )),
+            Some(VisualSummary::Similar { found: None, .. }) => {
+                Some("This image isn't indexed for visual search yet".to_string())
+            }
+            _ => None,
+        };
+        self.imp().search_index_note.replace(note);
         status.bar.set_visible(text.is_some());
         status.label.set_text(text.as_deref().unwrap_or_default());
         status.more.set_visible(matches!(
@@ -1515,6 +1731,27 @@ fn similar_result(
         paths,
         visual: Some(summary(Some(found), copies_left_out, more)),
     })
+}
+
+/// The longest scope name the search hint shows whole.
+const PLACEHOLDER_NAME: usize = 14;
+
+/// `Search Mountains: describe, or 4k png 16:9…`; a long name is cut with
+/// an ellipsis; no known scope gives the plain hint.
+pub(super) fn search_placeholder(place: Option<&str>) -> String {
+    const HINT: &str = "describe, or 4k png 16:9…";
+    match place.map(str::trim).filter(|place| !place.is_empty()) {
+        Some(place) => {
+            let name = if place.chars().count() > PLACEHOLDER_NAME {
+                let cut: String = place.chars().take(PLACEHOLDER_NAME - 1).collect();
+                format!("{}…", cut.trim_end())
+            } else {
+                place.to_string()
+            };
+            format!("Search {name}: {HINT}")
+        }
+        None => format!("Search: {HINT}"),
+    }
 }
 
 fn visual_summary_text(summary: &VisualSummary) -> String {

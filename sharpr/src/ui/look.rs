@@ -91,9 +91,29 @@ pub fn gdk_color((r, g, b, a): crate::palette::Ink) -> gdk::RGBA {
 
 pub const HIGH_CONTRAST_CLASS: &str = "sharpr-high-contrast";
 
+/// Sharpr is dark only (D46, D58): one theme, designed and tested once.
+/// A light desktop preference, or anything else asking for another scheme,
+/// is turned back to dark; high contrast still follows the desktop.
+pub fn force_dark() {
+    let style = libadwaita::StyleManager::default();
+    if style.color_scheme() != libadwaita::ColorScheme::ForceDark {
+        style.set_color_scheme(libadwaita::ColorScheme::ForceDark);
+    }
+    thread_local! { static HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+    if HELD.with(|held| held.replace(true)) {
+        return;
+    }
+    style.connect_color_scheme_notify(|style| {
+        if style.color_scheme() != libadwaita::ColorScheme::ForceDark {
+            style.set_color_scheme(libadwaita::ColorScheme::ForceDark);
+        }
+    });
+}
+
 pub fn install(widget: &impl IsA<gtk4::Widget>) {
     super::fonts::install(widget);
     with_style(|_| {});
+    force_dark();
     let style = libadwaita::StyleManager::default();
     let update = |widget: &gtk4::Widget, high: bool| {
         if high {

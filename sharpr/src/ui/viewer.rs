@@ -1405,7 +1405,7 @@ impl ViewerPane {
                         crate::copies::identical_elsewhere(index, &worker_path, &roots, &disabled)
                     })
                     .unwrap_or(0);
-                // Linked Workbench readout (`Work: <name> (N) ↗`, D52, C12):
+                // Linked Workbench readout (`↗ Work/<name> · N images`, D52, C12):
                 // indexed lookup only, never hashes on disk.
                 let work_link = index.as_ref().and_then(|index| {
                     let info = index.workbench_link_for_path(&worker_path).ok()??;

@@ -64,6 +64,8 @@ impl SharprWindow {
                     state.bucket_members = None;
                 }
                 apply_scope_to_sidebar(&ViewScope::Collection(id), &sidebar_c);
+                win.imp().bucket_open_error.replace(None);
+                win.update_empty_title();
                 let (index, active_roots, disabled) = {
                     let state = state_c.borrow();
                     (
@@ -108,6 +110,10 @@ impl SharprWindow {
                         // fingerprint pass drops them (D42), not on every open.
                         Ok(view) => view.paths,
                         Err(error) => {
+                            // Said in the filmstrip too, never as an empty bucket.
+                            win.imp()
+                                .bucket_open_error
+                                .replace(Some((id, error.clone())));
                             receipt_line_c.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                                 "Could not open bucket: {error}"
                             )));
@@ -133,9 +139,8 @@ impl SharprWindow {
                         state_c.borrow_mut().library.selected_index = Some(0);
                         filmstrip_c.navigate_to(0);
                     } else {
+                        // The filmstrip says the bucket is empty, in place.
                         viewer_c.clear();
-                        receipt_line_c
-                            .add_receipt(crate::ui::receipt::Receipt::new("No images in bucket"));
                     }
                     win.finish_table_source(&ViewScope::Collection(id));
                     if !win.browse_live() {

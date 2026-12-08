@@ -4,8 +4,8 @@
 //! for the window behind it stop at the card, Escape closes it, and closing
 //! gives the focus back to whatever had it before (or a fallback).
 //!
-//! The Keys Sheet is the first user; Send to Work and Send Home move here
-//! next (Phase 5). Plain GTK4, no Libadwaita (D46).
+//! Users: the Keys Sheet and the Work sheets (Send to Work, its subfolder
+//! form, Send Home, Which Workbench?). Plain GTK4, no Libadwaita (D46).
 use gtk4::{gdk, glib, prelude::*};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;

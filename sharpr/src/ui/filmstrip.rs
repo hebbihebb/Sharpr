@@ -242,7 +242,10 @@ mod imp {
         pub scroll: gtk4::ScrolledWindow,
         pub list_view: gtk4::ListView,
         pub content_stack: gtk4::Stack,
-        pub empty_status: libadwaita::StatusPage,
+        /// What shows in place of rows: loading, empty, failed or not
+        /// indexed, each worded for its scope (D58).
+        pub empty_view: super::EmptyView,
+        pub empty_state: RefCell<super::EmptyState>,
         pub selection_model: gtk4::SingleSelection,
         pub image_selected_cb: RefCell<Option<ImageSelectedCallback>>,
         /// Above zero while rows are added or removed on purpose, so the
@@ -313,10 +316,11 @@ mod imp {
                 scroll: gtk4::ScrolledWindow::new(),
                 list_view,
                 content_stack: gtk4::Stack::new(),
-                empty_status: libadwaita::StatusPage::builder()
-                    .icon_name("image-x-generic-symbolic")
-                    .title("No images in this folder")
-                    .build(),
+                empty_view: super::EmptyView::new(),
+                empty_state: RefCell::new(super::EmptyState::Empty {
+                    title: "No images".into(),
+                    detail: None,
+                }),
                 selection_model,
                 image_selected_cb: RefCell::new(None),
                 quiet_selection: Cell::new(0),
@@ -951,7 +955,8 @@ impl FilmstripPane {
 
         imp.content_stack.add_named(&imp.scroll, Some("list"));
         imp.content_stack
-            .add_named(&imp.empty_status, Some("empty"));
+            .add_named(&imp.empty_view.root, Some("empty"));
+        imp.empty_view.show(&imp.empty_state.borrow());
 
         imp.root_box.append(&imp.content_stack);
         imp.toolbar_view.set_content(Some(&imp.root_box));
@@ -1329,10 +1334,26 @@ impl FilmstripPane {
         self.insert_action_group("filmstrip", Some(&group));
     }
 
-    /// Title of the empty state, so an empty search result does not read
-    /// like an empty folder.
-    pub fn set_empty_title(&self, title: &str) {
-        self.imp().empty_status.set_title(title);
+    /// What the filmstrip says while it has no rows, so loading, a failed
+    /// read and an empty search never read like an empty folder.
+    pub fn set_empty_state(&self, state: EmptyState) {
+        let imp = self.imp();
+        if *imp.empty_state.borrow() == state {
+            return;
+        }
+        imp.empty_view.show(&state);
+        imp.empty_state.replace(state);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // The GTK tests read it.
+    pub fn empty_state(&self) -> EmptyState {
+        self.imp().empty_state.borrow().clone()
+    }
+
+    /// Whether the empty state is on screen instead of rows.
+    #[cfg_attr(not(test), allow(dead_code))] // The GTK tests read it.
+    pub fn shows_empty_state(&self) -> bool {
+        self.imp().content_stack.visible_child_name().as_deref() == Some("empty")
     }
 
     pub fn refresh(&self) {
@@ -2279,95 +2300,181 @@ impl FilmstripPane {
     }
 }
 
+/// What the filmstrip says when it shows no rows (design.md principle 6):
+/// each kind looks different, and every one names its scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EmptyState {
+    /// Rows are on their way.
+    Loading(String),
+    /// Read, and nothing there.
+    Empty {
+        title: String,
+        detail: Option<String>,
+    },
+    /// The read failed: never shown as empty.
+    Failed { title: String, detail: String },
+    /// Search could not use the visual index (not built, or no model).
+    NoIndex { title: String, detail: String },
+}
+
+impl EmptyState {
+    pub fn title(&self) -> &str {
+        match self {
+            Self::Loading(title)
+            | Self::Empty { title, .. }
+            | Self::Failed { title, .. }
+            | Self::NoIndex { title, .. } => title,
+        }
+    }
+
+    fn detail(&self) -> Option<&str> {
+        match self {
+            Self::Loading(_) => None,
+            Self::Empty { detail, .. } => detail.as_deref(),
+            Self::Failed { detail, .. } | Self::NoIndex { detail, .. } => Some(detail),
+        }
+    }
+
+    fn class(&self) -> Option<&'static str> {
+        match self {
+            Self::Loading(_) => Some("loading"),
+            Self::Empty { .. } => None,
+            Self::Failed { .. } => Some("error"),
+            Self::NoIndex { .. } => Some("no-index"),
+        }
+    }
+}
+
+/// The empty state's widgets: one calm monospace line and a dim caption,
+/// near the top of the column (plain GTK4; replaces `AdwStatusPage`).
+pub struct EmptyView {
+    pub root: gtk4::Box,
+    title: gtk4::Label,
+    detail: gtk4::Label,
+}
+
+impl EmptyView {
+    fn new() -> Self {
+        let root: gtk4::Box = glib::Object::builder()
+            .property("orientation", gtk4::Orientation::Vertical)
+            .property("spacing", 4)
+            .property("accessible-role", gtk4::AccessibleRole::Status)
+            .build();
+        root.add_css_class("sharpr-empty-state");
+        root.set_valign(gtk4::Align::Start);
+        let label = |class: &str| {
+            let label = gtk4::Label::new(None);
+            label.add_css_class(class);
+            label.set_xalign(0.0);
+            label.set_wrap(true);
+            label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+            label
+        };
+        let title = label("sharpr-empty-title");
+        let detail = label("sharpr-empty-detail");
+        root.append(&title);
+        root.append(&detail);
+        Self {
+            root,
+            title,
+            detail,
+        }
+    }
+
+    fn show(&self, state: &EmptyState) {
+        self.title.set_text(state.title());
+        self.detail.set_text(state.detail().unwrap_or_default());
+        self.detail.set_visible(state.detail().is_some());
+        for class in ["loading", "error", "no-index"] {
+            self.root.remove_css_class(class);
+        }
+        if let Some(class) = state.class() {
+            self.root.add_css_class(class);
+        }
+        let spoken = match state.detail() {
+            Some(detail) => format!("{} · {detail}", state.title()),
+            None => state.title().to_string(),
+        };
+        self.root
+            .update_property(&[gtk4::accessible::Property::Label(&spoken)]);
+    }
+}
+
 /// The 26 px strip at the filmstrip's foot (D58): `N selected  Compare
-/// Ctrl+⇧C  Table Alt+T  Esc`, or `N · Compare · Table · Esc` when narrow,
-/// with the full keys in the tooltips.
+/// Ctrl+⇧C  Table Alt+T  Esc`, or `N  Compare  Table  Esc` when narrow,
+/// with the full keys in the tooltips. One set of buttons: only the text
+/// inside each (its key cap, the word "selected") gives way, so a screen
+/// reader meets each action once.
 #[derive(Clone)]
 pub(crate) struct SelectionStrip {
     pub root: gtk4::Box,
-    pub content: crate::ui::adaptive::AdaptiveBin,
+    /// The count's long and short forms.
+    pub count: crate::ui::adaptive::AdaptiveBin,
     counts: [gtk4::Label; 2],
-    compare: [gtk4::Button; 2],
-    table: [gtk4::Button; 2],
-    clear: [gtk4::Button; 2],
+    compare: gtk4::Button,
+    table: gtk4::Button,
+    clear: gtk4::Button,
+    /// The Compare and Table texts, with and without their key caps.
+    captions: [crate::ui::adaptive::AdaptiveBin; 2],
 }
 
 impl SelectionStrip {
     fn new(filmstrip: &FilmstripPane) -> Self {
-        let root = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        let root = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
         root.add_css_class("sharpr-selection-strip");
         root.set_visible(false);
-        let mut rows = Vec::new();
-        let mut counts = Vec::new();
-        let (mut compare, mut table, mut clear) = (Vec::new(), Vec::new(), Vec::new());
-        for wide in [true, false] {
-            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, if wide { 6 } else { 2 });
-            let count = gtk4::Label::new(None);
-            count.add_css_class("numeric");
-            count.add_css_class("sharpr-selection-count");
-            count.set_xalign(0.0);
-            row.append(&count);
-            let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-            spacer.set_hexpand(true);
-            if wide {
-                row.append(&spacer);
-            }
-            let dot = || {
-                let dot = gtk4::Label::new(Some("·"));
-                dot.add_css_class("sharpr-mode-meta");
-                dot
-            };
-            let make = |text: &str, key: &str| {
-                if wide {
-                    crate::ui::look::key_button(text, key)
-                } else {
-                    let button = gtk4::Button::with_label(text);
-                    button.add_css_class("flat");
-                    button
-                }
-            };
-            let compare_button = make("Compare", "Ctrl+⇧C");
-            compare_button.set_action_name(Some("win.compare"));
-            let table_button = make("Table", "Alt+T");
-            table_button.set_action_name(Some("win.table"));
-            let clear_button = gtk4::Button::new();
-            clear_button.set_child(Some(&crate::ui::look::keycap("Esc")));
-            clear_button.add_css_class("flat");
-            clear_button
-                .update_property(&[gtk4::accessible::Property::Label("Clear the selection")]);
-            clear_button.set_tooltip_text(Some("Clear the selection (Esc)"));
-            let weak = filmstrip.downgrade();
-            clear_button.connect_clicked(move |_| {
-                if let Some(filmstrip) = weak.upgrade() {
-                    filmstrip.clear_explicit_selection();
-                }
-            });
-            for button in [&compare_button, &table_button, &clear_button] {
-                if !wide {
-                    row.append(&dot());
-                }
-                row.append(button);
-            }
-            if !wide {
-                row.append(&spacer);
-            }
-            counts.push(count);
-            compare.push(compare_button);
-            table.push(table_button);
-            clear.push(clear_button);
-            rows.push(row.upcast::<gtk4::Widget>());
+        let long = gtk4::Label::new(None);
+        // The short form says the same as the long one: read it once.
+        let short: gtk4::Label = glib::Object::builder()
+            .property("accessible-role", gtk4::AccessibleRole::Presentation)
+            .build();
+        for label in [&long, &short] {
+            label.add_css_class("numeric");
+            label.add_css_class("sharpr-selection-count");
+            label.set_xalign(0.0);
         }
-        let content = crate::ui::adaptive::AdaptiveBin::new(&rows);
-        content.set_hexpand(true);
-        root.append(&content);
-        let pair = |v: Vec<gtk4::Button>| -> [gtk4::Button; 2] { [v[0].clone(), v[1].clone()] };
+        let count =
+            crate::ui::adaptive::AdaptiveBin::new(&[long.clone().upcast(), short.clone().upcast()]);
+        count.set_hexpand(true);
+        count.set_halign(gtk4::Align::Start);
+        root.append(&count);
+        let keyed = |text: &str, id: &str| {
+            let caption = crate::ui::adaptive::AdaptiveBin::new(&[
+                crate::ui::look::key_label(text, &crate::ui::keys::cap_of(id)).upcast(),
+                gtk4::Label::new(Some(text)).upcast(),
+            ]);
+            let button = gtk4::Button::new();
+            button.add_css_class("flat");
+            button.set_child(Some(&caption));
+            button.update_property(&[gtk4::accessible::Property::Label(text)]);
+            (button, caption)
+        };
+        let (compare, compare_caption) = keyed("Compare", "compare.open");
+        compare.set_action_name(Some("win.compare"));
+        let (table, table_caption) = keyed("Table", "table.open");
+        table.set_action_name(Some("win.table"));
+        let clear = gtk4::Button::new();
+        clear.set_child(Some(&crate::ui::look::keycap("Esc")));
+        clear.add_css_class("flat");
+        clear.update_property(&[gtk4::accessible::Property::Label("Clear the selection")]);
+        clear.set_tooltip_text(Some("Clear the selection (Esc)"));
+        let weak = filmstrip.downgrade();
+        clear.connect_clicked(move |_| {
+            if let Some(filmstrip) = weak.upgrade() {
+                filmstrip.clear_explicit_selection();
+            }
+        });
+        for button in [&compare, &table, &clear] {
+            root.append(button);
+        }
         Self {
             root,
-            content,
-            counts: [counts[0].clone(), counts[1].clone()],
-            compare: pair(compare),
-            table: pair(table),
-            clear: pair(clear),
+            count,
+            counts: [long, short],
+            compare,
+            table,
+            clear,
+            captions: [compare_caption, table_caption],
         }
     }
 
@@ -2381,32 +2488,29 @@ impl SelectionStrip {
         for label in &self.counts {
             label.set_tooltip_text(Some(&format!("{count} images selected")));
         }
-        for button in &self.compare {
-            button.set_tooltip_text(Some(&format!(
-                "Compare the {count} selected images, two at a time (Ctrl+Shift+C)"
-            )));
-        }
-        for button in &self.table {
-            button.set_tooltip_text(Some(&format!(
-                "Sort the {count} selected images on a table · session only (Alt+T)"
-            )));
-        }
+        self.compare.set_tooltip_text(Some(&format!(
+            "Compare the {count} selected images, two at a time (Ctrl+Shift+C)"
+        )));
+        self.table.set_tooltip_text(Some(&format!(
+            "Sort the {count} selected images on a table · session only (Alt+T)"
+        )));
     }
 
-    /// The strip's buttons on screen now: Compare, Table, Esc.
+    /// The strip's buttons: Compare, Table, Esc.
     #[cfg_attr(not(test), allow(dead_code))] // The GTK tests use them.
     pub(crate) fn shown_buttons(&self) -> [gtk4::Button; 3] {
-        let i = self.content.shown().min(1);
-        [
-            self.compare[i].clone(),
-            self.table[i].clone(),
-            self.clear[i].clone(),
-        ]
+        [self.compare.clone(), self.table.clone(), self.clear.clone()]
+    }
+
+    /// Whether Compare and Table show their key caps now.
+    #[cfg_attr(not(test), allow(dead_code))] // The GTK tests read it.
+    pub(crate) fn shows_keycaps(&self) -> bool {
+        self.captions.iter().all(|caption| caption.shown() == 0)
     }
 
     #[cfg_attr(not(test), allow(dead_code))] // The GTK tests read it.
     pub(crate) fn count_text(&self) -> String {
-        self.counts[self.content.shown().min(1)].text().to_string()
+        self.counts[self.count.shown().min(1)].text().to_string()
     }
 }
 

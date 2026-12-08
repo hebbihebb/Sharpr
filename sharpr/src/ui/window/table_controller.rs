@@ -875,6 +875,13 @@ impl SharprWindow {
         }
     }
 
+    /// Puts the keyboard on the open Table's canvas.
+    pub(crate) fn focus_table_canvas(&self) -> bool {
+        self.table()
+            .filter(|_| self.table_active())
+            .is_some_and(|table| table.page.canvas.grab_focus())
+    }
+
     pub(crate) fn return_from_table_crop(&self) {
         if let Some(table) = self.table() {
             self.show_table_page(&table);

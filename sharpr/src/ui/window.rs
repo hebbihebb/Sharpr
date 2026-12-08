@@ -495,6 +495,12 @@ mod imp {
         /// The bucket open whose membership is still loading. Searching then
         /// waits, because the filmstrip still shows the previous view.
         pub bucket_open_pending: Cell<Option<u64>>,
+        /// A bucket whose members could not be read, and why (D58): its
+        /// view says so rather than looking empty.
+        pub bucket_open_error: RefCell<Option<(i64, String)>>,
+        /// Why the last search could not use the visual index, for the
+        /// filmstrip's state when nothing matched.
+        pub search_index_note: RefCell<Option<String>>,
         /// Increases whenever a search session starts (a browse snapshot is taken).
         pub browse_session: Cell<u64>,
         pub inline_search_generation: Cell<u64>,
@@ -585,6 +591,8 @@ mod imp {
                 folder_open_pending: Cell::new(None),
                 bucket_open_generation: Cell::new(0),
                 bucket_open_pending: Cell::new(None),
+                bucket_open_error: RefCell::new(None),
+                search_index_note: RefCell::new(None),
                 browse_session: Cell::new(0),
                 inline_search_generation: Cell::new(0),
                 browse_generation,
@@ -1244,6 +1252,32 @@ impl SharprWindow {
         }
     }
 
+    /// One step back out of Browse, in D58's order after sheets and
+    /// popovers: Info, then search or Show Similar, then an explicit
+    /// selection. False when there was nothing to leave (fullscreen is
+    /// next, in the shortcut).
+    pub(crate) fn browse_escape(&self) -> bool {
+        if self
+            .imp()
+            .viewer
+            .borrow()
+            .as_ref()
+            .is_some_and(|viewer| viewer.hide_info())
+        {
+            return true;
+        }
+        if self.browse_shortcut_allowed() {
+            if self.browse_has_search() {
+                self.close_browse_search();
+                return true;
+            }
+            if self.clear_explicit_selection() {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Which mode the Keys Sheet opens on.
     pub(crate) fn keys_mode(&self) -> crate::ui::keys::Mode {
         use crate::ui::keys::Mode;
@@ -1865,6 +1899,7 @@ impl SharprWindow {
                     if let Some(win) = created_window.upgrade() {
                         if win.imp().folder_open_pending.get() == Some(load_token) {
                             win.imp().folder_open_pending.set(None);
+                            win.update_empty_title();
                         }
                         if is_active_folder_load(&state_rx.borrow(), &path_rx, load_token) {
                             win.finish_table_source(&scope);
@@ -2446,7 +2481,6 @@ impl SharprWindow {
 
         {
             let weak = self.downgrade();
-            preview_search_entry.set_placeholder_text(Some("Describe images, or 4k png 16:9…"));
             preview_search_entry.set_search_delay(150);
             preview_search_entry.connect_search_changed(move |entry| {
                 let Some(win) = weak.upgrade() else { return };
@@ -2749,25 +2783,8 @@ impl SharprWindow {
             Some(gtk4::ShortcutTrigger::parse_string("Escape").unwrap()),
             Some(gtk4::CallbackAction::new(move |widget, _| {
                 if let Some(win) = widget.downcast_ref::<SharprWindow>() {
-                    if win
-                        .imp()
-                        .viewer
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|viewer| viewer.hide_info())
-                    {
+                    if win.browse_escape() {
                         return glib::Propagation::Stop;
-                    }
-                    // Browse: Info, then search or Similar, then an explicit
-                    // selection, then fullscreen (D58).
-                    if win.browse_shortcut_allowed() {
-                        if win.browse_has_search() {
-                            win.close_browse_search();
-                            return glib::Propagation::Stop;
-                        }
-                        if win.clear_explicit_selection() {
-                            return glib::Propagation::Stop;
-                        }
                     }
                     if win.imp().presentation_mode.get() {
                         win.exit_presentation_mode();
@@ -2777,6 +2794,36 @@ impl SharprWindow {
                 glib::Propagation::Proceed
             })),
         ));
+
+        // Browse Escape runs first, in the capture phase, so a list row or
+        // a split view around the focus can't take it: modal sheet or
+        // dialog, then popover (both keep their own keys: Browse isn't live
+        // or the focus is in them), then Info, search or Similar, the
+        // explicit selection, and last fullscreen (D58).
+        let browse_escape = gtk4::EventControllerKey::new();
+        browse_escape.set_name(Some("sharpr-browse-escape"));
+        browse_escape.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let weak = self.downgrade();
+        browse_escape.connect_key_pressed(move |_, key, _, modifiers| {
+            let plain = !modifiers.intersects(
+                gdk4::ModifierType::CONTROL_MASK
+                    | gdk4::ModifierType::ALT_MASK
+                    | gdk4::ModifierType::SHIFT_MASK,
+            );
+            let Some(win) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            if key == gdk4::Key::Escape
+                && plain
+                && win.browse_shortcut_allowed()
+                && win.browse_escape()
+            {
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        self.add_controller(browse_escape);
 
         // Presentation mode navigation (Global scope to override ScrolledWindow arrow consumption).
         let presentation_shortcuts = gtk4::ShortcutController::new();
@@ -3128,9 +3175,9 @@ impl SharprWindow {
         self.imp().inline_search_suppressed.set(true);
         if let Some(entry) = self.imp().inline_search_entry.borrow().as_ref() {
             entry.set_text("");
-            entry.set_placeholder_text(Some("Describe images, or 4k png 16:9…"));
         }
         self.imp().inline_search_suppressed.set(false);
+        self.update_search_placeholder();
         if hide {
             if let Some(revealer) = self.imp().inline_search_revealer.borrow().as_ref() {
                 revealer.set_reveal_child(false);
@@ -3564,7 +3611,8 @@ impl SharprWindow {
         header.add_css_class("sharpr-top");
 
         let preview_search_entry = gtk4::SearchEntry::new();
-        preview_search_entry.set_placeholder_text(Some("Describe images, or 4k png 16:9…"));
+        preview_search_entry
+            .set_placeholder_text(Some(&search_controller::search_placeholder(None)));
         preview_search_entry.set_width_request(360);
         // Always visible, so it must not take the window's first focus:
         // focusable only once search is wanted (a click, Ctrl+F, typing).
@@ -3594,6 +3642,7 @@ impl SharprWindow {
         let weak = self.downgrade();
         all_library.connect_toggled(move |button| {
             if let Some(win) = weak.upgrade() {
+                win.update_search_placeholder();
                 if win.imp().inline_search_suppressed.get() {
                     return;
                 }

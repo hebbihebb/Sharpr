@@ -221,6 +221,20 @@ impl CandidateStrip {
             .map(|(i, p)| (i, p.to_path_buf()))
             .collect();
         if *self.entries.borrow() != entries {
+            // Never remove a focused row (ui-gtk.md): let go first, and give
+            // the focus back to the same image, or its neighbour, on idle.
+            let refocus = self.has_keyboard_focus().then(|| {
+                let number = self.focused_number();
+                let position = number
+                    .and_then(|n| self.entries.borrow().iter().position(|(m, _)| *m == n))
+                    .unwrap_or(0);
+                (number, position)
+            });
+            if refocus.is_some() {
+                if let Some(root) = self.list.root() {
+                    root.set_focus(None::<&gtk4::Widget>);
+                }
+            }
             let rows: Vec<_> = entries
                 .iter()
                 .map(|(_, path)| ImageEntry::new(path.clone()))
@@ -232,10 +246,41 @@ impl CandidateStrip {
             *self.entries.borrow_mut() = entries;
             self.store.splice(0, self.store.n_items(), &rows);
             self.visible_dirty.set(true);
+            if let Some((number, position)) = refocus {
+                let page = page.downgrade();
+                glib::idle_add_local_once(move || {
+                    let Some(page) = page.upgrade() else { return };
+                    page.imp().candidates.refocus(&page, number, position);
+                });
+            }
         }
         // With two left there is nothing to swap in (D45).
         self.root.set_visible(knockout.remaining() >= 3);
         self.update_rows(page);
+    }
+
+    /// After a rebuild: the focus back on the row showing image `number`,
+    /// else the one now at `position`, else the canvas when the row has
+    /// gone. Leaves it alone if something took the focus meanwhile.
+    fn refocus(&self, page: &ComparePage, number: Option<usize>, position: usize) {
+        if self.list.root().is_none_or(|root| root.focus().is_some()) {
+            return;
+        }
+        let target = {
+            let entries = self.entries.borrow();
+            number
+                .and_then(|n| entries.iter().position(|(m, _)| *m == n))
+                .or_else(|| (!entries.is_empty()).then(|| position.min(entries.len() - 1)))
+        };
+        match target {
+            Some(target) if self.root.is_visible() && self.list.is_mapped() => {
+                self.list
+                    .scroll_to(target as u32, gtk4::ListScrollFlags::FOCUS, None);
+            }
+            _ => {
+                page.view().grab_focus();
+            }
+        }
     }
 
     /// The image number of the row at `position`.

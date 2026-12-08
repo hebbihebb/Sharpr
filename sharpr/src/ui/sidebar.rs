@@ -264,26 +264,20 @@ impl SidebarPane {
         scroll.set_propagate_natural_height(true);
         scroll.set_child(Some(&imp.list_box));
         let active_library_label = imp.active_library_label.clone();
-        active_library_label.add_css_class("caption-heading");
-        set_bold_label_text(&active_library_label, "Folders");
-        active_library_label.set_halign(gtk4::Align::Start);
-        active_library_label.set_margin_start(12);
-        active_library_label.set_margin_top(8);
-        active_library_label.set_margin_bottom(4);
+        active_library_label.set_text("Folders");
+        let folders_heading = section_heading(&active_library_label, None);
 
         self.populate_default_folders(state.clone());
 
         // Collections section header: label + "New Bucket" + button
-        let collections_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        let collections_label = section_label("Buckets");
-        collections_label.set_hexpand(true);
         let new_collection_btn = gtk4::Button::from_icon_name("list-add-symbolic");
         new_collection_btn.add_css_class("flat");
         new_collection_btn.set_tooltip_text(Some("New Bucket"));
-        new_collection_btn.set_valign(gtk4::Align::Center);
-        new_collection_btn.set_margin_end(8);
-        collections_header.append(&collections_label);
-        collections_header.append(&new_collection_btn);
+        new_collection_btn.update_property(&[gtk4::accessible::Property::Label("New Bucket")]);
+        let collections_header = section_heading(
+            &gtk4::Label::new(Some("Buckets")),
+            Some(new_collection_btn.upcast_ref()),
+        );
 
         imp.collection_list.add_css_class("navigation-sidebar");
         imp.collection_list
@@ -317,7 +311,7 @@ impl SidebarPane {
             });
 
         let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        vbox.append(&active_library_label);
+        vbox.append(&folders_heading);
         vbox.append(&scroll);
         imp.bucket_box.append(&collections_header);
         imp.bucket_box.append(&imp.collection_list);
@@ -1289,19 +1283,52 @@ impl SidebarPane {
     }
 }
 
-fn set_bold_label_text(label: &gtk4::Label, text: &str) {
-    let escaped = glib::markup_escape_text(text);
-    label.set_markup(&format!("<b>{escaped}</b>"));
+/// The one sidebar section heading (D58): an 11 px dim tracked label and
+/// at most one 20 px icon button at its end. Folders, Work and Buckets
+/// all use it, so their headings line up.
+pub(crate) fn section_heading(label: &gtk4::Label, end: Option<&gtk4::Widget>) -> gtk4::Box {
+    let heading = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    heading.add_css_class("sharpr-section-heading");
+    label.set_halign(gtk4::Align::Start);
+    label.set_valign(gtk4::Align::Center);
+    label.set_hexpand(true);
+    label.set_xalign(0.0);
+    heading.append(label);
+    if let Some(end) = end {
+        end.set_valign(gtk4::Align::Center);
+        heading.append(end);
+    }
+    heading
 }
 
-pub(crate) fn section_label(text: &str) -> gtk4::Label {
-    let lbl = gtk4::Label::new(Some(text));
-    lbl.add_css_class("caption-heading");
-    lbl.set_halign(gtk4::Align::Start);
-    lbl.set_margin_start(12);
-    lbl.set_margin_top(8);
-    lbl.set_margin_bottom(4);
-    lbl
+/// A quiet dim line under a sidebar heading: what an empty list is for,
+/// or (with `.error`) why it could not be read.
+pub(crate) fn sidebar_hint() -> gtk4::Label {
+    let hint = gtk4::Label::new(None);
+    hint.add_css_class("sharpr-sidebar-hint");
+    hint.set_xalign(0.0);
+    hint.set_wrap(true);
+    hint.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    hint.set_visible(false);
+    hint
+}
+
+/// The flat, empty slot a folder row's disclosure triangle takes, so a row
+/// without one (a Workbench) lines its icon and name up with folders.
+pub(crate) fn disclosure_slot() -> gtk4::Button {
+    // The same widget as the triangle, so the widths match exactly; a
+    // screen reader passes over it.
+    let slot: gtk4::Button = glib::Object::builder()
+        .property("accessible-role", gtk4::AccessibleRole::Presentation)
+        .build();
+    slot.add_css_class("flat");
+    slot.add_css_class("collection-disclosure");
+    slot.set_icon_name("pan-end-symbolic");
+    slot.set_sensitive(false);
+    slot.set_opacity(0.0);
+    slot.set_focusable(false);
+    slot.set_can_target(false);
+    slot
 }
 
 fn visible_collections(

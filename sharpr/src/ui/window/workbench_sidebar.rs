@@ -12,6 +12,12 @@ pub(super) struct Controller {
     pub(super) open_generation: Cell<u64>,
     pub(super) open_pending: Cell<bool>,
     picker_pending: Cell<bool>,
+    /// The Work section's quiet line: what an empty Work is for, or why it
+    /// could not be read (D58).
+    hint: RefCell<Option<gtk4::Label>>,
+    /// A Workbench whose folders could not be read, and why: its view says
+    /// so instead of looking empty.
+    pub(super) open_error: RefCell<Option<(i64, String)>>,
 }
 
 pub(super) fn select_scope(list: &gtk4::ListBox, scope: &ViewScope) {
@@ -141,7 +147,13 @@ impl SharprWindow {
         list.add_css_class("navigation-sidebar");
         list.set_activate_on_single_click(true);
         list.set_selection_mode(gtk4::SelectionMode::Single);
-        section.append(&crate::ui::sidebar::section_label("Work"));
+        section.append(&crate::ui::sidebar::section_heading(
+            &gtk4::Label::new(Some("Work")),
+            None,
+        ));
+        let hint = crate::ui::sidebar::sidebar_hint();
+        section.append(&hint);
+        self.imp().workbenches.hint.replace(Some(hint));
         let scroll = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
             .propagate_natural_height(true)
@@ -346,9 +358,46 @@ impl SharprWindow {
             .ok_or_else(|| "The library database is unavailable".into())
     }
 
-    pub(super) fn refresh_workbenches(&self) {
-        let Ok(index) = self.workbench_index() else {
+    /// The Work section's line: nothing while Work is unread, the way in
+    /// when it has no Workbench, or the read failure (D58).
+    fn show_work_hint(&self, problem: Option<&str>, empty: bool) {
+        let Some(hint) = self.imp().workbenches.hint.borrow().clone() else {
             return;
+        };
+        match problem {
+            Some(problem) => {
+                hint.set_text(&format!("Work could not be read · {problem}"));
+                hint.add_css_class("error");
+                hint.set_visible(true);
+            }
+            None => {
+                hint.remove_css_class("error");
+                let send =
+                    crate::ui::keys::get("work.send").map_or_else(String::new, |key| key.prose());
+                hint.set_text(&format!("{send} sends images here"));
+                hint.set_visible(empty);
+            }
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // The GTK tests read it.
+    pub(crate) fn work_hint(&self) -> Option<(String, bool)> {
+        self.imp()
+            .workbenches
+            .hint
+            .borrow()
+            .as_ref()
+            .filter(|hint| hint.is_visible())
+            .map(|hint| (hint.text().to_string(), hint.has_css_class("error")))
+    }
+
+    pub(super) fn refresh_workbenches(&self) {
+        let index = match self.workbench_index() {
+            Ok(index) => index,
+            Err(error) => {
+                self.show_work_hint(Some(&error), false);
+                return;
+            }
         };
         let control = &self.imp().workbenches;
         if control.refresh_running.replace(true) {
@@ -384,9 +433,16 @@ impl SharprWindow {
                 let control = &win.imp().workbenches;
                 control.refresh_running.set(false);
                 if win.workbench_scope() == expected {
-                    let (listings, links) = result.unwrap_or_default();
-                    control.links.replace(links);
-                    win.render_workbenches(listings);
+                    // A failed read is said in the section, never shown as
+                    // an empty Work.
+                    match result {
+                        Ok((listings, links)) => {
+                            win.show_work_hint(None, listings.is_empty());
+                            control.links.replace(links);
+                            win.render_workbenches(listings);
+                        }
+                        Err(error) => win.show_work_hint(Some(&error), false),
+                    }
                 }
                 if control.refresh_again.replace(false) {
                     win.refresh_workbenches();
@@ -427,7 +483,18 @@ impl SharprWindow {
             let count = gtk4::Label::new(Some(&listing.count.to_string()));
             count.add_css_class("caption");
             count.add_css_class("dim-label");
-            let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            // Laid out as a folder row (an empty triangle slot, a 16 px
+            // glyph, 8 px apart), so Work names line up with Folders and
+            // Buckets (D58).
+            let glyph = gtk4::Image::from_icon_name("sharpr-workbench-symbolic");
+            glyph.set_pixel_size(16);
+            let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            content.set_margin_start(8);
+            content.set_margin_end(8);
+            content.set_margin_top(3);
+            content.set_margin_bottom(3);
+            content.append(&crate::ui::sidebar::disclosure_slot());
+            content.append(&glyph);
             content.append(&label);
             content.append(&count);
             let target = workbench.id.to_variant();
@@ -532,6 +599,8 @@ impl SharprWindow {
         let generation = control.open_generation.get().wrapping_add(1);
         control.open_generation.set(generation);
         control.open_pending.set(true);
+        control.open_error.replace(None);
+        let bench_id = workbench.id;
         let scope = ViewScope::Workbench(workbench.id);
         self.retire_other_table_source(&scope);
         let preferred = preserve_selection
@@ -580,7 +649,13 @@ impl SharprWindow {
                 if win.imp().state.borrow().scope != scope || win.workbench_scope() != expected {
                     return;
                 }
+                // A failed read shows in the filmstrip as a failure, not as
+                // an empty Workbench.
                 let paths = result.unwrap_or_else(|error| {
+                    win.imp()
+                        .workbenches
+                        .open_error
+                        .replace(Some((bench_id, error.clone())));
                     win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                         "Could not open Workbench. {error}"
                     )));
@@ -660,7 +735,7 @@ impl SharprWindow {
     }
 
     fn choose_work_folder(&self, paths: Vec<PathBuf>, reason: String) {
-        let (sheet, content, buttons) = sheet(self, "Choose Work Folder");
+        let (sheet, content, buttons) = sheet(self, "work-folder", "Choose Work Folder");
         let explanation = gtk4::Label::new(Some(
             "Choose a Work folder inside an enabled local library root.",
         ));
@@ -676,27 +751,31 @@ impl SharprWindow {
         choose.add_css_class("suggested-action");
         buttons.append(&choose);
         let window = self.downgrade();
-        let sheet_weak = sheet.downgrade();
+        let form = sheet.clone();
         choose.connect_clicked(move |choose| {
-            let Some(sheet) = sheet_weak.upgrade() else {
+            let Some(parent) = window.upgrade() else {
                 return;
             };
+            // The native chooser sits over the window; the form stays mapped
+            // behind it through Select or Cancel.
             let chooser = gtk4::FileDialog::builder()
                 .title("Choose Work Folder")
+                .modal(true)
                 .build();
             let choose = choose.clone();
             let paths = paths.clone();
             let error = error.clone();
-            let sheet_weak = sheet.downgrade();
+            let sheet = form.clone();
             let window = window.clone();
-            chooser.select_folder(Some(&sheet), None::<&gio::Cancellable>, move |result| {
-                let (Some(win), Some(sheet), Some(root)) = (
-                    window.upgrade(),
-                    sheet_weak.upgrade(),
-                    result.ok().and_then(|file| file.path()),
-                ) else {
+            chooser.select_folder(Some(&parent), None::<&gio::Cancellable>, move |result| {
+                let (Some(win), Some(root)) =
+                    (window.upgrade(), result.ok().and_then(|file| file.path()))
+                else {
                     return;
                 };
+                if !sheet.is_open() {
+                    return;
+                }
                 let Ok(index) = win.workbench_index() else {
                     return;
                 };
@@ -706,7 +785,7 @@ impl SharprWindow {
                 let expected = scope.clone();
                 choose.set_sensitive(false);
                 let weak = win.downgrade();
-                let sheet_weak = sheet.downgrade();
+                let sheet = sheet.clone();
                 workbench_worker(
                     move || {
                         scope.choose_root()?;
@@ -714,11 +793,10 @@ impl SharprWindow {
                     },
                     move |result| {
                         choose.set_sensitive(true);
-                        let (Some(win), Some(sheet)) = (weak.upgrade(), sheet_weak.upgrade())
-                        else {
+                        let Some(win) = weak.upgrade() else {
                             return;
                         };
-                        if win.workbench_scope() != previous || !sheet.is_visible() {
+                        if win.workbench_scope() != previous || !sheet.is_open() {
                             return;
                         }
                         match result.and_then(|list| {
@@ -738,8 +816,7 @@ impl SharprWindow {
                 );
             });
         });
-        sheet.set_default_widget(Some(&choose));
-        sheet.present();
+        sheet.present(&choose, Some(choose.upcast_ref()));
     }
 
     fn present_send_picker(
@@ -748,7 +825,7 @@ impl SharprWindow {
         scope: workbench::Scope,
         listings: Vec<Listing>,
     ) {
-        let (sheet, content, buttons) = sheet(self, "Send to Work");
+        let (sheet, content, buttons) = sheet(self, SEND_TO_WORK, "Send to Work");
         let count = paths.len();
         let mut labels = vec!["New Workbench".to_string()];
         if count > 1 {
@@ -791,12 +868,13 @@ impl SharprWindow {
         picker.connect_selected_notify(move |_| update());
         entry.connect_changed(move |_| validate());
         let weak = self.downgrade();
-        let sheet_weak = sheet.downgrade();
+        let form = sheet.clone();
         let entry_c = entry.clone();
         send.connect_clicked(move |_| {
-            let (Some(win), Some(sheet)) = (weak.upgrade(), sheet_weak.upgrade()) else {
+            let Some(win) = weak.upgrade() else {
                 return;
             };
+            let sheet = &form;
             if win.workbench_scope() != scope {
                 sheet.close();
                 return;
@@ -819,13 +897,11 @@ impl SharprWindow {
             sheet.close();
             win.send_to_work(paths.clone(), scope.clone(), destination);
         });
-        sheet.set_default_widget(Some(&send));
-        sheet.present();
-        entry.grab_focus();
+        sheet.present(&send, Some(entry.upcast_ref()));
     }
 
     fn present_workbench_subfolder(&self, workbench: Workbench) {
-        let (sheet, content, buttons) = sheet(self, "Add Subfolder");
+        let (sheet, content, buttons) = sheet(self, "work-subfolder", "Add Subfolder");
         let entry = name_entry("Subfolder name");
         content.append(&entry);
         let create = gtk4::Button::with_label("Create");
@@ -836,12 +912,13 @@ impl SharprWindow {
         let validated = create.clone();
         entry.connect_changed(move |entry| validate_entry(entry, &error, &validated, true));
         let weak = self.downgrade();
-        let sheet_weak = sheet.downgrade();
+        let form = sheet.clone();
         let field = entry.clone();
         create.connect_clicked(move |_| {
-            let (Some(win), Some(sheet)) = (weak.upgrade(), sheet_weak.upgrade()) else {
+            let Some(win) = weak.upgrade() else {
                 return;
             };
+            let sheet = &form;
             let name = field.text();
             let Ok(name) = workbench::folder_name(name.as_str()) else {
                 return;
@@ -849,9 +926,7 @@ impl SharprWindow {
             sheet.close();
             win.add_workbench_subfolder(workbench.clone(), name.into());
         });
-        sheet.set_default_widget(Some(&create));
-        sheet.present();
-        entry.grab_focus();
+        sheet.present(&create, Some(entry.upcast_ref()));
     }
 
     pub(super) fn open_workbench_by_id(&self, id: i64) {
@@ -968,7 +1043,7 @@ impl SharprWindow {
     }
 
     fn present_send_home_sheet(&self, plan: workbench::SendHomePlan, scope: workbench::Scope) {
-        let (sheet, content, buttons) = sheet(self, "Send Home");
+        let (sheet, content, buttons) = sheet(self, SEND_HOME, "Send Home");
         let chosen_dest: Rc<RefCell<Option<PathBuf>>> =
             Rc::new(RefCell::new(plan.origin_folder.clone()));
 
@@ -1102,13 +1177,14 @@ impl SharprWindow {
         entry.connect_changed(move |_| on_change());
 
         {
-            let sheet_weak = sheet.downgrade();
+            let window = self.downgrade();
+            let form = sheet.clone();
             let chosen_dest = chosen_dest.clone();
             let dest_label = dest_label.clone();
             let on_pick = update_valid.clone();
             let initial = scope.library_roots.first().cloned();
             choose_dest.connect_clicked(move |_| {
-                let Some(sheet) = sheet_weak.upgrade() else {
+                let Some(parent) = window.upgrade() else {
                     return;
                 };
                 let dialog = gtk4::FileDialog::builder()
@@ -1121,7 +1197,12 @@ impl SharprWindow {
                 let chosen_dest = chosen_dest.clone();
                 let dest_label = dest_label.clone();
                 let on_pick = on_pick.clone();
-                dialog.select_folder(Some(&sheet), None::<&gio::Cancellable>, move |result| {
+                let form = form.clone();
+                // The form stays mapped behind the native chooser.
+                dialog.select_folder(Some(&parent), None::<&gio::Cancellable>, move |result| {
+                    if !form.is_open() {
+                        return;
+                    }
                     if let Ok(Some(path)) = result.map(|f| f.path()) {
                         dest_label.set_text(&format!("To {}", path.display()));
                         *chosen_dest.borrow_mut() = Some(path);
@@ -1132,14 +1213,15 @@ impl SharprWindow {
         }
 
         let weak = self.downgrade();
-        let sheet_weak = sheet.downgrade();
+        let form = sheet.clone();
         let field = entry.clone();
         let keep_both_btn = keep_both.clone();
         let chosen_dest_submit = chosen_dest.clone();
         send.connect_clicked(move |_| {
-            let (Some(win), Some(sheet)) = (weak.upgrade(), sheet_weak.upgrade()) else {
+            let Some(win) = weak.upgrade() else {
                 return;
             };
+            let sheet = &form;
             if win.workbench_scope() != scope {
                 sheet.close();
                 return;
@@ -1168,11 +1250,13 @@ impl SharprWindow {
             sheet.close();
             win.send_home(request);
         });
-        sheet.set_default_widget(Some(&send));
-        sheet.present();
-        entry.grab_focus();
+        sheet.present(&send, Some(entry.upcast_ref()));
     }
 }
+
+/// Host names of the two Work sheets, for tests and gates.
+pub(crate) const SEND_TO_WORK: &str = "send-to-work";
+pub(crate) const SEND_HOME: &str = "send-home";
 
 pub(super) fn workbench_name(workbench: &Workbench) -> &str {
     workbench
@@ -1183,51 +1267,125 @@ pub(super) fn workbench_name(workbench: &Workbench) -> &str {
         .unwrap_or_default()
 }
 
-pub(super) fn sheet(parent: &SharprWindow, title: &str) -> (gtk4::Window, gtk4::Box, gtk4::Box) {
-    let window = gtk4::Window::builder()
-        .title(title)
-        .transient_for(parent)
-        .modal(true)
-        .destroy_with_parent(true)
-        .resizable(false)
-        .default_width(420)
-        .build();
-    window.add_css_class("sharpr");
-    window.add_css_class("sharpr-mono-all");
-    window.add_css_class("sharpr-sheet");
-    let body = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    body.set_margin_top(12);
-    body.set_margin_bottom(12);
-    body.set_margin_start(12);
-    body.set_margin_end(12);
+/// A Work form (Send to Work, Send Home, Add Subfolder, …) in the window's
+/// in-window sheet host (D58): no separate window, the host's scrim, Tab
+/// containment, Escape and focus return, and its one modal gate. Enter
+/// presses the form's main button.
+#[derive(Clone)]
+pub(super) struct WorkSheet {
+    window: glib::WeakRef<SharprWindow>,
+    body: gtk4::Box,
+    name: &'static str,
+    title: String,
+}
+
+impl WorkSheet {
+    /// Whether this form is the sheet on screen.
+    pub(super) fn is_open(&self) -> bool {
+        let card = self
+            .window
+            .upgrade()
+            .and_then(|window| window.sheet_host())
+            .and_then(|host| host.card());
+        card.is_some_and(|card| self.body.parent().as_ref() == Some(card.upcast_ref()))
+    }
+
+    pub(super) fn close(&self) {
+        if self.is_open() {
+            if let Some(window) = self.window.upgrade() {
+                window.close_sheet();
+            }
+        }
+    }
+
+    /// Opens the form. `default` is pressed by Enter; `focus` (or the first
+    /// field) takes the keyboard.
+    pub(super) fn present(&self, default: &gtk4::Button, focus: Option<&gtk4::Widget>) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let mut sheet = crate::ui::sheet_host::Sheet::new(self.name, &self.title, &self.body);
+        sheet.initial_focus = focus.cloned();
+        let pressed = default.downgrade();
+        sheet.on_key = Some(Rc::new(move |key, modifiers| {
+            let enter = matches!(
+                key,
+                gdk4::Key::Return | gdk4::Key::KP_Enter | gdk4::Key::ISO_Enter
+            );
+            let plain = !modifiers.intersects(
+                gdk4::ModifierType::CONTROL_MASK
+                    | gdk4::ModifierType::ALT_MASK
+                    | gdk4::ModifierType::SHIFT_MASK,
+            );
+            match pressed.upgrade() {
+                Some(button) if enter && plain => {
+                    if button.is_sensitive() {
+                        button.emit_clicked();
+                    }
+                    glib::Propagation::Stop
+                }
+                _ => glib::Propagation::Proceed,
+            }
+        }));
+        // An entry's Enter activates the window's default widget.
+        let previous = window.default_widget().map(|widget| widget.downgrade());
+        let weak = window.downgrade();
+        sheet.on_closed = Some(Box::new(move || {
+            if let Some(window) = weak.upgrade() {
+                window.set_default_widget(previous.and_then(|w| w.upgrade()).as_ref());
+            }
+        }));
+        window.present_sheet(sheet);
+        window.set_default_widget(Some(default));
+    }
+}
+
+/// A Work form's parts: the sheet, its content column, and its button row
+/// (Cancel is already in it).
+pub(super) fn sheet(
+    parent: &SharprWindow,
+    name: &'static str,
+    title: &str,
+) -> (WorkSheet, gtk4::Box, gtk4::Box) {
+    let body = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    body.add_css_class("sharpr-work-sheet");
+    body.set_width_request(420);
+    // The Keys Sheet's bar: a dim word naming the form, Close Esc last.
+    let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    bar.add_css_class("sharpr-sheet-bar");
+    let heading = crate::ui::look::mode_word(&title.to_uppercase());
+    heading.set_xalign(0.0);
+    heading.set_hexpand(true);
+    bar.append(&heading);
+    let close = crate::ui::look::key_button("Close", &crate::ui::keys::cap("Escape"));
+    close.set_valign(gtk4::Align::Center);
+    close.set_tooltip_text(Some("Cancel (Esc)"));
+    bar.append(&close);
+    body.append(&bar);
+    let column = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    column.set_margin_top(12);
+    column.set_margin_bottom(12);
+    column.set_margin_start(12);
+    column.set_margin_end(12);
     let content = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     let buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     buttons.set_halign(gtk4::Align::End);
     let cancel = gtk4::Button::with_label("Cancel");
-    let weak = window.downgrade();
-    cancel.connect_clicked(move |_| {
-        if let Some(window) = weak.upgrade() {
-            window.close();
-        }
-    });
     buttons.append(&cancel);
-    body.append(&content);
-    body.append(&buttons);
-    window.set_child(Some(&body));
-    let keys = gtk4::EventControllerKey::new();
-    let weak = window.downgrade();
-    keys.connect_key_pressed(move |_, key, _, _| {
-        if key == gdk4::Key::Escape {
-            if let Some(window) = weak.upgrade() {
-                window.close();
-            }
-            glib::Propagation::Stop
-        } else {
-            glib::Propagation::Proceed
-        }
-    });
-    window.add_controller(keys);
-    (window, content, buttons)
+    column.append(&content);
+    column.append(&buttons);
+    body.append(&column);
+    let sheet = WorkSheet {
+        window: parent.downgrade(),
+        body,
+        name,
+        title: title.to_string(),
+    };
+    for button in [&cancel, &close] {
+        let sheet = sheet.clone();
+        button.connect_clicked(move |_| sheet.close());
+    }
+    (sheet, content, buttons)
 }
 
 fn name_entry(placeholder: &str) -> gtk4::Entry {

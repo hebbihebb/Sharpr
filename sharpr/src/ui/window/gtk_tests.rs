@@ -577,10 +577,11 @@ fn scoped_search_restores_folder_and_bucket_and_crop_dialog_renders() {
         );
     }
     for (theme, scheme) in [
-        ("light", libadwaita::ColorScheme::ForceLight),
+        ("light-desktop", libadwaita::ColorScheme::Default),
         ("dark", libadwaita::ColorScheme::ForceDark),
     ] {
         libadwaita::StyleManager::default().set_color_scheme(scheme);
+        assert_dark();
         for (width, height) in [(1600, 900), (1024, 600)] {
             window.set_default_size(width, height);
             pump_until(|| window.width() == width && window.height() == height);
@@ -1404,10 +1405,11 @@ fn export_formats_run_in_the_background() {
         .iter()
         .any(|p| p.is_visible() && p.has_css_class("sharpr-picker")));
     for (theme, scheme) in [
-        ("light", libadwaita::ColorScheme::ForceLight),
+        ("light-desktop", libadwaita::ColorScheme::Default),
         ("dark", libadwaita::ColorScheme::ForceDark),
     ] {
         libadwaita::StyleManager::default().set_color_scheme(scheme);
+        assert_dark();
         for (width, height) in [(1600, 900), (1024, 600)] {
             window.set_default_size(width, height);
             pump_until(|| window.width() == width && window.height() == height);
@@ -1862,10 +1864,11 @@ fn compare_narrows_five_images_to_one() {
             == 5
     });
     for (theme, scheme) in [
-        ("light", libadwaita::ColorScheme::ForceLight),
+        ("light-desktop", libadwaita::ColorScheme::Default),
         ("dark", libadwaita::ColorScheme::ForceDark),
     ] {
         libadwaita::StyleManager::default().set_color_scheme(scheme);
+        assert_dark();
         for (width, height) in [(1024, 600), (1600, 900)] {
             window.set_default_size(width, height);
             pump_until(|| window.width() == width && window.height() == height);
@@ -2783,10 +2786,11 @@ fn mode_headers_keep_choices_and_restore_search() {
     let page = window.imp().compare_page.borrow().clone().unwrap();
     let none = gdk4::ModifierType::empty();
     for (scheme, theme) in [
-        (libadwaita::ColorScheme::ForceLight, "light"),
+        (libadwaita::ColorScheme::Default, "light-desktop"),
         (libadwaita::ColorScheme::ForceDark, "dark"),
     ] {
         libadwaita::StyleManager::default().set_color_scheme(scheme);
+        assert_dark();
         for (width, height) in [(1024, 600), (1600, 900)] {
             window.set_default_size(width, height);
             window.enter_compare_mode(paths.clone());
@@ -3095,10 +3099,11 @@ fn preferences_and_shortcuts_share_the_main_window() {
     let out = root.join("screenshots");
     std::fs::create_dir_all(&out).unwrap();
     for (scheme, theme) in [
-        (libadwaita::ColorScheme::ForceLight, "light"),
+        (libadwaita::ColorScheme::Default, "light-desktop"),
         (libadwaita::ColorScheme::ForceDark, "dark"),
     ] {
         libadwaita::StyleManager::default().set_color_scheme(scheme);
+        assert_dark();
         for (width, height) in [(1024, 600), (1600, 900)] {
             window.set_default_size(width, height);
             settle(300);
@@ -3233,7 +3238,8 @@ fn interface_tour_screenshots() {
     libadwaita::init().unwrap();
     crate::register_resources();
     let style = libadwaita::StyleManager::default();
-    style.set_color_scheme(libadwaita::ColorScheme::ForceLight);
+    // A light desktop: the window still opens dark.
+    style.set_color_scheme(libadwaita::ColorScheme::Default);
     let mut settings = AppSettings::load();
     settings.libraries.clear();
     settings
@@ -3342,7 +3348,7 @@ fn interface_tour_screenshots() {
 
     // 01: the main window, full screen and small, both themes.
     viewer.reveal_chip();
-    shot("01-main-full-light");
+    shot("01-main-full-light-desktop");
     style.set_color_scheme(libadwaita::ColorScheme::ForceDark);
     shot("01-main-full-dark");
     window.unmaximize();
@@ -3350,8 +3356,9 @@ fn interface_tour_screenshots() {
     let small = std::time::Instant::now() + std::time::Duration::from_secs(3);
     pump_until(|| window.width() == 1024 || std::time::Instant::now() > small);
     shot("01-main-1024-dark");
-    style.set_color_scheme(libadwaita::ColorScheme::ForceLight);
-    shot("01-main-1024-light");
+    style.set_color_scheme(libadwaita::ColorScheme::Default);
+    assert_dark();
+    shot("01-main-1024-light-desktop");
     window.maximize();
     pump_until(|| window.is_maximized());
 
@@ -3422,7 +3429,8 @@ fn interface_tour_screenshots() {
     style.set_color_scheme(libadwaita::ColorScheme::ForceDark);
     page.imp().mode_buttons.borrow()[0].set_active(true);
     shot("04-compare-side-by-side-dark");
-    style.set_color_scheme(libadwaita::ColorScheme::ForceLight);
+    style.set_color_scheme(libadwaita::ColorScheme::Default);
+    assert_dark();
     page.close();
     pump_until(|| {
         window
@@ -3650,10 +3658,11 @@ fn repeat_bucket_and_expanding_info_preserve_originals() {
     settle(250);
     assert!(chip.is_info_open(), "keyboard/click info stays pinned");
     for (theme, scheme) in [
-        ("light", libadwaita::ColorScheme::ForceLight),
+        ("light-desktop", libadwaita::ColorScheme::Default),
         ("dark", libadwaita::ColorScheme::ForceDark),
     ] {
         libadwaita::StyleManager::default().set_color_scheme(scheme);
+        assert_dark();
         for (width, height) in [(1024, 600), (1600, 900)] {
             window.set_default_size(width, height);
             pump_until(|| window.width() == width && window.height() == height);
@@ -4033,10 +4042,11 @@ fn phase_nine_help_viewer_menu_and_theme_layouts() {
         assert!(window.has_css_class("sharpr-high-contrast"));
     }
     for (theme, scheme) in [
-        ("light", libadwaita::ColorScheme::ForceLight),
+        ("light-desktop", libadwaita::ColorScheme::Default),
         ("dark", libadwaita::ColorScheme::ForceDark),
     ] {
         style.set_color_scheme(scheme);
+        assert_dark();
         for (width, height) in [(1024, 600), (1600, 900)] {
             window.set_default_size(width, height);
             pump_until(|| window.width() == width && window.height() == height);
@@ -4390,6 +4400,7 @@ fn rename_from_the_menu_types_over_the_name_and_keeps_the_extension() {
     settle(200);
     screenshot(&window, &shots.join("rename-sheet-taken-dark.png"));
     style.set_color_scheme(libadwaita::ColorScheme::Default);
+    assert_dark();
     entry.set_text("");
     assert!(!rename.is_sensitive());
     // The chip turns back into text, selecting the extension to edit.
@@ -7326,12 +7337,7 @@ fn workbench_send_browse_subfolder_compare_and_undo() {
     window.present();
     pump_until(|| window.is_mapped() && window.app_state().borrow().library.image_count() == 1);
 
-    let find_sheet = |title: &str| {
-        gtk4::Window::list_toplevels()
-            .into_iter()
-            .filter_map(|child| child.downcast::<gtk4::Window>().ok())
-            .find(|child| child.is_visible() && child.title().as_deref() == Some(title))
-    };
+    let find_sheet = |name: &str| work_sheet(&window, name).filter(|card| card.is_mapped());
     let click = |parent: &gtk4::Widget, label: &str| {
         find_widgets::<gtk4::Button>(parent)
             .into_iter()
@@ -7342,25 +7348,48 @@ fn workbench_send_browse_subfolder_compare_and_undo() {
     // With the default outside this fixture, first use explains the choice.
     let viewer = window.imp().viewer.borrow().clone().unwrap();
     viewer.grab_focus();
+    let opener = focus_of(&window);
+    assert!(opener.is_some());
     assert!(window_shortcut(&window, "<Control><Shift>w"));
-    pump_until(|| find_sheet("Choose Work Folder").is_some());
-    find_sheet("Choose Work Folder").unwrap().close();
+    pump_until(|| find_sheet("work-folder").is_some());
+    // In the window (D58): the modal gate holds, Escape closes it and the
+    // focus goes back to the viewer.
+    assert!(window.has_modal_sheet());
+    assert!(!window.browse_live());
+    let host = window.sheet_host().unwrap();
+    assert_eq!(
+        host.handle_key(gdk4::Key::Escape, gdk4::ModifierType::empty()),
+        glib::Propagation::Stop
+    );
+    assert!(!host.is_open());
+    assert!(!window.has_modal_sheet());
+    assert_eq!(
+        focus_of(&window),
+        opener,
+        "the focus goes back to the opener"
+    );
     settings.set_workbench_root(&work).unwrap();
     // Wait for the in-memory Work root to follow the settings change.
     pump_until(|| window.workbench_scope().root == work);
     assert!(window_shortcut(&window, "<Control><Shift>w"));
-    pump_until(|| find_sheet("Send to Work").is_some());
-    let picker = find_sheet("Send to Work").unwrap();
+    pump_until(|| find_sheet(crate::ui::window::workbench_sidebar::SEND_TO_WORK).is_some());
+    let picker = find_sheet(crate::ui::window::workbench_sidebar::SEND_TO_WORK).unwrap();
+    // Window shortcuts stop at the sheet.
+    assert_eq!(
+        host.handle_key(
+            gdk4::Key::w,
+            gdk4::ModifierType::CONTROL_MASK | gdk4::ModifierType::SHIFT_MASK
+        ),
+        glib::Propagation::Stop
+    );
     let choices = find_widgets::<gtk4::DropDown>(picker.upcast_ref());
     choices[0].set_selected(1);
     let captures = root.with_extension("captures");
     std::fs::create_dir(&captures).unwrap();
-    screenshot_widget(
-        &picker,
-        picker.upcast_ref(),
-        &captures.join("send-picker.png"),
-    );
+    settle(150);
+    screenshot(&window, &captures.join("send-picker.png"));
     click(picker.upcast_ref(), "Move Image");
+    assert!(!host.is_open());
     let placed = work.join("Handmade/originals/Iceland.png");
     pump_until(|| placed.is_file() && !original.exists());
     assert_eq!(std::fs::read(&placed).unwrap(), bytes);
@@ -7433,11 +7462,16 @@ fn workbench_send_browse_subfolder_compare_and_undo() {
         Some(&window.selected_workbench().unwrap().id.to_variant()),
     )
     .unwrap();
-    let sheet = find_sheet("Add Subfolder").unwrap();
+    let sheet = find_sheet("work-subfolder").unwrap();
     let entry = find_widgets::<gtk4::Entry>(sheet.upcast_ref()).remove(0);
+    assert!(focus_of(&window).is_some_and(|f| f.is_ancestor(&entry)));
     entry.set_text("upscaled");
-    click(sheet.upcast_ref(), "Create");
+    // Enter in the name presses Create, the sheet's default.
+    find_widgets::<gtk4::Text>(entry.upcast_ref())
+        .remove(0)
+        .emit_by_name::<()>("activate", &[]);
     pump_until(|| work.join("Handmade/upscaled").is_dir());
+    assert!(!host.is_open());
     let undo = || {
         find_widgets::<gtk4::Button>(window.upcast_ref())
             .into_iter()
@@ -7595,14 +7629,10 @@ fn send_home_readout_link_reopen_and_undo() {
 
     // Trigger Send Home sheet on the winner.
     window.request_send_home_paths(vec![winner.clone()]);
-    let find_sheet = |title: &str| {
-        gtk4::Window::list_toplevels()
-            .into_iter()
-            .filter_map(|child| child.downcast::<gtk4::Window>().ok())
-            .find(|child| child.is_visible() && child.title().as_deref() == Some(title))
-    };
-    pump_until(|| find_sheet("Send Home").is_some());
-    let sheet = find_sheet("Send Home").unwrap();
+    let send_home = crate::ui::window::workbench_sidebar::SEND_HOME;
+    pump_until(|| work_sheet(&window, send_home).is_some_and(|card| card.is_mapped()));
+    let sheet = work_sheet(&window, send_home).unwrap();
+    assert!(window.has_modal_sheet());
     let same_name = find_widgets::<gtk4::CheckButton>(sheet.upcast_ref())
         .into_iter()
         .find(|check| {
@@ -7629,11 +7659,22 @@ fn send_home_readout_link_reopen_and_undo() {
     assert!(find_widgets::<gtk4::Label>(sheet.upcast_ref())
         .iter()
         .any(|label| label.tooltip_text().as_deref() == orig.to_str()));
-    let send_btn = find_widgets::<gtk4::Button>(sheet.upcast_ref())
-        .into_iter()
-        .find(|b| b.label().as_deref() == Some("Send Home"))
-        .unwrap();
-    send_btn.emit_clicked();
+    // Keep both previews live both ways.
+    keep_both.set_active(false);
+    assert!(note_says("Moves earlier winner"));
+    keep_both.set_active(true);
+    assert!(note_says("Keeps earlier winner"));
+    let shots = root.with_extension("captures");
+    std::fs::create_dir_all(&shots).unwrap();
+    settle(150);
+    screenshot(&window, &shots.join("send-home-sheet-1024.png"));
+    // Enter presses Send Home, the sheet's default, and the sheet closes.
+    let host = window.sheet_host().unwrap();
+    assert_eq!(
+        host.handle_key(gdk4::Key::Return, gdk4::ModifierType::empty()),
+        glib::Propagation::Stop
+    );
+    assert!(!host.is_open());
 
     let sent_home_path = orig.clone();
     pump_until(|| sent_home_path.is_file() && !winner.exists() && undo_btn().is_some());
@@ -7649,6 +7690,21 @@ fn send_home_readout_link_reopen_and_undo() {
     viewer.load_image(sent_home_path.clone());
     pump_until(|| viewer.linked_workbench_id().is_some());
     let linked_id = viewer.linked_workbench_id().unwrap();
+    // The readout's link (D58): `↗ Work/<name> · N images`, its key only
+    // while Info is open.
+    let chip = viewer.imp().metadata_chip.clone();
+    let link = chip.work_link_text().unwrap();
+    assert!(link.starts_with("↗ Work/Vestrahorn · "), "{link}");
+    assert!(
+        link.ends_with(" images") || link.ends_with(" 1 image"),
+        "{link}"
+    );
+    assert!(!chip.work_link_key_shown());
+    viewer.show_info();
+    pump_until(|| chip.is_info_open());
+    assert!(chip.work_link_key_shown());
+    viewer.hide_info();
+    assert!(!chip.work_link_key_shown());
 
     // One-key/action reopen jumps straight into the Workbench.
     window.open_workbench_by_id(linked_id);
@@ -8227,14 +8283,10 @@ fn workbench_table_groups_persists_saves_bucket_and_sends_home() {
     assert_eq!(stack.visible_child_name().as_deref(), Some("table"));
     assert_eq!(canvas.selection(), survivors);
     key(gdk4::Key::p, ctrl | shift);
-    let find_sheet = |title: &str| {
-        gtk4::Window::list_toplevels()
-            .into_iter()
-            .filter_map(|child| child.downcast::<gtk4::Window>().ok())
-            .find(|child| child.is_visible() && child.title().as_deref() == Some(title))
-    };
-    pump_until(|| find_sheet("Send Home").is_some());
-    let sheet = find_sheet("Send Home").unwrap();
+    let send_home = crate::ui::window::workbench_sidebar::SEND_HOME;
+    pump_until(|| work_sheet(&window, send_home).is_some_and(|card| card.is_mapped()));
+    let sheet = work_sheet(&window, send_home).unwrap();
+    assert!(window.has_modal_sheet());
     find_widgets::<gtk4::Button>(sheet.upcast_ref())
         .into_iter()
         .find(|b| b.label().as_deref() == Some("Send Home"))
@@ -9543,8 +9595,37 @@ fn phase4_window_with(
     (root, window)
 }
 
+/// Sharpr is dark only (D46, D58): asking for the desktop's (light)
+/// scheme, or any other, still leaves it dark.
+#[track_caller]
+fn assert_dark() {
+    let style = libadwaita::StyleManager::default();
+    assert_eq!(style.color_scheme(), libadwaita::ColorScheme::ForceDark);
+    assert!(
+        style.is_dark(),
+        "Sharpr stays dark under a light preference"
+    );
+}
+
 fn focus_of(window: &SharprWindow) -> Option<gtk4::Widget> {
     gtk4::prelude::GtkWindowExt::focus(window)
+}
+
+/// The in-window sheet named `name` (D58), as a mapped `.sharpr-sheet`
+/// card in the window's own host; never a separate window.
+fn work_sheet(window: &SharprWindow, name: &str) -> Option<gtk4::Box> {
+    let host = window.sheet_host()?;
+    let card = host.card().filter(|_| host.name() == Some(name))?;
+    assert!(card.has_css_class("sharpr-sheet"));
+    assert_eq!(card.root(), Some(window.clone().upcast()));
+    assert!(
+        !gtk4::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk4::Window>().ok())
+            .any(|w| w.is_visible() && w.transient_for().as_ref() == Some(window.upcast_ref())),
+        "Work forms are in the window, not a window of their own"
+    );
+    Some(card)
 }
 
 /// D58 Phase 4: Ctrl+? opens the Keys Sheet in the window, on the active
@@ -10132,5 +10213,597 @@ fn find_copies_trash_undo_restores_files_and_table_cards() {
     pump_until(|| copy.is_file() && window.retained_card_live(&copy) == Some(true));
     assert_eq!(std::fs::read(&copy).unwrap(), bytes);
     assert!(keep.is_file());
+    window.close();
+}
+
+/// Delivers a plain key to the window's capture-phase Browse Escape
+/// controller, as GTK does before any widget around the focus sees it.
+fn browse_escape_key(window: &SharprWindow) -> bool {
+    use glib::translate::IntoGlib;
+    let controllers = window.observe_controllers();
+    let controller = (0..controllers.n_items())
+        .filter_map(|i| {
+            controllers
+                .item(i)
+                .and_downcast::<gtk4::EventControllerKey>()
+        })
+        .find(|c| c.name().as_deref() == Some("sharpr-browse-escape"))
+        .expect("the Browse Escape controller is installed");
+    assert_eq!(
+        controller.propagation_phase(),
+        gtk4::PropagationPhase::Capture
+    );
+    controller.emit_by_name::<bool>(
+        "key-pressed",
+        &[
+            &gdk4::Key::Escape.into_glib(),
+            &0u32,
+            &gdk4::ModifierType::empty(),
+        ],
+    )
+}
+
+/// Average luminance (0–1) of a rendered widget's pixels in `area`
+/// (x, y, w, h as fractions of its size).
+fn rendered_luminance(
+    window: &SharprWindow,
+    widget: &gtk4::Widget,
+    area: (f64, f64, f64, f64),
+) -> f64 {
+    let node = render_node(widget).expect("a frame");
+    let texture = window.renderer().unwrap().render_texture(&node, None);
+    let (w, h) = (texture.width() as usize, texture.height() as usize);
+    let mut data = vec![0u8; w * h * 4];
+    texture.download(&mut data, w * 4);
+    let (x0, y0) = ((area.0 * w as f64) as usize, (area.1 * h as f64) as usize);
+    let (x1, y1) = (
+        ((area.0 + area.2) * w as f64) as usize,
+        ((area.1 + area.3) * h as f64) as usize,
+    );
+    let mut sum = 0.0_f64;
+    let mut count = 0.0_f64;
+    for y in y0..y1.min(h) {
+        for x in x0..x1.min(w) {
+            let p = &data[(y * w + x) * 4..][..4];
+            // Premultiplied B, G, R, A.
+            sum += (0.0722 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.2126 * f64::from(p[2]))
+                / 255.0;
+            count += 1.0;
+        }
+    }
+    sum / count.max(1.0)
+}
+
+/// D58 Phase 5: dark under a light desktop, the scope-aware search hint,
+/// honest per-scope empty, loading and failure states, the Work section's
+/// empty and unreadable lines, Browse Escape from the filmstrip ending Show
+/// Similar after Info, and one set of Selection Strip buttons.
+#[test]
+#[ignore = "requires isolated GSettings/data directories and an off-screen GTK session"]
+fn d58_phase5_states_hint_escape_strip_and_dark() {
+    use crate::ui::filmstrip::EmptyState;
+    let root = isolated_fixture("d58-phase5");
+    let mountains = root.join("Mountains");
+    let empty = root.join("Empty");
+    let work = root.join("Work");
+    for dir in [&mountains, &empty, &work] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let paths: Vec<PathBuf> = (0..3)
+        .map(|i| {
+            let path = mountains.join(format!("peak-{i}.png"));
+            image::RgbImage::from_pixel(320, 180, image::Rgb([40 + 60 * i as u8, 90, 160]))
+                .save(&path)
+                .unwrap();
+            path
+        })
+        .collect();
+    gtk4::init().unwrap();
+    libadwaita::init().unwrap();
+    crate::register_resources();
+    // A light desktop preference before the window exists.
+    let style = libadwaita::StyleManager::default();
+    style.set_color_scheme(libadwaita::ColorScheme::Default);
+    let mut settings = AppSettings::load();
+    settings.libraries.clear();
+    settings
+        .add_library("Phase 5", root.clone(), FolderMode::DrillDown)
+        .unwrap();
+    settings.set_workbench_root(&work).unwrap();
+    settings.set_active_library_last_folder(Some(mountains.clone()));
+    let app = libadwaita::Application::builder()
+        .application_id("io.github.hebbihebb.Sharpr.D58PhaseFiveTest")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = SharprWindow::new(&app);
+    window.set_default_size(1024, 600);
+    window.present();
+    let state = window.app_state();
+    pump_until(|| {
+        let state = state.borrow();
+        window.is_mapped()
+            && state.library.image_count() == 3
+            && !state.bucket_migration_pending
+            && state.scope == ViewScope::Folder(mountains.clone())
+    });
+    let filmstrip = window.imp().filmstrip.borrow().clone().unwrap();
+    let viewer = window.imp_viewer().unwrap();
+    let entry = window.imp().inline_search_entry.borrow().clone().unwrap();
+    let captures = root.with_extension("captures");
+    std::fs::create_dir_all(&captures).unwrap();
+
+    // Dark only: the light desktop and a later light request both leave
+    // Sharpr dark, and the top bar renders dark.
+    assert_dark();
+    style.set_color_scheme(libadwaita::ColorScheme::ForceLight);
+    assert_dark();
+    settle(200);
+    let header = window.imp().presentation_header.borrow().clone().unwrap();
+    let ink = rendered_luminance(&window, header.upcast_ref(), (0.0, 0.0, 1.0, 1.0));
+    assert!(ink < 0.35, "the top bar renders dark, luminance {ink}");
+    screenshot(&window, &captures.join("phase5-light-desktop-1024.png"));
+
+    // The search hint names the scope, or the whole library when ticked.
+    let placeholder = || entry.placeholder_text().unwrap_or_default().to_string();
+    pump_until(|| placeholder() == "Search Mountains: describe, or 4k png 16:9…");
+    let whole = window.imp().search_whole_library.borrow().clone().unwrap();
+    window.show_inline_search();
+    whole.set_active(true);
+    assert_eq!(
+        placeholder(),
+        "Search whole library: describe, or 4k png 16:9…"
+    );
+    whole.set_active(false);
+    assert_eq!(placeholder(), "Search Mountains: describe, or 4k png 16:9…");
+    window.close_browse_search();
+    pump_until(|| {
+        let state = state.borrow();
+        state.scope == ViewScope::Folder(mountains.clone()) && state.library.image_count() == 3
+    });
+    assert_eq!(
+        search_controller::search_placeholder(Some("An exceptionally long folder name")),
+        "Search An exceptiona…: describe, or 4k png 16:9…"
+    );
+
+    // Work: one quiet line while it has no Workbench, an error line when
+    // it can't be read, nothing once a Workbench is listed.
+    let sends = || window.work_hint();
+    pump_until(|| sends() == Some(("Ctrl+Shift+W sends images here".into(), false)));
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o000)).unwrap();
+    window.refresh_workbenches();
+    pump_until(|| {
+        sends().is_some_and(|(text, error)| error && text.starts_with("Work could not be read · "))
+    });
+    std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(work.join("Vestrahorn")).unwrap();
+    window.refresh_workbenches();
+    let sidebar = window.imp().sidebar.borrow().clone().unwrap();
+    let list = sidebar.imp().workbench_list.clone();
+    pump_until(|| sends().is_none() && list.row_at_index(0).is_some());
+    // Work rows line their names up with folder rows: same triangle slot,
+    // a 16 px glyph, 8 px apart.
+    let work_row = list.row_at_index(0).unwrap();
+    assert!(find_widgets::<gtk4::Image>(work_row.upcast_ref())
+        .iter()
+        .any(|image| image.icon_name().as_deref() == Some("sharpr-workbench-symbolic")));
+    let headings: Vec<String> = find_widgets::<gtk4::Box>(sidebar.upcast_ref())
+        .into_iter()
+        .filter(|b| b.has_css_class("sharpr-section-heading"))
+        .filter_map(|b| b.first_child().and_downcast::<gtk4::Label>())
+        .map(|label| {
+            assert!(!label.uses_markup(), "no bold markup on headings");
+            label.text().to_string()
+        })
+        .collect();
+    assert_eq!(headings, ["Folders", "Work", "Buckets"]);
+
+    // An empty Workbench says so, a read failure says that instead.
+    list.emit_by_name::<()>("row-activated", &[&work_row]);
+    pump_until(|| {
+        matches!(state.borrow().scope, ViewScope::Workbench(_))
+            && !window.imp().workbenches.open_pending.get()
+            && filmstrip.shows_empty_state()
+    });
+    assert_eq!(
+        filmstrip.empty_state(),
+        EmptyState::Empty {
+            title: "Vestrahorn is empty · files saved into its folders appear here".into(),
+            detail: None
+        }
+    );
+    assert_eq!(
+        placeholder(),
+        "Search Vestrahorn: describe, or 4k png 16:9…"
+    );
+    let bench = window.selected_workbench().unwrap().id;
+    window
+        .imp()
+        .workbenches
+        .open_error
+        .replace(Some((bench, "Permission denied".into())));
+    window.update_empty_title();
+    assert_eq!(
+        filmstrip.empty_state(),
+        EmptyState::Failed {
+            title: "Could not read Vestrahorn".into(),
+            detail: "Permission denied".into()
+        }
+    );
+    window.imp().workbenches.open_error.replace(None);
+
+    // An empty folder: loading, then empty, named.
+    let open = window.imp().open_folder_cb.borrow().clone().unwrap();
+    open(empty.clone());
+    pump_until(|| {
+        state.borrow().scope == ViewScope::Folder(empty.clone())
+            && window.imp().folder_open_pending.get().is_none()
+            && filmstrip.shows_empty_state()
+    });
+    assert_eq!(
+        filmstrip.empty_state(),
+        EmptyState::Empty {
+            title: "No images in Empty".into(),
+            detail: None
+        }
+    );
+
+    // An empty bucket asks for a drag, never Ctrl+B; a failed read says so.
+    let index = state.borrow().library_index.clone().unwrap();
+    let library_id = state.borrow().settings.active_library_id.clone().unwrap();
+    let bucket = index
+        .create_collection(&library_id, None, "Keepers", &[], None, None)
+        .unwrap();
+    window
+        .imp()
+        .refresh_sidebar_collections_cb
+        .borrow()
+        .as_ref()
+        .unwrap()();
+    pump_until(|| {
+        state
+            .borrow()
+            .collections
+            .iter()
+            .any(|row| row.id == bucket.id)
+    });
+    sidebar.emit_collection_selected(bucket.id);
+    pump_until(|| {
+        state.borrow().scope == ViewScope::Collection(bucket.id)
+            && window.imp().bucket_open_pending.get().is_none()
+            && filmstrip.shows_empty_state()
+    });
+    assert_eq!(
+        filmstrip.empty_state(),
+        EmptyState::Empty {
+            title: "Keepers is empty · drag images here".into(),
+            detail: None
+        }
+    );
+    settle(100);
+    screenshot(&window, &captures.join("phase5-empty-bucket-1024.png"));
+    window
+        .imp()
+        .bucket_open_error
+        .replace(Some((bucket.id, "database is locked".into())));
+    window.update_empty_title();
+    assert!(matches!(
+        filmstrip.empty_state(),
+        EmptyState::Failed { ref title, ref detail }
+            if title == "Could not read Keepers" && detail == "database is locked"
+    ));
+    window.imp().bucket_open_error.replace(None);
+
+    // Search: zero matches name the scope; without the visual index, the
+    // state says so rather than "empty".
+    open(mountains.clone());
+    pump_until(|| {
+        let state = state.borrow();
+        state.scope == ViewScope::Folder(mountains.clone()) && state.library.image_count() == 3
+    });
+    window.show_inline_search();
+    entry.set_text("-png ");
+    pump_until(|| state.borrow().library.image_count() == 0 && filmstrip.shows_empty_state());
+    assert!(matches!(
+        filmstrip.empty_state(),
+        EmptyState::Empty { ref title, .. } if title == "No matches in Mountains"
+    ));
+    if crate::visual_search::files::locate().is_err() {
+        entry.set_text("zzqxv");
+        pump_until(|| matches!(filmstrip.empty_state(), EmptyState::NoIndex { .. }));
+        assert_eq!(filmstrip.empty_state().title(), "No matches in Mountains");
+    }
+    window.close_browse_search();
+    pump_until(|| state.borrow().library.image_count() == 3);
+
+    // Browse Escape with the filmstrip focused: Info first, then Show
+    // Similar, then nothing more for Browse.
+    window.show_similar(paths[0].clone());
+    pump_until(|| window.browse_has_search() && window.imp().browse_snapshot.borrow().is_some());
+    filmstrip.take_focus();
+    pump_until(|| focus_of(&window).is_some_and(|f| f.is_ancestor(&filmstrip)));
+    viewer.show_info();
+    pump_until(|| viewer.imp().metadata_chip.is_info_open());
+    assert!(browse_escape_key(&window));
+    assert!(!viewer.imp().metadata_chip.is_info_open());
+    assert!(window.browse_has_search(), "Info goes first");
+    assert!(browse_escape_key(&window));
+    assert!(!window.browse_has_search());
+    pump_until(|| state.borrow().scope == ViewScope::Folder(mountains.clone()));
+    assert!(!browse_escape_key(&window), "nothing left for Browse");
+
+    // The Selection Strip: one Compare, one Table and one Esc button, at
+    // any width; a search keeps an explicit selection.
+    {
+        let mut st = state.borrow_mut();
+        st.selected_paths = paths.iter().cloned().collect();
+        st.selection_explicit = true;
+    }
+    filmstrip.refresh_multi_selection_visuals();
+    let strip = filmstrip.selection_strip().unwrap();
+    pump_until(|| strip.root.is_mapped() && strip.root.width() > 0);
+    let names = |strip: &crate::ui::filmstrip::SelectionStrip| {
+        find_widgets::<gtk4::Button>(strip.root.upcast_ref())
+            .into_iter()
+            .map(|button| button_text(&button))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&strip).len(), 3, "{:?}", names(&strip));
+    let inner = window
+        .imp()
+        .presentation_inner_split
+        .borrow()
+        .clone()
+        .unwrap();
+    settle(100);
+    screenshot(&window, &captures.join("phase5-strip-1024.png"));
+    let normal = (strip.shows_keycaps(), strip.count_text());
+    let (min, max) = (inner.min_sidebar_width(), inner.max_sidebar_width());
+    inner.set_min_sidebar_width(150.0);
+    inner.set_max_sidebar_width(170.0);
+    pump_until(|| !strip.shows_keycaps());
+    assert_eq!(names(&strip).len(), 3);
+    assert_eq!(strip.count_text(), "3");
+    inner.set_min_sidebar_width(min);
+    inner.set_max_sidebar_width(max);
+    pump_until(|| (strip.shows_keycaps(), strip.count_text()) == normal);
+    window.set_default_size(1920, 1080);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    pump_until(|| window.width() == 1920 || std::time::Instant::now() > deadline);
+    settle(300);
+    screenshot(&window, &captures.join("phase5-strip-wide.png"));
+    window.set_default_size(1024, 600);
+    pump_until(|| window.width() == 1024);
+    window.show_inline_search();
+    entry.set_text("peak");
+    pump_until(|| window.imp().browse_snapshot.borrow().is_some());
+    window.close_browse_search();
+    pump_until(|| state.borrow().library.image_count() == 3);
+    assert!(
+        state.borrow().selection_explicit,
+        "Search keeps the explicit selection"
+    );
+    assert_eq!(state.borrow().selected_paths.len(), 3);
+    pump_until(|| strip.root.is_mapped());
+    window.close();
+}
+
+/// D58 hand-off pictures: Browse in a Workbench with the Selection Strip,
+/// Table with Arrived and Map, Peek, the Keys Sheet from Table, and the
+/// in-window Send Home sheet, at 1024 × 600 and 1920 × 1080. Run it again
+/// with `ADW_DEBUG_HIGH_CONTRAST=1` for the high-contrast set (`-hc`).
+/// Pictures go to `SHARPR_SHOT_DIR`, else beside the fixtures.
+#[test]
+#[ignore = "requires isolated GSettings/data directories and an off-screen GTK session"]
+fn d58_final_screenshots() {
+    use crate::ui::table::canvas::CardMeta;
+    let root = isolated_fixture("d58-final");
+    let origin = root.join("Wallpapers");
+    let work = root.join("Work");
+    std::fs::create_dir_all(&origin).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    let palettes: [Palette; 4] = [
+        [[38, 65, 96], [190, 104, 68], [255, 198, 115], [22, 31, 46]],
+        [[10, 30, 40], [40, 160, 130], [190, 255, 220], [20, 30, 45]],
+        [[90, 60, 120], [250, 120, 80], [255, 210, 120], [35, 40, 75]],
+        [
+            [70, 140, 210],
+            [230, 200, 150],
+            [255, 245, 215],
+            [170, 100, 60],
+        ],
+    ];
+    let make = |path: &Path, i: usize| {
+        scene(1920, 1080, palettes[i % 4], i as f32 / 7.0)
+            .save(path)
+            .unwrap();
+    };
+    let original = origin.join("Vestrahorn.png");
+    make(&original, 0);
+    for (i, name) in ["Skogafoss.png", "Reynisfjara.png", "Kirkjufell.png"]
+        .iter()
+        .enumerate()
+    {
+        make(&origin.join(name), i + 1);
+    }
+    gtk4::init().unwrap();
+    libadwaita::init().unwrap();
+    crate::register_resources();
+    let mut settings = AppSettings::load();
+    settings.libraries.clear();
+    settings
+        .add_library("Iceland", root.clone(), FolderMode::DrillDown)
+        .unwrap();
+    settings.set_workbench_root(&work).unwrap();
+    settings.set_active_library_last_folder(Some(origin.clone()));
+    let app = libadwaita::Application::builder()
+        .application_id("io.github.hebbihebb.Sharpr.D58FinalShots")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = SharprWindow::new(&app);
+    window.set_default_size(1024, 600);
+    window.present();
+    let state = window.app_state();
+    pump_until(|| {
+        let state = state.borrow();
+        window.is_mapped() && state.library.image_count() == 4 && !state.bucket_migration_pending
+    });
+    let high = libadwaita::StyleManager::default().is_high_contrast();
+    let out = std::env::var("SHARPR_SHOT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| root.with_extension("final-shots"));
+    std::fs::create_dir_all(&out).unwrap();
+    let suffix = if high { "-hc" } else { "" };
+    let resize = |width: i32, height: i32| {
+        window.set_default_size(width, height);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        pump_until(|| {
+            (window.width() == width && window.height() == height)
+                || std::time::Instant::now() > deadline
+        });
+        settle(400);
+    };
+    let shot = |name: &str| {
+        let path = out.join(format!("{name}-{}{suffix}.png", window.width()));
+        screenshot(&window, &path);
+        eprintln!("D58 shot: {}", path.display());
+    };
+    let undo = || {
+        find_widgets::<gtk4::Button>(window.upcast_ref())
+            .into_iter()
+            .find(|b| button_text(b) == "Undo" && b.is_mapped())
+    };
+
+    // A Workbench with its original and three upscales.
+    window.send_to_work(
+        vec![original.clone()],
+        window.workbench_scope(),
+        crate::workbench::Destination::New("Vestrahorn".into()),
+    );
+    let in_orig = work.join("Vestrahorn/originals/Vestrahorn.png");
+    pump_until(|| in_orig.is_file() && !original.exists() && undo().is_some());
+    window.receipt_line().unwrap().dismiss_all();
+    let upscaled = work.join("Vestrahorn/upscaled");
+    std::fs::create_dir_all(&upscaled).unwrap();
+    let winners: Vec<PathBuf> = (0..3)
+        .map(|i| {
+            let path = upscaled.join(format!("vestrahorn-4x-{i}.png"));
+            make(&path, i + 4);
+            path
+        })
+        .collect();
+    std::fs::copy(&in_orig, &original).unwrap();
+    window.refresh_workbenches();
+    let sidebar = window.imp().sidebar.borrow().clone().unwrap();
+    let list = sidebar.imp().workbench_list.clone();
+    pump_until(|| list.row_at_index(0).is_some());
+    let row = list.row_at_index(0).unwrap();
+    list.emit_by_name::<()>("row-activated", &[&row]);
+    pump_until(|| {
+        let state = state.borrow();
+        matches!(state.scope, ViewScope::Workbench(_)) && state.library.image_count() == 4
+    });
+    pump_until(|| {
+        matches!(
+            window.work_path_kind(&winners[0]),
+            WorkPathKind::InWorkbench(_)
+        )
+    });
+    settle(1500);
+
+    // 1: Browse with three chosen on purpose.
+    let filmstrip = window.imp().filmstrip.borrow().clone().unwrap();
+    {
+        let mut st = state.borrow_mut();
+        st.selected_paths = winners.iter().cloned().collect();
+        st.selection_explicit = true;
+    }
+    filmstrip.refresh_multi_selection_visuals();
+    let strip = filmstrip.selection_strip().unwrap();
+    pump_until(|| strip.root.is_mapped());
+    settle(300);
+    shot("01-browse-work-strip");
+    resize(1920, 1080);
+    shot("01-browse-work-strip");
+    resize(1024, 600);
+    window.clear_explicit_selection();
+
+    // 2: Table with Arrived and Map, then Peek.
+    assert!(window_shortcut(&window, "<Alt>t"));
+    let table = window.table().unwrap();
+    let canvas = table.page.canvas.clone();
+    pump_until(|| canvas.width() > 600 && canvas.camera().is_some());
+    let arriving: Vec<PathBuf> = (0..2)
+        .map(|i| {
+            let path = upscaled.join(format!("arrived-{i}.png"));
+            make(&path, i + 2);
+            path
+        })
+        .collect();
+    table.page.push_arrived(
+        arriving
+            .iter()
+            .map(|path| (path.clone(), CardMeta::default()))
+            .collect(),
+    );
+    let none = gdk4::ModifierType::empty();
+    window.handle_mode_key(gdk4::Key::m, none);
+    settle(500);
+    shot("02-table-arrived-map");
+    resize(1920, 1080);
+    shot("02-table-arrived-map");
+    resize(1024, 600);
+    let tray = find_widgets::<gtk4::Box>(table.page.widget().upcast_ref())
+        .into_iter()
+        .find(|w| w.has_css_class("sharpr-arrived"))
+        .unwrap();
+    find_widgets::<gtk4::Button>(tray.upcast_ref())
+        .into_iter()
+        .find(|b| b.tooltip_text().as_deref() == arriving[0].to_str())
+        .unwrap()
+        .emit_clicked();
+    pump_until(|| canvas.peek_open() && canvas.peek_ready());
+    settle(400);
+    shot("02-table-peek");
+    window.handle_mode_key(gdk4::Key::Escape, none);
+    pump_until(|| !canvas.peek_open());
+
+    // 3: Keys from Table open on Table & Peek.
+    window.toggle_keys_sheet();
+    pump_until(|| {
+        window
+            .sheet_host()
+            .is_some_and(|host| host.name() == Some(crate::ui::keys_sheet::NAME))
+    });
+    settle(300);
+    shot("03-keys-from-table");
+    resize(1920, 1080);
+    shot("03-keys-from-table");
+    resize(1024, 600);
+    window.close_sheet();
+    window.exit_table();
+    pump_until(|| !window.table_active());
+
+    // 4: Send Home, in the window, with the original's name offered.
+    window.request_send_home_paths(vec![winners[0].clone()]);
+    let send_home = workbench_sidebar::SEND_HOME;
+    pump_until(|| work_sheet(&window, send_home).is_some_and(|card| card.is_mapped()));
+    let sheet = work_sheet(&window, send_home).unwrap();
+    find_widgets::<gtk4::CheckButton>(sheet.upcast_ref())
+        .into_iter()
+        .find(|check| {
+            check
+                .label()
+                .is_some_and(|name| name.starts_with("Use the original's name"))
+        })
+        .expect("the original is home, so its name is offered")
+        .set_active(true);
+    settle(300);
+    shot("04-send-home-sheet");
+    resize(1920, 1080);
+    shot("04-send-home-sheet");
+    window.close_sheet();
     window.close();
 }

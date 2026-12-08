@@ -287,7 +287,8 @@ impl SharprWindow {
 
     /// Several Workbenches could have made the edit: the user says which.
     fn choose_link_workbench(&self, finding: Finding) {
-        let (window, content, buttons) = workbench_sidebar::sheet(self, "Which Workbench?");
+        let (sheet, content, buttons) =
+            workbench_sidebar::sheet(self, "which-workbench", "Which Workbench?");
         let label = gtk4::Label::builder()
             .label(format!(
                 "“{}” could have come from more than one Workbench. Move “{}” to:",
@@ -314,19 +315,17 @@ impl SharprWindow {
         confirm.add_css_class("suggested-action");
         buttons.append(&confirm);
         let weak = self.downgrade();
-        let sheet = window.downgrade();
+        let form = sheet.clone();
+        let picked = list.clone();
         confirm.connect_clicked(move |_| {
             let Some(win) = weak.upgrade() else { return };
-            let Some(workbench) = finding.workbenches.get(list.selected() as usize) else {
+            let Some(workbench) = finding.workbenches.get(picked.selected() as usize) else {
                 return;
             };
-            if let Some(sheet) = sheet.upgrade() {
-                sheet.close();
-            }
+            form.close();
             win.link_original_to(finding.clone(), LinkTarget::Existing(workbench.clone()));
         });
-        window.set_default_widget(Some(&confirm));
-        window.present();
+        sheet.present(&confirm, Some(list.upcast_ref()));
     }
 
     fn link_original_to(&self, finding: Finding, target: LinkTarget) {

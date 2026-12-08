@@ -125,6 +125,8 @@ pub fn start(window: &SharprWindow, source: PathBuf, frame: Option<(f64, f64, f6
     window.imp().crop_request.set(request);
     window.imp().crop_preparing.set(true);
     let viewing = viewer.current_path();
+    // Whatever opened Crop gets the focus back when it closes.
+    let opener = gtk4::prelude::GtkWindowExt::focus(window).map(|focus| focus.downgrade());
     let (tx, rx) = async_channel::bounded(1);
     let worker_source = source.clone();
     std::thread::spawn(move || {
@@ -186,7 +188,18 @@ pub fn start(window: &SharprWindow, source: PathBuf, frame: Option<(f64, f64, f6
                     })
                 });
                 if let Some(paintable) = paintable {
-                    open(&window, source, dims, stamp, frame, viewer_view, paintable);
+                    open(
+                        &window,
+                        Opening {
+                            source,
+                            dims,
+                            stamp,
+                            frame,
+                            viewer_view,
+                            paintable,
+                            opener,
+                        },
+                    );
                 }
             }
             Err(error) => window.add_receipt(crate::ui::receipt::Receipt::new(&format!(
@@ -196,15 +209,28 @@ pub fn start(window: &SharprWindow, source: PathBuf, frame: Option<(f64, f64, f6
     });
 }
 
-fn open(
-    window: &SharprWindow,
+/// What Crop opens with, once its preparation is done.
+struct Opening {
     source: PathBuf,
     dims: (u32, u32),
     stamp: (u64, i64),
     frame: Option<(f64, f64, f64, f64)>,
     viewer_view: Option<ViewerView>,
     paintable: gdk4::Paintable,
-) {
+    /// The widget that had the focus when Crop was asked for.
+    opener: Option<glib::WeakRef<gtk4::Widget>>,
+}
+
+fn open(window: &SharprWindow, opening: Opening) {
+    let Opening {
+        source,
+        dims,
+        stamp,
+        frame,
+        viewer_view,
+        paintable,
+        opener,
+    } = opening;
     let Some(viewer) = window.imp_viewer() else {
         return;
     };
@@ -574,6 +600,7 @@ fn open(
                 } else {
                     window.return_from_table_crop();
                 }
+                return_focus(&window, opener.clone(), from_table);
             }
         })
     };
@@ -727,6 +754,43 @@ fn open(
         save: save_crop,
         close,
     }));
+}
+
+/// Gives the focus back to what opened Crop once the panels are back, or,
+/// if it has gone (a menu item, say), to the Table or the filmstrip.
+fn return_focus(
+    window: &SharprWindow,
+    opener: Option<glib::WeakRef<gtk4::Widget>>,
+    from_table: bool,
+) {
+    let window = window.downgrade();
+    glib::idle_add_local_once(move || {
+        let Some(window) = window.upgrade() else {
+            return;
+        };
+        // Another crop, a sheet or a dialog has the keys now.
+        if window.crop_session().is_some() || window.has_modal_sheet() {
+            return;
+        }
+        let restored = opener
+            .and_then(|weak| weak.upgrade())
+            .filter(|widget| {
+                widget.is_mapped()
+                    && widget.is_sensitive()
+                    && widget.ancestor(gtk4::Popover::static_type()).is_none()
+            })
+            .is_some_and(|widget| widget.grab_focus());
+        if restored {
+            return;
+        }
+        if from_table && window.focus_table_canvas() {
+            return;
+        }
+        let filmstrip = window.imp().filmstrip.borrow().clone();
+        if let Some(filmstrip) = filmstrip {
+            filmstrip.take_focus();
+        }
+    });
 }
 
 /// Zooms by `factor` with the image pixel under `at` staying under it.

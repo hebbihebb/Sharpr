@@ -33,16 +33,20 @@ The tokens live in `sharpr/data/style.css`. New CSS uses token names, never colo
 | `--sharpr-text`, `-2`, `-3` | white at 0.92 / 0.70 / 0.60 | Main, secondary and dim text over images. Chrome on the window background uses `alpha(currentColor, …)` until Sharpr is dark only (item 36) |
 | `--sharpr-hairline` | `alpha(currentColor, 0.10)` | Under bars, between panes |
 | `--sharpr-hover`, `--sharpr-press` | `alpha(currentColor, 0.06)` / `0.12` | List rows, flat buttons |
-| `--sharpr-accent`, `-bg`, `-fg` | Libadwaita's accent, for now (aliases) | Selection, current item, focus, chips, the marked value |
+| `--sharpr-accent`, `-bg`, `-fg` | Libadwaita's accent, for now (aliases) | Selection, current item, chips, the marked value |
+| `--sharpr-focus` | `--sharpr-accent` | The 1 px keyboard-focus outline (2 px high-contrast accent in high contrast) |
+| `--sharpr-pill-bg` | `rgba(0, 0, 0, 0.55)` | Small pills over images: filmstrip index, Compare halves |
+| `--sharpr-hint-bg` | `rgba(16, 16, 18, 0.72)` | Floating key hints over the canvas |
 | `--sharpr-warning` | `#f0a83a` | The below-4K hint and other cautions |
-| Error | Libadwaita's error colour, for now | Negative chips, failures |
+| `--sharpr-error` | Libadwaita's error colour, for now (alias) | Negative chips, failures, error empty states |
+| `--sharpr-hc-bg`, `--sharpr-hc-fg` | black, white | High-contrast surfaces and text; no other colour literals in high-contrast rules |
 | Bucket colours | `palette.rs` | A bucket's own colour, its dots and pills |
 
-Still to define as tokens: the window and sidebar surfaces, error, and success. When Libadwaita's accent goes, only the `--sharpr-accent` aliases change.
+Still to define as tokens: the window and sidebar surfaces, and success. When Libadwaita's accent and error colours go, only the `--sharpr-accent` and `--sharpr-error` aliases change. Sharpr forces the dark scheme at start (`look::force_dark`) and reverts any later light preference; high contrast is still followed.
 
 ### Shape and size
 
-- **Corners:** `--sharpr-radius` 4 px for buttons, entries, rows, cells, window controls, and the readout. Chips use 3 px. Popovers use 8 px.
+- **Corners:** `--sharpr-radius` 4 px for buttons, entries, rows, cells, square window controls (hairline on hover), and the readout. Chips use 3 px. Popovers use 8 px.
 - **Spacing:** a 2 px step, used mostly at 2, 4, 6, 8 and 12 px. Tight is the default.
 - **Heights:** top bars 42 px, with one hairline running straight across every column. Buttons 26 px. Chips 22 px. Sidebar rows 24 px, menu rows 26 px, picker rows 28–34 px, sheet rows 40 px.
 - **Smallest window:** 1024 × 600 logical pixels. Every screen must work at that size.
@@ -66,13 +70,14 @@ Each pattern lists where it lives today. Build new UI from these. If a pattern i
 | --- | --- | --- |
 | **Top bar** | One flat 42 px bar per column, hairline below: an empty bar over the sidebar; the sidebar toggle, `Table Alt+T` entry, and Sort and Filter over the filmstrip; search centred over the viewer. Modes (Table, Compare, Replace, Crop) swap their controls into the viewer's bar (D28, D58) with a 1 px accent hairline, a dim mode word + source identity while the sidebar is hidden, and `Done Esc` (or `Save Copy Enter`) last before chrome | `headerbar.sharpr-top`, `ui/window/mode_header.rs` |
 | **Selection strip** | A 26 px footer at the base of the filmstrip shown only when 2+ images are explicitly selected (`N selected · Compare · Table · Esc`), keeping headers and the viewer canvas completely stationary (D58) | `.sharpr-selection-strip`, `ui/filmstrip.rs` |
-| **Sidebar** | Narrow and tight, for jumping rather than reading: 24 px rows, unified dim 11 px section headings, aligned row icons, counts in the mono caption | `.sharpr-sidebar`, `ui/sidebar.rs` |
+| **Sidebar** | Narrow and tight, for jumping rather than reading: 24 px rows, unified dim 11 px section headings (never bold) with at most one 20 px trailing icon button, aligned filled symbolic row icons, counts in the mono caption, a dim hint line for an empty or unreadable section | `.sharpr-sidebar`, `.sharpr-section-heading`, `.sharpr-sidebar-hint`, `ui/sidebar.rs` |
+| **Empty state** | A scoped monospace line at the top of the filmstrip that names the place and says what to do (`No images in Wallpapers`, `Vestrahorn is empty · files saved into its folders appear here`); loading, failed reads and a missing index are distinct states, never an empty result | `.sharpr-empty-state`, `filmstrip::EmptyState` |
 | **Filmstrip cell** | A thumbnail with a faint tile while loading, the selection as a 2 px accent outline, small index and bucket pills | `.sharpr-filmstrip`, `.multi-selected`, `.sharpr-thumbnail-loading` |
 | **Readout card** | The corner pill on the canvas: one line (resolution · format, Below 4K, buckets) that shows while the pointer moves and expands into Info on hover; click or Ctrl+I pins it (D18) | `.metadata-osd`, `ui/metadata_chip.rs` |
 | **Chip** | A small square-cornered tag in the mono face, tinted with the accent (negative: the error colour), with × to remove; its label can turn back into text | `.sharpr-filter-chip`, Rename's extension chip |
 | **Menu** | A compact popover menu: 26 px rows, 4 px padding, ordered Look → Judge/Make → Keep → Work → File → Remove | `popover.menu` |
 | **Picker** | A popover for a quick choice (bucket, folder, Table Arrange/Pile), dismissed by clicking away | `popover.sharpr-picker` |
-| **Sheet** | A focused editing surface in the main window with its own close control, focus containment, and Escape (Rename, D40; Keys Sheet; Send to Work; Send Home; Preferences; Export) | `.sharpr-sheet`, `ui/window/rename_sheet.rs`, `ui/keys_sheet.rs` |
+| **Sheet** | A focused editing surface in the main window with its own close control, focus containment, and Escape (Rename, D40; Keys Sheet; Send to Work; Send Home; Preferences; Export). Host sheets have a bar with the dim mode word and `Close Esc`, and Enter submits the default button | `.sharpr-sheet`, `ui/sheet_host.rs`, `ui/window/rename_sheet.rs`, `ui/keys_sheet.rs`, `workbench_sidebar::sheet` |
 | **Keys sheet** | A mode-aware, instant-filterable monospace keyboard reference driven by `ui/keys.rs`, opening directly on the active mode's section and replacing `AdwShortcutsDialog` (D58) | `ui/keys.rs`, `ui/keys_sheet.rs` |
 | **Peek HUD** | An accessible on-image bottom bar during Table Peek combining filename, dimensions, zoom pills (`Fit 100 200 400`), step buttons, and `Esc` close (D58) | `ui/table_page.rs`, `ui/table/canvas.rs` |
 | **Key hints** | A line of keys floating at the bottom of the canvas, only where keys aren't shown on controls (crop zoom/pan/drag) | `.sharpr-keys`, `.sharpr-keys-osd` |
