@@ -1,7 +1,7 @@
 //! Queries behind the outside-move check and the search cues, each reading a
 //! whole table once, and the pairs the user chose to keep both of.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use rusqlite::params;
@@ -126,6 +126,71 @@ impl LibraryIndex {
             params![path_to_string(path), hash],
         )?;
         Ok(())
+    }
+
+    /// Fingerprints needed to label search results for `work`: every cached
+    /// row inside `work` (range scan on the primary key), plus the `shown`
+    /// rows when `work` or `has_records` can actually match one.
+    pub fn search_cue_fingerprints(
+        &self,
+        work: &Path,
+        shown: &[PathBuf],
+        has_records: bool,
+    ) -> rusqlite::Result<HashMap<String, (u64, i64, String)>> {
+        let conn = self.conn()?;
+        let mut prefix = path_to_string(work);
+        if !prefix.ends_with('/') {
+            prefix.push('/');
+        }
+        let mut end = prefix.clone();
+        end.pop();
+        end.push('0'); // ASCII 0x30 immediately follows '/' (0x2F).
+        let mut map = HashMap::new();
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT path, file_size, mtime_ns, hash
+                 FROM file_fingerprints
+                 WHERE path >= ?1 AND path < ?2",
+            )?;
+            let rows = stmt.query_map(params![&prefix, &end], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    (
+                        row.get::<_, i64>(1)? as u64,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                    ),
+                ))
+            })?;
+            for row in rows {
+                let (path, value) = row?;
+                map.insert(path, value);
+            }
+        }
+        if map.is_empty() && !has_records {
+            return Ok(map);
+        }
+        let mut stmt = conn.prepare_cached(
+            "SELECT file_size, mtime_ns, hash
+             FROM file_fingerprints
+             WHERE path = ?1",
+        )?;
+        for path in shown {
+            let key = path_to_string(path);
+            if map.contains_key(&key) {
+                continue;
+            }
+            if let Ok(value) = stmt.query_row([&key], |row| {
+                Ok((
+                    row.get::<_, i64>(0)? as u64,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            }) {
+                map.insert(key, value);
+            }
+        }
+        Ok(map)
     }
 
     /// "Keep both": never ask about these two pictures in `folder` again.
