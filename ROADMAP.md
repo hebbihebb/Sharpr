@@ -64,8 +64,7 @@ A brief states **Goal** (what must work), **Done when** (the evidence that ends 
 | --- | --- | --- |
 | 21 | Split `SharprWindow::setup` and `filmstrip::build_ui`, piecemeal. Three extractions merged (`setup` about 2,050 → 1,465 lines); paused for a planning session with the user before any filmstrip work | Opus medium |
 | 24 | Non-UTF-8 paths. **Skipped for now by the user, October 19, 2026** | Opus high |
-| 36 | Dark only (D46): Sharpr always runs dark whatever the desktop's setting; light-mode-only CSS and code paths go, high contrast stays; the off-screen GTK screenshots drop their light captures | Sonnet low |
-| 37 | Leave Libadwaita, piece by piece (D46): inventory what Libadwaita still provides (toasts with Undo, confirmation dialogs, split views and breakpoints, sheets and rows, the style manager, accent and high contrast) and propose, with the user, the order and the Sharpr component that replaces each; each replacement then becomes its own row. Toasts carry trash and move Undo, so their replacement keeps every Undo path working | Opus medium |
+| 37 | Finish leaving Libadwaita, piece by piece (D46, D58): item 36 (dark only), toasts (`ReceiptLine`), `AdwShortcutsDialog` (`KeysSheet`), filmstrip `AdwStatusPage` (`EmptyState`) and Work modal sheets (`SheetHost`) shipped in D58. Remaining Libadwaita parts to replace one by one: Preferences, Export/Rename dialogs, confirmation alerts, split views/breakpoints, and StyleManager high-contrast hook | Opus medium |
 
 ## Item Briefs
 
