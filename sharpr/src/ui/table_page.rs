@@ -5,10 +5,12 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib};
 
-use crate::table::board::Hit;
+use crate::table::board::Hit as MenuHit;
 use crate::ui::look::{key_button, key_label};
 use crate::ui::table::canvas::{BarState, CardMeta, TableCanvas};
 use crate::ui::window::mode_header::ModeControls;
+
+mod peek_hud;
 
 /// Files that appeared in the board's source while it was open, waiting
 /// to be placed: a quiet tray in the canvas corner, hidden when empty.
@@ -16,6 +18,9 @@ struct ArrivedTray {
     root: gtk4::Box,
     heading: gtk4::ToggleButton,
     list: gtk4::Box,
+    place: gtk4::Button,
+    place_pile: gtk4::Button,
+    canvas: glib::WeakRef<TableCanvas>,
     items: RefCell<Vec<(PathBuf, CardMeta)>>,
 }
 
@@ -115,7 +120,13 @@ impl TablePage {
             let weak = canvas.downgrade();
             pile.set_create_popup_func(move |_| {
                 if let Some(canvas) = weak.upgrade() {
-                    fill_pile_menu(&pile_menu, &canvas.bar_state());
+                    let bar = canvas.bar_state();
+                    fill_pile_menu(
+                        &pile_menu,
+                        bar.pile_folded,
+                        bar.compare,
+                        bucket_ready(&canvas),
+                    );
                 }
             });
         }
@@ -168,43 +179,55 @@ impl TablePage {
         done.set_tooltip_text(Some("Back to Browse (Esc)"));
         header.end.append(&done);
 
-        let weak = canvas.downgrade();
-        let menu = gtk4::GestureClick::new();
-        menu.set_button(3);
-        menu.connect_pressed(move |gesture, _, x, y| {
-            let Some(canvas) = weak.upgrade() else { return };
-            if canvas.peek_open() || canvas.focus_at((x, y)) == Hit::Empty {
-                return;
-            }
-            gesture.set_state(gtk4::EventSequenceState::Claimed);
-            canvas.grab_focus();
-            Self::context_menu(&canvas, (x as i32, y as i32));
-        });
-        canvas.add_controller(menu);
-
-        let arrived = Rc::new(ArrivedTray::new());
+        let arrived = Rc::new(ArrivedTray::new(&canvas));
         root.add_overlay(&arrived.root);
-        {
-            let weak = canvas.downgrade();
+        for button in [1, 3] {
+            let click = gtk4::GestureClick::new();
+            click.set_button(button);
+            // Claim the drawn header button before the canvas's drag and
+            // double-click controllers see a press.
+            click.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            let weak_canvas = canvas.downgrade();
             let tray = Rc::downgrade(&arrived);
-            let place = gtk4::Button::with_label("Place on board");
-            place.add_css_class("flat");
-            place.connect_clicked(move |_| {
-                let (Some(canvas), Some(tray)) = (weak.upgrade(), tray.upgrade()) else {
+            click.connect_pressed(move |gesture, _, x, y| {
+                let (Some(canvas), Some(tray)) = (weak_canvas.upgrade(), tray.upgrade()) else {
                     return;
                 };
-                let items = tray.items.take();
-                tray.render();
-                let count = canvas.place_arrived(items);
-                if count > 0 {
-                    canvas.show_status(format!(
-                        "Placed {count} arrived {}",
-                        if count == 1 { "image" } else { "images" }
-                    ));
+                if canvas.peek_open() {
+                    return;
                 }
+                let anchor = if button == 1 {
+                    let Some(anchor) = canvas.pile_menu_at((x, y)) else {
+                        return;
+                    };
+                    anchor
+                } else {
+                    gdk::Rectangle::new(x as i32, y as i32, 1, 1)
+                };
+                gesture.set_state(gtk4::EventSequenceState::Claimed);
+                let hit = canvas.focus_at((x, y));
                 canvas.grab_focus();
+                Self::context_menu(&canvas, hit, anchor, tray.items.borrow().len());
             });
-            arrived.root.append(&place);
+            canvas.add_controller(click);
+        }
+        for (button, as_pile) in [(&arrived.place, false), (&arrived.place_pile, true)] {
+            let tray = Rc::downgrade(&arrived);
+            button.connect_clicked(move |_| {
+                if let Some(tray) = tray.upgrade() {
+                    tray.place(as_pile);
+                }
+            });
+        }
+        let peek = peek_hud::PeekHud::new(&root, &canvas);
+        {
+            let tray = Rc::downgrade(&arrived);
+            canvas.set_peek_handler(Rc::new(move |state| {
+                if let Some(tray) = tray.upgrade() {
+                    tray.update_visibility(state.is_some());
+                }
+                peek.update(state);
+            }));
         }
 
         let page = Self {
@@ -321,14 +344,18 @@ impl TablePage {
 
     /// Drops files that left (deleted or moved outside) from the tray.
     pub fn remove_arrived(&self, paths: &[PathBuf]) {
-        self.arrived
-            .items
-            .borrow_mut()
-            .retain(|(path, _)| !paths.contains(path));
-        self.arrived.render();
+        let changed = {
+            let mut items = self.arrived.items.borrow_mut();
+            let before = items.len();
+            items.retain(|(path, _)| !paths.contains(path));
+            before != items.len()
+        };
+        if changed {
+            self.canvas.remove_peek_arrivals(paths);
+            self.arrived.render();
+        }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // Item 48 and the GTK tests.
     pub fn arrived_count(&self) -> usize {
         self.arrived.items.borrow().len()
     }
@@ -345,11 +372,8 @@ impl TablePage {
     }
 
     /// Places everything in the tray, as its button does.
-    #[cfg_attr(not(test), allow(dead_code))] // Item 48 and the GTK tests.
     pub fn place_all_arrived(&self) -> usize {
-        let items = self.arrived.items.take();
-        self.arrived.render();
-        self.canvas.place_arrived(items)
+        self.arrived.place(false)
     }
 
     /// Save Pile as Bucket…: a small sheet over the canvas with the name
@@ -508,76 +532,142 @@ impl TablePage {
     }
 
     pub fn keyboard_menu(&self) {
-        Self::context_menu(
-            &self.canvas,
-            (self.canvas.width() / 2, self.canvas.height() / 2),
-        );
+        let (hit, anchor) = self.canvas.focused_menu_hit();
+        Self::context_menu(&self.canvas, hit, anchor, self.arrived_count());
     }
 
-    fn context_menu(canvas: &TableCanvas, (x, y): (i32, i32)) {
+    fn context_menu(canvas: &TableCanvas, hit: MenuHit, anchor: gdk::Rectangle, arrived: usize) {
         let menu = gio::Menu::new();
-        if let Some(pid) = canvas.focused_pile() {
-            let folded = canvas
-                .snapshot(|board, _| board.pile(pid).is_some_and(|pile| pile.folded))
-                .unwrap_or(false);
-            append(&menu, "Zoom to pile", "win.table-fit-selection", "F");
-            append(
-                &menu,
-                if folded { "Unfold pile" } else { "Fold pile" },
-                "win.table-fold",
-                "c",
-            );
-            append(&menu, "Explode Pile", "win.table-explode", "<Shift>g");
-            append(&menu, "Rename pile…", "win.table-rename", "F2");
-            append(
-                &menu,
-                "Save Pile as Bucket…",
-                "win.table-save-pile-bucket",
-                "<Control>b",
-            );
-        } else if canvas.focused_path().is_some() {
-            append(&menu, "Peek", "win.table-peek", "space");
-            if canvas
-                .root()
-                .and_downcast::<super::window::SharprWindow>()
-                .is_some_and(|win| win.table_can_send_home(&canvas.selection()))
-            {
-                append(&menu, "Send Home…", "win.send-home", "<Control><Shift>p");
+        match hit {
+            MenuHit::Empty => {
+                let layout = gio::Menu::new();
+                append(&layout, "Fit All", "win.table-fit-all", "0");
+                append(&layout, "Tidy", "win.table-tidy", "t");
+                let bar = canvas.bar_state();
+                if bar.loose >= 2 {
+                    append(
+                        &layout,
+                        "Auto-Group Loose Cards",
+                        "win.table-auto-group",
+                        "a",
+                    );
+                }
+                if bar.piles > 0 {
+                    append(&layout, "Explode All Piles", "win.table-explode-all", "");
+                }
+                menu.append_section(None, &layout);
+
+                let view = gio::Menu::new();
+                if arrived > 0 {
+                    append(
+                        &view,
+                        &format!("Place Arrived ({arrived})"),
+                        "win.table-place-arrived",
+                        "",
+                    );
+                }
+                append(&view, "Map", "win.table-map", "m");
+                menu.append_section(None, &view);
+
+                let close = gio::Menu::new();
+                append(&close, "Done", "win.table", "Escape");
+                menu.append_section(None, &close);
             }
-            append(&menu, "Crop Copy…", "win.table-crop", "<Control><Shift>g");
-            append(&menu, "Rename…", "win.table-rename", "F2");
-            append(
-                &menu,
-                "Show Similar",
-                "win.table-similar",
-                "<Control><Shift>s",
-            );
-            append(&menu, "Move to Trash", "win.table-trash", "Delete");
-        }
-        let count = canvas.selection().len();
-        if (2..=50).contains(&count) {
-            append(
-                &menu,
-                &format!("Compare {count}"),
-                "win.table-compare",
-                "<Control><Shift>c",
-            );
-        }
-        if menu.n_items() == 0 {
-            return;
+            MenuHit::Pile(id) => {
+                if let Some((folded, live)) = canvas
+                    .snapshot(|board, _| {
+                        let pile = board.pile(id)?;
+                        Some((
+                            pile.folded,
+                            pile.members.iter().filter(|&&id| board.is_live(id)).count(),
+                        ))
+                    })
+                    .flatten()
+                {
+                    fill_pile_menu(&menu, folded, live, bucket_ready(canvas));
+                }
+            }
+            MenuHit::Card(id) => {
+                if !canvas
+                    .snapshot(|board, _| board.is_live(id))
+                    .unwrap_or(false)
+                {
+                    return;
+                }
+                let paths = canvas.selection();
+                let count = paths.len();
+                let look = gio::Menu::new();
+                append(&look, "Peek", "win.table-peek", "space");
+                if (2..=50).contains(&count) {
+                    append(
+                        &look,
+                        &format!("Compare {count}"),
+                        "win.table-compare",
+                        "<Control><Shift>c",
+                    );
+                }
+                if count == 1 {
+                    append(
+                        &look,
+                        "Show Similar",
+                        "win.table-similar",
+                        "<Control><Shift>s",
+                    );
+                    append(&look, "Crop Copy…", "win.table-crop", "<Control><Shift>g");
+                }
+                menu.append_section(None, &look);
+
+                if count > 0 && bucket_ready(canvas) {
+                    let keep = gio::Menu::new();
+                    append(
+                        &keep,
+                        "Add to Bucket…",
+                        "win.table-add-to-bucket",
+                        "<Control>b",
+                    );
+                    menu.append_section(None, &keep);
+                }
+                if count == 1 {
+                    let file = gio::Menu::new();
+                    if canvas
+                        .root()
+                        .and_downcast::<super::window::SharprWindow>()
+                        .is_some_and(|win| win.table_can_send_home(&paths))
+                    {
+                        append(&file, "Send Home…", "win.send-home", "<Control><Shift>p");
+                    }
+                    append(&file, "Rename…", "win.table-rename", "F2");
+                    menu.append_section(None, &file);
+                }
+                if count > 0 {
+                    let remove = gio::Menu::new();
+                    let label = if count == 1 {
+                        "Move to Trash".into()
+                    } else {
+                        format!("Move {count} to Trash")
+                    };
+                    append(&remove, &label, "win.table-trash", "Delete");
+                    menu.append_section(None, &remove);
+                }
+            }
         }
 
         let popover = gtk4::PopoverMenu::from_model(Some(&menu));
         popover.set_parent(canvas);
-        popover.set_pointing_to(Some(&gdk::Rectangle::new(x, y, 1, 1)));
+        popover.set_pointing_to(Some(&anchor));
         popover.connect_closed(|popover| {
-            glib::idle_add_local_once({
-                let popover = popover.clone();
-                move || popover.unparent()
-            });
+            let popover = popover.clone();
+            glib::idle_add_local_once(move || popover.unparent());
         });
         popover.popup();
     }
+}
+
+fn bucket_ready(canvas: &TableCanvas) -> bool {
+    canvas
+        .root()
+        .and_downcast::<super::window::SharprWindow>()
+        .is_some_and(|win| win.table_bucket_ready())
 }
 
 /// Arrange ▾ (D58): bulk layout tools; their keys work on the canvas too.
@@ -616,28 +706,28 @@ fn fill_arrange_menu(menu: &gio::Menu, bar: &BarState) {
 }
 
 /// Pile ▾ (D58): everything for the focused pile, reachable at any zoom.
-fn fill_pile_menu(menu: &gio::Menu, bar: &BarState) {
+fn fill_pile_menu(menu: &gio::Menu, folded: bool, count: usize, bucket_ready: bool) {
     menu.remove_all();
     let look = gio::Menu::new();
     append(&look, "Zoom to Pile", "win.table-fit-selection", "f");
     append(
         &look,
-        if bar.pile_folded { "Unfold" } else { "Fold" },
+        if folded { "Unfold" } else { "Fold" },
         "win.table-fold",
         "c",
     );
     append(&look, "Rename Pile…", "win.table-rename", "F2");
     menu.append_section(None, &look);
     let keep = gio::Menu::new();
-    if bar.can_compare() {
+    if (2..=50).contains(&count) {
         append(
             &keep,
-            &format!("Compare Pile ({})", bar.compare),
+            &format!("Compare Pile ({count})"),
             "win.table-compare",
             "<Control><Shift>c",
         );
     }
-    if bar.compare > 0 {
+    if count > 0 && bucket_ready {
         append(
             &keep,
             "Save Pile as Bucket…",
@@ -662,13 +752,13 @@ fn append(menu: &gio::Menu, label: &str, action: &str, key: &str) {
 }
 
 impl ArrivedTray {
-    fn new() -> Self {
+    fn new(canvas: &TableCanvas) -> Self {
         let root = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         root.add_css_class("sharpr-arrived");
         root.set_halign(gtk4::Align::End);
-        root.set_valign(gtk4::Align::End);
+        root.set_valign(gtk4::Align::Start);
         root.set_margin_end(12);
-        root.set_margin_bottom(12);
+        root.set_margin_top(12);
         root.set_visible(false);
         let heading = gtk4::ToggleButton::new();
         heading.add_css_class("flat");
@@ -680,39 +770,127 @@ impl ArrivedTray {
             let list = list.clone();
             heading.connect_toggled(move |toggle| list.set_visible(toggle.is_active()));
         }
+
+        let place = gtk4::Button::new();
+        place.add_css_class("flat");
+        place.set_tooltip_text(Some("Place the arrived images on the table"));
+        let place_pile = gtk4::Button::new();
+        place_pile.add_css_class("flat");
+        place_pile.set_tooltip_text(Some("Place the arrived images together in one pile"));
+        let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        actions.append(&place);
+        actions.append(&place_pile);
         root.append(&heading);
         root.append(&list);
+        root.append(&actions);
         Self {
             root,
             heading,
             list,
+            place,
+            place_pile,
+            canvas: canvas.downgrade(),
             items: RefCell::new(Vec::new()),
         }
     }
 
-    fn render(&self) {
+    fn update_visibility(&self, peek: bool) {
+        let empty = self.items.borrow().is_empty();
+        if empty
+            && self.root.is_visible()
+            && self
+                .root
+                .root()
+                .and_then(|root| root.focus())
+                .is_some_and(|focus| focus.is_ancestor(&self.root))
+        {
+            if let Some(canvas) = self.canvas.upgrade() {
+                canvas.grab_focus();
+            }
+        }
+        self.root.set_visible(!empty && !peek);
+    }
+
+    fn place(self: &Rc<Self>, as_pile: bool) -> usize {
+        let Some(canvas) = self.canvas.upgrade() else {
+            return 0;
+        };
+        if canvas.peek_open() {
+            return 0;
+        }
+        let items = self.items.take();
+        self.render();
+        let count = canvas.place_arrived(items, as_pile);
+        if count > 0 {
+            let message = match (as_pile, count) {
+                (true, 2..) => format!("Placed {count} arrived images as a pile · Ctrl+Z to undo"),
+                (_, 1) => "Placed 1 arrived image".into(),
+                _ => format!("Placed {count} arrived images"),
+            };
+            canvas.show_status(message);
+            canvas.grab_focus();
+        }
+        count
+    }
+
+    fn render(self: &Rc<Self>) {
+        let peek = self
+            .canvas
+            .upgrade()
+            .is_some_and(|canvas| canvas.peek_open());
+        self.update_visibility(peek);
         let items = self.items.borrow();
-        self.root.set_visible(!items.is_empty());
-        self.heading
-            .set_label(&format!("Arrived ({})", items.len()));
+        let count = items.len();
+        self.heading.set_label(&format!("Arrived ({count})"));
+        self.place.set_label(&format!("Place All ({count})"));
+        self.place.set_sensitive(count > 0);
+        self.place_pile
+            .set_label(&format!("Place as Pile ({count})"));
+        self.place_pile.set_visible(count >= 2);
+        self.place_pile.set_sensitive(count >= 2);
+        if self
+            .list
+            .root()
+            .and_then(|root| root.focus())
+            .is_some_and(|focus| focus.is_ancestor(&self.list))
+        {
+            self.heading.grab_focus();
+        }
         while let Some(child) = self.list.first_child() {
             self.list.remove(&child);
         }
         for (path, _) in items.iter().take(TRAY_NAMES) {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
             let label = gtk4::Label::new(Some(&name));
             label.set_xalign(0.0);
             label.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
             label.set_max_width_chars(28);
-            label.add_css_class("caption");
-            label.set_tooltip_text(Some(&path.to_string_lossy()));
-            self.list.append(&label);
+            let row = gtk4::Button::new();
+            row.add_css_class("flat");
+            row.add_css_class("sharpr-arrived-row");
+            row.set_child(Some(&label));
+            row.update_property(&[gtk4::accessible::Property::Label(&format!("Peek {name}"))]);
+            row.set_tooltip_text(Some(&path.to_string_lossy()));
+            let tray = Rc::downgrade(self);
+            let path = path.clone();
+            row.connect_clicked(move |_| {
+                if let Some(tray) = tray.upgrade() {
+                    if let Some(canvas) = tray.canvas.upgrade() {
+                        let arrivals = tray
+                            .items
+                            .borrow()
+                            .iter()
+                            .map(|(path, _)| path.clone())
+                            .collect();
+                        canvas.peek_arrived(path.clone(), arrivals);
+                        canvas.grab_focus();
+                    }
+                }
+            });
+            self.list.append(&row);
         }
-        if items.len() > TRAY_NAMES {
-            let more = gtk4::Label::new(Some(&format!("and {} more", items.len() - TRAY_NAMES)));
+        if count > TRAY_NAMES {
+            let more = gtk4::Label::new(Some(&format!("and {} more", count - TRAY_NAMES)));
             more.set_xalign(0.0);
             more.add_css_class("caption");
             more.add_css_class("dim-label");

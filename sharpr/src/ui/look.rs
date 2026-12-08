@@ -89,15 +89,17 @@ pub fn gdk_color((r, g, b, a): crate::palette::Ink) -> gdk::RGBA {
     gdk::RGBA::new(r as f32, g as f32, b as f32, a as f32)
 }
 
+pub const HIGH_CONTRAST_CLASS: &str = "sharpr-high-contrast";
+
 pub fn install(widget: &impl IsA<gtk4::Widget>) {
     super::fonts::install(widget);
     with_style(|_| {});
     let style = libadwaita::StyleManager::default();
     let update = |widget: &gtk4::Widget, high: bool| {
         if high {
-            widget.add_css_class("sharpr-high-contrast");
+            widget.add_css_class(HIGH_CONTRAST_CLASS);
         } else {
-            widget.remove_css_class("sharpr-high-contrast");
+            widget.remove_css_class(HIGH_CONTRAST_CLASS);
         }
     };
     update(widget.as_ref(), style.is_high_contrast());

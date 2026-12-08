@@ -1140,6 +1140,16 @@ impl Board {
         })
     }
 
+    /// The arrivals are already live and loose. Record just the layout
+    /// change, so Undo leaves all of them on the table.
+    pub fn place_arrived_as_pile(&mut self, ids: &[CardId]) -> Option<PileId> {
+        if ids.len() < 2 {
+            return None;
+        }
+        self.checkpoint_named("Place Arrived as Pile");
+        self.group(ids)
+    }
+
     fn drop_onto_loose(&mut self, target: CardId, ids: &[CardId]) -> Dropped {
         self.order.push(Item::Card(target));
         self.rerank();
@@ -1257,24 +1267,80 @@ impl Board {
     /// cone and are scored by distance along the direction plus 2.4 times
     /// the distance across it (canvas-design.md §7.4).
     pub fn neighbor(&self, from: CardId, dir: Direction) -> Option<CardId> {
-        let origin = self.cards[from as usize].rect.center();
-        self.cards
+        match self.keyboard_neighbor(Some(Item::Card(from)), (0.0, 0.0), dir, false)? {
+            Item::Card(id) => Some(id),
+            Item::Pile(_) => None,
+        }
+    }
+
+    pub fn item_focus_rect(&self, item: Item) -> Option<Rect> {
+        match item {
+            Item::Card(id) => self.is_shown(id).then(|| self.card(id).rect),
+            Item::Pile(id) => {
+                let frame = self.pile(id)?.frame;
+                Some(Rect::new(
+                    frame.x,
+                    frame.y,
+                    frame.w,
+                    super::layout::PILE_HEAD_H,
+                ))
+            }
+        }
+    }
+
+    /// Arrows can move between cards and pile headers. When extending a
+    /// card selection, only shown cards are candidates.
+    pub fn keyboard_neighbor(
+        &self,
+        from: Option<Item>,
+        center: (f64, f64),
+        dir: Direction,
+        include_piles: bool,
+    ) -> Option<Item> {
+        let origin = from.and_then(|item| self.item_focus_rect(item));
+        let cards = self.live_cards().filter_map(|id| {
+            let item = Item::Card(id);
+            Some((item, self.item_focus_rect(item)?))
+        });
+        let piles = self
+            .piles
             .iter()
-            .enumerate()
-            .filter(|&(id, _)| id as u32 != from && self.is_shown(id as CardId))
-            .filter_map(|(id, card)| {
-                let (cx, cy) = card.rect.center();
-                let (dx, dy) = (cx - origin.0, cy - origin.1);
-                let (along, across) = match dir {
-                    Direction::Right => (dx, dy),
-                    Direction::Left => (-dx, dy),
-                    Direction::Down => (dy, dx),
-                    Direction::Up => (-dy, dx),
+            .filter(|pile| include_piles && self.pile_has_live_cards(pile))
+            .filter_map(|pile| {
+                let item = Item::Pile(pile.id);
+                Some((item, self.item_focus_rect(item)?))
+            });
+        cards
+            .chain(piles)
+            .filter(|(item, _)| Some(*item) != from)
+            .filter_map(|(item, rect)| {
+                let (cx, cy) = rect.center();
+                let Some(origin) = origin else {
+                    return Some(((cx - center.0).hypot(cy - center.1), item));
                 };
-                (along > 1.0 && across.abs() <= along).then(|| (along + 2.4 * across.abs(), id))
+                let (ox, oy) = origin.center();
+                let (dx, dy) = (cx - ox, cy - oy);
+                // Along the perpendicular axis a pile header is a strip,
+                // so Up can reach it from every card in the top row.
+                let lateral = |a: f64, b: f64, origin_span: f64, target_span: f64| {
+                    let span = match (from, item) {
+                        (Some(Item::Pile(_)), Item::Pile(_)) => origin_span + target_span,
+                        (Some(Item::Pile(_)), _) => origin_span,
+                        (_, Item::Pile(_)) => target_span,
+                        _ => 0.0,
+                    };
+                    ((a - b).abs() - span / 2.0).max(0.0)
+                };
+                let (along, across) = match dir {
+                    Direction::Right => (dx, lateral(cy, oy, origin.h, rect.h)),
+                    Direction::Left => (-dx, lateral(cy, oy, origin.h, rect.h)),
+                    Direction::Down => (dy, lateral(cx, ox, origin.w, rect.w)),
+                    Direction::Up => (-dy, lateral(cx, ox, origin.w, rect.w)),
+                };
+                (along > 1.0 && across <= along).then_some((along + 2.4 * across, item))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, id)| id as u32)
+            .map(|(_, item)| item)
     }
 
     /// The card nearest the world point `at`.
@@ -1593,6 +1659,28 @@ mod tests {
         assert_eq!((b.card(2).rect.x, b.card(2).rect.y), (900.0, 40.0));
         assert_eq!((b.card(new).rect.x, b.card(new).rect.y), (1200.0, 40.0));
         assert_eq!(b.len(), 4);
+    }
+
+    #[test]
+    fn place_arrived_as_pile_undo_and_redo_keep_restored_and_new_cards() {
+        let mut b = board(3);
+        let restored_path = PathBuf::from("/work/restored.png");
+        b.set_path(2, restored_path.clone());
+        let mut saved = b.saved_layout();
+        saved.cards.retain(|card| card.id != 2);
+        assert_eq!(b.apply_saved(saved), vec![2]);
+        b.place(2, (100.0, 400.0));
+        let new = b.add_card("/work/new.png".into(), (1920, 1080), (400.0, 400.0));
+        let before = b.saved_layout();
+        let pile = b.place_arrived_as_pile(&[2, new]).unwrap();
+        assert_eq!(b.pile(pile).unwrap().members, [2, new]);
+        let after = b.saved_layout();
+        assert_eq!(b.undo().as_deref(), Some("Place Arrived as Pile"));
+        assert_eq!(b.saved_layout(), before);
+        assert!(b.is_live(2) && b.is_live(new));
+        assert!(!b.can_undo());
+        assert_eq!(b.redo().as_deref(), Some("Place Arrived as Pile"));
+        assert_eq!(b.saved_layout(), after);
     }
 
     #[test]

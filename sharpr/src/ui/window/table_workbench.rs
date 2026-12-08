@@ -823,17 +823,34 @@ impl SharprWindow {
 
     /// Save Pile as Bucket… (D53): an explicit, one-way snapshot of the
     /// focused pile's files into a new bucket.
+    pub(crate) fn table_bucket_ready(&self) -> bool {
+        self.table_index().is_some()
+    }
+
+    pub(super) fn table_add_to_bucket(&self) {
+        let Some(table) = self.table_for_action() else {
+            return;
+        };
+        let canvas = &table.page.canvas;
+        if canvas.peek_open() || canvas.focused_pile().is_some() || !self.table_bucket_ready() {
+            return;
+        }
+        let (_, anchor) = canvas.focused_menu_hit();
+        self.pick_buckets_for_paths(canvas.selection(), Some((canvas.upcast_ref(), anchor)));
+    }
+
     pub(super) fn table_save_pile_bucket(&self) {
         let Some(table) = self.table_for_action() else {
             return;
         };
+        if table.page.canvas.peek_open() || !self.table_bucket_ready() {
+            return;
+        }
         let pile = table
             .page
             .canvas
             .snapshot(|board, _| {
-                let pid = board
-                    .pile_focus
-                    .or_else(|| board.focus.and_then(|id| board.card(id).pile))?;
+                let pid = board.pile_focus?;
                 let pile = board.pile(pid)?;
                 let paths: Vec<PathBuf> = pile
                     .members

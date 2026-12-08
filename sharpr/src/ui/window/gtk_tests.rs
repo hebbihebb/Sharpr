@@ -9045,5 +9045,462 @@ fn d58_workbench_table_entry_and_truthful_badge() {
     assert_eq!(table.page.badge_text(), "saved");
     assert_eq!(table.page.source_text(), "Work/Vestrahorn");
     window.exit_table();
+
+    // A fresh open starts the load worker. Edit before yielding to GTK so
+    // the worker's reply cannot win the race on a fast machine.
+    window.leave_table_for_scope_change();
+    entry.emit_clicked();
+    assert!(window.table_active());
+    assert_eq!(table.page.badge_text(), "loading…");
+    let edited = canvas
+        .with_board(|board| {
+            let id = board.id_for(&paths[0]).unwrap();
+            board.move_cards(&[id], 733.0, 419.0);
+            board.card(id).rect
+        })
+        .unwrap();
+    pump_until(|| table.page.badge_text() == "session");
+    let current_rect = || {
+        canvas
+            .snapshot(|board, _| board.card(board.id_for(&paths[0]).unwrap()).rect)
+            .unwrap()
+    };
+    assert_eq!(current_rect(), edited);
+    assert_eq!(index.workbench_board(id).unwrap().as_ref(), Some(&stored));
+    window.exit_table();
+    assert_eq!(index.workbench_board(id).unwrap().as_ref(), Some(&stored));
+    entry.emit_clicked();
+    assert!(window.table_active());
+    assert_eq!(table.page.badge_text(), "session");
+    assert_eq!(current_rect(), edited);
+    window.exit_table();
+    window.close();
+}
+
+#[test]
+#[ignore = "requires isolated GSettings/data directories and an off-screen GTK session"]
+fn d58_table_arrivals_peek_menus_and_keyboard_targets() {
+    use crate::table::{board::Hit, camera::Camera, geom::Rect, layout::PILE_HEAD_H};
+    use crate::ui::table::canvas::CardMeta;
+
+    let root = isolated_fixture("d58-table-craft");
+    std::fs::create_dir_all(&root).unwrap();
+    let file = |name: &str, phase| {
+        let path = root.join(name);
+        scene(
+            960,
+            540,
+            [[38, 65, 96], [190, 104, 68], [255, 198, 115], [22, 31, 46]],
+            phase as f32 / 5.0,
+        )
+        .save(&path)
+        .unwrap();
+        path
+    };
+    let a = file("a.png", 0);
+    let b = file("b.png", 1);
+    gtk4::init().unwrap();
+    libadwaita::init().unwrap();
+    crate::register_resources();
+    let mut settings = AppSettings::load();
+    settings.libraries.clear();
+    settings
+        .add_library("Table", root.clone(), FolderMode::TopLevel)
+        .unwrap();
+    settings.set_active_library_last_folder(Some(root.clone()));
+    let app = libadwaita::Application::builder()
+        .application_id("io.github.hebbihebb.Sharpr.D58TableCraftTest")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = SharprWindow::new(&app);
+    window.set_default_size(1024, 600);
+    window.present();
+    let state = window.app_state();
+    pump_until(|| {
+        let state = state.borrow();
+        window.is_mapped() && state.library.image_count() == 2 && !state.bucket_migration_pending
+    });
+    let index = state.borrow().library_index.clone().unwrap();
+    let library_id = state.borrow().settings.active_library_id.clone().unwrap();
+    let bucket = index
+        .create_collection(&library_id, None, "Picked card", &[], None, None)
+        .unwrap();
+    window
+        .imp()
+        .refresh_sidebar_collections_cb
+        .borrow()
+        .as_ref()
+        .unwrap()();
+    pump_until(|| {
+        state
+            .borrow()
+            .collections
+            .iter()
+            .any(|row| row.id == bucket.id)
+    });
+
+    assert!(window_shortcut(&window, "<Alt>t"));
+    let table = window.table().unwrap();
+    let canvas = &table.page.canvas;
+    let surface = table.page.widget();
+    pump_until(|| canvas.width() > 900 && canvas.camera().is_some_and(|c| c != Camera::default()));
+    let first = file("arrived-one.png", 2);
+    let second = file("arrived-two.png", 3);
+    let arriving = [first.clone(), second.clone()];
+    table.page.push_arrived(
+        arriving
+            .iter()
+            .map(|path| (path.clone(), CardMeta::default()))
+            .collect(),
+    );
+    let tray = find_widgets::<gtk4::Box>(surface.upcast_ref())
+        .into_iter()
+        .find(|w| w.has_css_class("sharpr-arrived"))
+        .unwrap();
+    let hud = find_widgets::<gtk4::Box>(surface.upcast_ref())
+        .into_iter()
+        .find(|w| w.has_css_class("sharpr-peek-hud"))
+        .unwrap();
+    let button = |within: &gtk4::Widget, label: &str| {
+        find_widgets::<gtk4::Button>(within)
+            .into_iter()
+            .find(|button| button.label().as_deref() == Some(label))
+            .unwrap()
+    };
+    let row = |path: &Path| {
+        find_widgets::<gtk4::Button>(tray.upcast_ref())
+            .into_iter()
+            .find(|button| button.tooltip_text().as_deref() == path.to_str())
+            .unwrap()
+    };
+    let key = |key, modifiers| window.handle_mode_key(key, modifiers);
+    let stop = |keyval, modifiers| assert_eq!(key(keyval, modifiers), glib::Propagation::Stop);
+    let focus = || gtk4::prelude::GtkWindowExt::focus(&window);
+    let none = gdk4::ModifierType::empty();
+    let ctrl = gdk4::ModifierType::CONTROL_MASK;
+    let shift = gdk4::ModifierType::SHIFT_MASK;
+    stop(gdk4::Key::m, none);
+    pump_until(|| tray.width() > 0);
+    let bounds = tray.compute_bounds(canvas).unwrap();
+    let tray_rect = Rect::new(
+        bounds.x().into(),
+        bounds.y().into(),
+        bounds.width().into(),
+        bounds.height().into(),
+    );
+    let map = Rect::new(
+        f64::from(canvas.width()) - 170.0,
+        f64::from(canvas.height()) - 112.0,
+        158.0,
+        100.0,
+    );
+    let status = Rect::new(12.0, f64::from(canvas.height()) - 34.0, 300.0, 34.0);
+    assert_eq!(tray_rect.y, 12.0);
+    assert!(!tray_rect.intersects(&map) && !tray_rect.intersects(&status));
+
+    let captures = root.with_extension("captures");
+    std::fs::create_dir_all(&captures).unwrap();
+    let caption = find_widgets::<gtk4::Label>(hud.upcast_ref())
+        .into_iter()
+        .find(|label| label.has_css_class("sharpr-peek-caption"))
+        .unwrap();
+    row(&first).emit_clicked();
+    assert!(canvas.peek_open() && !tray.is_visible() && hud.is_visible());
+    pump_until(|| canvas.peek_ready() && hud.width() > 0);
+    assert_eq!(caption.text().as_str(), "arrived-one.png · 960×540");
+    let prev = button(hud.upcast_ref(), "‹");
+    let next = button(hud.upcast_ref(), "›");
+    let fit = button(hud.upcast_ref(), "Fit");
+    let zoom = button(hud.upcast_ref(), "200%");
+    assert!(!prev.is_sensitive() && next.is_sensitive() && fit.has_css_class("active-zoom"));
+    let control = zoom.compute_bounds(surface).unwrap();
+    let picked = surface
+        .pick(
+            f64::from(control.x() + control.width() / 2.0),
+            f64::from(control.y() + control.height() / 2.0),
+            gtk4::PickFlags::DEFAULT,
+        )
+        .unwrap();
+    assert!(picked == *zoom.upcast_ref::<gtk4::Widget>() || picked.is_ancestor(&zoom));
+    let hud_bounds = hud.compute_bounds(surface).unwrap();
+    assert_eq!(
+        surface
+            .pick(
+                f64::from(hud_bounds.x() + 2.0),
+                f64::from((hud_bounds.y() - 12.0).max(2.0)),
+                gtk4::PickFlags::DEFAULT
+            )
+            .as_ref(),
+        Some(canvas.upcast_ref::<gtk4::Widget>()),
+        "the peek canvas outside the HUD bar stays targetable"
+    );
+    stop(gdk4::Key::Left, none);
+    assert_eq!(caption.text().as_str(), "arrived-one.png · 960×540");
+    next.emit_clicked();
+    pump_until(|| canvas.peek_ready());
+    assert_eq!(caption.text().as_str(), "arrived-two.png · 960×540");
+    assert!(prev.is_sensitive() && !next.is_sensitive());
+    stop(gdk4::Key::Left, none);
+    pump_until(|| canvas.peek_ready());
+    assert_eq!(caption.text().as_str(), "arrived-one.png · 960×540");
+
+    assert!(zoom.grab_focus());
+    assert_eq!(key(gdk4::Key::space, none), glib::Propagation::Proceed);
+    assert_eq!(key(gdk4::Key::Return, none), glib::Propagation::Proceed);
+    zoom.emit_clicked();
+    assert!(canvas.peek_open() && zoom.has_css_class("active-zoom"));
+    assert_eq!(key(gdk4::Key::Tab, none), glib::Propagation::Proceed);
+    assert!(window.child_focus(gtk4::DirectionType::TabForward));
+    assert_ne!(focus().as_ref(), Some(zoom.upcast_ref()));
+    assert_eq!(
+        key(gdk4::Key::ISO_Left_Tab, shift),
+        glib::Propagation::Proceed
+    );
+    assert!(window.child_focus(gtk4::DirectionType::TabBackward));
+    assert_eq!(focus().as_ref(), Some(zoom.upcast_ref()));
+    let mut reached_header = false;
+    for _ in 0..28 {
+        window.child_focus(gtk4::DirectionType::TabForward);
+        if window.mode_bar_has_focus() {
+            reached_header = true;
+            break;
+        }
+    }
+    assert!(reached_header);
+    assert_eq!(key(gdk4::Key::space, none), glib::Propagation::Proceed);
+    assert!(canvas.peek_open());
+    stop(gdk4::Key::Escape, none);
+    assert!(!canvas.peek_open() && !hud.is_visible() && tray.is_visible());
+    assert_eq!(focus().as_ref(), Some(canvas.upcast_ref()));
+
+    let click = |button: u32, (x, y): (f64, f64)| {
+        let controllers = canvas.observe_controllers();
+        let click = (0..controllers.n_items())
+            .filter_map(|i| controllers.item(i).and_downcast::<gtk4::GestureClick>())
+            .find(|click| {
+                click.button() == button
+                    && click.propagation_phase() == gtk4::PropagationPhase::Capture
+            })
+            .unwrap();
+        click.emit_by_name::<()>("pressed", &[&1i32, &x, &y]);
+    };
+    let open_menu = || {
+        find_widgets::<gtk4::PopoverMenu>(canvas.upcast_ref())
+            .into_iter()
+            .find(|menu| menu.is_visible())
+            .unwrap()
+    };
+    let labels = |menu: &gtk4::PopoverMenu| {
+        menu_rows(&menu.menu_model().unwrap())
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect::<Vec<_>>()
+    };
+    let id_of = |path: &Path| canvas.snapshot(|b, _| b.id_for(path).unwrap()).unwrap();
+    let (a_id, b_id) = (id_of(&a), id_of(&b));
+    canvas.set_camera(Camera::default());
+    let position = |board: &mut crate::table::board::Board, id, x, y| {
+        let r = board.card(id).rect;
+        board.move_cards(&[id], x - r.x, y - r.y);
+    };
+    canvas.with_board(|board| {
+        position(board, a_id, 80.0, 390.0);
+        position(board, b_id, 320.0, 390.0);
+    });
+    canvas.select_paths(std::slice::from_ref(&a), Some(&a));
+    stop(gdk4::Key::Right, shift);
+    assert_eq!(canvas.focused_path().as_deref(), Some(b.as_path()));
+    assert_eq!(canvas.selection(), [a.clone(), b.clone()]);
+    click(3, (6.0, 6.0));
+    let empty = open_menu();
+    assert_eq!(
+        labels(&empty),
+        [
+            "Fit All",
+            "Tidy",
+            "Auto-Group Loose Cards",
+            "Place Arrived (2)",
+            "Map",
+            "Done"
+        ]
+    );
+    assert_eq!(
+        canvas.selection().len(),
+        2,
+        "opening the canvas menu preserves the selection"
+    );
+    empty.popdown();
+    drain_main_loop();
+
+    let place = button(tray.upcast_ref(), "Place as Pile (2)");
+    assert!(place.grab_focus());
+    place.emit_clicked();
+    assert!(!tray.is_visible() && table.page.arrived_count() == 0);
+    assert_eq!(focus().as_ref(), Some(canvas.upcast_ref()));
+    let pile = canvas.focused_pile().unwrap();
+    let (first_id, second_id) = (id_of(&first), id_of(&second));
+    let state_of = || {
+        canvas
+            .snapshot(|board, _| (board.len(), board.pile(pile).map(|p| p.members.clone())))
+            .unwrap()
+    };
+    assert_eq!(state_of(), (4, Some(vec![first_id, second_id])));
+    stop(gdk4::Key::z, ctrl);
+    assert_eq!(state_of(), (4, None));
+    stop(gdk4::Key::Z, ctrl | shift);
+    assert_eq!(state_of(), (4, Some(vec![first_id, second_id])));
+
+    canvas.select_paths(std::slice::from_ref(&first), Some(&first));
+    assert_eq!(canvas.focused_pile(), None);
+    stop(gdk4::Key::b, ctrl);
+    let picker = find_widgets::<gtk4::Popover>(canvas.upcast_ref())
+        .into_iter()
+        .find(|p| p.has_css_class("sharpr-picker"))
+        .unwrap();
+    assert!(!picker.has_css_class("sharpr-save-pile"));
+    find_widgets::<gtk4::CheckButton>(picker.upcast_ref())[0].set_active(true);
+    button(picker.upcast_ref(), "Add").emit_clicked();
+    pump_until(|| {
+        index
+            .bucket_members(&[bucket.id])
+            .unwrap()
+            .iter()
+            .any(|member| member.last_path == first)
+    });
+    let picked = index.bucket_members(&[bucket.id]).unwrap();
+    assert_eq!(picked.len(), 1);
+    assert_eq!(picked[0].last_path, first);
+    drain_main_loop();
+
+    stop(gdk4::Key::Up, none);
+    assert_eq!(
+        canvas.focused_pile(),
+        Some(pile),
+        "Up from the card reaches its pile header"
+    );
+    stop(gdk4::Key::Delete, none);
+    assert_eq!(
+        canvas.status_text().as_deref(),
+        Some("Delete trashes cards · Shift+G explodes the pile")
+    );
+    assert_eq!(state_of(), (4, Some(vec![first_id, second_id])));
+
+    stop(gdk4::Key::c, none);
+    let head = |camera: Camera| {
+        canvas
+            .snapshot(|board, _| {
+                let r = board.pile(pile).unwrap().frame;
+                camera.rect_to_screen(&Rect::new(r.x, r.y, r.w, PILE_HEAD_H))
+            })
+            .unwrap()
+    };
+    let rect = head(canvas.camera().unwrap());
+    canvas.with_board(|board| {
+        let r = board.card(a_id).rect;
+        position(board, a_id, rect.center().0 - r.w / 2.0, 395.0);
+    });
+    canvas.select_paths(std::slice::from_ref(&a), Some(&a));
+    stop(gdk4::Key::Up, none);
+    assert_eq!(
+        canvas.focused_pile(),
+        Some(pile),
+        "a folded pile is reachable from a loose card"
+    );
+    stop(gdk4::Key::F10, shift);
+    let menu = open_menu();
+    assert_eq!(
+        labels(&menu),
+        [
+            "Zoom to Pile",
+            "Unfold",
+            "Rename Pile…",
+            "Compare Pile (2)",
+            "Save Pile as Bucket…",
+            "Explode Pile"
+        ]
+    );
+    let (pointing, anchor) = menu.pointing_to();
+    let rect = head(canvas.camera().unwrap());
+    assert!(pointing && (f64::from(anchor.x()) - rect.x).abs() <= 1.0 && anchor.width() > 1);
+    menu.popdown();
+    drain_main_loop();
+
+    let rect = head(canvas.camera().unwrap());
+    let at = (rect.right() - 14.0, rect.center().1);
+    assert_eq!(canvas.focus_at(at), Hit::Pile(pile));
+    let dots = canvas.pile_menu_at(at).unwrap();
+    click(1, at);
+    let menu = open_menu();
+    assert_eq!(menu.pointing_to(), (true, dots));
+    assert!(labels(&menu).contains(&"Unfold".into()));
+    menu.popdown();
+    drain_main_loop();
+
+    stop(gdk4::Key::b, ctrl);
+    let save = find_widgets::<gtk4::Popover>(canvas.upcast_ref())
+        .into_iter()
+        .find(|p| p.has_css_class("sharpr-save-pile"))
+        .unwrap();
+    find_widgets::<gtk4::Entry>(save.upcast_ref())[0].set_text("Entire pile");
+    button(save.upcast_ref(), "Save Bucket").emit_clicked();
+    pump_until(|| {
+        index
+            .list_collections()
+            .unwrap()
+            .iter()
+            .any(|bucket| bucket.name == "Entire pile")
+    });
+    let whole = index
+        .list_collections()
+        .unwrap()
+        .into_iter()
+        .find(|bucket| bucket.name == "Entire pile")
+        .unwrap();
+    let members: HashSet<_> = index
+        .bucket_members(&[whole.id])
+        .unwrap()
+        .into_iter()
+        .map(|member| member.last_path)
+        .collect();
+    assert_eq!(members, arriving.into_iter().collect());
+
+    let waiting = file("waiting.png", 4);
+    table
+        .page
+        .push_arrived(vec![(waiting.clone(), CardMeta::default())]);
+    assert!(!button(tray.upcast_ref(), "Place as Pile (1)").is_visible());
+    for (width, height) in [(1024, 600), (1920, 1080)] {
+        window.set_default_size(width, height);
+        pump_until(|| window.width() == width && window.height() == height);
+        for contrast in [false, true] {
+            if contrast {
+                window.add_css_class(crate::ui::look::HIGH_CONTRAST_CLASS);
+            } else {
+                window.remove_css_class(crate::ui::look::HIGH_CONTRAST_CLASS);
+            }
+            let name = format!(
+                "{width}-{}",
+                if contrast { "high-contrast" } else { "dark" }
+            );
+            settle(80);
+            screenshot(&window, &captures.join(format!("{name}-table.png")));
+            row(&waiting).emit_clicked();
+            pump_until(|| canvas.peek_ready());
+            assert!(!prev.is_sensitive() && !next.is_sensitive());
+            settle(80);
+            screenshot(&window, &captures.join(format!("{name}-peek.png")));
+            let close = find_widgets::<gtk4::Button>(hud.upcast_ref())
+                .into_iter()
+                .find(|b| b.tooltip_text().as_deref() == Some("Close Peek (Esc)"))
+                .unwrap();
+            close.emit_clicked();
+            assert!(tray.is_visible());
+        }
+    }
+    row(&waiting).grab_focus();
+    window.table_file_presence(&[waiting], false);
+    assert_eq!(focus().as_ref(), Some(canvas.upcast_ref()));
+    assert!(!tray.is_visible());
     window.close();
 }

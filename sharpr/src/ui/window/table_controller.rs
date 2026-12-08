@@ -89,6 +89,17 @@ impl SharprWindow {
             session_note: RefCell::new(None),
         });
         self.imp().table.replace(Some(table.clone()));
+        let contrast = crate::ui::look::HIGH_CONTRAST_CLASS;
+        table
+            .page
+            .canvas
+            .set_high_contrast(self.has_css_class(contrast));
+        let canvas = table.page.canvas.downgrade();
+        self.connect_css_classes_notify(move |window| {
+            if let Some(canvas) = canvas.upgrade() {
+                canvas.set_high_contrast(window.has_css_class(contrast));
+            }
+        });
         let weak = self.downgrade();
         table.page.canvas.set_edit_handler(Some(Rc::new(move || {
             if let Some(window) = weak.upgrade() {
@@ -111,8 +122,12 @@ impl SharprWindow {
             ("table-peek", Self::table_peek),
             ("table-explode", Self::table_explode),
             ("table-fit-selection", Self::table_fit_selection),
+            ("table-fit-all", Self::table_fit_all),
+            ("table-map", Self::table_map),
+            ("table-place-arrived", Self::table_place_arrived),
             ("table-auto-group", Self::table_auto_group),
             ("table-fold", Self::table_fold),
+            ("table-add-to-bucket", Self::table_add_to_bucket),
             ("table-save-pile-bucket", Self::table_save_pile_bucket),
         ] {
             let action = gio::SimpleAction::new(name, None);
@@ -603,6 +618,19 @@ impl SharprWindow {
             return glib::Propagation::Stop;
         }
         let canvas = &table.page.canvas;
+        let button_focused = gtk4::prelude::GtkWindowExt::focus(self)
+            .is_some_and(|w| w.is::<gtk4::Button>() || w.is::<gtk4::MenuButton>());
+        if matches!(
+            key,
+            gdk4::Key::Tab | gdk4::Key::ISO_Left_Tab | gdk4::Key::KP_Tab
+        ) || (button_focused
+            && matches!(
+                key,
+                gdk4::Key::space | gdk4::Key::KP_Space | gdk4::Key::Return | gdk4::Key::KP_Enter
+            ))
+        {
+            return glib::Propagation::Proceed;
+        }
         if canvas.peek_open() {
             canvas.handle_key(key, modifiers);
             return glib::Propagation::Stop;
@@ -615,17 +643,17 @@ impl SharprWindow {
             gdk4::Key::s if ctrl && shift => self.table_similar(),
             gdk4::Key::F2 if !ctrl => self.table_rename(),
             gdk4::Key::Delete if !ctrl && !shift => self.table_trash(),
-            gdk4::Key::m if !ctrl => table.page.toggle_minimap(),
+            gdk4::Key::m if !ctrl => self.table_map(),
             gdk4::Key::a if !ctrl => self.table_auto_group(),
-            gdk4::Key::b if ctrl && !shift => self.table_save_pile_bucket(),
+            gdk4::Key::b if ctrl && !shift => {
+                if canvas.focused_pile().is_some() {
+                    self.table_save_pile_bucket();
+                } else {
+                    self.table_add_to_bucket();
+                }
+            }
             gdk4::Key::Menu | gdk4::Key::F10 if !ctrl && (key == gdk4::Key::Menu || shift) => {
                 table.page.keyboard_menu()
-            }
-            gdk4::Key::space
-                if gtk4::prelude::GtkWindowExt::focus(self)
-                    .is_some_and(|w| w.is::<gtk4::Button>()) =>
-            {
-                return glib::Propagation::Proceed;
             }
             _ => {
                 if canvas.handle_key(key, modifiers) {
@@ -655,10 +683,6 @@ impl SharprWindow {
 
     pub(crate) fn table_can_send_home(&self, paths: &[PathBuf]) -> bool {
         matches!(paths, [path] if matches!(self.work_path_kind(path), WorkPathKind::InWorkbench(_)))
-            && !matches!(
-                self.table_browse_scope(),
-                Some(ViewScope::Folder(_) | ViewScope::Collection(_))
-            )
     }
 
     pub(super) fn request_table_send_home(&self) {
@@ -780,12 +804,30 @@ impl SharprWindow {
         }
     }
 
+    fn table_fit_all(&self) {
+        if let Some(table) = self.table_for_action() {
+            table.page.canvas.fit();
+        }
+    }
+
+    fn table_map(&self) {
+        if let Some(table) = self.table_for_action() {
+            table.page.toggle_minimap();
+        }
+    }
+
+    fn table_place_arrived(&self) {
+        if let Some(table) = self.table_for_action() {
+            table.page.place_all_arrived();
+        }
+    }
+
     fn table_rename(&self) {
         if let Some(table) = self.table_for_action() {
             if table.page.canvas.focused_pile().is_some() {
                 table.page.rename_pile();
-            } else if let Some(path) = table.page.canvas.focused_path() {
-                self.present_rename_sheet(path);
+            } else if let [path] = table.page.canvas.selection().as_slice() {
+                self.present_rename_sheet(path.clone());
             }
         }
     }
@@ -793,7 +835,10 @@ impl SharprWindow {
     fn table_trash(&self) {
         if let Some(table) = self.table_for_action() {
             if table.page.canvas.focused_pile().is_some() {
-                table.page.canvas.explode();
+                table
+                    .page
+                    .canvas
+                    .show_status("Delete trashes cards · Shift+G explodes the pile".into());
             } else {
                 self.trash_paths(table.page.canvas.selection());
             }
@@ -802,17 +847,21 @@ impl SharprWindow {
 
     fn table_similar(&self) {
         if let Some(table) = self.table_for_action() {
-            if let Some(path) = table.page.canvas.focused_path() {
+            if table.page.canvas.focused_pile().is_none() {
+                let paths = table.page.canvas.selection();
+                let [path] = paths.as_slice() else { return };
                 self.exit_table();
-                self.show_similar(path);
+                self.show_similar(path.clone());
             }
         }
     }
 
     fn table_crop(&self) {
         if let Some(table) = self.table_for_action() {
-            if let Some(path) = table.page.canvas.focused_path() {
-                crate::ui::crop_mode::start(self, path, None);
+            if table.page.canvas.focused_pile().is_none() {
+                let paths = table.page.canvas.selection();
+                let [path] = paths.as_slice() else { return };
+                crate::ui::crop_mode::start(self, path.clone(), None);
             }
         }
     }

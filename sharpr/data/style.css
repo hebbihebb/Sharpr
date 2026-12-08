@@ -120,6 +120,9 @@ window.sharpr {
   /* Over images (design.md, Tokens). */
   --sharpr-osd-bg: rgba(16, 16, 18, 0.84);
   --sharpr-osd-line: rgba(255, 255, 255, 0.08);
+  --sharpr-hc-bg: black;
+  --sharpr-hc-fg: white;
+  --sharpr-hc-accent: #7dcfff;
   /* Text: main, secondary, dim. */
   --sharpr-text: rgba(255, 255, 255, 0.92);
   --sharpr-text-2: rgba(255, 255, 255, 0.70);
@@ -446,7 +449,8 @@ window.sharpr .sharpr-compare-count {
   margin-left: 4px;
 }
 /* Table Mode's Arrived tray: files waiting to be placed, on the OSD surface. */
-window.sharpr .sharpr-arrived {
+window.sharpr .sharpr-arrived,
+window.sharpr .sharpr-peek-hud {
   padding: 4px 6px;
   border-radius: var(--sharpr-radius);
   background-color: var(--sharpr-osd-bg);
@@ -457,6 +461,26 @@ window.sharpr .sharpr-arrived {
 window.sharpr .sharpr-arrived-list {
   padding: 0 6px 2px 6px;
   color: var(--sharpr-text-2);
+}
+window.sharpr button.sharpr-arrived-row,
+window.sharpr .sharpr-peek-hud button {
+  min-height: 22px;
+  padding: 0 6px;
+  border-radius: var(--sharpr-radius);
+}
+window.sharpr .sharpr-peek-caption {
+  padding: 0 6px;
+}
+window.sharpr .sharpr-peek-hud button.active-zoom {
+  color: var(--sharpr-accent);
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+window.sharpr .sharpr-peek-hud.animated {
+  transition: opacity 250ms ease-out;
+}
+window.sharpr .sharpr-peek-hud.animated.idle:not(:hover):not(:focus-within) {
+  opacity: 0.72;
+  transition: opacity 600ms ease-in;
 }
 window.sharpr .sharpr-compare-caption,
 window.sharpr .sharpr-compare-error {
@@ -620,3 +644,25 @@ window.sharpr.sharpr-high-contrast headerbar.sharpr-top.sharpr-mode-active {
 }
 window.sharpr.sharpr-high-contrast .sharpr-selection-strip { box-shadow: inset 0 1px white; }
 window.sharpr.sharpr-high-contrast .sharpr-row-table { opacity: 1; }
+window.sharpr.sharpr-high-contrast .sharpr-arrived,
+window.sharpr.sharpr-high-contrast .filmstrip-search-cue,
+window.sharpr.sharpr-high-contrast .sharpr-outside-notice,
+window.sharpr.sharpr-high-contrast .sharpr-peek-hud {
+  color: var(--sharpr-hc-fg);
+  background-color: var(--sharpr-hc-bg);
+  box-shadow: inset 0 0 0 1px var(--sharpr-hc-fg);
+}
+window.sharpr.sharpr-high-contrast .sharpr-arrived-list {
+  color: var(--sharpr-hc-fg);
+}
+window.sharpr.sharpr-high-contrast .filmstrip-search-cue.warning-cue,
+window.sharpr.sharpr-high-contrast .sharpr-outside-notice {
+  box-shadow: inset 0 0 0 1px var(--sharpr-warning);
+}
+window.sharpr.sharpr-high-contrast .sharpr-peek-hud button.active-zoom {
+  color: var(--sharpr-hc-accent);
+}
+window.sharpr.sharpr-high-contrast .sharpr-peek-hud.animated.idle {
+  opacity: 1;
+  transition: none;
+}

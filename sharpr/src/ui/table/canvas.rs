@@ -28,20 +28,57 @@ use crate::table::layout::{shelf_pack, GRID_GAP, PILE_HEAD_H, PILE_PAD};
 use crate::table::lod::{TextureBudget, Tier};
 
 // Sharpr tokens (design.md), as snapshot colours.
-const CANVAS_BG: Ink = (28.0 / 255.0, 28.0 / 255.0, 30.0 / 255.0, 1.0);
-/// Libadwaita's default accent, which `--sharpr-accent` aliases for now.
-const ACCENT: Ink = (53.0 / 255.0, 132.0 / 255.0, 228.0 / 255.0, 1.0);
-const LASSO_FILL: Ink = (53.0 / 255.0, 132.0 / 255.0, 228.0 / 255.0, 0.14);
-const HAIRLINE: Ink = (1.0, 1.0, 1.0, 0.10);
-const PILE_PLATE: Ink = (1.0, 1.0, 1.0, 0.035);
-const PILE_HEAD: Ink = (1.0, 1.0, 1.0, 0.06);
-const PLACEHOLDER: Ink = (1.0, 1.0, 1.0, 0.06);
+struct CanvasPalette {
+    background: Ink,
+    accent: Ink,
+    lasso: Ink,
+    border: Ink,
+    pile: Ink,
+    header: Ink,
+    placeholder: Ink,
+    osd: Ink,
+    osd_border: Ink,
+    text: Ink,
+    dim: Ink,
+    focus: Ink,
+    selection_width: f64,
+    focus_width: f64,
+}
+
+const NORMAL: CanvasPalette = CanvasPalette {
+    background: (28.0 / 255.0, 28.0 / 255.0, 30.0 / 255.0, 1.0),
+    accent: (53.0 / 255.0, 132.0 / 255.0, 228.0 / 255.0, 1.0),
+    lasso: (53.0 / 255.0, 132.0 / 255.0, 228.0 / 255.0, 0.14),
+    border: (1.0, 1.0, 1.0, 0.10),
+    pile: (1.0, 1.0, 1.0, 0.035),
+    header: (1.0, 1.0, 1.0, 0.06),
+    placeholder: (1.0, 1.0, 1.0, 0.06),
+    osd: (16.0 / 255.0, 16.0 / 255.0, 18.0 / 255.0, 0.84),
+    osd_border: (1.0, 1.0, 1.0, 0.08),
+    text: (1.0, 1.0, 1.0, 0.92),
+    dim: (1.0, 1.0, 1.0, 0.60),
+    focus: (1.0, 1.0, 1.0, 0.90),
+    selection_width: 2.0,
+    focus_width: 1.0,
+};
+const HIGH_CONTRAST: CanvasPalette = CanvasPalette {
+    background: (0.0, 0.0, 0.0, 1.0),
+    accent: (0.49, 0.81, 1.0, 1.0),
+    lasso: (0.49, 0.81, 1.0, 0.24),
+    border: (0.72, 0.72, 0.72, 1.0),
+    pile: (0.095, 0.095, 0.095, 1.0),
+    header: (0.17, 0.17, 0.17, 1.0),
+    placeholder: (0.25, 0.25, 0.25, 1.0),
+    osd: (0.0, 0.0, 0.0, 1.0),
+    osd_border: (1.0, 1.0, 1.0, 1.0),
+    text: (1.0, 1.0, 1.0, 1.0),
+    dim: (1.0, 1.0, 1.0, 1.0),
+    focus: (1.0, 1.0, 1.0, 1.0),
+    selection_width: 3.0,
+    focus_width: 2.0,
+};
 const LIFT_SHADOW: Ink = (0.0, 0.0, 0.0, 0.52);
-const OSD_BG: Ink = (16.0 / 255.0, 16.0 / 255.0, 18.0 / 255.0, 0.84);
-const TEXT: Ink = (1.0, 1.0, 1.0, 0.92);
-const TEXT_DIM: Ink = (1.0, 1.0, 1.0, 0.60);
 const WARNING: Ink = (240.0 / 255.0, 168.0 / 255.0, 58.0 / 255.0, 1.0);
-const FOCUS: Ink = (1.0, 1.0, 1.0, 0.9);
 
 /// Workers in the thumbnail lane (disk-cached 160 px copies, mostly I/O).
 const THUMB_THREADS: usize = 3;
@@ -58,6 +95,13 @@ const FIT_MARGIN: f64 = 44.0;
 
 /// Told the bar's new state.
 pub type BarHandler = Rc<dyn Fn(BarState)>;
+type PeekHandler = Rc<dyn Fn(Option<PeekHudState>)>;
+
+pub struct PeekHudState {
+    pub caption: String,
+    pub zoom: f64,
+    pub can_step: [bool; 2],
+}
 
 /// What the Table bar shows and dims (D58), reported after each frame
 /// that changed it.
@@ -72,6 +116,7 @@ pub struct BarState {
     pub pile_focused: bool,
     pub pile_folded: bool,
     pub piles: usize,
+    pub loose: usize,
     pub can_undo: bool,
     pub can_redo: bool,
     pub peek: bool,
@@ -175,6 +220,9 @@ enum Drag {
 
 struct Peek {
     path: PathBuf,
+    /// Arrived paths have no guaranteed card ID. Their sequence follows
+    /// the tray, including names below its visible rows.
+    arrivals: Option<Rc<Vec<PathBuf>>>,
     cancelled: Arc<AtomicBool>,
     failure: Option<String>,
     /// 0 for Fit, else device pixels per image pixel.
@@ -267,6 +315,8 @@ mod imp {
         pub reported_compare: Cell<bool>,
         pub reported_bar: Cell<Option<super::BarState>>,
         pub bar_handler: RefCell<Option<super::BarHandler>>,
+        pub peek_handler: RefCell<Option<super::PeekHandler>>,
+        pub high_contrast: Cell<bool>,
         pub status: RefCell<Option<(String, Instant)>>,
         /// Counts user edits, so work started before one can tell it is stale.
         pub edits: Cell<u64>,
@@ -322,6 +372,25 @@ fn color(ink: Ink) -> gdk::RGBA {
 
 fn grect(r: &Rect) -> graphene::Rect {
     graphene::Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32)
+}
+
+fn screen_anchor(r: Rect) -> gdk::Rectangle {
+    gdk::Rectangle::new(
+        r.x.floor() as i32,
+        r.y.floor() as i32,
+        r.w.ceil() as i32,
+        r.h.ceil() as i32,
+    )
+}
+
+fn clip_screen_rect(rect: Rect, width: f64, height: f64) -> Option<Rect> {
+    let (x, y) = (rect.x.max(0.0), rect.y.max(0.0));
+    let (w, h) = (rect.right().min(width) - x, rect.bottom().min(height) - y);
+    (w > 0.0 && h > 0.0).then(|| Rect::new(x, y, w, h))
+}
+
+fn pile_menu_rect(head: Rect) -> Option<Rect> {
+    (head.h >= 12.0 && head.w >= 48.0).then(|| Rect::new(head.right() - 26.0, head.y, 24.0, head.h))
 }
 
 fn outline(snapshot: &gtk4::Snapshot, ink: Ink, r: &Rect, width: f64) {
@@ -444,6 +513,9 @@ impl TableCanvas {
 
     pub fn suspend(&self) -> Option<BoardSession> {
         let state = self.imp().state.take()?;
+        if state.peek.is_some() {
+            self.report_peek();
+        }
         let generation = self.imp().file_scan_generation.get();
         self.imp()
             .file_scan_generation
@@ -752,7 +824,7 @@ impl TableCanvas {
     /// Drops files from the Arrived tray onto the board, in a row at the
     /// middle of the view, selected. A file already on the board as a held
     /// card returns there; one already shown is skipped.
-    pub fn place_arrived(&self, items: Vec<(PathBuf, CardMeta)>) -> usize {
+    pub fn place_arrived(&self, items: Vec<(PathBuf, CardMeta)>, as_pile: bool) -> usize {
         let (w, h) = self.viewport();
         let placed = {
             let mut guard = self.imp().state.borrow_mut();
@@ -811,8 +883,15 @@ impl TableCanvas {
                 session.file_stamps.remove(&id);
                 ids.push(id);
             }
-            session.board.pile_focus = None;
-            session.board.focus = ids.first().copied();
+            session.board.pile_focus = if as_pile {
+                session.board.place_arrived_as_pile(&ids)
+            } else {
+                None
+            };
+            session.board.focus = ids
+                .first()
+                .copied()
+                .filter(|_| session.board.pile_focus.is_none());
             session.board.selection = ids.iter().copied().collect();
             ids.len()
         };
@@ -968,6 +1047,14 @@ impl TableCanvas {
     /// Opens Peek on `path` at `zoom` (0 for Fit, else device pixels per
     /// image pixel), decoding on a worker.
     pub fn peek(&self, path: PathBuf, zoom: f64) {
+        self.open_peek(path, zoom, None);
+    }
+
+    pub fn peek_arrived(&self, path: PathBuf, arrivals: Vec<PathBuf>) {
+        self.open_peek(path, 0.0, Some(Rc::new(arrivals)));
+    }
+
+    fn open_peek(&self, path: PathBuf, zoom: f64, arrivals: Option<Rc<Vec<PathBuf>>>) {
         let (width, height) = self.viewport();
         let scale = self.device_scale();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -982,6 +1069,7 @@ impl TableCanvas {
             );
             state.peek = Some(Peek {
                 path: path.clone(),
+                arrivals,
                 cancelled: cancelled.clone(),
                 zoom,
                 shown: None,
@@ -1029,8 +1117,11 @@ impl TableCanvas {
                     });
                 }
             }
+            drop(state);
+            canvas.report_peek();
             canvas.queue_draw();
         });
+        self.report_peek();
         self.queue_draw();
     }
 
@@ -1044,15 +1135,77 @@ impl TableCanvas {
         {
             peek.zoom = zoom;
         }
+        self.report_peek();
         self.queue_draw();
     }
 
     pub fn close_peek(&self) {
-        if let Some(state) = self.imp().state.borrow_mut().as_mut() {
-            state.peek = None;
+        let closed = self
+            .imp()
+            .state
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(|state| state.peek.take().is_some());
+        if !closed {
+            return;
         }
         self.imp().stats.borrow_mut().peek_shown = false;
+        self.report_peek();
+        self.grab_focus();
         self.queue_draw();
+    }
+
+    pub fn remove_peek_arrivals(&self, paths: &[PathBuf]) {
+        let close = {
+            let mut state = self.imp().state.borrow_mut();
+            let Some(peek) = state.as_mut().and_then(|state| state.peek.as_mut()) else {
+                return;
+            };
+            let Some(arrivals) = &mut peek.arrivals else {
+                return;
+            };
+            Rc::make_mut(arrivals).retain(|path| !paths.contains(path));
+            paths.contains(&peek.path)
+        };
+        if close {
+            self.close_peek();
+        } else {
+            self.report_peek();
+        }
+    }
+
+    pub fn set_peek_handler(&self, handler: PeekHandler) {
+        self.imp().peek_handler.replace(Some(handler));
+    }
+
+    fn report_peek(&self) {
+        let Some(handler) = self.imp().peek_handler.borrow().clone() else {
+            return;
+        };
+        let hud = {
+            let guard = self.imp().state.borrow();
+            guard.as_ref().and_then(|state| {
+                let peek = state.peek.as_ref()?;
+                let name = peek.path.file_name().unwrap_or_default().to_string_lossy();
+                let detail = if let Some(shown) = &peek.shown {
+                    format!("{}×{}", shown.image.0, shown.image.1)
+                } else {
+                    peek.failure.as_deref().unwrap_or("Decoding…").to_owned()
+                };
+                Some(PeekHudState {
+                    caption: format!("{name} · {detail}"),
+                    zoom: peek.zoom,
+                    can_step: state.peek_neighbors().map(|path| path.is_some()),
+                })
+            })
+        };
+        handler(hud);
+    }
+
+    pub fn set_high_contrast(&self, enabled: bool) {
+        if self.imp().high_contrast.replace(enabled) != enabled {
+            self.queue_draw();
+        }
     }
 
     pub fn peek_open(&self) -> bool {
@@ -1221,25 +1374,38 @@ impl TableCanvas {
         self.queue_draw();
     }
 
-    /// Moves keyboard focus to the next card in `dir`, panning it into view.
-    fn move_focus(&self, dir: Direction) {
+    /// Moves keyboard focus to the next card or pile header, panning it into view.
+    fn move_focus(&self, dir: Direction, extend: bool) {
         let (w, h) = self.viewport();
         if let Some(state) = self.imp().state.borrow_mut().as_mut() {
-            let next = match state.session.board.focus {
-                Some(from) => state.session.board.neighbor(from, dir),
-                None => state
-                    .session
-                    .board
-                    .nearest(state.session.camera.to_world((w / 2.0, h / 2.0))),
+            let camera = &mut state.session.camera;
+            let board = &mut state.session.board;
+            let from = focused_item(board);
+            let Some(next) =
+                board.keyboard_neighbor(from, camera.to_world((w / 2.0, h / 2.0)), dir, !extend)
+            else {
+                return;
             };
-            let Some(next) = next else { return };
-            state.session.board.focus = Some(next);
-            state.session.board.pile_focus = None;
-            state.session.board.selection = [next].into_iter().collect();
-            let r = state
-                .session
-                .camera
-                .rect_to_screen(&state.session.board.card(next).rect);
+            let Some(rect) = board.item_focus_rect(next) else {
+                return;
+            };
+            if !extend || matches!(from, Some(Item::Pile(_))) {
+                board.selection.clear();
+            } else if let Some(Item::Card(id)) = from {
+                board.selection.insert(id);
+            }
+            match next {
+                Item::Card(id) => {
+                    board.focus = Some(id);
+                    board.pile_focus = None;
+                    board.selection.insert(id);
+                }
+                Item::Pile(id) => {
+                    board.focus = None;
+                    board.pile_focus = Some(id);
+                }
+            }
+            let r = camera.rect_to_screen(&rect);
             let (mut dx, mut dy) = (0.0, 0.0);
             if r.x < 0.0 {
                 dx = -r.x + FIT_MARGIN;
@@ -1251,7 +1417,7 @@ impl TableCanvas {
             } else if r.bottom() > h {
                 dy = h - r.bottom() - FIT_MARGIN;
             }
-            state.session.camera = state.session.camera.panned(dx, dy);
+            *camera = camera.panned(dx, dy);
         }
         self.queue_draw();
     }
@@ -1296,6 +1462,44 @@ impl TableCanvas {
             .borrow()
             .as_ref()
             .and_then(|state| state.session.board.pile_focus)
+    }
+
+    pub fn focused_menu_hit(&self) -> (Hit, gdk::Rectangle) {
+        let (w, h) = self.viewport();
+        let center = gdk::Rectangle::new((w / 2.0) as i32, (h / 2.0) as i32, 1, 1);
+        let guard = self.imp().state.borrow();
+        let Some(state) = guard.as_ref() else {
+            return (Hit::Empty, center);
+        };
+        let board = &state.session.board;
+        let Some(item) = focused_item(board) else {
+            return (Hit::Empty, center);
+        };
+        let hit = match item {
+            Item::Card(id) => Hit::Card(id),
+            Item::Pile(id) => Hit::Pile(id),
+        };
+        let anchor = board
+            .item_focus_rect(item)
+            .map(|r| state.session.camera.rect_to_screen(&r))
+            .and_then(|r| clip_screen_rect(r, w, h))
+            .map_or(center, screen_anchor);
+        (hit, anchor)
+    }
+
+    pub fn pile_menu_at(&self, at: (f64, f64)) -> Option<gdk::Rectangle> {
+        let mut guard = self.imp().state.borrow_mut();
+        let state = guard.as_mut()?;
+        let board = &mut state.session.board;
+        let camera = state.session.camera;
+        let Hit::Pile(id) = board.hit(camera.to_world(at)) else {
+            return None;
+        };
+        let head = camera.rect_to_screen(&board.item_focus_rect(Item::Pile(id))?);
+        let rect = pile_menu_rect(head)?;
+        let (w, h) = self.viewport();
+        let visible = clip_screen_rect(rect, w, h)?;
+        visible.contains(at).then(|| screen_anchor(visible))
     }
 
     pub fn focus_at(&self, at: (f64, f64)) -> Hit {
@@ -1366,6 +1570,7 @@ impl TableCanvas {
             if canvas.imp().file_scan_generation.get() != generation {
                 return;
             }
+            let mut removed = false;
             if let Some(state) = canvas.imp().state.borrow_mut().as_mut() {
                 for (id, path, stamp) in stamps {
                     if state.session.board.card(id).path != path || !state.session.board.is_live(id)
@@ -1374,9 +1579,7 @@ impl TableCanvas {
                     }
                     if stamp.is_none() {
                         state.session.set_live(&path, false);
-                        if state.peek.as_ref().is_some_and(|peek| peek.path == path) {
-                            state.peek = None;
-                        }
+                        removed = true;
                     }
                     if state
                         .session
@@ -1389,6 +1592,9 @@ impl TableCanvas {
                         state.uploads.retain(|done| done.card != id);
                     }
                 }
+            }
+            if removed {
+                canvas.refresh_board_peek();
             }
             canvas.queue_draw();
         });
@@ -1423,13 +1629,11 @@ impl TableCanvas {
     pub fn rename_path(&self, old: &Path, new: PathBuf) {
         if let Some(state) = self.imp().state.borrow_mut().as_mut() {
             if let Some(id) = state.session.rename_path(old, new) {
-                if state.peek.as_ref().is_some_and(|peek| peek.path == old) {
-                    state.peek = None;
-                }
                 state.textures.forget(id);
                 state.uploads.retain(|done| done.card != id);
             }
         }
+        self.refresh_board_peek();
         self.queue_draw();
     }
 
@@ -1438,12 +1642,26 @@ impl TableCanvas {
             if let Some(id) = state.session.set_live(path, live) {
                 state.textures.forget(id);
                 state.uploads.retain(|done| done.card != id);
-                if state.peek.as_ref().is_some_and(|peek| peek.path == path) {
-                    state.peek = None;
-                }
             }
         }
+        self.refresh_board_peek();
         self.queue_draw();
+    }
+
+    fn refresh_board_peek(&self) {
+        let live = {
+            let guard = self.imp().state.borrow();
+            guard.as_ref().and_then(|state| {
+                let peek = state.peek.as_ref().filter(|peek| peek.arrivals.is_none())?;
+                let board = &state.session.board;
+                Some(board.id_for(&peek.path).is_some_and(|id| board.is_live(id)))
+            })
+        };
+        match live {
+            Some(false) => self.close_peek(),
+            Some(true) => self.report_peek(),
+            None => {}
+        }
     }
 
     pub fn add_copy(&self, source: &Path, path: PathBuf, size: (u32, u32)) {
@@ -1577,31 +1795,16 @@ impl TableCanvas {
         });
     }
 
-    fn step_peek(&self, direction: i32) {
+    pub fn step_peek(&self, forward: bool) {
         let next = (|| {
             let guard = self.imp().state.borrow();
             let state = guard.as_ref()?;
             let peek = state.peek.as_ref()?;
-            let board = &state.session.board;
-            let card = board.id_for(&peek.path)?;
-            let ids: Vec<_> =
-                if let Some(pile) = board.card(card).pile.and_then(|pid| board.pile(pid)) {
-                    pile.members
-                        .iter()
-                        .copied()
-                        .filter(|&id| board.is_live(id))
-                        .collect()
-                } else if board.selection.len() > 1 && board.selection.contains(&card) {
-                    board.selection.iter().copied().collect()
-                } else {
-                    board.live_cards().collect()
-                };
-            let index = ids.iter().position(|&id| id == card)? as i32 + direction;
-            let id = *ids.get(usize::try_from(index).ok()?)?;
-            Some((board.card(id).path.clone(), peek.zoom))
+            let path = state.peek_neighbors()[usize::from(forward)]?;
+            Some((path.to_path_buf(), peek.zoom, peek.arrivals.clone()))
         })();
-        if let Some((path, zoom)) = next {
-            self.peek(path, zoom);
+        if let Some((path, zoom, arrivals)) = next {
+            self.open_peek(path, zoom, arrivals);
         }
     }
 
@@ -1615,6 +1818,54 @@ impl TableCanvas {
             .or_else(|| state.session.board.selection.iter().next().copied())
             .filter(|&id| state.session.board.is_live(id))?;
         Some(state.session.board.card(id).path.clone())
+    }
+}
+
+fn focused_item(board: &Board) -> Option<Item> {
+    board
+        .pile_focus
+        .map(Item::Pile)
+        .or_else(|| board.focus.filter(|&id| board.is_shown(id)).map(Item::Card))
+}
+
+impl State {
+    fn peek_neighbors(&self) -> [Option<&Path>; 2] {
+        let Some(peek) = &self.peek else {
+            return [None, None];
+        };
+        fn neighbors<'a>(
+            mut paths: impl Iterator<Item = &'a Path>,
+            current: &Path,
+        ) -> [Option<&'a Path>; 2] {
+            let mut previous = None;
+            while let Some(path) = paths.next() {
+                if path == current {
+                    return [previous, paths.next()];
+                }
+                previous = Some(path);
+            }
+            [None, None]
+        }
+        if let Some(arrivals) = &peek.arrivals {
+            return neighbors(arrivals.iter().map(PathBuf::as_path), &peek.path);
+        }
+        let board = &self.session.board;
+        let Some(card) = board.id_for(&peek.path) else {
+            return [None, None];
+        };
+        let ids: Box<dyn Iterator<Item = CardId>> =
+            if let Some(pile) = board.card(card).pile.and_then(|pid| board.pile(pid)) {
+                Box::new(pile.members.iter().copied())
+            } else if board.selection.len() > 1 && board.selection.contains(&card) {
+                Box::new(board.selection.iter().copied())
+            } else {
+                Box::new(board.live_cards())
+            };
+        neighbors(
+            ids.filter(|&id| board.is_live(id))
+                .map(|id| board.card(id).path.as_path()),
+            &peek.path,
+        )
     }
 }
 
@@ -1690,21 +1941,24 @@ fn minimap(viewport: Rect, bounds: Rect) -> (Rect, Camera) {
     (rect, camera)
 }
 
-fn draw_minimap(snapshot: &gtk4::Snapshot, state: &State, viewport: Rect) {
+fn draw_minimap(snapshot: &gtk4::Snapshot, state: &State, viewport: Rect, palette: &CanvasPalette) {
     let board = &state.session.board;
     let (rect, map) = minimap(viewport, board.bounds());
     snapshot.push_clip(&grect(&rect));
-    snapshot.append_color(&color(OSD_BG), &grect(&rect));
+    snapshot.append_color(&color(palette.osd), &grect(&rect));
     for pile in board.piles() {
         if pile.members.iter().any(|&id| board.is_live(id)) {
-            snapshot.append_color(&color(HAIRLINE), &grect(&map.rect_to_screen(&pile.frame)));
+            snapshot.append_color(
+                &color(palette.border),
+                &grect(&map.rect_to_screen(&pile.frame)),
+            );
         }
     }
     for id in board.live_cards() {
         let ink = if board.selection.contains(&id) {
-            ACCENT
+            palette.accent
         } else {
-            TEXT_DIM
+            palette.dim
         };
         snapshot.append_color(
             &color(ink),
@@ -1712,16 +1966,21 @@ fn draw_minimap(snapshot: &gtk4::Snapshot, state: &State, viewport: Rect) {
         );
     }
     let view = state.session.camera.visible_world((viewport.w, viewport.h));
-    outline(snapshot, ACCENT, &map.rect_to_screen(&view), 1.0);
+    outline(snapshot, palette.accent, &map.rect_to_screen(&view), 1.0);
     snapshot.pop();
-    outline(snapshot, HAIRLINE, &rect, 1.0);
+    outline(snapshot, palette.border, &rect, 1.0);
 }
 
 fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
     let started = Instant::now();
+    let palette = if canvas.imp().high_contrast.get() {
+        &HIGH_CONTRAST
+    } else {
+        &NORMAL
+    };
     let (w, h) = canvas.viewport();
     let viewport = Rect::new(0.0, 0.0, w, h);
-    snapshot.append_color(&color(CANVAS_BG), &grect(&viewport));
+    snapshot.append_color(&color(palette.background), &grect(&viewport));
     let scale = canvas.device_scale();
     let mut guard = canvas.imp().state.borrow_mut();
     let Some(state) = guard.as_mut() else {
@@ -1796,7 +2055,7 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
                 );
                 snapshot.append_scaled_texture(texture, filter, &grect(&image));
             }
-            None => snapshot.append_color(&color(PLACEHOLDER), &grect(&r)),
+            None => snapshot.append_color(&color(palette.placeholder), &grect(&r)),
         }
         let have = best.map(|(_, tier)| tier);
         let (cx, cy) = r.center();
@@ -1837,6 +2096,7 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
                 osd(
                     canvas,
                     snapshot,
+                    palette,
                     &cues,
                     (at.0 + if below { 4.0 } else { 0.0 }, at.1),
                 );
@@ -1850,11 +2110,12 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
                 (Some(badge), Some(folder)) => osd(
                     canvas,
                     snapshot,
+                    palette,
                     &format!("{badge} · {folder}"),
                     (r.x + 4.0, r.y + 3.0),
                 ),
                 (Some(cue), None) | (None, Some(cue)) => {
-                    osd(canvas, snapshot, cue, (r.x + 4.0, r.y + 3.0))
+                    osd(canvas, snapshot, palette, cue, (r.x + 4.0, r.y + 3.0))
                 }
                 (None, None) => {}
             }
@@ -1882,13 +2143,23 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
                 .or_insert((now, have, frame));
         }
         if state.session.board.selection.contains(&id) {
-            outline(snapshot, ACCENT, &r.inflated(1.0), 2.0);
+            outline(
+                snapshot,
+                palette.accent,
+                &r.inflated(1.0),
+                palette.selection_width,
+            );
         }
         if state.session.board.focus == Some(id) {
-            outline(snapshot, FOCUS, &r.inflated(3.0), 1.0);
+            outline(
+                snapshot,
+                palette.focus,
+                &r.inflated(4.0),
+                palette.focus_width,
+            );
         }
         if state.drop_target == Some(Hit::Card(id)) {
-            outline(snapshot, ACCENT, &r.inflated(4.0), 2.0);
+            outline(snapshot, palette.accent, &r.inflated(4.0), 2.0);
         }
     };
 
@@ -1903,20 +2174,22 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
                 let members = pile.members.clone();
                 let folded = pile.folded;
                 let heading = pile.display_title();
-                snapshot.append_color(&color(PILE_PLATE), &grect(&frame));
+                snapshot.append_color(&color(palette.pile), &grect(&frame));
                 let head = Rect::new(frame.x, frame.y, frame.w, PILE_HEAD_H * camera.zoom);
-                snapshot.append_color(&color(PILE_HEAD), &grect(&head));
-                let targeted = state.session.board.pile_focus == Some(pid)
-                    || state.drop_target == Some(Hit::Pile(pid))
+                snapshot.append_color(&color(palette.header), &grect(&head));
+                let focused = state.session.board.pile_focus == Some(pid);
+                let targeted = state.drop_target == Some(Hit::Pile(pid))
                     || members
                         .iter()
                         .any(|m| state.drop_target == Some(Hit::Card(*m)));
                 if targeted {
-                    outline(snapshot, ACCENT, &frame, 2.0);
+                    outline(snapshot, palette.accent, &frame, palette.selection_width);
+                } else if focused {
+                    outline(snapshot, palette.focus, &frame, palette.focus_width);
                 } else {
-                    outline(snapshot, HAIRLINE, &frame, 1.0);
+                    outline(snapshot, palette.border, &frame, 1.0);
                 }
-                if head.h >= 12.0 {
+                if head.h >= 12.0 && head.intersects(&viewport) {
                     let count = members
                         .iter()
                         .filter(|&&id| state.session.board.is_live(id))
@@ -1926,13 +2199,27 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
                         Some(heading) => format!("{glyph} {heading} · {count}"),
                         None => format!("{glyph} · {count}"),
                     };
-                    snapshot.push_clip(&grect(&head));
+                    let menu = pile_menu_rect(head).filter(|_| {
+                        focused || (state.pointer_on_canvas && head.contains(state.pointer))
+                    });
+                    let mut title_region = head;
+                    if let Some(menu) = menu {
+                        title_region.w = menu.x - head.x;
+                        let (x, y) = menu.center();
+                        for dx in [-5.0, 0.0, 5.0] {
+                            snapshot.append_color(
+                                &color(palette.text),
+                                &grect(&Rect::new(x.floor() + dx - 1.0, y.floor() - 1.0, 2.0, 2.0)),
+                            );
+                        }
+                    }
+                    snapshot.push_clip(&grect(&title_region));
                     label(
                         canvas,
                         snapshot,
                         &title,
                         (head.x + 10.0, head.y + (head.h - 14.0) / 2.0),
-                        TEXT_DIM,
+                        palette.dim,
                     );
                     snapshot.pop();
                 }
@@ -1954,8 +2241,8 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
                     };
                     for i in (1..3).rev() {
                         let r = plate(f64::from(i));
-                        snapshot.append_color(&color(PILE_HEAD), &grect(&r));
-                        outline(snapshot, HAIRLINE, &r, 1.0);
+                        snapshot.append_color(&color(palette.header), &grect(&r));
+                        outline(snapshot, palette.border, &r, 1.0);
                     }
                     let r = plate(0.0);
                     let thumb = top.and_then(|id| {
@@ -1981,9 +2268,9 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
                             );
                             snapshot.pop();
                         }
-                        None => snapshot.append_color(&color(PLACEHOLDER), &grect(&r)),
+                        None => snapshot.append_color(&color(palette.placeholder), &grect(&r)),
                     }
-                    outline(snapshot, HAIRLINE, &r, 1.0);
+                    outline(snapshot, palette.border, &r, 1.0);
                     if let Some(id) = top.filter(|id| !state.session.failures.contains_key(id)) {
                         if !peek_open && r.intersects(&viewport) {
                             folded_wants.push((0.0, id));
@@ -2003,8 +2290,8 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
     state.waiting.retain(|_, e| e.2 == frame);
 
     if let Some(lasso) = &state.lasso {
-        snapshot.append_color(&color(LASSO_FILL), &grect(lasso));
-        outline(snapshot, ACCENT, lasso, 1.0);
+        snapshot.append_color(&color(palette.lasso), &grect(lasso));
+        outline(snapshot, palette.accent, lasso, 1.0);
     }
 
     candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
@@ -2052,7 +2339,12 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
     let mut peek_zoom = 0.0;
     if let Some(peek) = &state.peek {
         snapshot.append_color(
-            &color((CANVAS_BG.0, CANVAS_BG.1, CANVAS_BG.2, 0.97)),
+            &color((
+                palette.background.0,
+                palette.background.1,
+                palette.background.2,
+                0.97,
+            )),
             &grect(&viewport),
         );
         if let Some(shown) = &peek.shown {
@@ -2085,30 +2377,12 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
             snapshot.push_clip(&grect(&viewport));
             snapshot.append_scaled_texture(texture, filter, &grect(&rect));
             snapshot.pop();
-            let name = peek
-                .path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let zoom_text = if peek.zoom <= 0.0 {
-                "Fit".to_string()
-            } else {
-                format!("{:.0}%", peek.zoom * 100.0)
-            };
-            osd(
-                canvas,
-                snapshot,
-                &format!("{name}  {}×{}  {zoom_text}", shown.image.0, shown.image.1),
-                (12.0, h - 34.0),
-            );
-        } else {
-            let message = peek.failure.as_deref().unwrap_or("Decoding…");
-            osd(canvas, snapshot, message, (12.0, h - 34.0));
         }
     } else if canvas.imp().spike_stats.get() {
         osd(
             canvas,
             snapshot,
+            palette,
             &format!(
                 "{:.0}%  ·  {} cards  ·  {} piles",
                 camera.zoom * 100.0,
@@ -2120,12 +2394,18 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
     }
     if !peek_open {
         if canvas.imp().minimap.get() {
-            draw_minimap(snapshot, state, viewport);
+            draw_minimap(snapshot, state, viewport, palette);
         }
         if let Some((message, _)) = canvas.imp().status.borrow().as_ref() {
-            osd(canvas, snapshot, message, (12.0, h - 34.0));
+            osd(canvas, snapshot, palette, message, (12.0, h - 34.0));
         } else if state.session.board.is_empty() {
-            osd(canvas, snapshot, "No images on the table", (12.0, h - 34.0));
+            osd(
+                canvas,
+                snapshot,
+                palette,
+                "No images on the table",
+                (12.0, h - 34.0),
+            );
         }
     }
     let texture_bytes = state.textures.total();
@@ -2177,7 +2457,13 @@ fn label(canvas: &TableCanvas, snapshot: &gtk4::Snapshot, text: &str, at: (f64, 
 }
 
 /// A one-line readout on the OSD surface (design.md: readout card).
-fn osd(canvas: &TableCanvas, snapshot: &gtk4::Snapshot, text: &str, at: (f64, f64)) {
+fn osd(
+    canvas: &TableCanvas,
+    snapshot: &gtk4::Snapshot,
+    palette: &CanvasPalette,
+    text: &str,
+    at: (f64, f64),
+) {
     thread_local! {
         static FONT: pango::FontDescription = pango::FontDescription::from_string("JetBrains Mono 9");
     }
@@ -2185,14 +2471,14 @@ fn osd(canvas: &TableCanvas, snapshot: &gtk4::Snapshot, text: &str, at: (f64, f6
     FONT.with(|font| layout.set_font_description(Some(font)));
     let (tw, th) = layout.pixel_size();
     let plate = Rect::new(at.0, at.1, f64::from(tw) + 16.0, f64::from(th) + 8.0);
-    snapshot.append_color(&color(OSD_BG), &grect(&plate));
-    outline(snapshot, (1.0, 1.0, 1.0, 0.08), &plate.inflated(-0.5), 1.0);
+    snapshot.append_color(&color(palette.osd), &grect(&plate));
+    outline(snapshot, palette.osd_border, &plate.inflated(-0.5), 1.0);
     snapshot.save();
     snapshot.translate(&graphene::Point::new(
         (at.0 + 8.0) as f32,
         (at.1 + 4.0) as f32,
     ));
-    snapshot.append_layout(&layout, &color(TEXT));
+    snapshot.append_layout(&layout, &color(palette.text));
     snapshot.restore();
 }
 
@@ -2408,6 +2694,9 @@ fn install_controllers(canvas: &TableCanvas) {
                 return;
             }
             let Some(canvas) = weak.upgrade() else { return };
+            if canvas.peek_open() {
+                return;
+            }
             let hit = canvas
                 .imp()
                 .state
@@ -2520,13 +2809,20 @@ fn bar_state_of(board: &Board, peek: bool) -> BarState {
     let live = |ids: &mut dyn Iterator<Item = CardId>| ids.filter(|&id| board.is_live(id)).count();
     let selected = live(&mut board.selection.iter().copied());
     let pile = board.pile_focus.and_then(|id| board.pile(id));
+    let (cards, loose) = board.live_cards().fold((0, 0), |(cards, loose), id| {
+        (
+            cards + 1,
+            loose + usize::from(board.card(id).pile.is_none()),
+        )
+    });
     BarState {
-        cards: board.live_cards().count(),
+        cards,
         selected,
         compare: pile.map_or(selected, |pile| live(&mut pile.members.iter().copied())),
         pile_focused: pile.is_some(),
         pile_folded: pile.is_some_and(|pile| pile.folded),
         piles: board.piles().len(),
+        loose,
         can_undo: board.can_undo(),
         can_redo: board.can_redo(),
         peek,
@@ -2546,8 +2842,8 @@ fn key_pressed(canvas: &TableCanvas, key: gdk::Key, modifiers: gdk::ModifierType
             gdk::Key::_1 | gdk::Key::KP_1 => canvas.set_peek_zoom(1.0),
             gdk::Key::_2 | gdk::Key::KP_2 => canvas.set_peek_zoom(2.0),
             gdk::Key::_4 | gdk::Key::KP_4 => canvas.set_peek_zoom(4.0),
-            gdk::Key::Left => canvas.step_peek(-1),
-            gdk::Key::Right => canvas.step_peek(1),
+            gdk::Key::Left => canvas.step_peek(false),
+            gdk::Key::Right => canvas.step_peek(true),
             _ => return false,
         }
         return true;
@@ -2562,10 +2858,10 @@ fn key_pressed(canvas: &TableCanvas, key: gdk::Key, modifiers: gdk::ModifierType
             });
         }
         _ if ctrl => return false,
-        gdk::Key::Left => canvas.move_focus(Direction::Left),
-        gdk::Key::Right => canvas.move_focus(Direction::Right),
-        gdk::Key::Up => canvas.move_focus(Direction::Up),
-        gdk::Key::Down => canvas.move_focus(Direction::Down),
+        gdk::Key::Left | gdk::Key::KP_Left => canvas.move_focus(Direction::Left, shift),
+        gdk::Key::Right | gdk::Key::KP_Right => canvas.move_focus(Direction::Right, shift),
+        gdk::Key::Up | gdk::Key::KP_Up => canvas.move_focus(Direction::Up, shift),
+        gdk::Key::Down | gdk::Key::KP_Down => canvas.move_focus(Direction::Down, shift),
         gdk::Key::space => {
             if let Some(path) = canvas.focused_path() {
                 canvas.peek(path, 0.0);

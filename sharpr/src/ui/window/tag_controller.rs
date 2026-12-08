@@ -2,6 +2,201 @@
 use super::*;
 
 impl SharprWindow {
+    /// Share the bucket picker and writer between Browse and Table.
+    pub(super) fn pick_buckets_for_paths(
+        &self,
+        paths: Vec<PathBuf>,
+        anchor: Option<(&gtk4::Widget, gdk4::Rectangle)>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let collections = {
+            let state = self.imp().state.borrow();
+            if state.library_index.is_none() {
+                self.add_toast(libadwaita::Toast::new("Library index unavailable"));
+                return;
+            }
+            collections_for_sidebar(&state)
+        };
+        // Clicking a bucket only ticks it; nothing is added until
+        // "Add", so a stray click can't add to the wrong one.
+        // Look prototype: a compact picker at the pointer (I7).
+        let heading = gtk4::Label::new(Some(&format!(
+            "Add {} {} to",
+            paths.len(),
+            if paths.len() == 1 { "image" } else { "images" }
+        )));
+        heading.add_css_class("heading");
+        heading.set_xalign(0.0);
+        let add_btn = gtk4::Button::with_label("Add");
+        add_btn.add_css_class("suggested-action");
+        add_btn.set_sensitive(false);
+        let cancel_btn = gtk4::Button::with_label("Cancel");
+        let ticks: Rc<RefCell<Vec<(i64, gtk4::CheckButton)>>> = Rc::default();
+
+        let list_box = gtk4::ListBox::new();
+        list_box.add_css_class("boxed-list");
+        list_box.set_selection_mode(gtk4::SelectionMode::None);
+
+        // "New Bucket…" entry at top
+        let new_row = gtk4::ListBoxRow::new();
+        let new_label = gtk4::Label::new(Some("New Bucket\u{2026}"));
+        new_label.set_halign(gtk4::Align::Start);
+        new_label.set_margin_top(8);
+        new_label.set_margin_bottom(8);
+        new_label.set_margin_start(12);
+        new_row.set_child(Some(&new_label));
+        list_box.append(&new_row);
+
+        for (collection_id, label) in flatten_collection_paths(&collections) {
+            let row = gtk4::ListBoxRow::new();
+            unsafe {
+                row.set_data("collection-id", collection_id);
+            }
+            let line = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            line.set_margin_top(6);
+            line.set_margin_bottom(6);
+            line.set_margin_start(12);
+            line.set_margin_end(12);
+            let check = gtk4::CheckButton::new();
+            check.update_property(&[gtk4::accessible::Property::Label(&label)]);
+            {
+                let add_btn = add_btn.downgrade();
+                let ticks = Rc::downgrade(&ticks);
+                check.connect_toggled(move |_| {
+                    if let (Some(add_btn), Some(ticks)) = (add_btn.upgrade(), ticks.upgrade()) {
+                        let any = ticks.borrow().iter().any(|(_, c)| c.is_active());
+                        add_btn.set_sensitive(any);
+                    }
+                });
+            }
+            ticks.borrow_mut().push((collection_id, check.clone()));
+            let lbl = gtk4::Label::new(Some(&label));
+            lbl.set_halign(gtk4::Align::Start);
+            line.append(&check);
+            line.append(&lbl);
+            row.set_child(Some(&line));
+            list_box.append(&row);
+        }
+
+        let scroll = gtk4::ScrolledWindow::new();
+        scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+        scroll.set_max_content_height(300);
+        scroll.set_propagate_natural_height(true);
+        scroll.set_child(Some(&list_box));
+
+        scroll.set_min_content_width(220);
+        let buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        buttons.set_homogeneous(true);
+        buttons.append(&cancel_btn);
+        buttons.append(&add_btn);
+        let content = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        content.append(&heading);
+        content.append(&scroll);
+        content.append(&buttons);
+        let popover = if let Some((anchor, rect)) = anchor {
+            let popover = self.popover_at(&content, anchor, &rect);
+            let anchor = anchor.downgrade();
+            popover.connect_closed(move |_| {
+                if let Some(anchor) = anchor.upgrade().filter(|anchor| anchor.is_mapped()) {
+                    anchor.grab_focus();
+                }
+            });
+            popover
+        } else {
+            self.popover_at_pointer(&content)
+        };
+        popover.set_default_widget(Some(&add_btn));
+        {
+            let popover = popover.downgrade();
+            cancel_btn.connect_clicked(move |_| {
+                if let Some(popover) = popover.upgrade() {
+                    popover.popdown();
+                }
+            });
+        }
+        {
+            let ticks = ticks.clone();
+            let paths = paths.clone();
+            let win_weak = self.downgrade();
+            let popover = popover.downgrade();
+            add_btn.connect_clicked(move |_| {
+                let Some(win) = win_weak.upgrade() else {
+                    return;
+                };
+                for (id, check) in ticks.borrow().iter() {
+                    if check.is_active() {
+                        win.change_collection_tags(*id, paths.clone(), false);
+                    }
+                }
+                if let Some(popover) = popover.upgrade() {
+                    popover.popdown();
+                }
+            });
+        }
+
+        let paths_c = paths.clone();
+        let win_weak2 = self.downgrade();
+        let popover_weak = popover.downgrade();
+        list_box.connect_row_activated(move |_, row| {
+            let coll_id: Option<i64> = unsafe { row.data("collection-id").map(|p| *p.as_ref()) };
+            if coll_id.is_none() {
+                // New collection
+                let Some(win2) = win_weak2.upgrade() else {
+                    return;
+                };
+                if let Some(popover) = popover_weak.upgrade() {
+                    popover.popdown();
+                }
+                let new_dialog = libadwaita::AlertDialog::new(Some("New Bucket"), None);
+                new_dialog.add_css_class("sharpr-sheet");
+                new_dialog.add_response("cancel", "Cancel");
+                new_dialog.add_response("create", "Create");
+                new_dialog.set_default_response(Some("create"));
+                new_dialog.set_close_response("cancel");
+                new_dialog
+                    .set_response_appearance("create", libadwaita::ResponseAppearance::Suggested);
+                let entry = gtk4::Entry::new();
+                entry.set_placeholder_text(Some("Bucket name"));
+                let eb = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+                eb.set_margin_top(6);
+                eb.append(&entry);
+                new_dialog.set_extra_child(Some(&eb));
+                let paths_cc = paths_c.clone();
+                let window_weak = win2.downgrade();
+                let create_collection = Rc::new(move |name: String| {
+                    if let Some(window) = window_weak.upgrade() {
+                        window.create_collection_with_paths(name, Vec::new(), paths_cc.clone());
+                    }
+                });
+                let entry_c = entry.clone();
+                let create_c = create_collection.clone();
+                new_dialog.connect_response(None, move |_, response| {
+                    if response == "create" {
+                        create_c(entry_c.text().to_string());
+                    }
+                });
+                let new_dialog_weak = new_dialog.downgrade();
+                entry.connect_activate(move |entry| {
+                    create_collection(entry.text().to_string());
+                    if let Some(dialog) = new_dialog_weak.upgrade() {
+                        dialog.close();
+                    }
+                });
+                new_dialog.present(Some(&win2));
+                entry.grab_focus();
+                return;
+            }
+            // A bucket row only toggles its tick.
+            if let Some(id) = coll_id {
+                if let Some((_, check)) = ticks.borrow().iter().find(|(i, _)| *i == id) {
+                    check.set_active(!check.is_active());
+                }
+            }
+        });
+    }
+
     pub(super) fn create_collection_with_paths(
         &self,
         name: String,
