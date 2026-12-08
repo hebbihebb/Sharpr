@@ -31,6 +31,26 @@ Sharpr finds and judges images well, but the middle of the wallpaper round trip 
 
 **Persistence.** Layouts and piles persist for Workbenches. In ordinary folders, buckets, search results and selections the board is session-only (Lead's default; the user may revisit).
 
+## Rules from the adversarial review (December 8, 2026)
+
+From Neon's 60-scenario review (`docs/research/workbenches/edge-cases.md`). User decisions are D57; the rest are the lead's.
+
+- **Second winner (user, D57):** Send Home finding an earlier winner from the same Workbench in the origin folder moves that earlier winner back into the Workbench; buckets and Wallslæd move to the new one; a "Keep both" switch is in the sheet; Undo reverses it.
+- **Edits buckets (user, D57):** crops, exports and duplicates made inside `Work/` don't join the D35 Edits buckets; outside `Work/` nothing changes.
+- **Leaving a session-only board (user, D57):** the board stays in memory until another board opens or Sharpr quits, so Alt+T on the same source brings it back; no prompt.
+- **Search (user, D57):** Workbench files show with an `In Work/…` cue; files under a `rejected/` folder sort after everything else; `-work` hides Workbench files.
+- **Work folder location:** `~/Pictures/Work/` must lie inside an enabled local library root; if it doesn't, Sharpr asks once for a Work folder inside one.
+- **Drives:** Send to Work and Send Home between different filesystems are refused with a plain message in this version (as D49).
+- **Origin:** the origin folder is stored per source file; Send Home works on exactly one image; with no usable origin (hand-made Workbench, deleted or disabled folder) the sheet asks for a destination and retires nothing.
+- **Identity:** a Workbench's id is never reused for a different folder at the same path (checked by device and inode); unavailable Workbenches and piles are kept for reattachment.
+- **Send Home links:** buckets transfer from both the retired original's path and the origin path; Wallslæd gets `(origin path, new path)`; Undo reverses both.
+- **Undo:** Ctrl+Z on the board undoes layout only and names what it undid; file actions keep their own Undo on the notice; Rename rewrites the layout history; a trashed card restored by Undo returns to its pile.
+- **One process:** each data directory takes an exclusive lock, so two Sharpr processes (native and Flatpak) can't write the same databases.
+- **Schema:** the bucket-membership version gets its own constant before Workbench v3 is added; v3 is stamped in the same transaction as its schema, after a verified backup.
+- **Texture sizes:** every board texture is capped on its long edge (≤ 512, ≤ 1024, ≤ 1600 px by tier, never above the GPU's maximum); when more cards are visible than the cache holds, cards draw as tinted placeholders instead of decoding (no thrash).
+- **Compare from the board:** Compare gets an explicit return target, so leaving it goes straight back to the board with side panels still hidden and the camera unchanged.
+- **Suggested labels:** shown only above a confidence and margin threshold, recomputed or cleared when an auto-labelled pile changes, never over a user's title.
+
 ## Guardrails
 
 - **Standing rule (D56):** no change degrades current performance or abilities. Every milestone passes the baseline gate below.
