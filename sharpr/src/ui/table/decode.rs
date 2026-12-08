@@ -14,11 +14,17 @@ use image::DynamicImage;
 use crate::table::lod::Tier;
 
 // Formats without a streamed or reduced decode must fit in one bounded buffer.
-const MAX_BUFFER_BYTES: u64 = 96 << 20;
+const MAX_TIER_BUFFER_BYTES: u64 = 96 << 20;
+// Single-image full-resolution Peek allows larger wallpapers (e.g. 120 MP JPEG).
+const MAX_PEEK_BUFFER_BYTES: u64 = 512 << 20;
 pub(super) const TOO_LARGE: &str = "Too large to decode on the table";
 
-fn check_buffer((width, height): (u32, u32), bytes_per_pixel: u64) -> Result<(), String> {
-    if u64::from(width) * u64::from(height) > MAX_BUFFER_BYTES / bytes_per_pixel {
+fn check_buffer(
+    (width, height): (u32, u32),
+    bytes_per_pixel: u64,
+    max_bytes: u64,
+) -> Result<(), String> {
+    if u64::from(width) * u64::from(height) > max_bytes / bytes_per_pixel {
         Err(TOO_LARGE.into())
     } else {
         Ok(())
@@ -81,14 +87,18 @@ pub fn tier(
             return Ok(thumb);
         }
     }
-    let (rows, orientation) = Rows::open(path, |w, h| {
-        // The size wanted, allowing for a quarter turn by the orientation.
-        let (a, b) = (
-            tier.size_for_limit(w, h, gpu_limit),
-            tier.size_for_limit(h, w, gpu_limit),
-        );
-        (a.0.max(b.1), a.1.max(b.0))
-    })?;
+    let (rows, orientation) = Rows::open(
+        path,
+        |w, h| {
+            // The size wanted, allowing for a quarter turn by the orientation.
+            let (a, b) = (
+                tier.size_for_limit(w, h, gpu_limit),
+                tier.size_for_limit(h, w, gpu_limit),
+            );
+            (a.0.max(b.1), a.1.max(b.0))
+        },
+        MAX_TIER_BUFFER_BYTES,
+    )?;
     let (w, h) = rows.size();
     let upright = if orientation >= 5 { (h, w) } else { (w, h) };
     let target = tier.size_for_limit(upright.0, upright.1, gpu_limit);
@@ -111,7 +121,7 @@ pub fn peek(
     crop: (u32, u32),
     cancelled: impl Fn() -> bool,
 ) -> Result<PeekPixels, String> {
-    let (rows, orientation) = Rows::open(path, |w, h| (w, h))?;
+    let (rows, orientation) = Rows::open(path, |w, h| (w, h), MAX_PEEK_BUFFER_BYTES)?;
     let (w, h) = rows.size();
     let turned = orientation >= 5;
     let upright = if turned { (h, w) } else { (w, h) };
@@ -165,7 +175,11 @@ impl Rows {
     /// Opens `path`. `needed(w, h)` gives the least size wanted for an
     /// image of w × h, so JPEG can decode at a reduced scale. Returns the
     /// rows and the EXIF orientation still to apply.
-    fn open(path: &Path, needed: impl Fn(u32, u32) -> (u32, u32)) -> Result<(Rows, u32), String> {
+    fn open(
+        path: &Path,
+        needed: impl Fn(u32, u32) -> (u32, u32),
+        max_bytes: u64,
+    ) -> Result<(Rows, u32), String> {
         let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
         let ext = path
             .extension()
@@ -178,13 +192,13 @@ impl Rows {
             }
         }
         if matches!(ext.as_str(), "jpg" | "jpeg") {
-            if let Some(rows) = Self::jpeg(path, &needed) {
+            if let Some(rows) = Self::jpeg(path, &needed, max_bytes) {
                 return Ok((rows, crate::metadata::orientation::exif_orientation(path)));
             }
         }
         if crate::jxl::is_jxl_path(path) {
             // libjxl applies the orientation itself.
-            check_buffer(crate::jxl::image_dimensions(path)?, 8)?;
+            check_buffer(crate::jxl::image_dimensions(path)?, 8, max_bytes)?;
             let image = crate::jxl::decode_path(path)?;
             return Ok((Self::from_image(image), 1));
         }
@@ -192,6 +206,7 @@ impl Rows {
             check_buffer(
                 crate::visual_search::prepare::heif_dimensions(path, format)?,
                 4,
+                max_bytes,
             )?;
             let image = crate::visual_search::prepare::decode_with_glycin(path, format)?;
             return Ok((Self::from_image(image), 1));
@@ -200,7 +215,7 @@ impl Rows {
             .and_then(|r| r.with_guessed_format())
             .map_err(|e| err(&e))?;
         let mut limits = image::Limits::default();
-        limits.max_alloc = Some(MAX_BUFFER_BYTES);
+        limits.max_alloc = Some(max_bytes);
         reader.limits(limits);
         let image = reader.decode().map_err(|e| err(&e))?;
         Ok((
@@ -227,7 +242,7 @@ impl Rows {
         Ok(Rows::Png(Box::new(reader), channels))
     }
 
-    fn jpeg(path: &Path, needed: &impl Fn(u32, u32) -> (u32, u32)) -> Option<Rows> {
+    fn jpeg(path: &Path, needed: &impl Fn(u32, u32) -> (u32, u32), max_bytes: u64) -> Option<Rows> {
         let file = std::fs::File::open(path).ok()?;
         // Safety: the file is only read, and the map is dropped before return.
         let map = unsafe { memmap2::MmapOptions::new().map(&file).ok()? };
@@ -246,7 +261,7 @@ impl Rows {
             .unwrap_or(turbojpeg::ScalingFactor::ONE);
         decompressor.set_scaling_factor(factor).ok()?;
         let scaled = header.scaled(factor);
-        check_buffer((scaled.width as u32, scaled.height as u32), 3).ok()?;
+        check_buffer((scaled.width as u32, scaled.height as u32), 3, max_bytes).ok()?;
         let pitch = scaled.width * 3;
         let mut image = turbojpeg::Image {
             pixels: vec![0u8; pitch * scaled.height],

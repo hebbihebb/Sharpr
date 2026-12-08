@@ -439,14 +439,17 @@ impl TableCanvas {
         let id = clock.connect_after_paint(move |clock| {
             if let Some(id) = once.take() {
                 clock.disconnect(id);
-                glib::idle_add_local_once(|| {
+                let trim = || {
                     // SAFETY: glibc trims unused heap pages, after GSK has painted
                     // the cleared canvas (or its replacement in the stack).
                     #[cfg(target_env = "gnu")]
                     unsafe {
                         libc::malloc_trim(0);
                     }
-                });
+                };
+                glib::idle_add_local_once(trim);
+                // A second trim catches worker-thread exit and Vulkan frame-ring retirement.
+                glib::timeout_add_local_once(std::time::Duration::from_millis(600), trim);
             }
         });
         handler.set(Some(id));
@@ -1706,10 +1709,10 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
                 candidates.push((distance, id, wanted));
             }
         }
-        if r.w >= 82.0 && r.h >= 28.0 {
+        let hovered = state.pointer_on_canvas && r.contains(state.pointer);
+        if (r.w >= 140.0 && r.h >= 80.0) || (hovered && r.w >= 96.0 && r.h >= 54.0) {
             let meta = &state.session.meta[id as usize];
             let (iw, ih) = meta.resolution;
-            let hovered = state.pointer_on_canvas && r.contains(state.pointer);
             let mut cues = match failure {
                 Some(failure) => failure.label().to_owned(),
                 None if iw > 0 && ih > 0 => format!("{iw}×{ih}"),
@@ -2058,10 +2061,11 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
 }
 
 fn label(canvas: &TableCanvas, snapshot: &gtk4::Snapshot, text: &str, at: (f64, f64), ink: Ink) {
+    thread_local! {
+        static FONT: pango::FontDescription = pango::FontDescription::from_string("JetBrains Mono 8.5");
+    }
     let layout = canvas.create_pango_layout(Some(text));
-    layout.set_font_description(Some(&pango::FontDescription::from_string(
-        "JetBrains Mono 8.5",
-    )));
+    FONT.with(|font| layout.set_font_description(Some(font)));
     snapshot.save();
     snapshot.translate(&graphene::Point::new(at.0 as f32, at.1 as f32));
     snapshot.append_layout(&layout, &color(ink));
@@ -2070,10 +2074,11 @@ fn label(canvas: &TableCanvas, snapshot: &gtk4::Snapshot, text: &str, at: (f64, 
 
 /// A one-line readout on the OSD surface (design.md: readout card).
 fn osd(canvas: &TableCanvas, snapshot: &gtk4::Snapshot, text: &str, at: (f64, f64)) {
+    thread_local! {
+        static FONT: pango::FontDescription = pango::FontDescription::from_string("JetBrains Mono 9");
+    }
     let layout = canvas.create_pango_layout(Some(text));
-    layout.set_font_description(Some(&pango::FontDescription::from_string(
-        "JetBrains Mono 9",
-    )));
+    FONT.with(|font| layout.set_font_description(Some(font)));
     let (tw, th) = layout.pixel_size();
     let plate = Rect::new(at.0, at.1, f64::from(tw) + 16.0, f64::from(th) + 8.0);
     snapshot.append_color(&color(OSD_BG), &grect(&plate));
