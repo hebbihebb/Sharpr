@@ -7,9 +7,11 @@
 **State (December 7, 2026):** the user accepted the Workbench direction and the canvas prototype ("really impressive"). The design is written up in `docs/reference/workbenches.md` (decisions D50–D56 in `product.md`, research and prototype in `docs/research/workbenches/`), and the build order is Work Order items 41–50 in `ROADMAP.md`.
 
 **Next:**
-1. Item 41 (baselines), then 42 and 43 so `./check.sh` is green; item 45 (canvas spike) can start after 41.
+1. Item 41 (baselines); items 42 and 43 are done (below). Item 45 (canvas spike) can start after 41.
 
 `feature/remote-build` moves compilation, functional checks and native release builds to gigabyte. See [Remote builds on gigabyte](docs/reference/development.md#remote-builds-on-gigabyte). Item 41 and the canvas performance gates still run on petabyte.
+
+**Items 42 and 43 (December 7):** committed on `fix/green-check`, from `feature/workbench-canvas`; not merged or deployed. `./check.sh` passes on gigabyte with the pinned Rust 1.100.1, and a probe on petabyte confirms HEIC is written again. Still to do: the locked build and clippy on petabyte, compare with item 41's baselines, and try a HEIC Crop Copy after the next deploy.
 
 ## Recently accepted and merged
 
