@@ -14,8 +14,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::runtime::{Mode, Server};
-use super::similarity;
 use super::store::Store;
+use super::{dual_similarity, similarity};
 
 /// The error `Searcher::prepare` returns when a newer search took over.
 pub const SUPERSEDED: &str = "Search superseded";
@@ -140,40 +140,46 @@ pub struct Ranked {
 /// first. Equally close candidates (identical copies share a vector) keep
 /// the order they came in, so callers pass them in the chosen sort order.
 pub fn rank(candidates: &[(PathBuf, Option<String>)], prepared: &Prepared) -> Ranked {
-    let mut scored: Vec<(f32, &PathBuf, &Vec<f32>)> = candidates
+    let mut scored: Vec<(f32, f32, &PathBuf)> = candidates
         .iter()
         .filter_map(|(path, fingerprint)| {
             let vector = prepared.vectors.get(fingerprint.as_ref()?)?;
-            Some((similarity(&prepared.query, vector), path, vector))
+            let (q_score, s_score) = dual_similarity(&prepared.query, &prepared.specific, vector);
+            Some((q_score, s_score, path))
         })
         .collect();
     let indexed = scored.len();
     // A stable sort: ties stay in candidate order.
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let specific: Vec<f32> = scored
-        .iter()
-        .map(|(_, _, vector)| similarity(&prepared.specific, vector))
-        .collect();
-    let mut sorted = specific.clone();
-    sorted.sort_by(|a, b| b.total_cmp(a));
-    let strength = (indexed >= JUDGE_FROM).then(|| Strength::from_score(sorted[4]));
+    let strength = (indexed >= JUDGE_FROM).then(|| {
+        let mut specific_scores: Vec<f32> = scored.iter().map(|(_, s, _)| *s).collect();
+        let (_, fifth, _) = specific_scores.select_nth_unstable_by(4, |a, b| b.total_cmp(a));
+        Strength::from_score(*fifth)
+    });
+    let mut paths = Vec::with_capacity(indexed);
+    let mut strong = Vec::with_capacity(indexed);
+    for (_, s_score, path) in scored {
+        paths.push(path.clone());
+        strong.push(s_score >= STRONG_RESULT);
+    }
     Ranked {
-        paths: scored
-            .into_iter()
-            .map(|(_, path, _)| path.clone())
-            .collect(),
-        strong: specific.iter().map(|s| *s >= STRONG_RESULT).collect(),
+        paths,
+        strong,
         indexed,
         eligible: candidates.len(),
         strength,
     }
 }
 
+enum RequestKind {
+    Query(String),
+    VectorsOnly,
+    WarmUp,
+}
+
 struct Request {
-    /// The words to embed, or `None` for only the vectors (Show Similar),
-    /// which needs no query server.
-    text: Option<String>,
-    reply: mpsc::Sender<Result<Prepared, String>>,
+    kind: RequestKind,
+    reply: Option<mpsc::Sender<Result<Prepared, String>>>,
     /// Set when the caller stopped waiting; the search thread then skips
     /// the request instead of working through a backlog of old searches.
     abandoned: Arc<AtomicBool>,
@@ -212,14 +218,22 @@ impl Searcher {
                     match rx.recv_timeout(IDLE) {
                         Ok(request) if request.abandoned.load(Ordering::Relaxed) => {}
                         Ok(request) => {
-                            let result = match &request.text {
-                                Some(text) => state.prepare(text),
-                                None => state.vectors_only(),
+                            let result = match &request.kind {
+                                RequestKind::Query(text) => Some(state.prepare(text)),
+                                RequestKind::VectorsOnly => Some(state.vectors_only()),
+                                RequestKind::WarmUp => {
+                                    let _ = state.warm_up();
+                                    None
+                                }
                             };
-                            if result.is_err() {
-                                state.server = None;
+                            if let Some(result) = result {
+                                if result.is_err() {
+                                    state.server = None;
+                                }
+                                if let Some(reply) = request.reply {
+                                    let _ = reply.send(result);
+                                }
                             }
-                            let _ = request.reply.send(result);
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             // Idle: give the memory back.
@@ -239,23 +253,34 @@ impl Searcher {
     /// given up on is skipped by the search thread. Errors explain why
     /// visual search can't run, in words for the user.
     pub fn prepare(&self, text: &str, superseded: &dyn Fn() -> bool) -> Result<Prepared, String> {
-        self.ask(Some(text.to_string()), superseded)
+        self.ask(RequestKind::Query(text.to_string()), superseded)
     }
 
     /// The indexed vectors, kept loaded with the ones searches use, without
     /// starting the query server. Waits as `prepare` does.
     pub fn vectors(&self, superseded: &dyn Fn() -> bool) -> Result<Vectors, String> {
-        self.ask(None, superseded).map(|prepared| prepared.vectors)
+        self.ask(RequestKind::VectorsOnly, superseded)
+            .map(|prepared| prepared.vectors)
     }
 
-    fn ask(&self, text: Option<String>, superseded: &dyn Fn() -> bool) -> Result<Prepared, String> {
+    /// Pre-warms the query server and cached vectors in the background when
+    /// the user opens the search box, overlapping startup with typing.
+    pub fn warm_up(&self) {
+        let _ = self.requests.send(Request {
+            kind: RequestKind::WarmUp,
+            reply: None,
+            abandoned: Arc::new(AtomicBool::new(false)),
+        });
+    }
+
+    fn ask(&self, kind: RequestKind, superseded: &dyn Fn() -> bool) -> Result<Prepared, String> {
         let (reply, response) = mpsc::channel();
         let abandoned = Arc::new(AtomicBool::new(false));
         let _abandon = Abandon(abandoned.clone());
         self.requests
             .send(Request {
-                text,
-                reply,
+                kind,
+                reply: Some(reply),
                 abandoned,
             })
             .map_err(|_| "Visual search stopped".to_string())?;
@@ -387,7 +412,7 @@ impl State {
         })
     }
 
-    fn prepare(&mut self, text: &str) -> Result<Prepared, String> {
+    fn ensure_server_and_generic(&mut self) -> Result<(String, Vectors), String> {
         let files = super::files::locate()?;
         let model = self.model_key(&files)?;
         let vectors = self.vectors(&model)?;
@@ -405,16 +430,39 @@ impl State {
             self.server = Some(Server::start(&files, Mode::Queries)?);
             self.generic = None;
         }
-        let server = self.server.as_mut().expect("started above");
         if self.generic.is_none() {
-            let mut mean = vec![0.0f32; super::DIMENSIONS];
-            for prompt in GENERIC_PROMPTS {
-                for (sum, value) in mean.iter_mut().zip(server.embed_query(prompt)?) {
-                    *sum += value / GENERIC_PROMPTS.len() as f32;
+            // Try cached mean generic vector from SQLite first (avoids 10
+            // sequential HTTP embedding calls on every cold start).
+            let cached = Store::open(&self.store_path)
+                .ok()
+                .and_then(|store| store.generic_vector(&model).ok().flatten());
+            if let Some(mean) = cached {
+                self.generic = Some(mean);
+            } else {
+                let server = self.server.as_mut().expect("started above");
+                let mut mean = vec![0.0f32; super::DIMENSIONS];
+                for prompt in GENERIC_PROMPTS {
+                    for (sum, value) in mean.iter_mut().zip(server.embed_query(prompt)?) {
+                        *sum += value / GENERIC_PROMPTS.len() as f32;
+                    }
                 }
+                if let Ok(store) = Store::open(&self.store_path) {
+                    let _ = store.put_generic_vector(&model, &mean);
+                }
+                self.generic = Some(mean);
             }
-            self.generic = Some(mean);
         }
+        Ok((model, vectors))
+    }
+
+    fn warm_up(&mut self) -> Result<(), String> {
+        let _ = self.ensure_server_and_generic()?;
+        Ok(())
+    }
+
+    fn prepare(&mut self, text: &str) -> Result<Prepared, String> {
+        let (_model, vectors) = self.ensure_server_and_generic()?;
+        let server = self.server.as_mut().expect("started above");
         let query = match &self.last {
             Some((last, vector)) if last == text => vector.clone(),
             _ => {
@@ -448,8 +496,8 @@ mod tests {
         searcher
             .requests
             .send(Request {
-                text: Some("tower".into()),
-                reply,
+                kind: RequestKind::Query("tower".into()),
+                reply: Some(reply),
                 abandoned: Arc::new(AtomicBool::new(true)),
             })
             .unwrap();

@@ -30,7 +30,7 @@ pub fn prepare_png(path: &Path) -> Result<Vec<u8>, String> {
     image::codecs::png::PngEncoder::new_with_quality(
         &mut png,
         image::codecs::png::CompressionType::Fast,
-        image::codecs::png::FilterType::Adaptive,
+        image::codecs::png::FilterType::Sub,
     )
     .write_image(
         rgb.as_raw(),
@@ -79,6 +79,43 @@ pub fn fit_within(width: u32, height: u32, edge: u32) -> (u32, u32) {
     }
 }
 
+fn decode_webp_threaded(path: &Path) -> Option<DynamicImage> {
+    if !path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("webp"))
+    {
+        return None;
+    }
+    let data = std::fs::read(path).ok()?;
+    let mut config = libwebp_sys::WebPDecoderConfig::new().ok()?;
+    let status =
+        unsafe { libwebp_sys::WebPGetFeatures(data.as_ptr(), data.len(), &mut config.input) };
+    if status != libwebp_sys::VP8StatusCode::VP8_STATUS_OK || config.input.has_animation != 0 {
+        return None;
+    }
+    let w = u32::try_from(config.input.width).ok()?;
+    let h = u32::try_from(config.input.height).ok()?;
+    if !crate::jxl::fits_decode_budget(w, h) {
+        return None;
+    }
+    let stride = (w as usize).checked_mul(3)?;
+    let mut rgb = vec![0u8; stride.checked_mul(h as usize)?];
+    config.options.use_threads = 1;
+    config.output.colorspace = libwebp_sys::WEBP_CSP_MODE::MODE_RGB;
+    config.output.width = i32::try_from(w).ok()?;
+    config.output.height = i32::try_from(h).ok()?;
+    config.output.is_external_memory = 1;
+    config.output.u.RGBA.rgba = rgb.as_mut_ptr();
+    config.output.u.RGBA.stride = i32::try_from(stride).ok()?;
+    config.output.u.RGBA.size = rgb.len();
+    let status = unsafe { libwebp_sys::WebPDecode(data.as_ptr(), data.len(), &mut config) };
+    if status != libwebp_sys::VP8StatusCode::VP8_STATUS_OK {
+        return None;
+    }
+    image::RgbImage::from_raw(w, h, rgb).map(DynamicImage::ImageRgb8)
+}
+
 fn decode_upright(path: &Path) -> Result<DynamicImage, String> {
     let error = |e: String| format!("Could not read {}: {e}", path.display());
     // libjxl already applies the image's orientation. It decodes the
@@ -89,6 +126,11 @@ fn decode_upright(path: &Path) -> Result<DynamicImage, String> {
     }
     if let Some(format) = heif_format(path) {
         return decode_with_glycin(path, format).map_err(error);
+    }
+    if let Some(img) = decode_webp_threaded(path) {
+        return Ok(crate::metadata::orientation::apply_exif_orientation(
+            img, path,
+        ));
     }
     let image = decode_jpeg_reduced(path)
         .map(Ok)

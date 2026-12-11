@@ -1219,7 +1219,7 @@ impl SharprWindow {
                     }
                     let name_only = !matches!(visual, Some(Ok(_)))
                         && (options.similar.is_none() || !search_terms(&text).is_empty());
-                    let name_matches: std::collections::HashSet<PathBuf> =
+                    let name_matches: rustc_hash::FxHashSet<PathBuf> =
                         match_candidates(&candidates, &text).into_iter().collect();
                     let paths = if name_only {
                         candidates
@@ -1305,7 +1305,7 @@ impl SharprWindow {
                     // Negative words: file names were handled by the chips;
                     // with visual search, the images most like each word go
                     // too, before anything is ranked.
-                    let mut fingerprints = None;
+                    let mut fingerprints = detail_maps.map(|(fp, _)| fp);
                     let mut excluded = 0;
                     let mut not_applied = None;
                     let without = chips.without_words();

@@ -20,9 +20,34 @@
 //! are taken in a fixed order and the decision is a median.
 
 use std::path::Path;
+use std::sync::OnceLock;
 
 use image::imageops::{self, FilterType};
 use image::{ImageBuffer, Luma};
+use rayon::prelude::*;
+
+/// Dedicated low-priority thread pool for Real Detail estimation so background
+/// passes utilize multiple cores without competing with viewer/thumbnail pools.
+fn detail_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 6);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("detail-worker-{i}"))
+            .start_handler(|_| {
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+                }
+            })
+            .build()
+            .expect("create detail worker pool")
+    })
+}
 
 /// Changes whenever the method or its constants change, so cached results
 /// from an older method are measured again.
@@ -272,17 +297,18 @@ fn measure_luma_probed(luma: &Plane, width: u32, height: u32, probe_factor: f64)
     ordered.sort_unstable_by_key(|&(x, y)| (y, x));
 
     // Per window: per tile, the loss of each ladder size's round trip.
-    // Sequential on purpose: the background pass runs this on its own
-    // nice-19 thread, and the shared rayon pool would run it at normal
-    // priority beside the thumbnail workers.
-    let per_window: Vec<Vec<Vec<f64>>> = ordered
-        .iter()
-        .map(|&(x, y)| {
-            let side = (inner + 2 * margin) as u32;
-            let window = imageops::crop_imm(luma, x as u32, y as u32, side, side).to_image();
-            round_trip_losses(&window, &ladder, short, margin, inner, probe_factor)
-        })
-        .collect();
+    // Evaluated in parallel on a dedicated nice-19 pool; collecting from
+    // `par_iter` preserves exact `ordered` window order (deterministic).
+    let per_window: Vec<Vec<Vec<f64>>> = detail_pool().install(|| {
+        ordered
+            .par_iter()
+            .map(|&(x, y)| {
+                let side = (inner + 2 * margin) as u32;
+                let window = imageops::crop_imm(luma, x as u32, y as u32, side, side).to_image();
+                round_trip_losses(&window, &ladder, short, margin, inner, probe_factor)
+            })
+            .collect()
+    });
 
     let textured: Vec<&Vec<f64>> = per_window
         .iter()
@@ -336,21 +362,23 @@ fn choose_windows(luma: &Plane, inner: usize, margin: usize) -> Vec<(f64, usize,
         }
         y += inner;
     }
-    let mut scored: Vec<(f64, usize, usize)> = corners
-        .iter()
-        .map(|&(x, y)| {
-            let mut energy = 0.0f64;
-            for row in (y + margin)..(y + margin + inner) {
-                let line = &data[row * w..row * w + w];
-                let below = &data[(row + 1).min(h - 1) * w..(row + 1).min(h - 1) * w + w];
-                for col in (x + margin)..(x + margin + inner) {
-                    energy += f64::from((line[col + 1] - line[col]).abs())
-                        + f64::from((below[col] - line[col]).abs());
+    let mut scored: Vec<(f64, usize, usize)> = detail_pool().install(|| {
+        corners
+            .par_iter()
+            .map(|&(x, y)| {
+                let mut energy = 0.0f64;
+                for row in (y + margin)..(y + margin + inner) {
+                    let line = &data[row * w..row * w + w];
+                    let below = &data[(row + 1).min(h - 1) * w..(row + 1).min(h - 1) * w + w];
+                    for col in (x + margin)..(x + margin + inner) {
+                        energy += f64::from((line[col + 1] - line[col]).abs())
+                            + f64::from((below[col] - line[col]).abs());
+                    }
                 }
-            }
-            (energy, x, y)
-        })
-        .collect();
+                (energy, x, y)
+            })
+            .collect()
+    });
     // Most energy first; equal energy keeps grid order (stable sort).
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
     scored.truncate(MAX_WINDOWS);

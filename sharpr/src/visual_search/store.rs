@@ -73,6 +73,10 @@ impl Store {
                 size INTEGER NOT NULL,
                 mtime_ns INTEGER NOT NULL,
                 hash TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS generic_vectors (
+                model TEXT PRIMARY KEY,
+                vector BLOB NOT NULL
             );",
         )
         .map_err(sql_error)?;
@@ -168,6 +172,47 @@ impl Store {
                 "INSERT OR REPLACE INTO failures (fingerprint, model, error, failed_at)
                  VALUES (?1, ?2, ?3, strftime('%s','now'))",
                 params![fingerprint, model, error],
+            )
+            .map_err(sql_error)?;
+        Ok(())
+    }
+
+    /// Cached mean vector of `GENERIC_PROMPTS` for `model`, avoiding 10
+    /// sequential embedding requests on every cold query-server start.
+    pub fn generic_vector(&self, model: &str) -> Result<Option<Vec<f32>>, String> {
+        let blob: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT vector FROM generic_vectors WHERE model = ?1",
+                [model],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error)?;
+        let Some(blob) = blob else {
+            return Ok(None);
+        };
+        if blob.len() != DIMENSIONS * 4 {
+            return Ok(None);
+        }
+        let vector = blob
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        Ok(Some(vector))
+    }
+
+    pub fn put_generic_vector(&self, model: &str, vector: &[f32]) -> Result<(), String> {
+        if vector.len() != DIMENSIONS {
+            return Err(format!("Generic vector has {} numbers", vector.len()));
+        }
+        let blob: Vec<u8> = vector.iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO generic_vectors (model, vector) VALUES (?1, ?2)",
+                params![model, blob],
             )
             .map_err(sql_error)?;
         Ok(())

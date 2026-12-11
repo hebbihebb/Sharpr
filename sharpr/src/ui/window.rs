@@ -3208,6 +3208,10 @@ impl SharprWindow {
         if file_actions_blocked(self.upcast_ref()) {
             return;
         }
+        // Pre-warm the visual search query server while the user types.
+        if let Some(searcher) = self.imp().visual_searcher.borrow().as_ref() {
+            searcher.warm_up();
+        }
         if let Some(revealer) = self.imp().inline_search_revealer.borrow().as_ref() {
             revealer.set_reveal_child(true);
         }

@@ -77,23 +77,27 @@ pub(crate) fn export_images_checked(
         }
         return report;
     }
-    for (i, source) in sources.iter().enumerate() {
-        if canceled() {
-            report.canceled = true;
-            break;
-        }
-        match export_one(source, options, canceled, &|| check(Some(source))) {
-            Ok(Some(output)) => {
-                report.written.push(output);
-                report.written_from.push(source.clone());
-            }
-            Ok(None) => {
+    if sources.len() <= 1 {
+        for (i, source) in sources.iter().enumerate() {
+            if canceled() {
                 report.canceled = true;
                 break;
             }
-            Err(error) => report.failed.push((source.clone(), error)),
+            match export_one(source, options, canceled, &|| check(Some(source))) {
+                Ok(Some(output)) => {
+                    report.written.push(output);
+                    report.written_from.push(source.clone());
+                }
+                Ok(None) => {
+                    report.canceled = true;
+                    break;
+                }
+                Err(error) => report.failed.push((source.clone(), error)),
+            }
+            progress(i + 1, sources.len());
         }
-        progress(i + 1, sources.len());
+    } else {
+        export_images_parallel(sources, options, canceled, progress, check, &mut report);
     }
     crate::bench_event!(
         "export.batch",
@@ -109,16 +113,14 @@ pub(crate) fn export_images_checked(
     report
 }
 
-/// One image; `Ok(None)` when cancelled before its output was kept.
-fn export_one(
-    source: &Path,
-    options: &ExportOptions,
-    canceled: &dyn Fn() -> bool,
-    check: &dyn Fn() -> Result<(), String>,
-) -> Result<Option<PathBuf>, String> {
-    check()?;
+struct PreparedExport {
+    extension: String,
+    encoded: Vec<u8>,
+}
+
+fn prepare_export_bytes(source: &Path, options: &ExportOptions) -> Result<PreparedExport, String> {
     let format = options.format.resolve(source).map_err(|e| e.to_string())?;
-    let extension = format.extension(source);
+    let extension = format.extension(source).to_string();
     let image = decode_oriented(source).map_err(|e| e.to_string())?;
     let size = (image.width(), image.height());
     let target = options
@@ -141,14 +143,23 @@ fn export_one(
         .format
         .encode(source, &image, options.lossless, options.quality)
         .map_err(|e| e.to_string())?;
-    drop(image);
+    Ok(PreparedExport { extension, encoded })
+}
 
+fn publish_prepared(
+    source: &Path,
+    options: &ExportOptions,
+    prepared: PreparedExport,
+    canceled: &dyn Fn() -> bool,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<Option<PathBuf>, String> {
     let stem = source
         .file_stem()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("image")
         .to_string();
+    let extension = prepared.extension;
     let destination = options.destination.clone();
     check()?;
     let mut pending = Pending::reserve(move |suffix| {
@@ -159,7 +170,9 @@ fn export_one(
         })
     })
     .map_err(|e| e.to_string())?;
-    pending.write(&encoded).map_err(|e| e.to_string())?;
+    pending
+        .write(&prepared.encoded)
+        .map_err(|e| e.to_string())?;
     // Cancelled: dropping the pending file removes it.
     if canceled() {
         return Ok(None);
@@ -167,6 +180,116 @@ fn export_one(
     check()?;
     let output = pending.publish().map_err(|e| e.to_string())?;
     Ok(Some(output))
+}
+
+/// Decodes, resizes, and encodes up to 4 images in parallel (bounded window so
+/// memory stays capped) while reserving and publishing output files in exact
+/// source order on the caller thread.
+fn export_images_parallel(
+    sources: &[PathBuf],
+    options: &ExportOptions,
+    canceled: &dyn Fn() -> bool,
+    progress: &dyn Fn(usize, usize),
+    check: &dyn Fn(Option<&Path>) -> Result<(), String>,
+    report: &mut BatchReport,
+) {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 4)
+        .min(sources.len());
+
+    // Pre-check permissions/scope on the caller thread so invalid sources
+    // never even start decoding on workers.
+    let precheck: Vec<Result<(), String>> = sources.iter().map(|s| check(Some(s))).collect();
+    let next_idx = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let (tx, rx) =
+        std::sync::mpsc::sync_channel::<(usize, Result<PreparedExport, String>)>(workers * 2);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let tx = tx.clone();
+            let next_idx = &next_idx;
+            let stop = &stop;
+            let precheck = &precheck;
+            scope.spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if i >= sources.len() {
+                        break;
+                    }
+                    let outcome = match &precheck[i] {
+                        Ok(()) => prepare_export_bytes(&sources[i], options),
+                        Err(e) => Err(e.clone()),
+                    };
+                    if tx.send((i, outcome)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+
+        let mut ready: BTreeMap<usize, Result<PreparedExport, String>> = BTreeMap::new();
+        let mut expected = 0usize;
+        while expected < sources.len() {
+            if canceled() {
+                stop.store(true, Ordering::Relaxed);
+                report.canceled = true;
+                break;
+            }
+            if let Some(outcome) = ready.remove(&expected) {
+                let source = &sources[expected];
+                match outcome {
+                    Ok(prepared) => {
+                        match publish_prepared(source, options, prepared, canceled, &|| {
+                            check(Some(source))
+                        }) {
+                            Ok(Some(output)) => {
+                                report.written.push(output);
+                                report.written_from.push(source.clone());
+                            }
+                            Ok(None) => {
+                                stop.store(true, Ordering::Relaxed);
+                                report.canceled = true;
+                                break;
+                            }
+                            Err(error) => report.failed.push((source.clone(), error)),
+                        }
+                    }
+                    Err(error) => report.failed.push((source.clone(), error)),
+                }
+                expected += 1;
+                progress(expected, sources.len());
+                continue;
+            }
+            match rx.recv() {
+                Ok((idx, outcome)) => {
+                    ready.insert(idx, outcome);
+                }
+                Err(_) => break,
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        // Drain receiver while workers wind down so no sender blocks.
+        while rx.try_recv().is_ok() {}
+    });
+}
+
+/// One image; `Ok(None)` when cancelled before its output was kept.
+fn export_one(
+    source: &Path,
+    options: &ExportOptions,
+    canceled: &dyn Fn() -> bool,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<Option<PathBuf>, String> {
+    check()?;
+    let prepared = prepare_export_bytes(source, options)?;
+    publish_prepared(source, options, prepared, canceled, check)
 }
 
 #[cfg(test)]
