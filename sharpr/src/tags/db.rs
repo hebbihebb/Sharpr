@@ -97,6 +97,29 @@ impl TagDatabase {
         );
     }
 
+    /// Persist a batch of sharpness scores in a single SQLite transaction.
+    pub fn upsert_sharpness_batch(&self, batch: &[(PathBuf, f64, u64)]) {
+        if batch.is_empty() {
+            return;
+        }
+        let Ok(mut conn) = self.conn.lock() else {
+            return;
+        };
+        let Ok(tx) = conn.transaction() else { return };
+        if let Ok(mut stmt) = tx.prepare_cached(
+            "INSERT OR REPLACE INTO image_quality (path, sharpness, mtime) VALUES (?1, ?2, ?3)",
+        ) {
+            for (path, score, mtime) in batch {
+                let _ = stmt.execute(rusqlite::params![
+                    path.to_string_lossy().as_ref(),
+                    *score,
+                    *mtime as i64
+                ]);
+            }
+        }
+        let _ = tx.commit();
+    }
+
     pub fn insert_tags(&self, path: &Path, tags: &[String]) {
         let Ok(mut conn) = self.conn.lock() else {
             return;

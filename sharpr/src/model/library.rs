@@ -12,6 +12,13 @@ use crate::model::walk;
 use crate::quality::QualityScore;
 
 /// Process-wide, so a stale virtual load never matches a newer one.
+fn trim_heap() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 fn next_virtual_generation() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -207,6 +214,7 @@ impl LibraryManager {
     }
 
     fn clear_for_folder(&mut self, folder: &Path) {
+        let had_many = self.active_thumbnail_cache.len() > 150;
         self.folder_loading = true;
         self.removed_paths.clear();
         self.store.remove_all();
@@ -217,6 +225,9 @@ impl LibraryManager {
         }
         self.selected_index = None;
         self.current_folder = Some(folder.to_path_buf());
+        if had_many {
+            trim_heap();
+        }
     }
 
     pub fn scan_folder_raw(folder: &Path) -> Vec<RawImageEntry> {
@@ -687,6 +698,49 @@ impl LibraryManager {
         }
         self.thumbnail_cache.insert(path.clone(), texture);
         self.cache_order.push(path);
+    }
+
+    /// Release RGBA thumbnail textures on rows outside `[keep_start, keep_end)`
+    /// so large folders and whole-library search views stay within a bounded
+    /// memory window (~240 textures ≈ 45 MB instead of 1.75 GB). Evicted rows
+    /// reload from Sharpr's 160 px disk cache in ~0.3 ms when scrolled back.
+    pub fn evict_thumbnails_outside(&mut self, keep_start: u32, keep_end: u32) -> usize {
+        if self.active_thumbnail_cache.len() <= 260 {
+            return 0;
+        }
+        let n = self.store.n_items();
+        let start = keep_start.min(n);
+        let end = keep_end.min(n);
+        let mut keep_paths = rustc_hash::FxHashSet::default();
+        keep_paths.reserve((end.saturating_sub(start)) as usize);
+        for idx in start..end {
+            if let Some(entry) = self.entry_at(idx) {
+                keep_paths.insert(entry.path());
+            }
+        }
+        let mut evicted = 0usize;
+        for idx in 0..start {
+            if let Some(entry) = self.entry_at(idx) {
+                if entry.thumbnail().is_some() && !keep_paths.contains(&entry.path()) {
+                    entry.set_thumbnail(None::<Texture>);
+                    evicted += 1;
+                }
+            }
+        }
+        for idx in end..n {
+            if let Some(entry) = self.entry_at(idx) {
+                if entry.thumbnail().is_some() && !keep_paths.contains(&entry.path()) {
+                    entry.set_thumbnail(None::<Texture>);
+                    evicted += 1;
+                }
+            }
+        }
+        self.active_thumbnail_cache
+            .retain(|path, _| keep_paths.contains(path));
+        if evicted > 64 {
+            trim_heap();
+        }
+        evicted
     }
 
     pub fn thumbnail_cache_stats(&self) -> (usize, usize, usize) {

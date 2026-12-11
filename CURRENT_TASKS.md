@@ -1,8 +1,11 @@
 # Current Tasks
 
-## Active: None (awaiting next milestone)
+## Active: Performance PR 1 (`feature/filmstrip-memory-priority`)
 
-The **UI & Usability Design Pass (D58)** was **accepted, merged into `main`, pushed, and deployed natively** (`56e5844`). Next in `ROADMAP.md`: item 51 (paired D56 performance check of D58, which was verified with tests and screenshots only), then item 37 (finish leaving Libadwaita piece by piece).
+Extracted from `perf/neon-exploration` (kept intact as reference; full study in `PERF_BASELINE.md` and `PERF_RESULTS.md` on that branch).
+
+- **PR 1 (`feature/filmstrip-memory-priority`):** *verified* — Filmstrip scroll-jump priority, zero blank rows, and bounded thumbnail memory. Resolves the three D56 baseline issues below (scroll-jump priority, blank bottom row, 3–4 GB peak RSS). Paired `main` vs PR 1 check on `petabyte`: `peak_rss_mb` `3,106 → 501 MB` (`warm-idle`, `-83.9%`) and `3,803 → 1,408 MB` (`cold-idle`, `-63.0%`), cold `thumbnail_scroll_p95_ms` `25,685 → 382 ms` (`-98.5%`), `blank_visible_rows` `1–2 → 0`. `./check.sh` 458/458 and 64/64 GTK tests pass on `gigabyte`.
+- **Queued next (from extraction plan):** PR 2 (folder-open fast path & GTK stalls), PR 3 (viewer 4-way prefetch & cancellation), PR 4 (visual search / Real Detail / batch export), optional PR 5 (in-process sRGB viewer decoder), then ROADMAP item 37 (leaving Libadwaita).
 
 ## Baseline (D56), December 7, 2026
 

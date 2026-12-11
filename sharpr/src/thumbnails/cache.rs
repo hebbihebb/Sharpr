@@ -13,12 +13,18 @@ use std::path::{Path, PathBuf};
 /// The filename encodes the file's size and mtime so stale entries are
 /// automatically bypassed when the source changes.
 pub fn thumbnail_cache_path(source_path: &Path) -> Option<PathBuf> {
+    thumbnail_cache_path_and_mtime(source_path).map(|(p, _)| p)
+}
+
+/// Computes the expected disk-cache path and file modification time (seconds)
+/// in a single `stat` syscall.
+pub fn thumbnail_cache_path_and_mtime(source_path: &Path) -> Option<(PathBuf, u64)> {
     let metadata = std::fs::metadata(source_path).ok()?;
     let modified = metadata.modified().ok()?;
     // A file dated before 1970 is cached too, under a key of its own.
-    let (before_1970, modified) = match modified.duration_since(std::time::UNIX_EPOCH) {
-        Ok(since) => ("", since),
-        Err(earlier) => ("m", earlier.duration()),
+    let (before_1970, modified, mtime_secs) = match modified.duration_since(std::time::UNIX_EPOCH) {
+        Ok(since) => ("", since, since.as_secs()),
+        Err(earlier) => ("m", earlier.duration(), 0),
     };
 
     let cache_dir = thumbnail_cache_dir()?;
@@ -30,7 +36,7 @@ pub fn thumbnail_cache_path(source_path: &Path) -> Option<PathBuf> {
         modified.subsec_nanos()
     );
 
-    Some(cache_dir.join(filename))
+    Some((cache_dir.join(filename), mtime_secs))
 }
 
 pub fn thumbnail_cache_dir() -> Option<PathBuf> {

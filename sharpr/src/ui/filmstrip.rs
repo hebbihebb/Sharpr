@@ -222,12 +222,12 @@ fn build_context_menu_model(context: ImageMenu<'_>) -> gio::Menu {
     menu
 }
 
-const ESTIMATED_ROW_HEIGHT: f64 = 220.0;
-const BUFFER_ROWS: u32 = 100;
+const DEFAULT_ROW_HEIGHT: f64 = 190.0;
+const BUFFER_ROWS: u32 = 48;
+const EVICT_RADIUS_ROWS: u32 = 120;
 const FALLBACK_VISIBLE_ROWS: u32 = 12;
-const MAX_PRELOAD_ENQUEUE_PER_PASS: usize = 1024;
+const MAX_PRELOAD_ENQUEUE_PER_PASS: usize = 128;
 const THUMBNAIL_RESCHEDULE_DEBOUNCE_MS: u64 = 30;
-const PRELOAD_CHAIN_DELAY_MS: u64 = 10;
 fn register_pill_color(color: &str) -> String {
     super::look::color_class(color, true)
 }
@@ -276,7 +276,10 @@ mod imp {
         pub visible_thumbnail_tx: RefCell<Option<Sender<WorkerRequest>>>,
         pub preload_thumbnail_tx: RefCell<Option<Sender<WorkerRequest>>>,
         pub thumbnail_gen: RefCell<Option<Arc<std::sync::atomic::AtomicU64>>>,
+        pub preload_gen: RefCell<Option<Arc<std::sync::atomic::AtomicU64>>>,
         pub pending_thumbnails: RefCell<Option<Arc<Mutex<std::collections::HashSet<PathBuf>>>>>,
+        pub visible_pending_thumbnails:
+            RefCell<Option<Arc<Mutex<std::collections::HashSet<PathBuf>>>>>,
         pub pending_notify_count: std::sync::atomic::AtomicU32,
         pub refresh_schedule_pending: Cell<bool>,
         /// The focus was let go of before rows went; it returns on idle.
@@ -346,7 +349,9 @@ mod imp {
                 visible_thumbnail_tx: RefCell::new(None),
                 preload_thumbnail_tx: RefCell::new(None),
                 thumbnail_gen: RefCell::new(None),
+                preload_gen: RefCell::new(None),
                 pending_thumbnails: RefCell::new(None),
+                visible_pending_thumbnails: RefCell::new(None),
                 pending_notify_count: std::sync::atomic::AtomicU32::new(0),
                 refresh_schedule_pending: Cell::new(false),
                 focus_return_pending: Cell::new(false),
@@ -962,24 +967,35 @@ impl FilmstripPane {
         imp.toolbar_view.set_content(Some(&imp.root_box));
         imp.toolbar_view.set_parent(self);
 
-        // Throttle scroll-driven scheduling: fire at most once per 80 ms to
-        // avoid saturating the main thread during fast scrolls.
-        let scroll_pending = std::rc::Rc::new(std::cell::Cell::new(false));
+        // Leading- + trailing-edge throttle for scroll-driven scheduling:
+        // fire immediately on the first scroll event so scrollbar jumps have
+        // zero artificial debounce wait, then coalesce rapid follow-up events
+        // over a 24 ms window and fire once more on the trailing edge.
+        let scroll_cooldown = std::rc::Rc::new(std::cell::Cell::new(false));
+        let scroll_dirty = std::rc::Rc::new(std::cell::Cell::new(false));
         let widget_weak = self.downgrade();
         imp.scroll.vadjustment().connect_value_changed(move |_| {
-            if scroll_pending.get() {
-                return;
-            }
-            scroll_pending.set(true);
-            let pending_c = scroll_pending.clone();
-            let widget_weak_c = widget_weak.clone();
-            glib::timeout_add_local(std::time::Duration::from_millis(80), move || {
-                pending_c.set(false);
-                if let Some(widget) = widget_weak_c.upgrade() {
+            if !scroll_cooldown.get() {
+                scroll_cooldown.set(true);
+                scroll_dirty.set(false);
+                if let Some(widget) = widget_weak.upgrade() {
                     widget.schedule_visible_thumbnails();
                 }
-                glib::ControlFlow::Break
-            });
+                let cooldown_c = scroll_cooldown.clone();
+                let dirty_c = scroll_dirty.clone();
+                let widget_weak_c = widget_weak.clone();
+                glib::timeout_add_local(std::time::Duration::from_millis(24), move || {
+                    cooldown_c.set(false);
+                    if dirty_c.replace(false) {
+                        if let Some(widget) = widget_weak_c.upgrade() {
+                            widget.schedule_visible_thumbnails();
+                        }
+                    }
+                    glib::ControlFlow::Break
+                });
+            } else {
+                scroll_dirty.set(true);
+            }
         });
 
         let widget_weak = self.downgrade();
@@ -1507,12 +1523,16 @@ impl FilmstripPane {
         visible_tx: async_channel::Sender<WorkerRequest>,
         preload_tx: async_channel::Sender<WorkerRequest>,
         gen: Arc<std::sync::atomic::AtomicU64>,
+        preload_gen: Arc<std::sync::atomic::AtomicU64>,
         pending_set: Arc<Mutex<std::collections::HashSet<PathBuf>>>,
+        visible_pending_set: Arc<Mutex<std::collections::HashSet<PathBuf>>>,
     ) {
         *self.imp().visible_thumbnail_tx.borrow_mut() = Some(visible_tx);
         *self.imp().preload_thumbnail_tx.borrow_mut() = Some(preload_tx);
         *self.imp().thumbnail_gen.borrow_mut() = Some(gen);
+        *self.imp().preload_gen.borrow_mut() = Some(preload_gen);
         *self.imp().pending_thumbnails.borrow_mut() = Some(pending_set);
+        *self.imp().visible_pending_thumbnails.borrow_mut() = Some(visible_pending_set);
         self.schedule_visible_thumbnails();
     }
 
@@ -1521,6 +1541,11 @@ impl FilmstripPane {
         if let Some(pending) = imp.pending_thumbnails.borrow().as_ref() {
             if let Ok(mut pending) = pending.lock() {
                 pending.remove(path);
+            }
+        }
+        if let Some(vp) = imp.visible_pending_thumbnails.borrow().as_ref() {
+            if let Ok(mut vp) = vp.lock() {
+                vp.remove(path);
             }
         }
 
@@ -1546,6 +1571,19 @@ impl FilmstripPane {
         }
     }
 
+    /// Exact filmstrip row height derived from the scrolled adjustment's actual
+    /// content height when laid out, falling back to `DEFAULT_ROW_HEIGHT` (190 px).
+    fn effective_row_height(&self, image_count: u32) -> f64 {
+        let upper = self.imp().scroll.vadjustment().upper();
+        if image_count > 0 && upper > 0.0 {
+            let h = upper / f64::from(image_count);
+            if (120.0..=300.0).contains(&h) {
+                return h;
+            }
+        }
+        DEFAULT_ROW_HEIGHT
+    }
+
     pub fn schedule_visible_thumbnails(&self) {
         let imp = self.imp();
         let Some(visible_tx) = imp.visible_thumbnail_tx.borrow().as_ref().cloned() else {
@@ -1557,25 +1595,37 @@ impl FilmstripPane {
         let Some(pending_set) = imp.pending_thumbnails.borrow().as_ref().cloned() else {
             return;
         };
+        let Some(visible_pending_set) = imp.visible_pending_thumbnails.borrow().as_ref().cloned()
+        else {
+            return;
+        };
         let gen = imp
             .thumbnail_gen
             .borrow()
             .as_ref()
             .map_or(0, |a| a.load(Ordering::Relaxed));
+        let Some(preload_gen_arc) = imp.preload_gen.borrow().as_ref().cloned() else {
+            return;
+        };
         let Some(state_rc) = imp.state.borrow().as_ref().cloned() else {
             return;
         };
 
+        let image_count = state_rc.borrow().library.image_count();
         let adjustment = imp.scroll.vadjustment();
-        let scroll_value = adjustment.value();
+        let scroll_value = adjustment.value().max(0.0);
         let page_size = adjustment.page_size();
-        let visible_start = (scroll_value / ESTIMATED_ROW_HEIGHT).floor().max(0.0) as u32;
-        let visible_rows = if page_size > 0.0 {
-            (page_size / ESTIMATED_ROW_HEIGHT).ceil() as u32
-        } else {
-            0
-        };
+        let row_height = self.effective_row_height(image_count);
         let layout_ready = page_size > 0.0;
+
+        let visible_start = (scroll_value / row_height).floor().max(0.0) as u32;
+        // Include any partly-visible bottom row (+1 safety margin) so the last
+        // partial row on screen never waits in the preload queue.
+        let visible_end = if layout_ready {
+            (((scroll_value + page_size) / row_height).ceil().max(0.0) as u32).saturating_add(1)
+        } else {
+            FALLBACK_VISIBLE_ROWS
+        };
 
         // Throttling: only scan the buffer if the scroll has moved significantly
         // or enough time has passed. We ALWAYS scan the visible range.
@@ -1585,8 +1635,19 @@ impl FilmstripPane {
             .get()
             .map_or(std::time::Duration::MAX, |t| t.elapsed());
 
+        let jumped_far = layout_ready && scroll_delta > page_size.max(row_height * 4.0);
+        if jumped_far {
+            // Drop stale preload work queued for the previous viewport so
+            // preload workers immediately pivot to the new neighborhood.
+            preload_gen_arc.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut pending) = pending_set.lock() {
+                pending.clear();
+            }
+        }
+        let preload_gen = preload_gen_arc.load(Ordering::Relaxed);
+
         let should_scan_buffer = layout_ready
-            && (scroll_delta > ESTIMATED_ROW_HEIGHT
+            && (scroll_delta > row_height
                 || time_since_buffer_scan > std::time::Duration::from_millis(500));
 
         if should_scan_buffer {
@@ -1596,76 +1657,86 @@ impl FilmstripPane {
         }
 
         let mut visible_range_start = visible_start;
-        let mut visible_range_end = visible_start.saturating_add(visible_rows);
-        let preload_range_start = visible_start.saturating_sub(BUFFER_ROWS);
-        let preload_range_end = visible_start
-            .saturating_add(visible_rows)
-            .saturating_add(BUFFER_ROWS);
+        let mut visible_capped_end = visible_end.min(image_count);
 
-        let image_count = state_rc.borrow().library.image_count();
-        let mut visible_capped_end = visible_range_end.min(image_count);
-
-        if visible_rows == 0 || visible_capped_end <= visible_range_start {
+        if !layout_ready || visible_capped_end <= visible_range_start {
             visible_range_start = 0;
-            visible_range_end = FALLBACK_VISIBLE_ROWS;
-            visible_capped_end = visible_range_end.min(image_count);
+            visible_capped_end = FALLBACK_VISIBLE_ROWS.min(image_count);
+        }
+
+        let preload_range_start = visible_range_start.saturating_sub(BUFFER_ROWS);
+        let preload_range_end = visible_capped_end
+            .saturating_add(BUFFER_ROWS)
+            .min(image_count);
+
+        // Evict RGBA textures far outside the viewport so large folders and
+        // whole-library search views stay within a bounded memory window.
+        if should_scan_buffer && image_count > EVICT_RADIUS_ROWS * 2 {
+            let keep_start = visible_range_start.saturating_sub(EVICT_RADIUS_ROWS);
+            let keep_end = visible_capped_end
+                .saturating_add(EVICT_RADIUS_ROWS)
+                .min(image_count);
+            if let Ok(mut state) = state_rc.try_borrow_mut() {
+                state.library.evict_thumbnails_outside(keep_start, keep_end);
+            }
         }
 
         let mut visible_worker_paths: Vec<PathBuf> = Vec::new();
         let mut preload_worker_paths: Vec<PathBuf> = Vec::new();
+        let active_cache_len;
 
         {
             let state = state_rc.borrow();
+            active_cache_len = state.library.thumbnail_cache_stats().0;
 
-            // 1. Always collect visible paths.
+            // 1. Always collect visible paths first.
             for index in visible_range_start..visible_capped_end {
                 let Some(entry) = state.library.entry_at(index) else {
                     continue;
                 };
                 if entry.thumbnail().is_none() && !entry.thumbnail_failed() {
-                    visible_worker_paths.push(entry.path());
+                    if let Some(cached) = state.library.cached_thumbnail(&entry.path()) {
+                        entry.set_thumbnail(Some(cached));
+                    } else {
+                        visible_worker_paths.push(entry.path());
+                    }
                 }
             }
 
-            // 2. Collect buffer paths if throttled scan is allowed.
+            // 2. Collect bounded neighborhood buffer paths outward from the
+            //    viewport (never flooding RAM with thousands of off-screen rows).
             if should_scan_buffer {
-                let preload_capped_end = preload_range_end.min(image_count);
-                for index in preload_range_start..preload_capped_end {
-                    // Skip the visible range we already checked.
-                    if index >= visible_range_start && index < visible_capped_end {
-                        continue;
+                let max_dist = BUFFER_ROWS;
+                for dist in 0..max_dist {
+                    if preload_worker_paths.len() >= MAX_PRELOAD_ENQUEUE_PER_PASS {
+                        break;
                     }
-                    let Some(entry) = state.library.entry_at(index) else {
-                        continue;
-                    };
-                    if entry.thumbnail().is_none() && !entry.thumbnail_failed() {
-                        preload_worker_paths.push(entry.path());
-                    }
-                }
-
-                // 3. Trickle-scan: If we have space in the enqueue pass, look further out.
-                // This ensures large folders eventually load fully.
-                if preload_worker_paths.len() < MAX_PRELOAD_ENQUEUE_PER_PASS {
-                    // Look forward first
-                    let mut idx = preload_capped_end;
-                    while idx < image_count
-                        && preload_worker_paths.len() < MAX_PRELOAD_ENQUEUE_PER_PASS
-                    {
-                        if let Some(entry) = state.library.entry_at(idx) {
+                    let below = visible_capped_end.saturating_add(dist);
+                    if below < preload_range_end {
+                        if let Some(entry) = state.library.entry_at(below) {
                             if entry.thumbnail().is_none() && !entry.thumbnail_failed() {
-                                preload_worker_paths.push(entry.path());
+                                if let Some(cached) = state.library.cached_thumbnail(&entry.path())
+                                {
+                                    entry.set_thumbnail(Some(cached));
+                                } else {
+                                    preload_worker_paths.push(entry.path());
+                                }
                             }
                         }
-                        idx += 1;
                     }
-
-                    // Then look backward
-                    let mut idx = preload_range_start;
-                    while idx > 0 && preload_worker_paths.len() < MAX_PRELOAD_ENQUEUE_PER_PASS {
-                        idx -= 1;
-                        if let Some(entry) = state.library.entry_at(idx) {
-                            if entry.thumbnail().is_none() && !entry.thumbnail_failed() {
-                                preload_worker_paths.push(entry.path());
+                    if dist < visible_range_start {
+                        let above = visible_range_start - 1 - dist;
+                        if above >= preload_range_start {
+                            if let Some(entry) = state.library.entry_at(above) {
+                                if entry.thumbnail().is_none() && !entry.thumbnail_failed() {
+                                    if let Some(cached) =
+                                        state.library.cached_thumbnail(&entry.path())
+                                    {
+                                        entry.set_thumbnail(Some(cached));
+                                    } else {
+                                        preload_worker_paths.push(entry.path());
+                                    }
+                                }
                             }
                         }
                     }
@@ -1679,10 +1750,12 @@ impl FilmstripPane {
         let mut preload_enqueued = 0usize;
         let mut visible_full = false;
 
+        // Visible rows use their own dedup set so they ALWAYS promote into the
+        // high-priority visible queue even if already sitting in preload.
         if visible_candidates > 0 {
-            if let Ok(mut pending) = pending_set.lock() {
+            if let Ok(mut vp) = visible_pending_set.lock() {
                 for path in visible_worker_paths {
-                    if pending.insert(path.clone()) {
+                    if vp.insert(path.clone()) {
                         if visible_tx
                             .try_send(WorkerRequest::Thumbnail {
                                 path: path.clone(),
@@ -1690,9 +1763,8 @@ impl FilmstripPane {
                             })
                             .is_err()
                         {
-                            pending.remove(&path);
+                            vp.remove(&path);
                             visible_full = true;
-                            // Don't break here, try others, but if it's full it's likely full for all.
                         } else {
                             visible_enqueued += 1;
                         }
@@ -1703,15 +1775,20 @@ impl FilmstripPane {
 
         if preload_candidates > 0 {
             if let Ok(mut pending) = pending_set.lock() {
+                let vp_guard = visible_pending_set.lock().ok();
                 for path in preload_worker_paths
                     .into_iter()
                     .take(MAX_PRELOAD_ENQUEUE_PER_PASS)
                 {
+                    if vp_guard.as_ref().is_some_and(|vp| vp.contains(&path)) {
+                        continue;
+                    }
                     if pending.insert(path.clone()) {
                         if preload_tx
-                            .try_send(WorkerRequest::Thumbnail {
+                            .try_send(WorkerRequest::Preload {
                                 path: path.clone(),
                                 gen,
+                                preload_gen,
                             })
                             .is_err()
                         {
@@ -1722,21 +1799,6 @@ impl FilmstripPane {
                         }
                     }
                 }
-            }
-
-            // If we hit the batch limit, there's likely more work to do.
-            // Schedule another pass soon to keep the workers busy and the pill visible.
-            if preload_enqueued >= MAX_PRELOAD_ENQUEUE_PER_PASS {
-                let widget_weak = self.downgrade();
-                glib::timeout_add_local(
-                    std::time::Duration::from_millis(PRELOAD_CHAIN_DELAY_MS),
-                    move || {
-                        if let Some(filmstrip) = widget_weak.upgrade() {
-                            filmstrip.schedule_visible_thumbnails();
-                        }
-                        glib::ControlFlow::Break
-                    },
-                );
             }
         }
 
@@ -1760,12 +1822,13 @@ impl FilmstripPane {
                     "visible_start": visible_range_start,
                     "visible_end": visible_capped_end,
                     "preload_start": preload_range_start,
-                    "preload_end": preload_range_end.min(image_count),
+                    "preload_end": preload_range_end,
                     "visible_candidates": visible_candidates,
                     "preload_candidates": preload_candidates,
                     "visible_enqueued": visible_enqueued,
                     "preload_enqueued": preload_enqueued,
                     "visible_full": visible_full,
+                    "active_cache_len": active_cache_len,
                     "gen": gen,
                 }),
             );
@@ -1788,6 +1851,13 @@ impl FilmstripPane {
 
     pub fn scroll_to_index(&self, index: u32) {
         let adjustment = self.imp().scroll.vadjustment();
+        let image_count = self
+            .imp()
+            .state
+            .borrow()
+            .as_ref()
+            .map(|s| s.borrow().library.image_count())
+            .unwrap_or(0);
         // If the layout hasn't happened yet (upper not yet computed), defer until
         // the scroll window knows its content size.
         if adjustment.upper() <= adjustment.page_size() + 1.0 {
@@ -1801,14 +1871,16 @@ impl FilmstripPane {
                     return glib::ControlFlow::Continue;
                 }
                 let upper_bound = (adj.upper() - adj.page_size()).max(0.0);
-                let offset = (index as f64 * ESTIMATED_ROW_HEIGHT).min(upper_bound);
+                let row_h = widget.effective_row_height(image_count);
+                let offset = (index as f64 * row_h).min(upper_bound);
                 adj.set_value(offset);
                 glib::ControlFlow::Break
             });
             return;
         }
         let upper_bound = (adjustment.upper() - adjustment.page_size()).max(0.0);
-        let offset = (index as f64 * ESTIMATED_ROW_HEIGHT).min(upper_bound);
+        let row_h = self.effective_row_height(image_count);
+        let offset = (index as f64 * row_h).min(upper_bound);
         adjustment.set_value(offset);
     }
 

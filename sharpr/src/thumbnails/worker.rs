@@ -1,7 +1,8 @@
 use std::collections::HashSet;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 use async_channel::{Receiver, Sender};
@@ -13,6 +14,111 @@ use crate::visual_search::prepare::{decode_with_glycin, heif_format};
 use crate::metadata::orientation::{
     apply_exif_orientation, apply_exif_orientation_value, extract_exif_data,
 };
+
+/// Maximum combined uncompressed pixel bytes allowed in-flight across
+/// non-streaming full-image thumbnail decodes (prevents multi-GB spikes while
+/// allowing 3–4 concurrent 8K visible thumbnails).
+const MAX_DECODE_BUDGET_BYTES: u64 = 512 << 20;
+
+struct DecodeBudget {
+    used: Mutex<u64>,
+    cv: Condvar,
+}
+
+struct BudgetGuard {
+    bytes: u64,
+}
+
+impl Drop for BudgetGuard {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            let b = decode_budget();
+            let mut used = b.used.lock().unwrap_or_else(|e| e.into_inner());
+            *used = used.saturating_sub(self.bytes);
+            b.cv.notify_all();
+        }
+    }
+}
+
+fn decode_budget() -> &'static DecodeBudget {
+    static BUDGET: OnceLock<DecodeBudget> = OnceLock::new();
+    BUDGET.get_or_init(|| DecodeBudget {
+        used: Mutex::new(0),
+        cv: Condvar::new(),
+    })
+}
+
+fn acquire_decode_budget(requested: u64) -> BudgetGuard {
+    let bytes = requested.min(MAX_DECODE_BUDGET_BYTES);
+    if bytes == 0 {
+        return BudgetGuard { bytes: 0 };
+    }
+    let b = decode_budget();
+    let mut used = b.used.lock().unwrap_or_else(|e| e.into_inner());
+    while *used > 0 && (*used).saturating_add(bytes) > MAX_DECODE_BUDGET_BYTES {
+        used = b.cv.wait(used).unwrap_or_else(|e| e.into_inner());
+    }
+    *used = used.saturating_add(bytes);
+    BudgetGuard { bytes }
+}
+
+struct CacheWriteJob {
+    cache_path: PathBuf,
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+}
+
+fn cache_writer_tx() -> &'static Sender<CacheWriteJob> {
+    static TX: OnceLock<Sender<CacheWriteJob>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = async_channel::bounded::<CacheWriteJob>(512);
+        let _ = std::thread::Builder::new()
+            .name("thumb-cache-writer".into())
+            .spawn(move || {
+                let mut created_dir: Option<PathBuf> = None;
+                while let Ok(CacheWriteJob {
+                    cache_path,
+                    rgba,
+                    width,
+                    height,
+                }) = rx.recv_blocking()
+                {
+                    if let Some(parent) = cache_path.parent() {
+                        if created_dir.as_deref() != Some(parent) {
+                            let _ = std::fs::create_dir_all(parent);
+                            created_dir = Some(parent.to_path_buf());
+                        }
+                    }
+                    if let Ok(file) = std::fs::File::create(&cache_path) {
+                        let writer = std::io::BufWriter::new(file);
+                        use image::ImageEncoder;
+                        let encoder = image::codecs::png::PngEncoder::new_with_quality(
+                            writer,
+                            image::codecs::png::CompressionType::Fast,
+                            image::codecs::png::FilterType::Sub,
+                        );
+                        let _ = encoder.write_image(
+                            &rgba,
+                            width,
+                            height,
+                            image::ExtendedColorType::Rgba8,
+                        );
+                    }
+                }
+            });
+        tx
+    })
+}
+
+fn enqueue_thumbnail_cache_write(cache_path: PathBuf, rgba: Vec<u8>, width: u32, height: u32) {
+    let _ = cache_writer_tx().try_send(CacheWriteJob {
+        cache_path,
+        rgba,
+        width,
+        height,
+    });
+}
 
 /// Sent back when a sharpness score is computed for an image.
 pub struct SharpnessResult {
@@ -27,7 +133,15 @@ pub struct SharpnessResult {
 /// Workers compare it against the shared atomic before starting expensive
 /// decode work — stale requests (different generation) are skipped immediately.
 pub enum WorkerRequest {
-    Thumbnail { path: PathBuf, gen: u64 },
+    Thumbnail {
+        path: PathBuf,
+        gen: u64,
+    },
+    Preload {
+        path: PathBuf,
+        gen: u64,
+        preload_gen: u64,
+    },
     Shutdown,
 }
 
@@ -97,8 +211,14 @@ pub struct ThumbnailWorker {
     /// Bump this (via `bump_generation`) when the folder changes; workers skip
     /// any pending requests whose `gen` no longer matches.
     generation: Arc<AtomicU64>,
-    /// Paths currently queued or running for thumbnail generation.
+    /// Viewport-jump counter for preload requests; bumped on large scroll jumps
+    /// so stale preload entries drain immediately without touching visible work.
+    preload_generation: Arc<AtomicU64>,
+    /// Paths currently queued or running in the preload pool.
     pending_paths: Arc<Mutex<HashSet<PathBuf>>>,
+    /// Paths currently queued or running in the visible pool (separate from
+    /// preload so visible rows can ALWAYS jump ahead of queued preloads).
+    visible_pending_paths: Arc<Mutex<HashSet<PathBuf>>>,
     /// Number of visible-channel workers, used for clean shutdown.
     visible_worker_count: usize,
     preload_worker_count: usize,
@@ -140,30 +260,67 @@ impl ThumbnailWorker {
         let (result_tx, result_rx) = async_channel::unbounded::<ThumbnailWorkerResponse>();
         let (sharpness_tx, sharpness_rx) = async_channel::unbounded::<SharpnessResult>();
         let generation = Arc::new(AtomicU64::new(0));
+        let preload_generation = Arc::new(AtomicU64::new(0));
         let pending_paths = Arc::new(Mutex::new(HashSet::new()));
+        let visible_pending_paths = Arc::new(Mutex::new(HashSet::new()));
+        let scored_sharpness = Arc::new(Mutex::new(rustc_hash::FxHashSet::<PathBuf>::default()));
+
+        // Batched sharpness persistence thread: avoids N workers contending on
+        // TagDatabase's single Mutex<Connection> with per-row autocommits.
+        let sharpness_db_tx = db.as_ref().map(|db_arc| {
+            let (s_tx, s_rx) = async_channel::bounded::<(PathBuf, f64, u64)>(2048);
+            let db_writer = db_arc.clone();
+            let _ = std::thread::Builder::new()
+                .name("sharpness-db-writer".into())
+                .spawn(move || {
+                    let mut batch = Vec::with_capacity(64);
+                    while let Ok(item) = s_rx.recv_blocking() {
+                        batch.push(item);
+                        while batch.len() < 64 {
+                            match s_rx.try_recv() {
+                                Ok(next) => batch.push(next),
+                                Err(_) => break,
+                            }
+                        }
+                        db_writer.upsert_sharpness_batch(&batch);
+                        batch.clear();
+                    }
+                });
+            s_tx
+        });
 
         // Visible workers serve in-viewport tiles; preload workers make
-        // off-screen thumbnails. Each pool has its own queue.
-        for (pool, request_rx, count) in [
-            ("visible", &visible_rx, visible_workers),
-            ("preload", &preload_rx, preload_workers),
+        // off-screen thumbnails. Each pool has its own queue and dedup set so
+        // visible rows are never blocked behind a queued preload.
+        for (pool, is_visible, request_rx, count) in [
+            ("visible", true, &visible_rx, visible_workers),
+            ("preload", false, &preload_rx, preload_workers),
         ] {
             for _ in 0..count {
                 let request_rx = request_rx.clone();
                 let result_tx = result_tx.clone();
                 let sharpness_tx = sharpness_tx.clone();
+                let sharpness_db_tx = sharpness_db_tx.clone();
+                let scored_sharpness = scored_sharpness.clone();
                 let db = db.clone();
                 let gen_arc = generation.clone();
+                let preload_gen_arc = preload_generation.clone();
                 let pending_paths = pending_paths.clone();
+                let visible_pending_paths = visible_pending_paths.clone();
                 std::thread::spawn(move || {
                     run_worker(
                         pool,
+                        is_visible,
                         request_rx,
                         result_tx,
                         sharpness_tx,
+                        sharpness_db_tx,
+                        scored_sharpness,
                         db,
                         gen_arc,
+                        preload_gen_arc,
                         pending_paths,
+                        visible_pending_paths,
                     )
                 });
             }
@@ -174,7 +331,9 @@ impl ThumbnailWorker {
                 visible_tx,
                 preload_tx,
                 generation,
+                preload_generation,
                 pending_paths,
+                visible_pending_paths,
                 visible_worker_count: visible_workers,
                 preload_worker_count: preload_workers,
                 sharpness_tx,
@@ -185,12 +344,26 @@ impl ThumbnailWorker {
     }
 
     /// Increment the generation counter (call on every folder switch).
-    /// Clears the in-flight dedup set and returns the new generation value.
+    /// Clears the in-flight dedup sets and returns the new generation value.
     pub fn bump_generation(&self) -> u64 {
         if let Ok(mut pending) = self.pending_paths.lock() {
             pending.clear();
         }
+        if let Ok(mut visible_pending) = self.visible_pending_paths.lock() {
+            visible_pending.clear();
+        }
+        self.preload_generation.fetch_add(1, Ordering::Relaxed);
         self.generation.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Shared in-flight visible thumbnail path set for priority promotion.
+    pub fn visible_pending_set(&self) -> Arc<Mutex<HashSet<PathBuf>>> {
+        self.visible_pending_paths.clone()
+    }
+
+    /// Shared preload viewport generation counter.
+    pub fn preload_generation_arc(&self) -> Arc<AtomicU64> {
+        self.preload_generation.clone()
     }
 
     /// Current generation value — embed in `WorkerRequest::Thumbnail`.
@@ -234,47 +407,92 @@ impl ThumbnailWorker {
 
     /// Current number of paths enqueued or running.
     pub fn pending_count(&self) -> usize {
-        self.pending_paths
+        let p = self
+            .pending_paths
             .lock()
             .map(|pending| pending.len())
-            .unwrap_or(0)
+            .unwrap_or(0);
+        let v = self
+            .visible_pending_paths
+            .lock()
+            .map(|pending| pending.len())
+            .unwrap_or(0);
+        p + v
     }
 }
 
-/// One thumbnail worker: serves `request_rx` until shut down. Both pools run
-/// this loop; the visible pool wins only by having its own queue and more
-/// threads. `pool` labels the bench events.
+#[allow(clippy::too_many_arguments)]
 fn run_worker(
     pool: &'static str,
+    is_visible: bool,
     request_rx: Receiver<WorkerRequest>,
     result_tx: Sender<ThumbnailWorkerResponse>,
     sharpness_tx: Sender<SharpnessResult>,
+    sharpness_db_tx: Option<Sender<(PathBuf, f64, u64)>>,
+    scored_sharpness: Arc<Mutex<rustc_hash::FxHashSet<PathBuf>>>,
     db: Option<Arc<crate::tags::TagDatabase>>,
     gen_arc: Arc<AtomicU64>,
+    preload_gen_arc: Arc<AtomicU64>,
     pending_paths: Arc<Mutex<HashSet<PathBuf>>>,
+    visible_pending_paths: Arc<Mutex<HashSet<PathBuf>>>,
 ) {
+    let own_pending = if is_visible {
+        &visible_pending_paths
+    } else {
+        &pending_paths
+    };
+
     // A shutdown request or a closed queue ends the loop.
-    while let Ok(WorkerRequest::Thumbnail { mut path, mut gen }) = request_rx.recv_blocking() {
+    while let Ok(req) = request_rx.recv_blocking() {
+        let (mut path, mut gen, mut pgen) = match req {
+            WorkerRequest::Thumbnail { path, gen } => (path, gen, None),
+            WorkerRequest::Preload {
+                path,
+                gen,
+                preload_gen,
+            } => (path, gen, Some(preload_gen)),
+            WorkerRequest::Shutdown => break,
+        };
+
+        let is_stale = |g: u64, pg: Option<u64>| {
+            g != gen_arc.load(Ordering::Relaxed)
+                || pg.is_some_and(|p| p != preload_gen_arc.load(Ordering::Relaxed))
+        };
+
         // Skip stale requests immediately — no decode needed.
-        if gen != gen_arc.load(Ordering::Relaxed) {
-            // Aggressively drain other stale requests from the channel
-            // to prevent "loading stops" behavior during rapid folder switching.
-            let drained = match pending_paths.lock() {
+        if is_stale(gen, pgen) {
+            let drained = match own_pending.lock() {
                 Ok(mut pending) => {
                     pending.remove(&path);
-                    drain_stale(&request_rx, &gen_arc, &mut pending)
+                    drain_stale(&request_rx, &gen_arc, &preload_gen_arc, &mut pending)
                 }
                 Err(_) => Drained::Empty,
             };
             match drained {
-                Drained::Fresh(p, g) => {
+                Drained::Fresh(p, g, pg) => {
                     path = p;
                     gen = g;
+                    pgen = pg;
                 }
                 Drained::Empty => continue,
                 Drained::Shutdown => break,
             }
         }
+
+        // If this is a preload request and a visible worker already picked up
+        // the exact same path, skip redundant decoding.
+        if !is_visible
+            && visible_pending_paths
+                .lock()
+                .map(|vp| vp.contains(&path))
+                .unwrap_or(false)
+        {
+            if let Ok(mut pending) = own_pending.lock() {
+                pending.remove(&path);
+            }
+            continue;
+        }
+
         crate::bench_event!(
             "thumbnail.start",
             serde_json::json!({
@@ -283,8 +501,8 @@ fn run_worker(
                 "gen": gen,
             }),
         );
-        if let Some(result) = generate_thumbnail(&path) {
-            if gen != gen_arc.load(Ordering::Relaxed) {
+        if let Some((result, mtime_secs)) = generate_thumbnail_with_mtime(&path) {
+            if is_stale(gen, pgen) {
                 crate::bench_event!(
                     "thumbnail.stale_result",
                     serde_json::json!({
@@ -294,7 +512,7 @@ fn run_worker(
                         "duration_ms": result.worker_ms,
                     }),
                 );
-                if let Ok(mut pending) = pending_paths.lock() {
+                if let Ok(mut pending) = own_pending.lock() {
                     pending.remove(&path);
                 }
                 continue;
@@ -311,7 +529,14 @@ fn run_worker(
                     "duration_ms": result.worker_ms,
                 }),
             );
-            let sharpness = maybe_score_sharpness(&path, &result, &db);
+            let sharpness = maybe_score_sharpness(
+                &path,
+                &result,
+                mtime_secs,
+                &db,
+                &sharpness_db_tx,
+                &scored_sharpness,
+            );
             let _ = result_tx.send_blocking(ThumbnailWorkerResponse::Success { result, gen });
             if let Some(sr) = sharpness {
                 let _ = sharpness_tx.send_blocking(sr);
@@ -329,8 +554,13 @@ fn run_worker(
             report_failure(&result_tx, &gen_arc, &path, gen, pool);
         }
 
-        if let Ok(mut pending) = pending_paths.lock() {
+        if let Ok(mut pending) = own_pending.lock() {
             pending.remove(&path);
+        }
+        if is_visible {
+            if let Ok(mut preload_p) = pending_paths.lock() {
+                preload_p.remove(&path);
+            }
         }
     }
 }
@@ -372,7 +602,7 @@ fn report_failure(
 /// Outcome of skipping past queued stale thumbnail requests.
 enum Drained {
     /// A current thumbnail request to process next.
-    Fresh(PathBuf, u64),
+    Fresh(PathBuf, u64, Option<u64>),
     /// Nothing current is queued.
     Empty,
     /// A shutdown request was found; the worker must stop.
@@ -384,13 +614,26 @@ enum Drained {
 fn drain_stale(
     request_rx: &Receiver<WorkerRequest>,
     generation: &AtomicU64,
+    preload_generation: &AtomicU64,
     pending: &mut HashSet<PathBuf>,
 ) -> Drained {
     loop {
         match request_rx.try_recv() {
             Ok(WorkerRequest::Thumbnail { path, gen }) => {
                 if gen == generation.load(Ordering::Relaxed) {
-                    break Drained::Fresh(path, gen);
+                    break Drained::Fresh(path, gen, None);
+                }
+                pending.remove(&path);
+            }
+            Ok(WorkerRequest::Preload {
+                path,
+                gen,
+                preload_gen,
+            }) => {
+                if gen == generation.load(Ordering::Relaxed)
+                    && preload_gen == preload_generation.load(Ordering::Relaxed)
+                {
+                    break Drained::Fresh(path, gen, Some(preload_gen));
                 }
                 pending.remove(&path);
             }
@@ -417,64 +660,278 @@ impl Drop for ThumbnailWorker {
 // ---------------------------------------------------------------------------
 
 pub(crate) fn generate_thumbnail(path: &Path) -> Option<ThumbnailResult> {
+    generate_thumbnail_with_mtime(path).map(|(r, _)| r)
+}
+
+fn generate_thumbnail_with_mtime(path: &Path) -> Option<(ThumbnailResult, u64)> {
     let started = Instant::now();
-    // Try system-wide thumbnails first (GNOME/Freedesktop standard) as they
-    // are likely already generated and high quality.
+    // Single stat up front for both disk-cache lookup/write and sharpness mtime.
+    let cache_info = super::cache::thumbnail_cache_path_and_mtime(path);
+    let mtime_secs = cache_info.as_ref().map(|(_, m)| *m).unwrap_or(0);
+    let cache_path = cache_info.map(|(p, _)| p);
+
+    // 1. Check Sharpr's own 160 px disk cache first (0.3 ms, zero GIO IPC,
+    //    already sized to THUMB_HEIGHT).
+    if let Some(ref cp) = cache_path {
+        if let Some(mut cached) = load_cached_thumbnail_from(path, cp) {
+            cached.worker_ms = crate::bench::duration_ms(started);
+            return Some((cached, mtime_secs));
+        }
+    }
+
+    // 2. Fall back to GNOME/Freedesktop system thumbnails, always resized to
+    //    THUMB_HEIGHT (saves ~3.2x RAM vs 512x288 x-large system thumbs) and
+    //    copied asynchronously into Sharpr's 160 px cache.
     if let Some(mut system_cached) = load_system_thumbnail(path) {
+        if let Some(cp) = cache_path {
+            enqueue_thumbnail_cache_write(
+                cp,
+                system_cached.rgba_bytes.clone(),
+                system_cached.width,
+                system_cached.height,
+            );
+        }
         system_cached.worker_ms = crate::bench::duration_ms(started);
-        return Some(system_cached);
+        return Some((system_cached, mtime_secs));
     }
 
-    // Fall back to Sharpr's own disk cache.
-    if let Some(mut cached) = load_cached_thumbnail(path) {
-        cached.worker_ms = crate::bench::duration_ms(started);
-        return Some(cached);
-    }
-
-    let is_jpeg = path
+    let ext = path
         .extension()
-        .map(|e| matches!(e.to_string_lossy().to_lowercase().as_str(), "jpg" | "jpeg"))
-        .unwrap_or(false);
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
 
-    if is_jpeg {
+    if matches!(ext.as_str(), "jpg" | "jpeg") {
         let (thumb_opt, orientation) = extract_exif_data(path, THUMB_HEIGHT);
         if let Some(img) = thumb_opt {
             let img = apply_exif_orientation_value(img, orientation);
-            let mut result = build_thumbnail_and_cache(path, img, "embedded_jpeg")?;
+            let mut result = build_thumbnail_and_cache(path, cache_path, img, "embedded_jpeg")?;
             result.worker_ms = crate::bench::duration_ms(started);
-            return Some(result);
+            return Some((result, mtime_secs));
         }
 
         let img = decode_jpeg_scaled(path).or_else(|| decode_with_image_crate(path))?;
         let img = apply_exif_orientation_value(img, orientation);
-        let mut result = build_thumbnail_and_cache(path, img, "decoded_jpeg")?;
+        let mut result = build_thumbnail_and_cache(path, cache_path, img, "decoded_jpeg")?;
         result.worker_ms = crate::bench::duration_ms(started);
-        return Some(result);
+        return Some((result, mtime_secs));
     }
 
     if is_webp_path(path) {
         let img = decode_webp_scaled(path, THUMB_HEIGHT)?;
         let img = apply_exif_orientation(img, path);
-        let mut result = build_thumbnail_and_cache(path, img, "decoded_webp")?;
+        let mut result = build_thumbnail_and_cache(path, cache_path, img, "decoded_webp")?;
         result.worker_ms = crate::bench::duration_ms(started);
-        return Some(result);
+        return Some((result, mtime_secs));
     }
 
     // AVIF and HEIC: the `image` crate reads neither, so decode them with
-    // glycin's HEIF loader, as the viewer and visual search do. It returns
-    // the image upright and checks its size before decoding (item 30).
+    // glycin's HEIF loader, as the viewer and visual search do.
     if let Some(format) = heif_format(path) {
+        let _budget = acquire_decode_budget(64 << 20);
         let img = decode_with_glycin(path, format).ok()?;
-        let mut result = build_thumbnail_and_cache(path, img, "decoded_glycin")?;
+        let mut result = build_thumbnail_and_cache(path, cache_path, img, "decoded_glycin")?;
         result.worker_ms = crate::bench::duration_ms(started);
-        return Some(result);
+        return Some((result, mtime_secs));
     }
 
+    // Streaming row-by-row PNG thumbnailer: reduces peak RAM for 9536x9536 PNGs
+    // from ~600 MB to ~180 KB and skips full-image RGBA conversion.
+    if ext == "png" {
+        match decode_png_thumbnail_streamed(path) {
+            PngThumbOutcome::Decoded {
+                rgba_bytes,
+                width,
+                height,
+            } => {
+                if let Some(cp) = cache_path {
+                    enqueue_thumbnail_cache_write(cp, rgba_bytes.clone(), width, height);
+                }
+                return Some((
+                    ThumbnailResult {
+                        path: path.to_path_buf(),
+                        rgba_bytes,
+                        width,
+                        height,
+                        source: "decoded_png_stream",
+                        worker_ms: crate::bench::duration_ms(started),
+                    },
+                    mtime_secs,
+                ));
+            }
+            PngThumbOutcome::Failed => return None,
+            PngThumbOutcome::Fallback => {}
+        }
+    }
+
+    let est_bytes = estimate_decoded_bytes(path);
+    let _budget = acquire_decode_budget(est_bytes);
     let img = decode_with_image_crate(path)?;
     let img = apply_exif_orientation(img, path);
-    let mut result = build_thumbnail_and_cache(path, img, "decoded_image")?;
+    let mut result = build_thumbnail_and_cache(path, cache_path, img, "decoded_image")?;
     result.worker_ms = crate::bench::duration_ms(started);
-    Some(result)
+    Some((result, mtime_secs))
+}
+
+enum PngThumbOutcome {
+    Decoded {
+        rgba_bytes: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
+    Fallback,
+    Failed,
+}
+
+fn decode_png_thumbnail_streamed(path: &Path) -> PngThumbOutcome {
+    let Ok(file) = std::fs::File::open(path) else {
+        return PngThumbOutcome::Failed;
+    };
+    let mut decoder = png::Decoder::new(BufReader::with_capacity(64 * 1024, file));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = match decoder.read_info() {
+        Ok(r) => r,
+        Err(_) => return PngThumbOutcome::Failed,
+    };
+    let info = reader.info();
+    if info.interlaced || info.exif_metadata.is_some() {
+        return PngThumbOutcome::Fallback;
+    }
+    let (orig_w, orig_h) = (info.width, info.height);
+    if orig_w == 0 || orig_h == 0 {
+        return PngThumbOutcome::Failed;
+    }
+    let src_channels = match reader.output_color_type().0 {
+        png::ColorType::Grayscale => 1usize,
+        png::ColorType::GrayscaleAlpha => 2usize,
+        png::ColorType::Rgb => 3usize,
+        png::ColorType::Rgba => 4usize,
+        png::ColorType::Indexed => return PngThumbOutcome::Fallback,
+    };
+    let thumb_h = THUMB_HEIGHT;
+    let thumb_w = ((orig_w as f64 / orig_h as f64) * thumb_h as f64)
+        .round()
+        .max(1.0) as u32;
+    if orig_h < thumb_h || orig_w < thumb_w {
+        return PngThumbOutcome::Fallback;
+    }
+    match stream_png_rgba_downscale(
+        &mut reader,
+        (orig_w, orig_h),
+        (thumb_w, thumb_h),
+        src_channels,
+    ) {
+        Some(rgba_bytes) => PngThumbOutcome::Decoded {
+            rgba_bytes,
+            width: thumb_w,
+            height: thumb_h,
+        },
+        None => PngThumbOutcome::Failed,
+    }
+}
+
+/// Box-filter downscale a non-interlaced 8-bit PNG into an RGBA8 buffer one
+/// scanline at a time so huge PNGs never allocate a full-resolution decode
+/// buffer (peak memory is proportional to one source row + output thumbnail).
+fn stream_png_rgba_downscale(
+    reader: &mut png::Reader<BufReader<std::fs::File>>,
+    src: (u32, u32),
+    target: (u32, u32),
+    src_channels: usize,
+) -> Option<Vec<u8>> {
+    let (sw, sh) = (src.0 as usize, src.1 as usize);
+    let (tw, th) = (target.0.max(1) as usize, target.1.max(1) as usize);
+    let bin_x: Vec<usize> = (0..sw).map(|x| (x * tw) / sw).collect();
+    let mut sums = vec![0u32; tw * 4];
+    let mut counts = vec![0u32; tw];
+    let mut out = vec![0u8; tw * th * 4];
+    let mut cur_ty = 0usize;
+
+    let flush_row = |ty: usize, sums: &mut [u32], counts: &mut [u32], out: &mut [u8]| {
+        let base = ty * tw * 4;
+        for (x, &c) in counts.iter().enumerate().take(tw) {
+            if c > 0 {
+                let half = c / 2;
+                let s = x * 4;
+                for ch in 0..4 {
+                    out[base + s + ch] = ((sums[s + ch] + half) / c) as u8;
+                }
+            }
+        }
+        sums.fill(0);
+        counts.fill(0);
+    };
+
+    for y in 0..sh {
+        let ty = (y * th) / sh;
+        if ty != cur_ty {
+            flush_row(cur_ty, &mut sums, &mut counts, &mut out);
+            cur_ty = ty;
+        }
+        let row = reader.next_row().ok()??;
+        let data = row.data();
+        match src_channels {
+            3 => {
+                for (&tx, px) in bin_x.iter().zip(data.as_chunks::<3>().0) {
+                    let s = tx * 4;
+                    sums[s] += u32::from(px[0]);
+                    sums[s + 1] += u32::from(px[1]);
+                    sums[s + 2] += u32::from(px[2]);
+                    sums[s + 3] += 255;
+                    counts[tx] += 1;
+                }
+            }
+            4 => {
+                for (&tx, px) in bin_x.iter().zip(data.as_chunks::<4>().0) {
+                    let s = tx * 4;
+                    sums[s] += u32::from(px[0]);
+                    sums[s + 1] += u32::from(px[1]);
+                    sums[s + 2] += u32::from(px[2]);
+                    sums[s + 3] += u32::from(px[3]);
+                    counts[tx] += 1;
+                }
+            }
+            1 => {
+                for (&tx, &g) in bin_x.iter().zip(&data[..sw]) {
+                    let gv = u32::from(g);
+                    let s = tx * 4;
+                    sums[s] += gv;
+                    sums[s + 1] += gv;
+                    sums[s + 2] += gv;
+                    sums[s + 3] += 255;
+                    counts[tx] += 1;
+                }
+            }
+            2 => {
+                for (&tx, px) in bin_x.iter().zip(data.as_chunks::<2>().0) {
+                    let gv = u32::from(px[0]);
+                    let s = tx * 4;
+                    sums[s] += gv;
+                    sums[s + 1] += gv;
+                    sums[s + 2] += gv;
+                    sums[s + 3] += u32::from(px[1]);
+                    counts[tx] += 1;
+                }
+            }
+            _ => return None,
+        }
+    }
+    flush_row(cur_ty, &mut sums, &mut counts, &mut out);
+    Some(out)
+}
+
+fn estimate_decoded_bytes(path: &Path) -> u64 {
+    if crate::jxl::is_jxl_path(path) {
+        if let Ok((w, h)) = crate::jxl::image_dimensions(path) {
+            return u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4);
+        }
+    }
+    if let Ok(reader) = image::ImageReader::open(path).and_then(|r| r.with_guessed_format()) {
+        if let Ok((w, h)) = reader.into_dimensions() {
+            return u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4);
+        }
+    }
+    32 << 20
 }
 
 fn decode_jpeg_scaled(path: &Path) -> Option<image::DynamicImage> {
@@ -548,6 +1005,17 @@ fn decode_webp_scaled(path: &Path, min_short_edge: u32) -> Option<image::Dynamic
 
     let src_width = u32::try_from(config.input.width).ok()?;
     let src_height = u32::try_from(config.input.height).ok()?;
+    // Lossless VP8L allocates a full-resolution ARGB buffer internally inside
+    // libwebp even when scaling is requested; gate large WebPs under budget.
+    let _budget = if config.input.format == 2 {
+        acquire_decode_budget(
+            u64::from(src_width)
+                .saturating_mul(u64::from(src_height))
+                .saturating_mul(4),
+        )
+    } else {
+        BudgetGuard { bytes: 0 }
+    };
     let (target_width, target_height) =
         choose_thumbnail_webp_dimensions(src_width, src_height, min_short_edge);
     let stride = usize::try_from(target_width).ok()?.checked_mul(4)?;
@@ -612,6 +1080,7 @@ fn choose_thumbnail_webp_dimensions(width: u32, height: u32, min_short_edge: u32
 
 fn build_thumbnail_and_cache(
     path: &Path,
+    cache_path: Option<PathBuf>,
     img: image::DynamicImage,
     source: &'static str,
 ) -> Option<ThumbnailResult> {
@@ -627,10 +1096,35 @@ fn build_thumbnail_and_cache(
     let thumb_w = ((orig_w as f64 / orig_h as f64) * thumb_h as f64).round() as u32;
     let thumb_w = thumb_w.max(1);
 
-    let resized = imageops::resize(&img.into_rgba8(), thumb_w, thumb_h, FilterType::Triangle);
-    let rgba_bytes = resized.into_raw();
+    // Resize RGB8 directly before converting to RGBA8 so we never allocate a
+    // full-resolution RGBA copy of opaque images.
+    let rgba_bytes = match img {
+        image::DynamicImage::ImageRgb8(rgb) => {
+            let resized = if orig_w == thumb_w && orig_h == thumb_h {
+                rgb
+            } else {
+                imageops::resize(&rgb, thumb_w, thumb_h, FilterType::Triangle)
+            };
+            let raw = resized.into_raw();
+            let mut rgba = Vec::with_capacity((thumb_w * thumb_h * 4) as usize);
+            for px in raw.as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            rgba
+        }
+        other => {
+            let rgba = other.into_rgba8();
+            if orig_w == thumb_w && orig_h == thumb_h {
+                rgba.into_raw()
+            } else {
+                imageops::resize(&rgba, thumb_w, thumb_h, FilterType::Triangle).into_raw()
+            }
+        }
+    };
 
-    write_thumbnail_cache(path, &rgba_bytes, thumb_w, thumb_h);
+    if let Some(cp) = cache_path {
+        enqueue_thumbnail_cache_write(cp, rgba_bytes.clone(), thumb_w, thumb_h);
+    }
 
     Some(ThumbnailResult {
         path: path.to_path_buf(),
@@ -644,10 +1138,11 @@ fn build_thumbnail_and_cache(
 
 fn load_cached_thumbnail(path: &Path) -> Option<ThumbnailResult> {
     let cache_path = thumbnail_cache_path(path)?;
-    if !cache_path.exists() {
-        return None;
-    }
-    let img = image::open(&cache_path).ok()?.into_rgba8();
+    load_cached_thumbnail_from(path, &cache_path)
+}
+
+fn load_cached_thumbnail_from(path: &Path, cache_path: &Path) -> Option<ThumbnailResult> {
+    let img = image::open(cache_path).ok()?.into_rgba8();
     let (width, height) = img.dimensions();
     if height != THUMB_HEIGHT {
         return None;
@@ -693,7 +1188,9 @@ fn load_system_thumbnail(path: &Path) -> Option<ThumbnailResult> {
                 let mut img = img.into_rgba8();
                 let (mut width, mut height) = img.dimensions();
 
-                if height > THUMB_HEIGHT * 2 {
+                // Always normalize system thumbnails to THUMB_HEIGHT (160 px)
+                // instead of retaining 512x288 x-large thumbnails (~3.2x RAM).
+                if height != THUMB_HEIGHT && height > 0 {
                     let new_w =
                         ((width as f64 / height as f64) * THUMB_HEIGHT as f64).round() as u32;
                     img = image::imageops::resize(
@@ -722,24 +1219,6 @@ fn load_system_thumbnail(path: &Path) -> Option<ThumbnailResult> {
     None
 }
 
-fn write_thumbnail_cache(path: &Path, rgba_bytes: &[u8], width: u32, height: u32) {
-    let Some(cache_path) = thumbnail_cache_path(path) else {
-        return;
-    };
-    if let Some(parent) = cache_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let format = image::ImageFormat::Png;
-    let _ = image::save_buffer_with_format(
-        &cache_path,
-        rgba_bytes,
-        width,
-        height,
-        image::ColorType::Rgba8,
-        format,
-    );
-}
-
 fn thumbnail_cache_path(source_path: &Path) -> Option<PathBuf> {
     super::cache::thumbnail_cache_path(source_path)
 }
@@ -757,16 +1236,36 @@ pub(crate) fn load_cached_rgba(path: &Path) -> Option<(Vec<u8>, u32, u32)> {
 fn maybe_score_sharpness(
     path: &Path,
     result: &ThumbnailResult,
+    mtime_secs: u64,
     db: &Option<Arc<crate::tags::TagDatabase>>,
+    sharpness_db_tx: &Option<Sender<(PathBuf, f64, u64)>>,
+    scored_cache: &Arc<Mutex<rustc_hash::FxHashSet<PathBuf>>>,
 ) -> Option<SharpnessResult> {
     let db = db.as_ref()?;
+    // Fast-path: skip DB lock if already checked/scored in this session.
+    if scored_cache
+        .lock()
+        .map(|set| set.contains(path))
+        .unwrap_or(false)
+    {
+        return None;
+    }
     if db.get_sharpness(path).is_some() {
+        if let Ok(mut set) = scored_cache.lock() {
+            set.insert(path.to_path_buf());
+        }
         return None;
     }
     let score =
         crate::quality::blur::laplacian_variance(&result.rgba_bytes, result.width, result.height);
-    let mtime = crate::tags::db::file_mtime_secs(path).unwrap_or(0);
-    db.upsert_sharpness(path, score, mtime);
+    if let Ok(mut set) = scored_cache.lock() {
+        set.insert(path.to_path_buf());
+    }
+    if let Some(tx) = sharpness_db_tx {
+        let _ = tx.try_send((path.to_path_buf(), score, mtime_secs));
+    } else {
+        db.upsert_sharpness(path, score, mtime_secs);
+    }
     Some(SharpnessResult {
         path: path.to_path_buf(),
         score,
@@ -1042,8 +1541,9 @@ mod tests {
             tx.try_send(request).unwrap();
         }
         let mut pending = HashSet::from([PathBuf::from("/x/stale.jpg")]);
+        let preload_gen = AtomicU64::new(0);
 
-        let drained = drain_stale(&rx, &generation, &mut pending);
+        let drained = drain_stale(&rx, &generation, &preload_gen, &mut pending);
 
         assert!(matches!(drained, Drained::Shutdown));
         assert!(pending.is_empty(), "stale paths leave the pending set");

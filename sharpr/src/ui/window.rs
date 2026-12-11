@@ -1333,8 +1333,10 @@ impl SharprWindow {
         let cpu_count = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        // Double the thread count for I/O bound thumbnail loading, cap at 16.
-        let thread_count = (cpu_count * 2).clamp(4, 16);
+        // Thumbnail decoding is CPU- and memory-bound; cap at 8 threads
+        // (5 visible + 3 preload) to eliminate multi-GB decode spikes and
+        // arena fragmentation.
+        let thread_count = cpu_count.clamp(4, 8);
         let tags = self.imp().state.borrow().tags.clone();
         let (worker, result_rx, sharpness_result_rx) =
             ThumbnailWorker::spawn(thread_count, tags.clone());
@@ -1416,7 +1418,9 @@ impl SharprWindow {
                 worker.visible_sender(),
                 worker.preload_sender(),
                 worker.generation_arc(),
+                worker.preload_generation_arc(),
                 worker.pending_set(),
+                worker.visible_pending_set(),
             );
         }
 

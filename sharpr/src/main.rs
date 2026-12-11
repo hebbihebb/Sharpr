@@ -41,6 +41,11 @@ fn register_resources() {
 }
 
 fn main() -> glib::ExitCode {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        // Cap glibc malloc arenas to reduce RSS fragmentation across worker pools.
+        libc::mallopt(libc::M_ARENA_MAX, 4);
+    }
     bench::init();
     register_resources();
 
