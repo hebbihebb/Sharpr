@@ -56,6 +56,35 @@ pub fn run_pass(
     }
     let cached = index.cached_fingerprints().map_err(|e| e.to_string())?;
     let done = index.details().map_err(|e| e.to_string())?;
+    // Sibling lightweight thumbnail pass for bars/borders & brightness (D63):
+    // ~0.1 ms per cached thumbnail, yielding immediately to visible thumbnails.
+    if let Ok(done_looks) = index.looks() {
+        let mut seen_look: HashSet<String> = HashSet::new();
+        for path in &paths {
+            if canceled() {
+                return Err("Measuring canceled".into());
+            }
+            if busy() {
+                break;
+            }
+            let Ok(metadata) = std::fs::metadata(path) else {
+                continue;
+            };
+            let stamp = crate::fingerprint::file_stamp(&metadata);
+            let Some((size, mtime, hash)) = cached.get(path.to_string_lossy().as_ref()) else {
+                continue;
+            };
+            if (*size, *mtime) != stamp
+                || done_looks.contains_key(hash)
+                || !seen_look.insert(hash.clone())
+            {
+                continue;
+            }
+            if let Some(look) = crate::look_metrics::measure_path(path) {
+                let _ = index.store_look(hash, &look);
+            }
+        }
+    }
     let mut state = Progress {
         running: true,
         ..Default::default()

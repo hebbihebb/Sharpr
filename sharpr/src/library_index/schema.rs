@@ -82,6 +82,22 @@ pub(super) fn initialize_schema(conn: &Connection) -> rusqlite::Result<()> {
             PRIMARY KEY (fingerprint, version)
         );
 
+        -- Bars/borders and OKLab perceptual brightness (D63): rebuildable cache
+        -- keyed by fingerprint and method version, sibling of image_detail.
+        CREATE TABLE IF NOT EXISTS image_look (
+            fingerprint TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            border_top REAL NOT NULL,
+            border_bottom REAL NOT NULL,
+            border_left REAL NOT NULL,
+            border_right REAL NOT NULL,
+            brightness_mean REAL NOT NULL,
+            brightness_p10 REAL NOT NULL,
+            brightness_p90 REAL NOT NULL,
+            measured_at INTEGER NOT NULL,
+            PRIMARY KEY (fingerprint, version)
+        );
+
         -- Bucket membership (ROADMAP Phase 4): user data. A member is the
         -- file at last_path or any file with the same fingerprint. Rows go
         -- with their bucket when the user deletes it.

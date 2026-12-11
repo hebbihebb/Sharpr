@@ -527,6 +527,7 @@ impl FilmstripPane {
                         "detail" => SortField::RealDetail,
                         "distinct" => SortField::Distinct,
                         "least-alike" => SortField::LeastAlike,
+                        "brightness" => SortField::Brightness,
                         _ => SortField::Name,
                     };
                     let sort_order = SortOrder::from_parts(
@@ -537,6 +538,7 @@ impl FilmstripPane {
                                 | SortField::RealDetail
                                 | SortField::Distinct
                                 | SortField::LeastAlike
+                                | SortField::Brightness
                         ) {
                             false
                         } else {
@@ -617,6 +619,10 @@ impl FilmstripPane {
         sort_section.append(
             Some("Least Alike"),
             Some("filmstrip-sort.sort-field::least-alike"),
+        );
+        sort_section.append(
+            Some("Brightness"),
+            Some("filmstrip-sort.sort-field::brightness"),
         );
         menu.append_section(Some("Sort By"), &sort_section);
 

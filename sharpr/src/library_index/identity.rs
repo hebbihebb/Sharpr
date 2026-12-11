@@ -413,6 +413,63 @@ impl LibraryIndex {
         Ok(out)
     }
 
+    /// Stores the bars/borders + OKLab brightness measurement (D63) for `fingerprint`.
+    pub fn store_look(
+        &self,
+        fingerprint: &str,
+        look: &crate::look_metrics::ImageLook,
+    ) -> rusqlite::Result<()> {
+        self.conn()?.execute(
+            "INSERT OR REPLACE INTO image_look
+             (fingerprint, version, border_top, border_bottom, border_left, border_right,
+              brightness_mean, brightness_p10, brightness_p90, measured_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                fingerprint,
+                crate::look_metrics::VERSION,
+                look.border_top,
+                look.border_bottom,
+                look.border_left,
+                look.border_right,
+                look.brightness_mean,
+                look.brightness_p10,
+                look.brightness_p90,
+                now_secs()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Every `image_look` measurement for the current version, keyed by fingerprint.
+    pub fn looks(&self) -> rusqlite::Result<HashMap<String, crate::look_metrics::ImageLook>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT fingerprint, border_top, border_bottom, border_left, border_right,
+                    brightness_mean, brightness_p10, brightness_p90
+             FROM image_look WHERE version = ?1",
+        )?;
+        let rows = stmt.query_map(params![crate::look_metrics::VERSION], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                crate::look_metrics::ImageLook {
+                    border_top: row.get::<_, f64>(1)? as f32,
+                    border_bottom: row.get::<_, f64>(2)? as f32,
+                    border_left: row.get::<_, f64>(3)? as f32,
+                    border_right: row.get::<_, f64>(4)? as f32,
+                    brightness_mean: row.get::<_, f64>(5)? as f32,
+                    brightness_p10: row.get::<_, f64>(6)? as f32,
+                    brightness_p90: row.get::<_, f64>(7)? as f32,
+                },
+            ))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (fp, look) = row?;
+            out.insert(fp, look);
+        }
+        Ok(out)
+    }
+
     /// Each cached file's real-detail short side (D48), by path, where its
     /// fingerprint is measured. Paths whose file changed since keep their old
     /// value until the next fingerprint pass, as for every cached value.

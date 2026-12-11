@@ -18,6 +18,7 @@ mod image_pipeline;
 mod jxl;
 mod library_index;
 mod library_overview;
+mod look_metrics;
 mod metadata;
 mod model;
 mod ops;

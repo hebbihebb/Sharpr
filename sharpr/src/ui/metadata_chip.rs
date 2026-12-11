@@ -38,6 +38,8 @@ mod imp {
         pub info_camera: gtk4::Label,
         /// Real detail (D48), in plain words.
         pub info_detail: gtk4::Label,
+        /// Bars/borders content readout (D63), shown only when bordered.
+        pub info_look: gtk4::Label,
         pub quality_row: gtk4::Box,
         pub quality_score_label: gtk4::Label,
         pub quality_class_label: gtk4::Label,
@@ -158,6 +160,8 @@ mod imp {
             info_detail.set_tooltip_text(Some(
                 "How much detail the image really holds, as a resolution. Looks upscaled: clearly less than its pixels. AI upscalers that invent fine detail aren't caught.",
             ));
+            let info_look = info_label(Some("dim-label"));
+            info_look.set_visible(false);
             let info_camera = info_label(Some("dim-label"));
             info_camera.set_visible(false);
             let popover_collections_label = info_label(None);
@@ -184,6 +188,7 @@ mod imp {
                 info_location.upcast_ref(),
                 info_file.upcast_ref(),
                 info_detail.upcast_ref(),
+                info_look.upcast_ref(),
                 info_camera.upcast_ref(),
                 quality_row.upcast_ref(),
                 popover_collections_label.upcast_ref(),
@@ -219,6 +224,7 @@ mod imp {
                 info_location,
                 info_file,
                 info_detail,
+                info_look,
                 info_camera,
                 quality_row,
                 quality_score_label,
@@ -570,6 +576,13 @@ impl MetadataChip {
         label.set_visible(words.is_some());
     }
 
+    /// The borders/content line (D63); `None` hides it.
+    pub fn update_look(&self, words: Option<&str>) {
+        let label = &self.imp().info_look;
+        label.set_text(words.unwrap_or_default());
+        label.set_visible(words.is_some());
+    }
+
     pub fn clear_close_count(&self) {
         self.imp().close_button.set_visible(false);
     }
@@ -601,6 +614,7 @@ impl MetadataChip {
         self.clear_close_count();
         self.update_workbench_link(None);
         self.update_detail(None);
+        self.update_look(None);
         imp.card.set_visible(false);
     }
 

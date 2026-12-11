@@ -38,6 +38,8 @@ pub enum SortField {
     Distinct,
     /// Least alike first (D61): visual outliers in the current scope first.
     LeastAlike,
+    /// Perceptual OKLab brightness (D63): dark first by default.
+    Brightness,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -59,6 +61,8 @@ pub enum SortOrder {
     DistinctDesc,
     LeastAlikeAsc,
     LeastAlikeDesc,
+    BrightnessAsc,
+    BrightnessDesc,
 }
 
 impl SortOrder {
@@ -72,6 +76,7 @@ impl SortOrder {
             Self::RealDetailAsc | Self::RealDetailDesc => SortField::RealDetail,
             Self::DistinctAsc | Self::DistinctDesc => SortField::Distinct,
             Self::LeastAlikeAsc | Self::LeastAlikeDesc => SortField::LeastAlike,
+            Self::BrightnessAsc | Self::BrightnessDesc => SortField::Brightness,
         }
     }
 
@@ -86,6 +91,7 @@ impl SortOrder {
                 | Self::RealDetailDesc
                 | Self::DistinctDesc
                 | Self::LeastAlikeDesc
+                | Self::BrightnessDesc
         )
     }
 
@@ -107,6 +113,8 @@ impl SortOrder {
             (SortField::Distinct, true) => Self::DistinctDesc,
             (SortField::LeastAlike, false) => Self::LeastAlikeAsc,
             (SortField::LeastAlike, true) => Self::LeastAlikeDesc,
+            (SortField::Brightness, false) => Self::BrightnessAsc,
+            (SortField::Brightness, true) => Self::BrightnessDesc,
         }
     }
 }
@@ -1177,7 +1185,9 @@ pub fn compare_rows(order: SortOrder, a: &SortRow, b: &SortRow) -> std::cmp::Ord
         | SortOrder::DistinctAsc
         | SortOrder::DistinctDesc
         | SortOrder::LeastAlikeAsc
-        | SortOrder::LeastAlikeDesc => match (a.detail, b.detail) {
+        | SortOrder::LeastAlikeDesc
+        | SortOrder::BrightnessAsc
+        | SortOrder::BrightnessDesc => match (a.detail, b.detail) {
             (Some(a), Some(b)) if order.descending() => b.cmp(&a),
             (Some(a), Some(b)) => a.cmp(&b),
             (Some(_), None) => Ordering::Less,

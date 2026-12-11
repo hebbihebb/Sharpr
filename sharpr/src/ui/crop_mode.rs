@@ -129,15 +129,28 @@ pub fn start(window: &SharprWindow, source: PathBuf, frame: Option<(f64, f64, f6
     let opener = gtk4::prelude::GtkWindowExt::focus(window).map(|focus| focus.downgrade());
     let (tx, rx) = async_channel::bounded(1);
     let worker_source = source.clone();
+    let detect_content_box = frame.is_none();
     std::thread::spawn(move || {
-        // Displayed size, file stamp, and a preview when one is needed.
-        type Prepared = ((u32, u32), (u64, i64), Option<(u32, u32, Vec<u8>)>);
+        // Displayed size, file stamp, optional preview, and optional detected
+        // content frame when the image has letterbox/pillarbox bars (D63).
+        type Prepared = (
+            (u32, u32),
+            (u64, i64),
+            Option<(u32, u32, Vec<u8>)>,
+            Option<(f64, f64, f64, f64)>,
+        );
         let result = (|| -> Result<Prepared, String> {
             let stamp = std::fs::metadata(&worker_source)
                 .map(|m| crate::fingerprint::file_stamp(&m))
                 .map_err(|e| e.to_string())?;
             let dims = crate::export::oriented_source_dimensions(&worker_source)
                 .map_err(|e| e.to_string())?;
+            let content_frame = if detect_content_box {
+                crate::look_metrics::measure_path(&worker_source)
+                    .and_then(|look| look.content_frame())
+            } else {
+                None
+            };
             let preview = if need_preview {
                 // The viewer can't show it, or shows another image: decode
                 // an oriented preview here instead.
@@ -155,7 +168,7 @@ pub fn start(window: &SharprWindow, source: PathBuf, frame: Option<(f64, f64, f6
             } else {
                 None
             };
-            Ok((dims, stamp, preview))
+            Ok((dims, stamp, preview, content_frame))
         })();
         let _ = tx.send_blocking(result);
     });
@@ -174,7 +187,7 @@ pub fn start(window: &SharprWindow, source: PathBuf, frame: Option<(f64, f64, f6
             return;
         }
         match result {
-            Ok((dims, stamp, preview)) => {
+            Ok((dims, stamp, preview, content_frame)) => {
                 let paintable = shown.or_else(|| {
                     preview.map(|(w, h, rgba)| {
                         gdk4::MemoryTexture::new(
@@ -195,6 +208,7 @@ pub fn start(window: &SharprWindow, source: PathBuf, frame: Option<(f64, f64, f6
                             dims,
                             stamp,
                             frame,
+                            content_frame,
                             viewer_view,
                             paintable,
                             opener,
@@ -215,6 +229,7 @@ struct Opening {
     dims: (u32, u32),
     stamp: (u64, i64),
     frame: Option<(f64, f64, f64, f64)>,
+    content_frame: Option<(f64, f64, f64, f64)>,
     viewer_view: Option<ViewerView>,
     paintable: gdk4::Paintable,
     /// The widget that had the focus when Crop was asked for.
@@ -227,6 +242,7 @@ fn open(window: &SharprWindow, opening: Opening) {
         dims,
         stamp,
         frame,
+        content_frame,
         viewer_view,
         paintable,
         opener,
@@ -234,15 +250,26 @@ fn open(window: &SharprWindow, opening: Opening) {
     let Some(viewer) = window.imp_viewer() else {
         return;
     };
-    let aspect = (dims.0 >= 16 && dims.1 >= 9).then_some((16, 9));
+    let can_wide = dims.0 >= 16 && dims.1 >= 9;
+    let (aspect, initial_rect) = match (frame, content_frame) {
+        (Some(frame), _) => {
+            let aspect = can_wide.then_some((16, 9));
+            (aspect, CropRect::framed(dims, frame, aspect))
+        }
+        // D63: when bordered bars/matte are detected and no explicit guide
+        // frame was given, seed Crop Copy onto the clean content box in Free
+        // aspect so one Enter trims the bars cleanly.
+        (None, Some(cf)) => (None, CropRect::framed(dims, cf, None)),
+        (None, None) => {
+            let aspect = can_wide.then_some((16, 9));
+            (aspect, CropRect::centered(dims, aspect))
+        }
+    };
     let crop = Rc::new(Crop {
         source,
         stamp,
         dims,
-        rect: Cell::new(match frame {
-            Some(frame) => CropRect::framed(dims, frame, aspect),
-            None => CropRect::centered(dims, aspect),
-        }),
+        rect: Cell::new(initial_rect),
         aspect: Cell::new(aspect),
         drag: Cell::new(None),
         view: Cell::new(CropView::fit(dims)),
@@ -277,7 +304,7 @@ fn open(window: &SharprWindow, opening: Opening) {
     wide.set_active(aspect.is_some());
     free.set_active(aspect.is_none());
     // An image too small for 16:9 doesn't offer it at all.
-    wide.set_visible(aspect.is_some());
+    wide.set_visible(can_wide);
     aspects.append(&wide);
     aspects.append(&free);
     bar.append(&aspects);

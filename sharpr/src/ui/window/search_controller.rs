@@ -1240,12 +1240,22 @@ impl SharprWindow {
                     // and its sort.
                     let wants_detail = chips.needs_detail()
                         || order.field() == crate::model::library::SortField::RealDetail;
-                    let detail_maps = match (wants_detail, index.as_ref()) {
+                    let wants_look = chips.needs_look()
+                        || order.field() == crate::model::library::SortField::Brightness;
+                    let detail_maps = match (wants_detail || wants_look, index.as_ref()) {
                         (true, Some(index)) => Some((
                             index.cached_fingerprints().map_err(|e| e.to_string())?,
-                            index.details().map_err(|e| e.to_string())?,
+                            if wants_detail {
+                                index.details().map_err(|e| e.to_string())?
+                            } else {
+                                std::collections::HashMap::new()
+                            },
                         )),
                         _ => None,
+                    };
+                    let mut look_map = match (wants_look, index.as_ref()) {
+                        (true, Some(index)) => index.looks().unwrap_or_default(),
+                        _ => std::collections::HashMap::new(),
                     };
                     let detail_of = |path: &Path, stamp: (u64, i64)| {
                         let (fingerprints, details) = detail_maps.as_ref()?;
@@ -1282,10 +1292,40 @@ impl SharprWindow {
                         } else {
                             None
                         };
-                        if !chips.matches_with(&path, dimensions, detail) {
+                        let look = if wants_look {
+                            let fp = detail_maps.as_ref().and_then(|(fps, _)| {
+                                fps.get(path.to_string_lossy().as_ref())
+                                    .filter(|(s, m, _)| (*s, *m) == stamp)
+                                    .map(|(_, _, h)| h.clone())
+                            });
+                            if let Some(ref h) = fp {
+                                if let Some(cached_look) = look_map.get(h).copied() {
+                                    Some(cached_look)
+                                } else if let Some(measured) =
+                                    crate::look_metrics::measure_path(&path)
+                                {
+                                    if let Some(idx) = index.as_ref() {
+                                        let _ = idx.store_look(h, &measured);
+                                    }
+                                    look_map.insert(h.clone(), measured);
+                                    Some(measured)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                crate::look_metrics::measure_path(&path)
+                            }
+                        } else {
+                            None
+                        };
+                        if !chips.matches_with_look(&path, dimensions, detail, look.as_ref()) {
                             continue;
                         }
-                        if let Some(side) = detail.and_then(|d| d.detail_short_side()) {
+                        if order.field() == crate::model::library::SortField::Brightness {
+                            if let Some(l) = look {
+                                detail_sides.insert(path.clone(), l.brightness_sort_key());
+                            }
+                        } else if let Some(side) = detail.and_then(|d| d.detail_short_side()) {
                             detail_sides.insert(path.clone(), side);
                         }
                         let (width, height) = dimensions.unwrap_or((0, 0));

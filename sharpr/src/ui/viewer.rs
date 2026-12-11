@@ -552,24 +552,35 @@ impl ViewerPane {
         let worker_path = path.clone();
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            let words = (|| {
+            let (words, look_line) = (|| {
                 let metadata = std::fs::metadata(&worker_path).ok()?;
                 let (size, mtime) = crate::fingerprint::file_stamp(&metadata);
                 let fingerprint = index.fresh_fingerprint(&worker_path, size, mtime).ok()??;
-                index.detail_of(&fingerprint).ok()?
+                let detail = index.detail_of(&fingerprint).ok().flatten();
+                let look_line = crate::look_metrics::measure_path(&worker_path).and_then(|look| {
+                    let dims = detail
+                        .as_ref()
+                        .map(|d| d.size)
+                        .or_else(|| crate::export::oriented_source_dimensions(&worker_path).ok())?;
+                    look.info_summary(dims)
+                });
+                Some((detail.map(|s| s.words()), look_line))
             })()
-            .map(|stored| stored.words())
-            .unwrap_or_else(|| "Real detail: not measured yet".to_string());
-            let _ = tx.send_blocking(words);
+            .unwrap_or((None, None));
+            let words = words.unwrap_or_else(|| "Real detail: not measured yet".to_string());
+            let _ = tx.send_blocking((words, look_line));
         });
         let weak = self.downgrade();
         glib::MainContext::default().spawn_local(async move {
-            let Ok(words) = rx.recv().await else { return };
+            let Ok((words, look_line)) = rx.recv().await else {
+                return;
+            };
             let Some(viewer) = weak.upgrade() else { return };
             if viewer.imp().current_path.borrow().as_ref() != Some(&path) {
                 return;
             }
             viewer.imp().metadata_chip.update_detail(Some(&words));
+            viewer.imp().metadata_chip.update_look(look_line.as_deref());
         });
     }
 

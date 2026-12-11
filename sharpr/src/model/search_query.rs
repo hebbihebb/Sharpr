@@ -178,9 +178,13 @@ impl Aspect {
 
 /// The filter word for "Looks upscaled" (D48); `4k upscaled` finds fake 4K.
 pub const UPSCALED_WORD: &str = "upscaled";
+/// The filter word for bars/borders detection (D63).
+pub const BORDERED_WORD: &str = "bordered";
 
 /// An image's real detail for the chips, `None` when not measured yet.
 pub type Detail<'a> = Option<&'a crate::detail::Stored>;
+/// An image's bars/borders & brightness summary, `None` when not measured yet.
+pub type Look<'a> = Option<&'a crate::look_metrics::ImageLook>;
 
 const NOT_WORK_WORD: &str = "-work";
 
@@ -193,6 +197,8 @@ pub enum Chip {
     /// "Looks upscaled" (D48): measured detail clearly below the pixel
     /// size. Images not measured yet never match.
     Upscaled,
+    /// "Has borders" (D63): uniform letterbox/pillarbox bars or matte border.
+    Bordered,
     /// A negated filter (`-png`, `-16:9`): every one must hold.
     Not(Box<Chip>),
     /// A negative word (`-water`), lowercase.
@@ -214,6 +220,7 @@ impl Chip {
             Self::Below(resolution) => format!("Below {}", resolution.label()),
             Self::Aspect(aspect) => aspect.label(),
             Self::Upscaled => "Looks upscaled".into(),
+            Self::Bordered => "Has borders".into(),
             Self::Not(inner) => format!("Not {}", inner.label()),
             Self::Without(word) => format!("Not {word}"),
             Self::WithoutStrictly(word) => format!("Strictly not {word}"),
@@ -244,6 +251,7 @@ impl Chip {
             Self::Format(format) => format.extensions()[0].to_string(),
             Self::AtLeast(resolution) | Self::Below(resolution) => resolution.word.to_string(),
             Self::Upscaled => UPSCALED_WORD.to_string(),
+            Self::Bordered => BORDERED_WORD.to_string(),
             Self::Aspect(aspect) => match aspect {
                 Aspect::Landscape => "landscape".into(),
                 Aspect::Portrait => "portrait".into(),
@@ -268,6 +276,7 @@ impl Chip {
             Self::Aspect(Aspect::Narrower(..) | Aspect::Wider(..)) => None,
             Self::Aspect(_) => Some(2),
             Self::Upscaled => Some(3),
+            Self::Bordered => Some(4),
             Self::Not(_) | Self::Without(_) | Self::WithoutStrictly(_) | Self::NotWork => None,
         }
     }
@@ -280,22 +289,43 @@ impl Chip {
         }
     }
 
+    fn needs_look(&self) -> bool {
+        match self {
+            Self::Bordered => true,
+            Self::Not(inner) => inner.needs_look(),
+            _ => false,
+        }
+    }
+
     fn needs_dimensions(&self) -> bool {
         match self {
-            Self::Format(_) | Self::Without(_) | Self::WithoutStrictly(_) | Self::Upscaled => false,
+            Self::Format(_)
+            | Self::Without(_)
+            | Self::WithoutStrictly(_)
+            | Self::Upscaled
+            | Self::Bordered => false,
             Self::NotWork => false,
             Self::Not(inner) => inner.needs_dimensions(),
             _ => true,
         }
     }
 
-    fn matches(&self, path: &Path, dimensions: Option<(u32, u32)>, detail: Detail) -> bool {
+    fn matches(
+        &self,
+        path: &Path,
+        dimensions: Option<(u32, u32)>,
+        detail: Detail,
+        look: Look,
+    ) -> bool {
         match self {
             Self::Upscaled => detail.is_some_and(|d| d.looks_upscaled()),
             // "Not upscaled" holds only for images measured as not upscaled.
             Self::Not(inner) if **inner == Self::Upscaled => {
                 detail.is_some_and(|d| d.detail.is_some() && !d.looks_upscaled())
             }
+            Self::Bordered => look.is_some_and(|l| l.is_bordered()),
+            // "Not bordered" holds only for images measured as not bordered.
+            Self::Not(inner) if **inner == Self::Bordered => look.is_some_and(|l| !l.is_bordered()),
             Self::Format(format) => path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -305,7 +335,7 @@ impl Chip {
             Self::Aspect(aspect) => dimensions
                 .filter(|(w, h)| *w > 0 && *h > 0)
                 .is_some_and(|d| aspect.matches(d)),
-            Self::Not(inner) => !inner.matches(path, dimensions, detail),
+            Self::Not(inner) => !inner.matches(path, dimensions, detail, look),
             // The visual part of a negative word is applied by the search.
             Self::Without(word) | Self::WithoutStrictly(word) => !path
                 .file_name()
@@ -336,32 +366,50 @@ impl ChipFilters {
         self.chips.iter().any(Chip::needs_detail)
     }
 
+    /// Whether a chip needs each image's look metrics (D63).
+    pub fn needs_look(&self) -> bool {
+        self.chips.iter().any(Chip::needs_look)
+    }
+
     #[cfg(test)]
     pub fn matches(&self, path: &Path, dimensions: Option<(u32, u32)>) -> bool {
-        self.matches_with(path, dimensions, None)
+        self.matches_with_look(path, dimensions, None, None)
     }
 
     /// `matches` knowing the image's real detail (`None`: not measured).
+    #[cfg(test)]
     pub fn matches_with(
         &self,
         path: &Path,
         dimensions: Option<(u32, u32)>,
         detail: Detail,
     ) -> bool {
-        let positives = (0..4).all(|kind| {
+        self.matches_with_look(path, dimensions, detail, None)
+    }
+
+    /// `matches` knowing the image's real detail and look metrics.
+    pub fn matches_with_look(
+        &self,
+        path: &Path,
+        dimensions: Option<(u32, u32)>,
+        detail: Detail,
+        look: Look,
+    ) -> bool {
+        let positives = (0..5).all(|kind| {
             let mut of_kind = self
                 .chips
                 .iter()
                 .filter(|c| c.kind() == Some(kind))
                 .peekable();
-            of_kind.peek().is_none() || of_kind.any(|chip| chip.matches(path, dimensions, detail))
+            of_kind.peek().is_none()
+                || of_kind.any(|chip| chip.matches(path, dimensions, detail, look))
         });
         positives
             && self
                 .chips
                 .iter()
                 .filter(|c| c.kind().is_none())
-                .all(|chip| chip.matches(path, dimensions, detail))
+                .all(|chip| chip.matches(path, dimensions, detail, look))
     }
 
     /// Whether the Work folder is left out (`-work`).
@@ -414,6 +462,7 @@ fn parse_words(words: &[&str]) -> ParsedQuery {
                     && Resolution::parse(r).is_none()
                     && Aspect::parse(r).is_none()
                     && *r != UPSCALED_WORD
+                    && *r != BORDERED_WORD
             })
         {
             Some(Chip::WithoutStrictly(rest.to_string()))
@@ -428,6 +477,7 @@ fn parse_words(words: &[&str]) -> ParsedQuery {
                     .or_else(|| Resolution::parse(rest).map(Chip::AtLeast))
                     .or_else(|| Aspect::parse(rest).map(Chip::Aspect))
                     .or_else(|| (rest == UPSCALED_WORD).then_some(Chip::Upscaled))
+                    .or_else(|| (rest == BORDERED_WORD).then_some(Chip::Bordered))
                     .map(|chip| Chip::Not(Box::new(chip)))
                     .unwrap_or_else(|| Chip::Without(rest.to_string())),
             )
@@ -437,6 +487,7 @@ fn parse_words(words: &[&str]) -> ParsedQuery {
                 .or_else(|| Resolution::parse(&lower).map(Chip::AtLeast))
                 .or_else(|| Aspect::parse(&lower).map(Chip::Aspect))
                 .or_else(|| (lower == UPSCALED_WORD).then_some(Chip::Upscaled))
+                .or_else(|| (lower == BORDERED_WORD).then_some(Chip::Bordered))
         };
         match chip {
             Some(chip) => {
@@ -524,6 +575,7 @@ const SUGGESTED_WORDS: &[&str] = &[
     "720p",
     "below 4k",
     "upscaled",
+    "bordered",
     "below 1440p",
     "below 1080p",
     "16:9",
@@ -910,5 +962,52 @@ mod tests {
         let (chips, rest) = take_completed_chips("4k upscaled ");
         assert_eq!(chips.len(), 2);
         assert_eq!(rest, "");
+    }
+
+    #[test]
+    fn bordered_is_a_chip_and_negation_requires_measured_look() {
+        use crate::look_metrics::ImageLook;
+        let parsed = parse("4k bordered");
+        assert_eq!(parsed.chips.len(), 2);
+        assert!(parsed.chips.contains(&Chip::Bordered));
+        assert_eq!(Chip::Bordered.label(), "Has borders");
+        assert_eq!(Chip::Bordered.as_literal(), "\"bordered\"");
+        let filters = ChipFilters {
+            chips: parsed.chips,
+        };
+        assert!(filters.needs_look());
+        let path = Path::new("/w/a.jpg");
+        let letterboxed = ImageLook {
+            border_top: 0.13,
+            border_bottom: 0.13,
+            border_left: 0.0,
+            border_right: 0.0,
+            brightness_mean: 0.4,
+            brightness_p10: 0.0,
+            brightness_p90: 0.8,
+        };
+        let clean = ImageLook {
+            border_top: 0.0,
+            border_bottom: 0.0,
+            border_left: 0.0,
+            border_right: 0.0,
+            brightness_mean: 0.5,
+            brightness_p10: 0.1,
+            brightness_p90: 0.9,
+        };
+        assert!(filters.matches_with_look(path, Some((3840, 2160)), None, Some(&letterboxed)));
+        assert!(!filters.matches_with_look(path, Some((3840, 2160)), None, Some(&clean)));
+        assert!(!filters.matches_with_look(path, Some((3840, 2160)), None, None));
+
+        for query in ["-bordered", "--bordered"] {
+            let parsed = parse(query);
+            assert_eq!(parsed.chips, vec![Chip::Not(Box::new(Chip::Bordered))]);
+            let not = ChipFilters {
+                chips: parsed.chips,
+            };
+            assert!(not.matches_with_look(path, None, None, Some(&clean)));
+            assert!(!not.matches_with_look(path, None, None, Some(&letterboxed)));
+            assert!(!not.matches_with_look(path, None, None, None));
+        }
     }
 }
