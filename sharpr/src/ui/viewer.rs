@@ -174,6 +174,8 @@ mod imp {
         /// Where the user moved or resized the guide, in overlay coordinates;
         /// `None` fits it to the image as shown at Fit.
         pub(crate) guide_manual: Cell<Option<super::Rect>>,
+        /// Subject-aware slide fraction along the free axis (`0.5` = centre).
+        pub(crate) guide_auto_slide: Cell<f64>,
         pub(crate) guide_drag: Cell<Option<(super::GuideGrab, super::Rect)>>,
         pub zoom_hide_source: RefCell<Option<glib::SourceId>>,
         /// Path of the image currently displayed — set by load_image(), cleared by clear().
@@ -305,6 +307,7 @@ mod imp {
                 guide_on: Cell::new(false),
                 crop_open: Cell::new(false),
                 guide_manual: Cell::new(None),
+                guide_auto_slide: Cell::new(0.5),
                 guide_drag: Cell::new(None),
                 zoom_hide_source: RefCell::new(None),
                 current_path: RefCell::new(None),
@@ -360,19 +363,34 @@ mod imp {
     impl WidgetImpl for ViewerPane {}
 }
 
-/// The largest 16:9 rectangle centred inside an image occupying
-/// `x, y, width, height` (D36). A wider image overhangs the result at its
-/// sides, a taller one above and below; an exact 16:9 image matches it.
-pub(crate) fn guide_rect(x: f64, y: f64, width: f64, height: f64) -> Option<(f64, f64, f64, f64)> {
+/// The largest 16:9 rectangle inside an image occupying `x, y, width, height`,
+/// positioned along the free axis at `slide` (`0.0` = top/left, `0.5` = centre,
+/// `1.0` = bottom/right).
+pub(crate) fn guide_rect_with_slide(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    slide: f64,
+) -> Option<(f64, f64, f64, f64)> {
     if width <= 0.0 || height <= 0.0 {
         return None;
     }
+    let slide = slide.clamp(0.0, 1.0);
     let (w, h) = if width * 9.0 > height * 16.0 {
         (height * 16.0 / 9.0, height)
     } else {
         (width, width * 9.0 / 16.0)
     };
-    Some((x + (width - w) / 2.0, y + (height - h) / 2.0, w, h))
+    Some((x + (width - w) * slide, y + (height - h) * slide, w, h))
+}
+
+/// The largest 16:9 rectangle centred inside an image occupying
+/// `x, y, width, height` (D36). A wider image overhangs the result at its
+/// sides, a taller one above and below; an exact 16:9 image matches it.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn guide_rect(x: f64, y: f64, width: f64, height: f64) -> Option<(f64, f64, f64, f64)> {
+    guide_rect_with_slide(x, y, width, height, 0.5)
 }
 
 /// A rectangle: x, y, width, height.
@@ -622,7 +640,44 @@ impl ViewerPane {
         imp.guide_manual.set(None);
         imp.guide_drag.set(None);
         imp.guide.set_visible(on);
+        if on {
+            self.refresh_guide_auto_slide();
+        }
         imp.guide.queue_draw();
+    }
+
+    /// Computes subject-aware 16:9 placement off the main thread for the current
+    /// image (D63), updating the guide smoothly if the user hasn't dragged it.
+    fn refresh_guide_auto_slide(&self) {
+        let imp = self.imp();
+        imp.guide_auto_slide.set(0.5);
+        if !imp.guide_on.get() {
+            return;
+        }
+        let Some(path) = imp.current_path.borrow().clone() else {
+            return;
+        };
+        let worker_path = path.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let slide = crate::export::auto_frame::suggest_slide_for_path(&worker_path, (16, 9))
+                .unwrap_or(0.5);
+            let _ = tx.send_blocking(slide);
+        });
+        let weak = self.downgrade();
+        glib::MainContext::default().spawn_local(async move {
+            let Ok(slide) = rx.recv().await else { return };
+            let Some(viewer) = weak.upgrade() else { return };
+            let imp = viewer.imp();
+            if imp.current_path.borrow().as_ref() != Some(&path)
+                || !imp.guide_on.get()
+                || imp.guide_manual.get().is_some()
+            {
+                return;
+            }
+            imp.guide_auto_slide.set(slide);
+            imp.guide.queue_draw();
+        });
     }
 
     /// The guide and the viewport, in overlay coordinates. Until the user
@@ -639,7 +694,13 @@ impl ViewerPane {
                 let (bw, bh) = self.image_size(&paintable);
                 let scale = (vw / bw).min(vh / bh);
                 let (fw, fh) = (bw * scale, bh * scale);
-                guide_rect(vx + (vw - fw) / 2.0, vy + (vh - fh) / 2.0, fw, fh)?
+                guide_rect_with_slide(
+                    vx + (vw - fw) / 2.0,
+                    vy + (vh - fh) / 2.0,
+                    fw,
+                    fh,
+                    imp.guide_auto_slide.get(),
+                )?
             }
         };
         Some((guide, view))
@@ -1300,7 +1361,12 @@ impl ViewerPane {
         imp.load_gen.set(load_gen);
         imp.full_size.set(None);
         imp.full_res_requested.set(false);
+        imp.guide_manual.set(None);
+        imp.guide_auto_slide.set(0.5);
         *imp.current_path.borrow_mut() = Some(path.clone());
+        if imp.guide_on.get() {
+            self.refresh_guide_auto_slide();
+        }
         imp.metadata_chip.clear();
         imp.metadata_chip.update_location(&path);
         imp.metadata_chip.update_collections(&[]);

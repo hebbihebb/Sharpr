@@ -131,13 +131,14 @@ pub fn start(window: &SharprWindow, source: PathBuf, frame: Option<(f64, f64, f6
     let worker_source = source.clone();
     let detect_content_box = frame.is_none();
     std::thread::spawn(move || {
-        // Displayed size, file stamp, optional preview, and optional detected
-        // content frame when the image has letterbox/pillarbox bars (D63).
+        // Displayed size, file stamp, optional preview, optional detected
+        // content frame (D63), and subject-aware 16:9 slide fraction.
         type Prepared = (
             (u32, u32),
             (u64, i64),
             Option<(u32, u32, Vec<u8>)>,
             Option<(f64, f64, f64, f64)>,
+            f64,
         );
         let result = (|| -> Result<Prepared, String> {
             let stamp = std::fs::metadata(&worker_source)
@@ -150,6 +151,12 @@ pub fn start(window: &SharprWindow, source: PathBuf, frame: Option<(f64, f64, f6
                     .and_then(|look| look.content_frame())
             } else {
                 None
+            };
+            let auto_slide = if detect_content_box && content_frame.is_none() {
+                crate::export::auto_frame::suggest_slide_for_path(&worker_source, (16, 9))
+                    .unwrap_or(0.5)
+            } else {
+                0.5
             };
             let preview = if need_preview {
                 // The viewer can't show it, or shows another image: decode
@@ -168,7 +175,7 @@ pub fn start(window: &SharprWindow, source: PathBuf, frame: Option<(f64, f64, f6
             } else {
                 None
             };
-            Ok((dims, stamp, preview, content_frame))
+            Ok((dims, stamp, preview, content_frame, auto_slide))
         })();
         let _ = tx.send_blocking(result);
     });
@@ -187,7 +194,7 @@ pub fn start(window: &SharprWindow, source: PathBuf, frame: Option<(f64, f64, f6
             return;
         }
         match result {
-            Ok((dims, stamp, preview, content_frame)) => {
+            Ok((dims, stamp, preview, content_frame, auto_slide)) => {
                 let paintable = shown.or_else(|| {
                     preview.map(|(w, h, rgba)| {
                         gdk4::MemoryTexture::new(
@@ -209,6 +216,7 @@ pub fn start(window: &SharprWindow, source: PathBuf, frame: Option<(f64, f64, f6
                             stamp,
                             frame,
                             content_frame,
+                            auto_slide,
                             viewer_view,
                             paintable,
                             opener,
@@ -230,6 +238,7 @@ struct Opening {
     stamp: (u64, i64),
     frame: Option<(f64, f64, f64, f64)>,
     content_frame: Option<(f64, f64, f64, f64)>,
+    auto_slide: f64,
     viewer_view: Option<ViewerView>,
     paintable: gdk4::Paintable,
     /// The widget that had the focus when Crop was asked for.
@@ -243,6 +252,7 @@ fn open(window: &SharprWindow, opening: Opening) {
         stamp,
         frame,
         content_frame,
+        auto_slide,
         viewer_view,
         paintable,
         opener,
@@ -262,7 +272,11 @@ fn open(window: &SharprWindow, opening: Opening) {
         (None, Some(cf)) => (None, CropRect::framed(dims, cf, None)),
         (None, None) => {
             let aspect = can_wide.then_some((16, 9));
-            (aspect, CropRect::centered(dims, aspect))
+            let rect = match aspect {
+                Some(ratio) => CropRect::placed_with_slide(dims, ratio, auto_slide),
+                None => CropRect::centered(dims, None),
+            };
+            (aspect, rect)
         }
     };
     let crop = Rc::new(Crop {
@@ -317,7 +331,7 @@ fn open(window: &SharprWindow, opening: Opening) {
     let hints = gtk4::Label::new(None);
     // Save and Cancel show their keys on the bar; these are the rest.
     hints.set_markup(
-        "scroll to zoom · drag the picture to pan · drag the box to move · drag a corner to resize   <b>arrows</b> move · <b>Shift+arrows</b> resize · <b>Alt</b> ×10",
+        "scroll to zoom · drag the picture to pan · drag the box to move · drag a corner to resize   <b>arrows</b> move · <b>Shift+arrows</b> resize · <b>Alt</b> ×10 · <b>C</b> centre",
     );
     hints.add_css_class("sharpr-keys");
     hints.add_css_class("sharpr-keys-osd");
@@ -958,6 +972,15 @@ impl CropSession {
 
     pub fn save(&self) {
         (self.save)();
+    }
+
+    /// Re-centres the selection in the image for the current aspect (D63).
+    pub fn center(&self) {
+        self.crop
+            .rect
+            .set(CropRect::centered(self.crop.dims, self.crop.aspect.get()));
+        (self.update_size)();
+        self.canvas.queue_draw();
     }
 
     /// The keyboard's crop geometry: `(dx, dy)` steps move the selection,

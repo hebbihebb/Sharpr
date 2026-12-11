@@ -201,6 +201,7 @@ impl SharprWindow {
             match key {
                 gdk4::Key::Escape if !alt => crop.close(),
                 gdk4::Key::Return | gdk4::Key::KP_Enter if !alt => crop.save(),
+                gdk4::Key::c | gdk4::Key::C if !alt && !shift && !on_bar => crop.center(),
                 // Arrows move the selection, Shift+arrows resize it, Alt
                 // takes ten steps; on a bar control they move the focus.
                 _ if step.is_some() && !on_bar => {

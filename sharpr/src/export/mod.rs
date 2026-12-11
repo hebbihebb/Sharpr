@@ -5,6 +5,7 @@ use image::imageops::FilterType;
 
 use crate::metadata::orientation::apply_exif_orientation;
 
+pub mod auto_frame;
 pub mod batch;
 mod crop_format;
 mod output_format;
@@ -89,6 +90,29 @@ impl CropRect {
                 width: bounds.0.max(1),
                 height: bounds.1.max(1),
             },
+        }
+    }
+
+    /// The largest `aspect` rectangle placed along the free axis at `slide`
+    /// (`0.0` = top/left, `0.5` = centre, `1.0` = bottom/right).
+    pub fn placed_with_slide(bounds: (u32, u32), aspect: (u32, u32), slide: f64) -> Self {
+        let base = Self::centered(bounds, Some(aspect));
+        let slide = slide.clamp(0.0, 1.0);
+        let slack_x = bounds.0.saturating_sub(base.width);
+        let slack_y = bounds.1.saturating_sub(base.height);
+        Self {
+            x: if slack_x > 0 {
+                (f64::from(slack_x) * slide).round() as u32
+            } else {
+                base.x
+            },
+            y: if slack_y > 0 {
+                (f64::from(slack_y) * slide).round() as u32
+            } else {
+                base.y
+            },
+            width: base.width,
+            height: base.height,
         }
     }
 
