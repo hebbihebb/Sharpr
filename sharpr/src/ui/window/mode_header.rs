@@ -164,6 +164,25 @@ impl SharprWindow {
         {
             return glib::Propagation::Proceed;
         }
+        if let Some(mask) = self.mask_session() {
+            let ctrl = modifiers.contains(gdk4::ModifierType::CONTROL_MASK);
+            let alt = modifiers.contains(gdk4::ModifierType::ALT_MASK);
+            match key {
+                gdk4::Key::Escape if !alt && !ctrl => mask.close(),
+                gdk4::Key::Return | gdk4::Key::KP_Enter if !alt && !ctrl => mask.run(),
+                gdk4::Key::z | gdk4::Key::Z if ctrl => mask.undo(),
+                gdk4::Key::r | gdk4::Key::R if !ctrl && !alt => {
+                    mask.set_tool(crate::ui::mask_mode::MaskTool::Box);
+                }
+                gdk4::Key::b | gdk4::Key::B if !ctrl && !alt => {
+                    mask.set_tool(crate::ui::mask_mode::MaskTool::Brush);
+                }
+                gdk4::Key::bracketleft if !ctrl && !alt => mask.adjust_radius(-8.0),
+                gdk4::Key::bracketright if !ctrl && !alt => mask.adjust_radius(8.0),
+                _ => return glib::Propagation::Proceed,
+            }
+            return glib::Propagation::Stop;
+        }
         if let Some(crop) = self.crop_session() {
             if modifiers
                 .intersects(gdk4::ModifierType::CONTROL_MASK | gdk4::ModifierType::SUPER_MASK)

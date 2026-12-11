@@ -122,18 +122,15 @@ impl SharprWindow {
         self.dispatch_comfy_job(preset, source_path, None, workbench_dir, workbench_id);
     }
 
-    /// Hook filled by PR 3 (`ui/mask_mode.rs`) for interactive box/brush masking.
+    /// Opens Mask Mode (PR 3) so the user draws a box/brush mask before dispatch.
     pub(crate) fn open_mask_mode_for_comfy(
         &self,
         preset: Preset,
-        _source_path: PathBuf,
-        _workbench_dir: PathBuf,
-        _workbench_id: Option<i64>,
+        source_path: PathBuf,
+        workbench_dir: PathBuf,
+        workbench_id: Option<i64>,
     ) {
-        self.show_comfy_notice(&format!(
-            "{} requires a mask (Mask Mode coming in next PR)",
-            preset.label
-        ));
+        crate::ui::mask_mode::start(self, preset, source_path, workbench_dir, workbench_id);
     }
 
     pub(crate) fn dispatch_comfy_job(

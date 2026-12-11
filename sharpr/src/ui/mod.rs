@@ -15,6 +15,7 @@ pub mod keys;
 pub mod keys_sheet;
 pub mod library_overview;
 pub mod look;
+pub mod mask_mode;
 pub mod metadata_chip;
 pub mod ops_indicator;
 mod output_format;

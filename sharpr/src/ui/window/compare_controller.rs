@@ -264,6 +264,7 @@ pub(crate) fn file_actions_blocked(widget: &gtk4::Widget) -> bool {
                 .map_or(true, |state| state.bucket_migration_pending)
                 || win.table_active()
                 || win.imp().crop_session.borrow().is_some()
+                || win.imp().mask_session.borrow().is_some()
                 || win.imp().crop_preparing.get()
         })
 }

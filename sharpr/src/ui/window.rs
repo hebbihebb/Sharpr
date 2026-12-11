@@ -566,6 +566,7 @@ mod imp {
         pub search_strong: RefCell<Vec<PathBuf>>,
         /// The crop in progress in the viewer, if any (Phase 6).
         pub crop_session: RefCell<Option<crate::ui::crop_mode::CropSession>>,
+        pub mask_session: RefCell<Option<crate::ui::mask_mode::MaskSession>>,
         /// Counts crop requests; a preview that arrives after another
         /// request, or after the image changed, is dropped.
         pub crop_request: Cell<u64>,
@@ -646,6 +647,7 @@ mod imp {
                 search_status: RefCell::new(None),
                 search_strong: RefCell::new(Vec::new()),
                 crop_session: RefCell::new(None),
+                mask_session: RefCell::new(None),
                 crop_request: Cell::new(0),
                 crop_preparing: Cell::new(false),
                 file_jobs: RefCell::new(None),
@@ -770,6 +772,15 @@ impl SharprWindow {
     /// The crop in progress, if any.
     pub fn crop_session(&self) -> Option<crate::ui::crop_mode::CropSession> {
         self.imp().crop_session.borrow().clone()
+    }
+
+    pub(crate) fn set_mask_session(&self, session: Option<crate::ui::mask_mode::MaskSession>) {
+        *self.imp().mask_session.borrow_mut() = session;
+    }
+
+    /// The ComfyUI mask session in progress, if any.
+    pub fn mask_session(&self) -> Option<crate::ui::mask_mode::MaskSession> {
+        self.imp().mask_session.borrow().clone()
     }
 
     /// Look prototype: a compact picker beside the pointer, Eagle-style (I7),
@@ -3480,7 +3491,8 @@ impl SharprWindow {
         let Some(button) = self.imp().table_entry.borrow().clone() else {
             return;
         };
-        let live = self.browse_live() && self.crop_session().is_none();
+        let live =
+            self.browse_live() && self.crop_session().is_none() && self.mask_session().is_none();
         let searching = live && self.browse_has_search();
         let bench = (live && !searching)
             .then(|| self.selected_workbench())
