@@ -72,6 +72,9 @@ pub fn downscale(
     area_resize(&boxed, bw * bpp, bpp, (bw, bh), (tw, th))
 }
 
+use rayon::prelude::*;
+use std::sync::OnceLock;
+
 fn worker_count() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
@@ -79,20 +82,38 @@ fn worker_count() -> usize {
         .clamp(1, 8)
 }
 
-/// Fills `out` (rows of `row_len` bytes) in parallel bands; `fill(y, row)`
-/// writes output row `y`.
-fn fill_rows(out: &mut [u8], row_len: usize, fill: impl Fn(usize, &mut [u8]) + Sync) {
+fn scale_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(worker_count())
+            .thread_name(|i| format!("display-scale-{i}"))
+            .build()
+            .expect("create display-scale thread pool")
+    })
+}
+
+/// Fills `out` (rows of `row_len` bytes) in parallel bands using a reusable
+/// thread pool, allocating one scratch buffer per band instead of per row.
+fn fill_rows_with_scratch<S>(
+    out: &mut [u8],
+    row_len: usize,
+    make_scratch: impl Fn() -> S + Sync,
+    fill: impl Fn(usize, &mut [u8], &mut S) + Sync,
+) {
     let rows = out.len() / row_len.max(1);
     let per_band = rows.div_ceil(worker_count()).max(1);
-    std::thread::scope(|scope| {
-        for (band, chunk) in out.chunks_mut(row_len * per_band).enumerate() {
-            let fill = &fill;
-            scope.spawn(move || {
+    let band_bytes = row_len * per_band;
+    scale_pool().install(|| {
+        out.par_chunks_mut(band_bytes)
+            .enumerate()
+            .for_each(|(band, chunk)| {
+                let mut scratch = make_scratch();
+                let base_y = band * per_band;
                 for (i, row) in chunk.chunks_mut(row_len).enumerate() {
-                    fill(band * per_band + i, row);
+                    fill(base_y + i, row, &mut scratch);
                 }
             });
-        }
     });
 }
 
@@ -101,22 +122,28 @@ fn box_average(src: &[u8], stride: usize, bpp: usize, k: usize, bw: usize, bh: u
     let row_len = bw * bpp;
     let mut out = vec![0u8; row_len * bh];
     let area = (k * k) as u32;
-    fill_rows(&mut out, row_len, |y, out_row| {
-        let mut sums = vec![0u32; row_len];
-        for sy in y * k..y * k + k {
-            let row = &src[sy * stride..sy * stride + bw * k * bpp];
-            for (sum, block) in sums.chunks_exact_mut(bpp).zip(row.chunks_exact(k * bpp)) {
-                for pixel in block.chunks_exact(bpp) {
-                    for (s, v) in sum.iter_mut().zip(pixel) {
-                        *s += u32::from(*v);
+    let half = area / 2;
+    fill_rows_with_scratch(
+        &mut out,
+        row_len,
+        || vec![0u32; row_len],
+        |y, out_row, sums| {
+            sums.fill(0);
+            for sy in y * k..y * k + k {
+                let row = &src[sy * stride..sy * stride + bw * k * bpp];
+                for (sum, block) in sums.chunks_exact_mut(bpp).zip(row.chunks_exact(k * bpp)) {
+                    for pixel in block.chunks_exact(bpp) {
+                        for (s, v) in sum.iter_mut().zip(pixel) {
+                            *s += u32::from(*v);
+                        }
                     }
                 }
             }
-        }
-        for (out, sum) in out_row.iter_mut().zip(&sums) {
-            *out = ((sum + area / 2) / area) as u8;
-        }
-    });
+            for (out, sum) in out_row.iter_mut().zip(sums.iter()) {
+                *out = ((sum + half) / area) as u8;
+            }
+        },
+    );
     out
 }
 
@@ -153,23 +180,28 @@ fn area_resize(
     let (columns, rows) = (coverage(size.0, target.0), coverage(size.1, target.1));
     let row_len = target.0 * bpp;
     let mut out = vec![0u8; row_len * target.1];
-    fill_rows(&mut out, row_len, |y, out_row| {
-        let mut sums = vec![0f32; row_len];
-        for &(sy, row_weight) in &rows[y] {
-            let row = &src[sy * stride..sy * stride + size.0 * bpp];
-            for (sum, sources) in sums.chunks_exact_mut(bpp).zip(&columns) {
-                for &(sx, weight) in sources {
-                    let weight = weight * row_weight;
-                    for (s, v) in sum.iter_mut().zip(&row[sx * bpp..sx * bpp + bpp]) {
-                        *s += weight * f32::from(*v);
+    fill_rows_with_scratch(
+        &mut out,
+        row_len,
+        || vec![0f32; row_len],
+        |y, out_row, sums| {
+            sums.fill(0.0);
+            for &(sy, row_weight) in &rows[y] {
+                let row = &src[sy * stride..sy * stride + size.0 * bpp];
+                for (sum, sources) in sums.chunks_exact_mut(bpp).zip(&columns) {
+                    for &(sx, weight) in sources {
+                        let weight = weight * row_weight;
+                        for (s, v) in sum.iter_mut().zip(&row[sx * bpp..sx * bpp + bpp]) {
+                            *s += weight * f32::from(*v);
+                        }
                     }
                 }
             }
-        }
-        for (out, sum) in out_row.iter_mut().zip(&sums) {
-            *out = sum.round().clamp(0.0, 255.0) as u8;
-        }
-    });
+            for (out, sum) in out_row.iter_mut().zip(sums.iter()) {
+                *out = sum.round().clamp(0.0, 255.0) as u8;
+            }
+        },
+    );
     out
 }
 

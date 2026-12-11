@@ -2,12 +2,144 @@ use gtk4::gio;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use crate::quality::{scorer, QualityScore};
 use crate::ui::metadata_chip::MetadataChip;
 use crate::ui::state::AppState;
+
+/// Maximum number of screen-sized viewer textures kept in the predictive LRU
+/// cache (~8 MB each at 1080p, so ~64 MB max).
+const VIEWER_CACHE_CAPACITY: usize = 8;
+
+/// Maximum number of concurrent background prefetch decodes.
+const PREFETCH_CONCURRENCY: usize = 4;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ViewerCacheKey {
+    path: PathBuf,
+    file_size: u64,
+    modified_secs: Option<i64>,
+    screen: (u32, u32),
+}
+
+#[derive(Clone)]
+pub(crate) struct CachedViewerFrame {
+    texture: gdk4::Texture,
+    full_size: Option<(i32, i32)>,
+}
+
+#[derive(Default)]
+pub(crate) struct ViewerCache {
+    entries: VecDeque<(ViewerCacheKey, CachedViewerFrame)>,
+}
+
+impl ViewerCache {
+    fn get(&mut self, key: &ViewerCacheKey) -> Option<CachedViewerFrame> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let item = self.entries.remove(pos)?;
+        let value = item.1.clone();
+        self.entries.push_back(item);
+        Some(value)
+    }
+
+    fn contains(&self, key: &ViewerCacheKey) -> bool {
+        self.entries.iter().any(|(k, _)| k == key)
+    }
+
+    fn insert(&mut self, key: ViewerCacheKey, frame: CachedViewerFrame) {
+        self.entries.retain(|(k, _)| k.path != key.path);
+        self.entries.push_back((key, frame));
+        while self.entries.len() > VIEWER_CACHE_CAPACITY {
+            self.entries.pop_front();
+        }
+    }
+
+    fn invalidate_path(&mut self, path: &Path) {
+        self.entries.retain(|(k, _)| k.path != path);
+    }
+}
+
+pub(crate) struct PrefetchWaiter {
+    key: ViewerCacheKey,
+    load_gen: u64,
+    started: std::time::Instant,
+}
+
+fn viewer_decode_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(5)
+            .thread_name(|i| format!("viewer-decode-{i}"))
+            .build()
+            .expect("create viewer-decode thread pool")
+    })
+}
+
+async fn decode_screen_image(
+    path: PathBuf,
+    screen: (u32, u32),
+    cancellable: gio::Cancellable,
+    cancel_flag: Arc<AtomicBool>,
+) -> Result<(gdk4::Texture, Option<(i32, i32)>), String> {
+    if cancel_flag.load(Ordering::Relaxed) || cancellable.is_cancelled() {
+        return Err("cancelled".into());
+    }
+
+    // Decode via sandboxed glycin so all image parsing stays out of process.
+    let file = gio::File::for_path(&path);
+    let mut loader = glycin::Loader::new(file);
+    loader.cancellable(cancellable.clone());
+    let image = loader.load().await.map_err(|e| e.to_string())?;
+    if cancel_flag.load(Ordering::Relaxed) || cancellable.is_cancelled() {
+        return Err("cancelled".into());
+    }
+    let frame = image.next_frame().await.map_err(|e| e.to_string())?;
+    if cancel_flag.load(Ordering::Relaxed) || cancellable.is_cancelled() {
+        return Err("cancelled".into());
+    }
+    let (width, height) = (frame.width(), frame.height());
+    let copy_plan = crate::display_scale::bytes_per_pixel(frame.memory_format())
+        .zip(crate::display_scale::display_size(width, height, screen))
+        .filter(|_| matches!(frame.color_state(), glycin::ColorState::Srgb));
+    let Some((bpp, target)) = copy_plan else {
+        return Ok((frame.texture(), None));
+    };
+
+    let format = glycin::gdk_memory_format(frame.memory_format());
+    let color_state = gdk4::ColorState::srgb();
+    let bytes = frame.buf_bytes();
+    let stride = frame.stride() as usize;
+    drop(frame);
+
+    let (tx, rx) = async_channel::bounded(1);
+    let scale_cancel = cancel_flag.clone();
+    viewer_decode_pool().spawn(move || {
+        if scale_cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let pixels = crate::display_scale::downscale(&bytes, width, height, stride, bpp, target);
+        let _ = tx.send_blocking(pixels);
+    });
+    let pixels = rx.recv().await.map_err(|e| e.to_string())?;
+    if cancel_flag.load(Ordering::Relaxed) || cancellable.is_cancelled() {
+        return Err("cancelled".into());
+    }
+    let copy = gdk4::MemoryTextureBuilder::new()
+        .set_bytes(Some(&glib::Bytes::from_owned(pixels)))
+        .set_width(target.0 as i32)
+        .set_height(target.1 as i32)
+        .set_stride(target.0 as usize * bpp)
+        .set_format(format)
+        .set_color_state(&color_state)
+        .build();
+    Ok((copy, Some((width as i32, height as i32))))
+}
 
 // ---------------------------------------------------------------------------
 // ViewerPane
@@ -80,6 +212,21 @@ mod imp {
         /// Last metadata-only quality score set for the displayed image, kept so
         /// `apply_sharpness` can blend without re-reading metadata.
         pub base_quality: RefCell<Option<crate::quality::QualityScore>>,
+        /// Cancellation handles for the active foreground decode.
+        pub active_cancel: RefCell<Option<(gio::Cancellable, Arc<AtomicBool>)>>,
+        /// Bounded LRU cache of decoded screen-sized textures for instant stepping.
+        pub(super) viewer_cache: RefCell<super::ViewerCache>,
+        /// Active background prefetch tasks keyed by cache key, so stepping
+        /// forward keeps still-useful neighbors decoding uninterrupted.
+        pub(super) inflight_prefetches: RefCell<
+            rustc_hash::FxHashMap<super::ViewerCacheKey, (gio::Cancellable, Arc<AtomicBool>)>,
+        >,
+        /// Foreground load waiting on an in-flight prefetch instead of duplicating it.
+        pub(super) prefetch_waiter: RefCell<Option<super::PrefetchWaiter>>,
+        /// Last filmstrip index shown, used to infer navigation direction.
+        pub last_nav_index: Cell<Option<u32>>,
+        /// Inferred navigation direction (+1 forward, -1 backward).
+        pub travel_dir: Cell<i32>,
     }
 
     impl Default for ViewerPane {
@@ -180,6 +327,12 @@ mod imp {
                 close_gen: Default::default(),
                 metadata_handle: RefCell::new(None),
                 base_quality: RefCell::new(None),
+                active_cancel: RefCell::new(None),
+                viewer_cache: RefCell::new(super::ViewerCache::default()),
+                inflight_prefetches: RefCell::new(rustc_hash::FxHashMap::default()),
+                prefetch_waiter: RefCell::new(None),
+                last_nav_index: Cell::new(None),
+                travel_dir: Cell::new(1),
             }
         }
     }
@@ -863,9 +1016,231 @@ impl ViewerPane {
         }
     }
 
+    fn cancel_active_load(&self) {
+        if let Some((cancellable, flag)) = self.imp().active_cancel.borrow_mut().take() {
+            flag.store(true, Ordering::Relaxed);
+            cancellable.cancel();
+        }
+        *self.imp().prefetch_waiter.borrow_mut() = None;
+    }
+
+    fn cancel_prefetch(&self) {
+        let imp = self.imp();
+        *imp.prefetch_waiter.borrow_mut() = None;
+        let tasks = std::mem::take(&mut *imp.inflight_prefetches.borrow_mut());
+        for (_, (cancellable, flag)) in tasks {
+            flag.store(true, Ordering::Relaxed);
+            cancellable.cancel();
+        }
+    }
+
+    fn cache_key_for(&self, path: &Path, screen: (u32, u32)) -> ViewerCacheKey {
+        let (file_size, modified_secs) = self
+            .imp()
+            .state
+            .borrow()
+            .as_ref()
+            .and_then(|s| s.try_borrow().ok())
+            .and_then(|s| s.library.entry_for_path(path))
+            .map(|e| (e.file_size(), e.modified_secs()))
+            .unwrap_or((0, None));
+        ViewerCacheKey {
+            path: path.to_path_buf(),
+            file_size,
+            modified_secs,
+            screen,
+        }
+    }
+
+    fn present_decoded(
+        &self,
+        texture: gdk4::Texture,
+        full_size: Option<(i32, i32)>,
+        started: std::time::Instant,
+        cache_hit: bool,
+    ) {
+        let imp = self.imp();
+        imp.spinner.stop();
+        imp.spinner.set_visible(false);
+        imp.error_label.set_visible(false);
+        let (width, height) = full_size.unwrap_or((texture.width(), texture.height()));
+        crate::bench_event!(
+            "viewer.load.ready",
+            serde_json::json!({
+                "width": width,
+                "height": height,
+                "shown_width": texture.width(),
+                "shown_height": texture.height(),
+                "duration_ms": crate::bench::duration_ms(started),
+                "cache_hit": cache_hit,
+            }),
+        );
+        imp.full_size.set(full_size);
+        imp.picture
+            .set_paintable(Some(texture.upcast_ref::<gdk4::Paintable>()));
+        self.reset_zoom();
+        self.ensure_fit_on_layout();
+    }
+
+    fn schedule_prefetch(&self, current_path: &Path) {
+        let imp = self.imp();
+        let screen = self.screen_pixels();
+        let targets: Vec<ViewerCacheKey> = {
+            let Some(state_rc) = imp.state.borrow().clone() else {
+                return;
+            };
+            let Ok(state) = state_rc.try_borrow() else {
+                return;
+            };
+            let Some(cur_idx) = state.library.index_of_path(current_path) else {
+                return;
+            };
+            let count = state.library.image_count();
+            if count <= 1 {
+                return;
+            }
+            if let Some(prev_idx) = imp.last_nav_index.get() {
+                if cur_idx > prev_idx {
+                    imp.travel_dir.set(1);
+                } else if cur_idx < prev_idx {
+                    imp.travel_dir.set(-1);
+                }
+            }
+            imp.last_nav_index.set(Some(cur_idx));
+            let dir = imp.travel_dir.get();
+            let offsets: [i64; 5] = if dir >= 0 {
+                [1, 2, 3, 4, -1]
+            } else {
+                [-1, -2, -3, -4, 1]
+            };
+            let mut list = Vec::with_capacity(offsets.len());
+            for off in offsets {
+                let target_idx = cur_idx as i64 + off;
+                if target_idx < 0 || target_idx >= count as i64 {
+                    continue;
+                }
+                if let Some(entry) = state.library.entry_at(target_idx as u32) {
+                    let key = ViewerCacheKey {
+                        path: entry.path(),
+                        file_size: entry.file_size(),
+                        modified_secs: entry.modified_secs(),
+                        screen,
+                    };
+                    if !list.contains(&key) {
+                        list.push(key);
+                    }
+                }
+            }
+            list
+        };
+
+        // Keep any in-flight prefetch that is still inside the new window (or
+        // actively awaited by the foreground load), and cancel only tasks that
+        // fell outside the window.
+        let waiter_key = imp.prefetch_waiter.borrow().as_ref().map(|w| w.key.clone());
+        {
+            let mut inflight = imp.inflight_prefetches.borrow_mut();
+            inflight.retain(|key, (cancellable, flag)| {
+                let keep = targets.contains(key) || waiter_key.as_ref() == Some(key);
+                if !keep {
+                    flag.store(true, Ordering::Relaxed);
+                    cancellable.cancel();
+                }
+                keep
+            });
+        }
+
+        // Launch parallel decodes for missing targets up to PREFETCH_CONCURRENCY.
+        for key in targets {
+            if imp.viewer_cache.borrow().contains(&key) {
+                continue;
+            }
+            if imp.inflight_prefetches.borrow().contains_key(&key) {
+                continue;
+            }
+            if imp.inflight_prefetches.borrow().len() >= PREFETCH_CONCURRENCY {
+                break;
+            }
+            let cancellable = gio::Cancellable::new();
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            imp.inflight_prefetches
+                .borrow_mut()
+                .insert(key.clone(), (cancellable.clone(), cancel_flag.clone()));
+
+            let viewer = self.clone();
+            glib::MainContext::default().spawn_local(async move {
+                let res = decode_screen_image(
+                    key.path.clone(),
+                    key.screen,
+                    cancellable,
+                    cancel_flag.clone(),
+                )
+                .await;
+                viewer.imp().inflight_prefetches.borrow_mut().remove(&key);
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                match res {
+                    Ok((texture, full_size)) => {
+                        let cached = CachedViewerFrame {
+                            texture: texture.clone(),
+                            full_size,
+                        };
+                        viewer
+                            .imp()
+                            .viewer_cache
+                            .borrow_mut()
+                            .insert(key.clone(), cached);
+
+                        // If the user stepped onto this image while it was
+                        // prefetching, display it immediately and top up the window.
+                        let waiter = viewer.imp().prefetch_waiter.borrow_mut().take();
+                        if let Some(waiter) = waiter {
+                            if waiter.key == key && viewer.imp().load_gen.get() == waiter.load_gen {
+                                viewer.present_decoded(texture, full_size, waiter.started, false);
+                                let next_path = key.path.clone();
+                                let viewer_next = viewer.clone();
+                                glib::idle_add_local_once(move || {
+                                    viewer_next.schedule_prefetch(&next_path);
+                                });
+                            } else {
+                                *viewer.imp().prefetch_waiter.borrow_mut() = Some(waiter);
+                            }
+                        } else if let Some(cur) = viewer.imp().current_path.borrow().clone() {
+                            // A slot just freed up — start the next neighbor in the window.
+                            let viewer_next = viewer.clone();
+                            glib::idle_add_local_once(move || {
+                                viewer_next.schedule_prefetch(&cur);
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        let waiter = viewer.imp().prefetch_waiter.borrow_mut().take();
+                        if let Some(waiter) = waiter {
+                            if waiter.key == key && viewer.imp().load_gen.get() == waiter.load_gen {
+                                viewer.imp().spinner.stop();
+                                viewer.imp().spinner.set_visible(false);
+                                viewer
+                                    .imp()
+                                    .error_label
+                                    .set_text(&format!("Could not load image: {}", e));
+                                viewer.imp().error_label.set_visible(true);
+                            } else {
+                                *viewer.imp().prefetch_waiter.borrow_mut() = Some(waiter);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
     /// Clear the viewer (called when the folder changes).
     pub fn clear(&self) {
         let imp = self.imp();
+        self.cancel_active_load();
+        self.cancel_prefetch();
+        imp.last_nav_index.set(None);
         imp.load_gen.set(imp.load_gen.get().wrapping_add(1));
         imp.picture.set_paintable(None::<&gdk4::Paintable>);
         imp.metadata_chip.clear();
@@ -883,6 +1258,7 @@ impl ViewerPane {
 
     /// Reads the shown image again after it was edited outside Sharpr.
     pub fn reload_if_shown(&self, path: &Path) {
+        self.imp().viewer_cache.borrow_mut().invalidate_path(path);
         if self.imp().current_path.borrow().as_deref() != Some(path) {
             return;
         }
@@ -892,28 +1268,28 @@ impl ViewerPane {
 
     /// Load and display a full-resolution image from `path`.
     ///
-    /// The image is loaded asynchronously using `glycin::Loader` on the GTK
-    /// main thread. This leverages sandboxed decoding and supports high
-    /// bit-depth formats like JPEG XL.
+    /// Serves screen-sized textures synchronously from the predictive prefetch
+    /// cache when available; on a miss, decodes on the viewer worker pool
+    /// (fast in-process decoders for standard 8-bit sRGB with automatic
+    /// `glycin` fallback for colour-managed / 16-bit / AVIF / HEIC / JXL).
     pub fn load_image(&self, path: PathBuf) {
         if self.imp().current_path.borrow().as_ref() == Some(&path) {
             return;
         }
+        let started = std::time::Instant::now();
         crate::bench_event!(
             "viewer.load.request",
             serde_json::json!({
                 "path": path.display().to_string(),
             }),
         );
+        self.cancel_active_load();
         let imp = self.imp();
         let load_gen = imp.load_gen.get().wrapping_add(1);
         imp.load_gen.set(load_gen);
         imp.full_size.set(None);
         imp.full_res_requested.set(false);
         *imp.current_path.borrow_mut() = Some(path.clone());
-        imp.spinner.start();
-        imp.spinner.set_visible(true);
-        imp.picture.set_paintable(None::<&gdk4::Paintable>);
         imp.metadata_chip.clear();
         imp.metadata_chip.update_location(&path);
         imp.metadata_chip.update_collections(&[]);
@@ -924,79 +1300,85 @@ impl ViewerPane {
         self.set_quality_score(None);
         self.refresh_membership();
 
-        let picture = imp.picture.clone();
+        // Metadata loads via the shared worker; result drains in set_metadata_worker loop.
+        if let Some(ref handle) = *imp.metadata_handle.borrow() {
+            handle.request(path.clone(), load_gen);
+        }
+
+        let screen = self.screen_pixels();
+        let cache_key = self.cache_key_for(&path, screen);
+
+        // 1. Synchronous predictive cache hit!
+        if let Some(cached) = imp.viewer_cache.borrow_mut().get(&cache_key) {
+            self.present_decoded(cached.texture, cached.full_size, started, true);
+            let next_path = path.clone();
+            let viewer_next = self.clone();
+            glib::idle_add_local_once(move || {
+                viewer_next.schedule_prefetch(&next_path);
+            });
+            return;
+        }
+
+        // 2. Cache miss — show spinner and check if this exact image is already
+        //    mid-decode in the background prefetch task.
+        imp.spinner.start();
+        imp.spinner.set_visible(true);
+        imp.picture.set_paintable(None::<&gdk4::Paintable>);
+
+        if imp.inflight_prefetches.borrow().contains_key(&cache_key) {
+            *imp.prefetch_waiter.borrow_mut() = Some(PrefetchWaiter {
+                key: cache_key,
+                load_gen,
+                started,
+            });
+            // Keep neighbors in the sliding window decoding in parallel too!
+            let next_path = path.clone();
+            let viewer_next = self.clone();
+            glib::idle_add_local_once(move || {
+                viewer_next.schedule_prefetch(&next_path);
+            });
+            return;
+        }
+
+        // 3. Cancel stale prefetches outside the new window, then decode foreground.
+        self.cancel_prefetch();
+
+        let cancellable = gio::Cancellable::new();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        *imp.active_cancel.borrow_mut() = Some((cancellable.clone(), cancel_flag.clone()));
+
         let spinner = imp.spinner.clone();
         let error_label = imp.error_label.clone();
         let path_clone = path.clone();
         let viewer = self.clone();
-        let screen = self.screen_pixels();
 
         glib::MainContext::default().spawn_local(async move {
-            let started = std::time::Instant::now();
-            let file = gio::File::for_path(&path_clone);
-            let result = async {
-                let loader = glycin::Loader::new(file);
-                let image = loader.load().await.map_err(|e| e.to_string())?;
-                let frame = image.next_frame().await.map_err(|e| e.to_string())?;
-                let (width, height) = (frame.width(), frame.height());
-                // sRGB only: other colour states would need glycin's private
-                // conversion, and are rare enough to show as they are.
-                let copy_plan = crate::display_scale::bytes_per_pixel(frame.memory_format())
-                    .zip(crate::display_scale::display_size(width, height, screen))
-                    .filter(|_| matches!(frame.color_state(), glycin::ColorState::Srgb));
-                let Some((bpp, target)) = copy_plan else {
-                    return Ok::<_, String>((frame.texture(), None));
-                };
-                // Very large: show a screen-sized copy made on a worker, so GTK
-                // never builds or uploads the full image unless the user zooms in.
-                let format = glycin::gdk_memory_format(frame.memory_format());
-                let color_state = gdk4::ColorState::srgb();
-                let bytes = frame.buf_bytes();
-                let stride = frame.stride() as usize;
-                drop(frame);
-                let (tx, rx) = async_channel::bounded(1);
-                std::thread::spawn(move || {
-                    let pixels =
-                        crate::display_scale::downscale(&bytes, width, height, stride, bpp, target);
-                    let _ = tx.send_blocking(pixels);
-                });
-                let pixels = rx.recv().await.map_err(|e| e.to_string())?;
-                let copy = gdk4::MemoryTextureBuilder::new()
-                    .set_bytes(Some(&glib::Bytes::from_owned(pixels)))
-                    .set_width(target.0 as i32)
-                    .set_height(target.1 as i32)
-                    .set_stride(target.0 as usize * bpp)
-                    .set_format(format)
-                    .set_color_state(&color_state)
-                    .build();
-                Ok((copy, Some((width as i32, height as i32))))
-            }
-            .await;
+            let result =
+                decode_screen_image(path_clone.clone(), screen, cancellable, cancel_flag).await;
 
             if viewer.imp().load_gen.get() != load_gen {
                 return; // User navigated away
             }
+            *viewer.imp().active_cancel.borrow_mut() = None;
 
             spinner.stop();
             spinner.set_visible(false);
 
             match result {
                 Ok((texture, full_size)) => {
-                    let (width, height) = full_size.unwrap_or((texture.width(), texture.height()));
-                    crate::bench_event!(
-                        "viewer.load.ready",
-                        serde_json::json!({
-                            "width": width,
-                            "height": height,
-                            "shown_width": texture.width(),
-                            "shown_height": texture.height(),
-                            "duration_ms": crate::bench::duration_ms(started),
-                        }),
+                    viewer.imp().viewer_cache.borrow_mut().insert(
+                        cache_key,
+                        CachedViewerFrame {
+                            texture: texture.clone(),
+                            full_size,
+                        },
                     );
-                    viewer.imp().full_size.set(full_size);
-                    picture.set_paintable(Some(texture.upcast_ref::<gdk4::Paintable>()));
-                    viewer.reset_zoom();
-                    viewer.ensure_fit_on_layout();
+                    viewer.present_decoded(texture, full_size, started, false);
+                    let next_path = path_clone.clone();
+                    let viewer_next = viewer.clone();
+                    glib::idle_add_local_once(move || {
+                        viewer_next.schedule_prefetch(&next_path);
+                    });
                 }
                 Err(e) => {
                     error_label.set_text(&format!("Could not load image: {}", e));
@@ -1004,11 +1386,6 @@ impl ViewerPane {
                 }
             }
         });
-
-        // Metadata loads via the shared worker; result drains in set_metadata_worker loop.
-        if let Some(ref handle) = *imp.metadata_handle.borrow() {
-            handle.request(path.clone(), load_gen);
-        }
     }
 
     // -----------------------------------------------------------------------
