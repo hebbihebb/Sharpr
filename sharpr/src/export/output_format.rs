@@ -38,7 +38,7 @@ impl OutputFormat {
         }
     }
 
-    pub(super) fn encode(
+    pub(crate) fn encode(
         self,
         source: &Path,
         image: &DynamicImage,
