@@ -278,11 +278,57 @@ impl LibraryIndex {
         }
         let now = now_secs();
         let mut conn = self.conn()?;
+        let folder_path_str = path_to_string(folder);
 
-        let stale_count: usize;
-        {
+        // Read existing (path -> (file_size, modified_secs)) first so unchanged
+        // folders avoid taking the SQLite write lock or rewriting every row.
+        let existing: rustc_hash::FxHashMap<String, (i64, Option<i64>)> = {
+            let mut stmt = conn.prepare_cached(
+                "SELECT path, file_size, modified_secs FROM images WHERE folder_path = ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![&folder_path_str], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        (row.get::<_, i64>(1)?, row.get::<_, Option<i64>>(2)?),
+                    ))
+                })?
+                .filter_map(Result::ok)
+                .collect();
+            rows
+        };
+
+        let mut current_paths = rustc_hash::FxHashSet::default();
+        current_paths.reserve(entries.len());
+        let mut to_upsert: Vec<(&BasicImageInfo, String)> = Vec::new();
+        for info in entries {
+            let path_str = path_to_string(&info.path);
+            let unchanged = existing
+                .get(&path_str)
+                .is_some_and(|&(sz, mt)| sz == info.file_size as i64 && mt == info.modified_secs);
+            if !unchanged {
+                to_upsert.push((info, path_str.clone()));
+            }
+            current_paths.insert(path_str);
+        }
+        let stale: Vec<&String> = existing
+            .keys()
+            .filter(|p| !current_paths.contains(*p))
+            .collect();
+        let stale_count = stale.len();
+
+        let folder_exists = !existing.is_empty()
+            || conn
+                .query_row(
+                    "SELECT 1 FROM folders WHERE path = ?1",
+                    params![&folder_path_str],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+
+        if !folder_exists || !to_upsert.is_empty() || !stale.is_empty() {
             let tx = conn.transaction()?;
-            let folder_path_str = path_to_string(folder);
 
             tx.execute(
                 "INSERT INTO folders (path, ignored, discovered_at, updated_at)
@@ -291,7 +337,7 @@ impl LibraryIndex {
                 params![&folder_path_str, now],
             )?;
 
-            {
+            if !to_upsert.is_empty() {
                 let mut stmt = tx.prepare_cached(
                     "INSERT INTO images (
                          path, folder_path, filename, extension, file_size, modified_secs,
@@ -322,9 +368,9 @@ impl LibraryIndex {
                                                 THEN images.metadata_status ELSE 'missing' END",
                 )?;
 
-                for info in entries {
+                for (info, path_str) in &to_upsert {
                     stmt.execute(params![
-                        path_to_string(&info.path),
+                        path_str,
                         &folder_path_str,
                         info.filename,
                         info.extension,
@@ -335,22 +381,7 @@ impl LibraryIndex {
                 }
             }
 
-            let current_set: HashSet<String> =
-                entries.iter().map(|e| path_to_string(&e.path)).collect();
-            let db_paths: Vec<String> = {
-                let mut stmt = tx.prepare("SELECT path FROM images WHERE folder_path = ?1")?;
-                let rows = stmt
-                    .query_map(params![&folder_path_str], |row| row.get::<_, String>(0))?
-                    .filter_map(Result::ok)
-                    .collect();
-                rows
-            };
-            let stale: Vec<_> = db_paths
-                .iter()
-                .filter(|p| !current_set.contains(*p))
-                .collect();
-            stale_count = stale.len();
-            {
+            if !stale.is_empty() {
                 let mut stmt = tx.prepare_cached("DELETE FROM images WHERE path = ?1")?;
                 for path in stale {
                     stmt.execute(params![path])?;
@@ -361,31 +392,30 @@ impl LibraryIndex {
         }
 
         let mut rows: Vec<IndexedImage> = {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT path, filename, extension, file_size, modified_secs,
                         width, height, metadata_status
                  FROM images WHERE folder_path = ?1",
             )?;
             let collected = stmt
-                .query_map(params![path_to_string(folder)], indexed_image_from_row)?
+                .query_map(params![&folder_path_str], indexed_image_from_row)?
                 .filter_map(Result::ok)
                 .collect();
             collected
         };
-        let metadata_pending: Vec<BasicImageInfo> = {
-            let mut stmt = conn.prepare(
-                "SELECT path, folder_path, filename, extension, file_size, modified_secs
-                 FROM images
-                 WHERE folder_path = ?1
-                   AND metadata_status IN ('missing', 'stale', 'failed')
-                 ORDER BY filename COLLATE NOCASE",
-            )?;
-            let collected = stmt
-                .query_map(params![path_to_string(folder)], basic_info_from_row)?
-                .filter_map(Result::ok)
-                .collect();
-            collected
-        };
+        let mut metadata_pending: Vec<BasicImageInfo> = rows
+            .iter()
+            .filter(|r| matches!(r.metadata_status.as_str(), "missing" | "stale" | "failed"))
+            .map(|r| BasicImageInfo {
+                path: r.path.clone(),
+                folder_path: folder.to_path_buf(),
+                filename: r.filename.clone(),
+                extension: r.extension.clone(),
+                file_size: r.file_size,
+                modified_secs: r.modified_secs,
+            })
+            .collect();
+        metadata_pending.sort_by_cached_key(|b| b.filename.to_lowercase());
 
         sort_indexed(&mut rows, sort_order, &self.dimensions, &|| {
             self.detail_short_sides().unwrap_or_default()

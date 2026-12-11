@@ -377,11 +377,17 @@ impl AppSettings {
     }
 
     pub fn set_active_library_last_folder(&mut self, folder: Option<PathBuf>) {
+        self.set_active_library_last_folder_deferred(folder);
+        self.save();
+    }
+
+    /// Updates `last_folder` in memory without an immediate synchronous
+    /// `GSettings` write/fsync; callers debounce persistence and flush on close.
+    pub fn set_active_library_last_folder_deferred(&mut self, folder: Option<PathBuf>) {
         if let Some(library) = self.active_library_mut() {
             library.last_folder = folder.clone();
         }
         self.last_folder = folder;
-        self.save();
     }
 
     pub fn set_active_library_ignored_folders(&mut self, ignored_folders: Vec<PathBuf>) {

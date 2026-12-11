@@ -727,10 +727,11 @@ impl SharprWindow {
                 .is_some_and(|root| watch.local_roots.get(root).copied().unwrap_or(false))
         };
         let wanted: Vec<PathBuf> = wanted.into_iter().filter(local).collect();
-        let missing: Vec<PathBuf> = {
+        let wanted_set: rustc_hash::FxHashSet<PathBuf> = wanted.iter().cloned().collect();
+        let missing: std::collections::VecDeque<PathBuf> = {
             let mut watch = self.imp().root_watch.borrow_mut();
             watch.monitors.retain(|folder, monitor| {
-                let keep = wanted.contains(folder);
+                let keep = wanted_set.contains(folder);
                 if !keep {
                     monitor.cancel();
                 }
@@ -741,15 +742,47 @@ impl SharprWindow {
                 .filter(|folder| !watch.monitors.contains_key(folder))
                 .collect()
         };
-        for folder in missing {
-            if let Some(monitor) = self.monitor_folder(&folder) {
-                self.imp()
-                    .root_watch
-                    .borrow_mut()
-                    .monitors
-                    .insert(folder, monitor);
-            }
+        if missing.is_empty() {
+            return;
         }
+        // Install missing directory monitors in small idle slices so startup
+        // never stalls the GTK main loop creating hundreds of inotify watches.
+        const MONITORS_PER_SLICE: usize = 16;
+        let queue = std::rc::Rc::new(std::cell::RefCell::new(missing));
+        let weak = self.downgrade();
+        glib::idle_add_local(move || {
+            let Some(window) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let mut q = queue.borrow_mut();
+            for _ in 0..MONITORS_PER_SLICE {
+                let Some(folder) = q.pop_front() else {
+                    return glib::ControlFlow::Break;
+                };
+                if window
+                    .imp()
+                    .root_watch
+                    .borrow()
+                    .monitors
+                    .contains_key(&folder)
+                {
+                    continue;
+                }
+                if let Some(monitor) = window.monitor_folder(&folder) {
+                    window
+                        .imp()
+                        .root_watch
+                        .borrow_mut()
+                        .monitors
+                        .insert(folder, monitor);
+                }
+            }
+            if q.is_empty() {
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
     }
 
     /// After a Move or Copy to Folder: the destination may be a folder the

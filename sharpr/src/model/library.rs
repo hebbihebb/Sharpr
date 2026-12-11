@@ -151,6 +151,7 @@ pub struct LibraryManager {
     thumbnail_cache_max: usize,
     metadata_cache: FxHashMap<PathBuf, CachedImageData>,
     indexed_library_paths: Vec<PathBuf>,
+    indexed_paths_dirty: bool,
 }
 
 impl LibraryManager {
@@ -173,6 +174,7 @@ impl LibraryManager {
             thumbnail_cache_max: 500,
             metadata_cache: FxHashMap::default(),
             indexed_library_paths: Vec::new(),
+            indexed_paths_dirty: false,
         }
     }
 
@@ -305,21 +307,19 @@ impl LibraryManager {
         self.clear_for_folder(folder);
     }
 
-    /// Append a chunk of indexed rows to the store.
-    /// This should be called on the main thread, ideally in chunks to keep the UI responsive.
+    /// Append indexed rows to the store in a single atomic splice.
     pub fn append_indexed_rows(&mut self, rows: Vec<IndexedImage>) {
         let mut new_entries = Vec::with_capacity(rows.len());
-        let mut seen_paths: HashSet<PathBuf> = self.indexed_library_paths.iter().cloned().collect();
         let start_index = self.store.n_items();
 
         for (i, row) in rows.into_iter().enumerate() {
             let index = start_index + i as u32;
             let entry = self.entry_from_row(&row);
             self.path_to_index.insert(row.path.clone(), index);
-            self.all_known_paths.insert(row.path.clone());
 
-            if seen_paths.insert(row.path.clone()) {
-                self.indexed_library_paths.push(row.path.clone());
+            if self.all_known_paths.insert(row.path.clone()) {
+                self.indexed_library_paths.push(row.path);
+                self.indexed_paths_dirty = true;
             }
             new_entries.push(entry);
         }
@@ -340,11 +340,20 @@ impl LibraryManager {
         entry
     }
 
-    /// Finalize folder loading by sorting the indexed paths.
+    /// Finalize folder loading by sorting newly added indexed paths once.
     pub fn finish_load_folder(&mut self) {
         self.folder_loading = false;
-        self.indexed_library_paths
-            .sort_by(|a, b| path_sort_key(a, b));
+        if self.indexed_paths_dirty {
+            self.indexed_library_paths.sort_by_cached_key(|path| {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_lowercase)
+                    .unwrap_or_default();
+                (name, path.clone())
+            });
+            self.indexed_paths_dirty = false;
+        }
     }
 
     pub fn load_indexed_folder(&mut self, folder: &Path, rows: Vec<IndexedImage>) {

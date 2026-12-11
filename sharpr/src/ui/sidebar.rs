@@ -501,8 +501,9 @@ impl SidebarPane {
     pub fn watchable_folders(&self) -> Vec<PathBuf> {
         let ignored = self.imp().ignored_folders.borrow();
         let mut folders = self.imp().library_roots.borrow().clone();
+        let mut seen: rustc_hash::FxHashSet<PathBuf> = folders.iter().cloned().collect();
         for entry in self.imp().folder_entries.borrow().iter() {
-            if !row_is_ignored(&entry.path, &ignored) && !folders.contains(&entry.path) {
+            if !row_is_ignored(&entry.path, &ignored) && seen.insert(entry.path.clone()) {
                 folders.push(entry.path.clone());
             }
         }

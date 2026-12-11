@@ -11,7 +11,9 @@ use libadwaita::prelude::*;
 use libadwaita::subclass::prelude::*;
 use std::path::{Path, PathBuf};
 
-use crate::config::{AppSettings, FolderMode};
+#[cfg(test)]
+use crate::config::AppSettings;
+use crate::config::FolderMode;
 use crate::library_index::{BasicImageInfo, Collection, IndexedImage, LibraryIndex};
 use crate::model::library::{CachedImageData, RawImageEntry};
 use crate::model::{ImageEntry, LibraryManager};
@@ -428,31 +430,47 @@ pub(super) fn load_virtual_async(state: &Rc<RefCell<AppState>>, paths: &[PathBuf
         return;
     }
 
-    let (tx, rx) = async_channel::unbounded::<VirtualMetadataResult>();
-    rayon::spawn(move || {
-        let started = Instant::now();
-        let total = pending.len();
-        let mut cache = rustc_hash::FxHashMap::default();
-        for path in pending {
-            let cached = LibraryManager::cached_image_data_static(&path, &mut cache);
-            let _ = tx.send_blocking(VirtualMetadataResult { path, cached });
-        }
-        crate::bench_event!(
-            "virtual_view.metadata.finish",
-            serde_json::json!({
-                "total": total,
-                "duration_ms": crate::bench::duration_ms(started),
-            }),
-        );
-    });
+    let (tx, rx) = async_channel::bounded::<Vec<VirtualMetadataResult>>(16);
+    let _ = std::thread::Builder::new()
+        .name("virtual-metadata".into())
+        .spawn(move || {
+            let started = Instant::now();
+            let total = pending.len();
+            let mut cache = rustc_hash::FxHashMap::default();
+            let mut batch = Vec::with_capacity(256);
+            for path in pending {
+                let cached = LibraryManager::cached_image_data_static(&path, &mut cache);
+                batch.push(VirtualMetadataResult { path, cached });
+                if batch.len() >= 256 {
+                    let send_batch = std::mem::replace(&mut batch, Vec::with_capacity(256));
+                    if tx.send_blocking(send_batch).is_err() {
+                        return;
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                let _ = tx.send_blocking(batch);
+            }
+            crate::bench_event!(
+                "virtual_view.metadata.finish",
+                serde_json::json!({
+                    "total": total,
+                    "duration_ms": crate::bench::duration_ms(started),
+                }),
+            );
+        });
 
     let state_rx = state.clone();
     glib::MainContext::default().spawn_local(async move {
-        while let Ok(result) = rx.recv().await {
+        while let Ok(batch) = rx.recv().await {
             let mut st = state_rx.borrow_mut();
             if st.library.current_folder.is_none() && st.library.virtual_generation == generation {
-                st.library
-                    .apply_cached_image_data(&result.path, result.cached);
+                for result in batch {
+                    st.library
+                        .apply_cached_image_data(&result.path, result.cached);
+                }
+            } else {
+                break;
             }
         }
     });
@@ -491,6 +509,9 @@ mod imp {
         pub search_chip_bar: RefCell<Option<gtk4::Revealer>>,
         /// Cached rows can be visible while the folder worker is still reconciling them.
         pub folder_open_pending: Cell<Option<u64>>,
+        /// Debounced GSettings save timer for `last_folder` updates so folder
+        /// switching never blocks the GTK main thread on synchronous fsync.
+        pub settings_save_source: RefCell<Option<glib::SourceId>>,
         pub bucket_open_generation: Cell<u64>,
         /// The bucket open whose membership is still loading. Searching then
         /// waits, because the filmstrip still shows the previous view.
@@ -589,6 +610,7 @@ mod imp {
                 search_suggestions: RefCell::new(None),
                 search_chip_bar: RefCell::new(None),
                 folder_open_pending: Cell::new(None),
+                settings_save_source: RefCell::new(None),
                 bucket_open_generation: Cell::new(0),
                 bucket_open_pending: Cell::new(None),
                 bucket_open_error: RefCell::new(None),
@@ -1390,6 +1412,9 @@ impl SharprWindow {
 
         let state_close = state.clone();
         self.connect_close_request(move |win| {
+            if let Some(src) = win.imp().settings_save_source.borrow_mut().take() {
+                src.remove();
+            }
             let (w, h) = (win.width(), win.height());
             let mut st = state_close.borrow_mut();
             st.settings.window_width = w;
@@ -1512,19 +1537,33 @@ impl SharprWindow {
                 {
                     content_stack.set_visible_child_name("viewer");
                 }
-                let cache_max = AppSettings::load().thumbnail_cache_max as usize;
                 let load_token;
                 {
                     let mut st = state_c.borrow_mut();
+                    let cache_max = st.settings.thumbnail_cache_max as usize;
                     st.library.set_thumbnail_cache_max(cache_max);
                     st.library.reset_for_folder(&path);
                     load_token = st.library.load_token();
                     st.settings
-                        .set_active_library_last_folder(Some(path.clone()));
+                        .set_active_library_last_folder_deferred(Some(path.clone()));
                     st.selected_paths.clear();
                     st.scope = ViewScope::Folder(path.clone());
                 }
                 if let Some(win) = window_weak.upgrade() {
+                    if let Some(src) = win.imp().settings_save_source.borrow_mut().take() {
+                        src.remove();
+                    }
+                    let win_save = win.downgrade();
+                    let src = glib::timeout_add_local_once(
+                        std::time::Duration::from_millis(1500),
+                        move || {
+                            if let Some(win) = win_save.upgrade() {
+                                *win.imp().settings_save_source.borrow_mut() = None;
+                                win.imp().state.borrow().settings.save();
+                            }
+                        },
+                    );
+                    *win.imp().settings_save_source.borrow_mut() = Some(src);
                     win.imp().folder_open_pending.set(Some(load_token));
                     win.update_empty_title();
                 }
@@ -1718,12 +1757,19 @@ impl SharprWindow {
                             st.library.start_load_folder(&path_rx);
                         }
 
-                        const CHUNK_SIZE: usize = 100;
+                        // Populate up to 4,000 rows in one atomic splice (~2–4 ms
+                        // in release) to avoid dozens of idle-yield round trips and
+                        // repeated model churn; only chunk truly huge folders.
+                        const CHUNK_SIZE: usize = 4000;
                         let mut current_offset = 0;
 
                         while current_offset < total_rows {
                             let chunk_end = (current_offset + CHUNK_SIZE).min(total_rows);
-                            let chunk: Vec<_> = rows.drain(0..(chunk_end - current_offset)).collect();
+                            let chunk: Vec<_> = if current_offset == 0 && chunk_end == total_rows {
+                                std::mem::take(&mut rows)
+                            } else {
+                                rows.drain(0..(chunk_end - current_offset)).collect()
+                            };
 
                             {
                                 let mut st = state_rx.borrow_mut();
@@ -1737,12 +1783,14 @@ impl SharprWindow {
 
                             current_offset = chunk_end;
 
-                            // Yield control back to GTK main loop asynchronously to avoid re-entrancy panic.
-                            let (tx, rx) = async_channel::bounded::<()>(1);
-                            glib::idle_add_local_once(move || {
-                                let _ = tx.try_send(());
-                            });
-                            let _ = rx.recv().await;
+                            if current_offset < total_rows {
+                                // Yield control back to GTK main loop asynchronously to avoid re-entrancy panic.
+                                let (tx, rx) = async_channel::bounded::<()>(1);
+                                glib::idle_add_local_once(move || {
+                                    let _ = tx.try_send(());
+                                });
+                                let _ = rx.recv().await;
+                            }
                         }
 
                         {
@@ -1825,14 +1873,30 @@ impl SharprWindow {
                             if is_active_folder_load(&state_rx.borrow(), path_rx.as_path(), load_token) {
                                 metadata_pending = pending;
 
-                                let cached_paths: std::collections::HashSet<PathBuf> = {
+                                let same_paths = {
                                     let st = state_rx.borrow();
-                                    (0..st.library.image_count())
-                                        .filter_map(|i| st.library.entry_at(i).map(|e| e.path()))
-                                        .collect()
+                                    let n = st.library.image_count() as usize;
+                                    if n != rows.len() {
+                                        false
+                                    } else {
+                                        // Fast O(N) ordered match first (99.9% case).
+                                        let exact = (0..n).all(|i| {
+                                            st.library
+                                                .entry_at(i as u32)
+                                                .is_some_and(|e| e.path() == rows[i].path)
+                                        });
+                                        if exact {
+                                            true
+                                        } else {
+                                            let cached_set: rustc_hash::FxHashSet<PathBuf> = (0..n)
+                                                .filter_map(|i| {
+                                                    st.library.entry_at(i as u32).map(|e| e.path())
+                                                })
+                                                .collect();
+                                            rows.iter().all(|r| cached_set.contains(&r.path))
+                                        }
+                                    }
                                 };
-                                let reconciled_paths: std::collections::HashSet<PathBuf> =
-                                    rows.iter().map(|r| r.path.clone()).collect();
 
                                 crate::bench_event!(
                                     "folder.open.index_loaded",
@@ -1844,7 +1908,7 @@ impl SharprWindow {
                                     }),
                                 );
 
-                                if cached_paths != reconciled_paths {
+                                if !same_paths {
                                     // Folder contents changed since the cached result —
                                     // save selection, reload, restore.
                                     let selected_path = {

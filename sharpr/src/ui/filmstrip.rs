@@ -1379,14 +1379,28 @@ impl FilmstripPane {
             return;
         };
         let store = state_rc.borrow().library.store.clone();
-        self.let_go_of_focus_for_row_changes();
-        imp.selection_model.set_model(None::<&gio::ListStore>);
-        imp.selection_model.set_model(Some(&store));
+        // Avoid detaching and reattaching the same ListStore, which forces GTK
+        // ListView to destroy and rebuild every row widget on every folder switch.
+        let same_model = imp
+            .selection_model
+            .model()
+            .is_some_and(|m| m.as_ptr() == store.upcast_ref::<gio::ListModel>().as_ptr());
+        if !same_model {
+            self.let_go_of_focus_for_row_changes();
+            imp.selection_model.set_model(Some(&store));
+        }
 
         if store.n_items() == 0 {
             imp.content_stack.set_visible_child_name("empty");
         } else {
             imp.content_stack.set_visible_child_name("list");
+            if same_model {
+                if imp.selection_model.selected() != 0 {
+                    imp.selection_model.set_selected(0);
+                } else if imp.quiet_selection.get() == 0 {
+                    self.emit_image_selected(0);
+                }
+            }
         }
 
         self.schedule_visible_thumbnails();
