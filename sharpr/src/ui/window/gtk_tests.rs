@@ -8553,7 +8553,10 @@ fn d58_scope_targeting_and_filtered_boards() {
     folder_row.set_ignored(false);
 
     let mut options = window.imp().browse_options.borrow_mut();
-    options.similar = Some((winner, Default::default()));
+    options.similar = Some((
+        crate::visual_search::similar::SimilarTarget::single(winner),
+        Default::default(),
+    ));
     drop(options);
     viewer.grab_focus();
     assert!(window_shortcut(&window, "<Alt>t"));

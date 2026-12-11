@@ -1,10 +1,8 @@
-//! Show Similar (Work Order item 28, D44): a search for the images like one
-//! image, from the image menu. It runs through the search bar as a chip
-//! with an Exact / Close / Similar switch, over the folder or bucket in view
-//! or the whole library as the box says, so the results, Compare, buckets,
-//! filter chips and Escape work as for any search.
+//! Show Similar (Work Order item 28, D44; multi-image / bucket extension D61):
+//! a search for the images like one image, a selection, or a bucket. Runs
+//! through the search bar as a chip with an Exact / Close / Similar switch.
 use super::*;
-use crate::visual_search::similar::Level;
+use crate::visual_search::similar::{Level, SimilarTarget};
 
 impl SharprWindow {
     pub(super) fn setup_show_similar(&self) {
@@ -18,6 +16,19 @@ impl SharprWindow {
             window.show_similar(PathBuf::from(path));
         });
         self.add_action(&action);
+
+        // Find More Like This Bucket… (D61): Whole library, excluding current bucket members.
+        let action = gio::SimpleAction::new("similar-to-bucket", Some(glib::VariantTy::INT64));
+        let weak = self.downgrade();
+        action.connect_activate(move |_, parameter| {
+            let (Some(window), Some(id)) = (weak.upgrade(), parameter.and_then(|p| p.get::<i64>()))
+            else {
+                return;
+            };
+            window.show_similar_bucket(id);
+        });
+        self.add_action(&action);
+
         // Info's "N close images" (item 29): Close, over the whole library.
         let action = gio::SimpleAction::new("show-close-images", Some(glib::VariantTy::STRING));
         let weak = self.downgrade();
@@ -26,10 +37,6 @@ impl SharprWindow {
             let Some(path) = parameter.and_then(|p| p.get::<String>()) else {
                 return;
             };
-            // From the keyboard the button holds the focus, and Info
-            // collapses under it: GTK would move the focus on into the
-            // sidebar's folder list, which opens a folder in place of the
-            // results. The keys go to the filmstrip, as for Show Similar.
             let focus = gtk4::prelude::GtkWindowExt::focus(&window);
             let in_viewer = window
                 .imp_viewer()
@@ -39,20 +46,84 @@ impl SharprWindow {
                     filmstrip.take_focus();
                 }
             }
-            window.show_similar_at(PathBuf::from(path), Some(Level::Close), true);
+            window.show_similar_at(
+                SimilarTarget::single(PathBuf::from(path)),
+                Some(Level::Close),
+                true,
+            );
         });
         self.add_action(&action);
     }
 
-    /// Lists the images like `path`, keeping the level last chosen in this
-    /// search.
+    /// Lists the images like `path`, keeping the level last chosen in this search.
     pub(crate) fn show_similar(&self, path: PathBuf) {
-        self.show_similar_at(path, None, false);
+        self.show_similar_at(SimilarTarget::single(path), None, false);
     }
 
-    /// Lists the images like `path` at `level`, or the level last chosen in
+    /// Lists images visually like `seeds` (multi-image selection, bucket, or pile).
+    pub(crate) fn show_similar_many(
+        &self,
+        seeds: Vec<PathBuf>,
+        label: String,
+        exclude_seeds: bool,
+        whole_library: bool,
+    ) {
+        if seeds.is_empty() {
+            return;
+        }
+        self.show_similar_at(
+            SimilarTarget::many(seeds, label, exclude_seeds),
+            None,
+            whole_library,
+        );
+    }
+
+    fn show_similar_bucket(&self, bucket_id: i64) {
+        if file_actions_blocked(self.upcast_ref()) {
+            return;
+        }
+        let (index, roots, disabled, bucket_name) = {
+            let st = self.imp().state.borrow();
+            let name = st
+                .collections
+                .iter()
+                .find(|c| c.id == bucket_id)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| "bucket".into());
+            (
+                st.library_index.clone(),
+                st.settings.library_roots(),
+                st.disabled_folders.clone(),
+                name,
+            )
+        };
+        let Some(index) = index else {
+            return;
+        };
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let paths = crate::buckets::view(&index, bucket_id, &roots, &disabled)
+                .map(|v| v.paths)
+                .unwrap_or_default();
+            let _ = tx.send_blocking(paths);
+        });
+        let weak = self.downgrade();
+        glib::MainContext::default().spawn_local(async move {
+            let Ok(paths) = rx.recv().await else { return };
+            let Some(win) = weak.upgrade() else { return };
+            if paths.is_empty() {
+                win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
+                    "{bucket_name} has no visible images to match"
+                )));
+                return;
+            }
+            win.show_similar_many(paths, format!("‹{bucket_name}›"), true, true);
+        });
+    }
+
+    /// Lists the images like `target` at `level`, or the level last chosen in
     /// this search; `whole_library` ticks the Whole library box.
-    fn show_similar_at(&self, path: PathBuf, level: Option<Level>, whole_library: bool) {
+    fn show_similar_at(&self, target: SimilarTarget, level: Option<Level>, whole_library: bool) {
         if file_actions_blocked(self.upcast_ref()) {
             return;
         }
@@ -65,7 +136,7 @@ impl SharprWindow {
                     .map(|(_, c)| *c)
                     .unwrap_or_default()
             });
-            options.similar = Some((path, level));
+            options.similar = Some((target, level));
             options.whole_library |= whole_library;
         }
         if whole_library {
@@ -75,7 +146,6 @@ impl SharprWindow {
             }
             self.imp().inline_search_suppressed.set(false);
         }
-        // The search bar shows the chip; the keys stay with the filmstrip.
         if let Some(revealer) = self.imp().inline_search_revealer.borrow().as_ref() {
             revealer.set_reveal_child(true);
         }
@@ -88,19 +158,24 @@ impl SharprWindow {
         self.run_scoped_search(String::new());
     }
 
-    /// The "similar to <name>" chip: the switch changes the level, the close
-    /// button ends Show Similar.
-    pub(super) fn similar_chip(&self, path: &Path, level: Level) -> gtk4::Box {
+    /// The "similar to <name>" / "like <label>" chip: the switch changes the
+    /// level, the close button ends Show Similar.
+    pub(super) fn similar_chip(&self, target: &SimilarTarget, level: Level) -> gtk4::Box {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         let pill = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         pill.add_css_class("linked");
         pill.add_css_class("sharpr-filter-chip");
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let label = gtk4::Button::with_label(&format!("similar to {name}"));
-        label.set_tooltip_text(Some("Show this image"));
+        let text = if target.single_path().is_some() {
+            format!("similar to {}", target.label)
+        } else {
+            format!("like {}", target.label)
+        };
+        let label = gtk4::Button::with_label(&text);
+        if target.single_path().is_some() {
+            label.set_tooltip_text(Some("Show this image"));
+        } else {
+            label.set_tooltip_text(Some("Showing images visually similar to this set"));
+        }
         let remove = gtk4::Button::from_icon_name("window-close-symbolic");
         remove.set_tooltip_text(Some("Stop showing similar images"));
         remove.update_property(&[gtk4::accessible::Property::Label("Remove similar filter")]);
@@ -142,16 +217,17 @@ impl SharprWindow {
         }
         row.append(&switch);
 
-        let weak = self.downgrade();
-        let shown = path.to_path_buf();
-        label.connect_clicked(move |_| {
-            let Some(win) = weak.upgrade() else { return };
-            let index = win.imp().state.borrow().library.index_of_path(&shown);
-            let filmstrip = win.imp().filmstrip.borrow().clone();
-            if let (Some(index), Some(filmstrip)) = (index, filmstrip) {
-                filmstrip.navigate_to(index);
-            }
-        });
+        if let Some(shown) = target.single_path().map(Path::to_path_buf) {
+            let weak = self.downgrade();
+            label.connect_clicked(move |_| {
+                let Some(win) = weak.upgrade() else { return };
+                let index = win.imp().state.borrow().library.index_of_path(&shown);
+                let filmstrip = win.imp().filmstrip.borrow().clone();
+                if let (Some(index), Some(filmstrip)) = (index, filmstrip) {
+                    filmstrip.navigate_to(index);
+                }
+            });
+        }
         let weak = self.downgrade();
         remove.connect_clicked(move |_| {
             let Some(win) = weak.upgrade() else { return };

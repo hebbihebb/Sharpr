@@ -986,6 +986,12 @@ impl SidebarPane {
             let replace = gio::Menu::new();
             append_target(
                 &replace,
+                "Find More Like This Bucket…",
+                "win.similar-to-bucket",
+                &id.to_variant(),
+            );
+            append_target(
+                &replace,
                 "Replace Originals From This Bucket…",
                 "win.replace-originals-in-bucket",
                 &id.to_variant(),

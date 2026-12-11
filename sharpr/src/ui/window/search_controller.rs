@@ -250,9 +250,12 @@ pub(crate) struct BrowseOptions {
     pub whole_library: bool,
     /// Chips taken out of the search box (decision D16).
     pub chips: crate::model::search_query::ChipFilters,
-    /// Show Similar's image and level (item 28, D44): the search ranks the
-    /// images in scope by how like it they look instead of by words.
-    pub similar: Option<(PathBuf, crate::visual_search::similar::Level)>,
+    /// Show Similar's target and level (item 28, D44; multi-image D61): ranks
+    /// images in scope by stored visual-search vectors.
+    pub similar: Option<(
+        crate::visual_search::similar::SimilarTarget,
+        crate::visual_search::similar::Level,
+    )>,
 }
 impl BrowseOptions {
     pub(super) fn has_filters(&self) -> bool {
@@ -568,13 +571,9 @@ impl SharprWindow {
                     detail: note,
                 };
             }
-            if let Some((path, _)) = &options.similar {
-                let image = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+            if let Some((target, _)) = &options.similar {
                 return EmptyState::Empty {
-                    title: format!("Nothing like {image} in {place}"),
+                    title: format!("Nothing like {} in {place}", target.label),
                     detail: (!options.whole_library)
                         .then(|| "Whole library looks further".to_string()),
                 };
@@ -834,8 +833,8 @@ impl SharprWindow {
         let similar = self.imp().browse_options.borrow().similar.clone();
         container.set_visible(!chips.is_empty() || similar.is_some());
         self.sync_search_chip_bar();
-        if let Some((path, level)) = similar {
-            container.append(&self.similar_chip(&path, level));
+        if let Some((target, level)) = similar {
+            container.append(&self.similar_chip(&target, level));
             if let Some(child) = container.last_child() {
                 child.set_focusable(false);
             }
@@ -1235,6 +1234,7 @@ impl SharprWindow {
                             order.field(),
                             crate::model::library::SortField::Aspect
                                 | crate::model::library::SortField::WideScreen
+                                | crate::model::library::SortField::Distinct
                         );
                     // Real detail (D48), by fresh fingerprint, for its chip
                     // and its sort.
@@ -1370,6 +1370,36 @@ impl SharprWindow {
                             &superseded,
                             &rejected,
                         );
+                    }
+                    // Vector-based sorts (D60 Distinct First, D61 Least Alike) read
+                    // cached vectors via `searcher.vectors()` with zero `llama-server` start.
+                    let wants_vector_sort = matches!(
+                        order.field(),
+                        crate::model::library::SortField::Distinct
+                            | crate::model::library::SortField::LeastAlike
+                    );
+                    if wants_vector_sort {
+                        if let (Some(index), Some(searcher)) = (index.as_ref(), searcher.as_ref()) {
+                            let fps = match &fingerprints {
+                                Some(map) => map,
+                                None => {
+                                    fingerprints = Some(
+                                        index.cached_fingerprints().map_err(|e| e.to_string())?,
+                                    );
+                                    fingerprints.as_ref().unwrap()
+                                }
+                            };
+                            if let Ok(vectors) = searcher.vectors(&superseded) {
+                                let ranks = compute_vector_sort_ranks(
+                                    order.field(),
+                                    &raw,
+                                    &stamps,
+                                    fps,
+                                    &vectors,
+                                );
+                                detail_sides = ranks;
+                            }
+                        }
                     }
                     let prepared = match visual {
                         Some(Ok(prepared)) => prepared,
@@ -1576,6 +1606,47 @@ impl SharprWindow {
 /// Without vectors the image shows alone, with the reason.
 #[allow(clippy::too_many_arguments)]
 fn similar_result(
+    target: &crate::visual_search::similar::SimilarTarget,
+    level: crate::visual_search::similar::Level,
+    whole_library: bool,
+    limit: usize,
+    raw: Vec<RawImageEntry>,
+    stamps: &[(u64, i64)],
+    fingerprints: &std::collections::HashMap<String, (u64, i64, String)>,
+    searcher: Option<&crate::visual_search::search::Searcher>,
+    superseded: &dyn Fn() -> bool,
+    rejected: &dyn Fn(&Path) -> bool,
+) -> Result<BrowseResult, String> {
+    if let Some(single_path) = target.single_path() {
+        return similar_result_single(
+            single_path,
+            level,
+            whole_library,
+            limit,
+            raw,
+            stamps,
+            fingerprints,
+            searcher,
+            superseded,
+            rejected,
+        );
+    }
+    similar_result_multi(
+        target,
+        level,
+        whole_library,
+        limit,
+        raw,
+        stamps,
+        fingerprints,
+        searcher,
+        superseded,
+        rejected,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn similar_result_single(
     target: &Path,
     level: crate::visual_search::similar::Level,
     whole_library: bool,
@@ -1731,6 +1802,201 @@ fn similar_result(
         paths,
         visual: Some(summary(Some(found), copies_left_out, more)),
     })
+}
+
+/// Multi-image / bucket / pile Show Similar (D61): ranks candidates by mean of
+/// top-k similarities (`k = min(3, M)`) to seed members and applies D44's
+/// Exact/Close rules per seed.
+#[allow(clippy::too_many_arguments)]
+fn similar_result_multi(
+    target: &crate::visual_search::similar::SimilarTarget,
+    level: crate::visual_search::similar::Level,
+    whole_library: bool,
+    limit: usize,
+    raw: Vec<RawImageEntry>,
+    stamps: &[(u64, i64)],
+    fingerprints: &std::collections::HashMap<String, (u64, i64, String)>,
+    searcher: Option<&crate::visual_search::search::Searcher>,
+    superseded: &dyn Fn() -> bool,
+    rejected: &dyn Fn(&Path) -> bool,
+) -> Result<BrowseResult, String> {
+    use crate::visual_search::similar::Level;
+    let current = |path: &Path, stamp: (u64, i64)| {
+        fingerprints
+            .get(path.to_string_lossy().as_ref())
+            .filter(|(size, mtime, _)| (*size, *mtime) == stamp)
+            .map(|(_, _, hash)| hash.clone())
+    };
+    let seed_set: std::collections::HashSet<&Path> =
+        target.seeds.iter().map(PathBuf::as_path).collect();
+    let candidates: Vec<(PathBuf, Option<String>)> = raw
+        .into_iter()
+        .zip(stamps)
+        .filter(|(entry, _)| !target.exclude_seeds || !seed_set.contains(entry.path.as_path()))
+        .map(|(entry, stamp)| {
+            let fingerprint = current(&entry.path, *stamp);
+            (entry.path, fingerprint)
+        })
+        .collect();
+    let empty_res = |visual| BrowseResult {
+        cues: Default::default(),
+        strong: Vec::new(),
+        paths: Vec::new(),
+        visual: Some(visual),
+    };
+    let Some(searcher) = searcher else {
+        return Ok(empty_res(VisualSummary::Unavailable(
+            "Visual search is off, so there is nothing to compare with".into(),
+        )));
+    };
+    let vectors = match searcher.vectors(superseded) {
+        Ok(vectors) => vectors,
+        Err(error) if error == crate::visual_search::search::SUPERSEDED => return Err(error),
+        Err(error) => return Ok(empty_res(VisualSummary::Unavailable(error))),
+    };
+    let indexed = candidates
+        .iter()
+        .filter(|(_, f)| f.as_ref().is_some_and(|f| vectors.contains_key(f)))
+        .count();
+    let summary = |found, more| VisualSummary::Similar {
+        level,
+        found,
+        copies_left_out: 0,
+        more,
+        indexed,
+        eligible: candidates.len(),
+        whole_library,
+    };
+
+    let seed_pairs: Vec<(PathBuf, String)> = target
+        .seeds
+        .iter()
+        .filter_map(|p| {
+            let m = std::fs::metadata(p).ok()?;
+            let fp = current(p, crate::fingerprint::file_stamp(&m))?;
+            vectors.contains_key(&fp).then_some((p.clone(), fp))
+        })
+        .collect();
+    let seed_fps: Vec<String> = seed_pairs.iter().map(|(_, fp)| fp.clone()).collect();
+    let Some(ranked) =
+        crate::visual_search::similar::neighbours_multi(&seed_fps, &candidates, &vectors)
+    else {
+        return Ok(empty_res(summary(None, false)));
+    };
+
+    let seed_cutoffs: Vec<(PathBuf, String, f32)> = seed_pairs
+        .iter()
+        .map(|(p, fp)| {
+            let c = crate::visual_search::similar::close_cutoff(fp, &vectors).unwrap_or(1.0);
+            (p.clone(), fp.clone(), c)
+        })
+        .collect();
+    let readers = crate::copies::Readers {
+        size_of: &|_| None,
+        tiny: &crate::copies::tiny_version,
+        canceled: &|| false,
+        progress: &|_, _| {},
+    };
+
+    let mut listed = Vec::new();
+    let mut non_version_rank = 0usize;
+    for neighbour in ranked {
+        if superseded() {
+            return Err(crate::visual_search::search::SUPERSEDED.into());
+        }
+        let keep = match level {
+            Level::Similar => true,
+            Level::Exact => {
+                let nvec = vectors.get(&neighbour.fingerprint);
+                seed_cutoffs.iter().any(|(sp, sfp, _)| {
+                    let s = nvec
+                        .and_then(|nv| {
+                            vectors
+                                .get(sfp)
+                                .map(|sv| crate::visual_search::similarity(sv, nv))
+                        })
+                        .unwrap_or(0.0);
+                    crate::copies::version_of(
+                        (sp, sfp),
+                        (&neighbour.path, &neighbour.fingerprint),
+                        s,
+                        &readers,
+                    )
+                })
+            }
+            Level::Close => {
+                let nvec = vectors.get(&neighbour.fingerprint);
+                let stands_out = seed_cutoffs.iter().any(|(_, sfp, cutoff)| {
+                    nvec.and_then(|nv| {
+                        vectors
+                            .get(sfp)
+                            .map(|sv| crate::visual_search::similarity(sv, nv) >= *cutoff)
+                    })
+                    .unwrap_or(false)
+                });
+                let close =
+                    non_version_rank < crate::visual_search::similar::CLOSE_AT_LEAST || stands_out;
+                non_version_rank += 1;
+                close
+            }
+        };
+        if keep {
+            listed.push(neighbour.path);
+        }
+    }
+    listed.sort_by_key(|path| rejected(path));
+    let found = listed.len();
+    let more = found > limit;
+    listed.truncate(limit);
+    Ok(BrowseResult {
+        cues: Default::default(),
+        strong: Vec::new(),
+        paths: listed,
+        visual: Some(summary(Some(found), more)),
+    })
+}
+
+fn compute_vector_sort_ranks(
+    field: crate::model::library::SortField,
+    raw: &[RawImageEntry],
+    stamps: &[(u64, i64)],
+    fingerprints: &std::collections::HashMap<String, (u64, i64, String)>,
+    vectors: &crate::visual_search::search::Vectors,
+) -> std::collections::HashMap<PathBuf, u32> {
+    let vec_for = |entry: &RawImageEntry, stamp: (u64, i64)| -> Option<&[f32]> {
+        let (size, mtime, hash) = fingerprints.get(entry.path.to_string_lossy().as_ref())?;
+        ((*size, *mtime) == stamp).then_some(())?;
+        vectors.get(hash).map(Vec::as_slice)
+    };
+    let ordered = match field {
+        crate::model::library::SortField::Distinct => {
+            let items: Vec<(usize, Option<&[f32]>, u64)> = raw
+                .iter()
+                .zip(stamps.iter())
+                .enumerate()
+                .map(|(i, (entry, &stamp))| {
+                    let pixels = u64::from(entry.width) * u64::from(entry.height);
+                    (i, vec_for(entry, stamp), pixels)
+                })
+                .collect();
+            crate::visual_search::similar::distinct_order(&items).0
+        }
+        crate::model::library::SortField::LeastAlike => {
+            let items: Vec<(usize, Option<&[f32]>)> = raw
+                .iter()
+                .zip(stamps.iter())
+                .enumerate()
+                .map(|(i, (entry, &stamp))| (i, vec_for(entry, stamp)))
+                .collect();
+            crate::visual_search::similar::least_alike_order(&items).0
+        }
+        _ => return std::collections::HashMap::new(),
+    };
+    let mut ranks = std::collections::HashMap::with_capacity(ordered.len());
+    for (rank, idx) in ordered.into_iter().enumerate() {
+        ranks.insert(raw[idx].path.clone(), rank as u32);
+    }
+    ranks
 }
 
 /// The longest scope name the search hint shows whole.

@@ -224,6 +224,283 @@ pub fn neighbours(
     Some(ranked)
 }
 
+/// Target for Show Similar (D44, amended D61): one image, a multi-image
+/// selection, a bucket, or a Table pile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimilarTarget {
+    pub seeds: Vec<PathBuf>,
+    pub label: String,
+    pub exclude_seeds: bool,
+}
+
+impl SimilarTarget {
+    pub fn single(path: PathBuf) -> Self {
+        let label = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Self {
+            seeds: vec![path],
+            label,
+            exclude_seeds: false,
+        }
+    }
+
+    pub fn many(seeds: Vec<PathBuf>, label: String, exclude_seeds: bool) -> Self {
+        Self {
+            seeds,
+            label,
+            exclude_seeds,
+        }
+    }
+
+    pub fn single_path(&self) -> Option<&Path> {
+        (self.seeds.len() == 1 && !self.exclude_seeds).then(|| self.seeds[0].as_path())
+    }
+}
+
+/// The candidates with a vector, ranked by the mean of their top-`k` cosine
+/// similarities (`k = min(3, indexed_seeds)`) to `seed_fingerprints` (D61).
+pub fn neighbours_multi(
+    seed_fingerprints: &[String],
+    candidates: &[(PathBuf, Option<String>)],
+    vectors: &Vectors,
+) -> Option<Vec<Neighbour>> {
+    let seed_vecs: Vec<&[f32]> = seed_fingerprints
+        .iter()
+        .filter_map(|fp| vectors.get(fp).map(Vec::as_slice))
+        .collect();
+    if seed_vecs.is_empty() {
+        return None;
+    }
+    let k = seed_vecs.len().min(3);
+    let mut top = Vec::with_capacity(k);
+    let mut ranked: Vec<Neighbour> = candidates
+        .iter()
+        .filter_map(|(path, fingerprint)| {
+            let fingerprint = fingerprint.as_ref()?;
+            let vector = vectors.get(fingerprint)?;
+            top.clear();
+            for &sv in &seed_vecs {
+                let s = similarity(sv, vector);
+                if top.len() < k {
+                    top.push(s);
+                } else if let Some((min_i, &min_v)) = top
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| a.total_cmp(b))
+                {
+                    if s > min_v {
+                        top[min_i] = s;
+                    }
+                }
+            }
+            let score = top.iter().sum::<f32>() / (top.len() as f32);
+            Some(Neighbour {
+                path: path.clone(),
+                fingerprint: fingerprint.clone(),
+                score,
+            })
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.score.total_cmp(&a.score));
+    Some(ranked)
+}
+
+/// Distinct First diversity sort (D60): clusters near-copies using the same
+/// greedy leader-centroid rule as Auto-Group (`JOIN_SIMILARITY = 0.86`), picks
+/// each cluster's highest-resolution representative (exact pixel count, never
+/// taste), orders representatives by greedy farthest-point sampling starting
+/// from the representative nearest the scope's mean vector, appends secondary
+/// cluster members round-robin, and puts unindexed items last.
+pub fn distinct_order(items: &[(usize, Option<&[f32]>, u64)]) -> (Vec<usize>, usize) {
+    struct Cluster<'a> {
+        centroid: Vec<f32>,
+        sum: Vec<f32>,
+        members: Vec<(usize, &'a [f32], u64)>,
+    }
+
+    let mut clusters: Vec<Cluster<'_>> = Vec::new();
+    let mut unindexed: Vec<usize> = Vec::new();
+    let mut dim = 0usize;
+
+    for &(idx, vec_opt, pixels) in items {
+        let Some(v) = vec_opt.filter(|v| !v.is_empty()) else {
+            unindexed.push(idx);
+            continue;
+        };
+        dim = v.len();
+
+        let mut best: Option<(usize, f32)> = None;
+        for (ci, c) in clusters
+            .iter()
+            .enumerate()
+            .take(crate::table::grouping::MAX_OPEN)
+        {
+            if c.members.len() >= crate::table::grouping::MAX_PILE {
+                continue;
+            }
+            let sim = similarity(&c.centroid, v);
+            if sim >= crate::table::grouping::JOIN_SIMILARITY && best.is_none_or(|(_, s)| sim > s) {
+                best = Some((ci, sim));
+            }
+        }
+
+        if let Some((ci, _)) = best {
+            let c = &mut clusters[ci];
+            for (acc, &x) in c.sum.iter_mut().zip(v.iter()) {
+                *acc += x;
+            }
+            let norm = c.sum.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if norm > 0.0 {
+                for (dst, &s) in c.centroid.iter_mut().zip(c.sum.iter()) {
+                    *dst = s / norm;
+                }
+            }
+            c.members.push((idx, v, pixels));
+        } else {
+            clusters.push(Cluster {
+                centroid: v.to_vec(),
+                sum: v.to_vec(),
+                members: vec![(idx, v, pixels)],
+            });
+        }
+    }
+
+    if clusters.is_empty() {
+        let u = unindexed.len();
+        return (unindexed, u);
+    }
+
+    let mut reps: Vec<(usize, &[f32])> = Vec::with_capacity(clusters.len());
+    let mut rest_buckets: Vec<Vec<usize>> = Vec::with_capacity(clusters.len());
+    for mut c in clusters {
+        let mut best_pos = 0usize;
+        for (pos, &(_, _, px)) in c.members.iter().enumerate().skip(1) {
+            if px > c.members[best_pos].2 {
+                best_pos = pos;
+            }
+        }
+        let (rep_idx, rep_vec, _) = c.members.remove(best_pos);
+        reps.push((rep_idx, rep_vec));
+        rest_buckets.push(c.members.into_iter().map(|(i, _, _)| i).collect());
+    }
+
+    let mut mean = vec![0.0f32; dim];
+    for &(_, v) in &reps {
+        for (acc, &x) in mean.iter_mut().zip(v.iter()) {
+            *acc += x;
+        }
+    }
+    let mnorm = mean.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if mnorm > 0.0 {
+        for x in &mut mean {
+            *x /= mnorm;
+        }
+    }
+
+    let k = reps.len();
+    let first = (0..k)
+        .max_by(|&a, &b| similarity(reps[a].1, &mean).total_cmp(&similarity(reps[b].1, &mean)))
+        .unwrap_or(0);
+
+    let mut chosen = vec![false; k];
+    let mut max_sim_to_chosen = vec![f32::NEG_INFINITY; k];
+    let mut rep_order: Vec<usize> = Vec::with_capacity(k);
+
+    let mut cur = first;
+    let exact_cap = k.min(256);
+    for _ in 0..exact_cap {
+        chosen[cur] = true;
+        rep_order.push(cur);
+        let cur_v = reps[cur].1;
+        let mut next = None;
+        let mut best_min_sim = f32::INFINITY;
+        for j in 0..k {
+            if chosen[j] {
+                continue;
+            }
+            let s = similarity(cur_v, reps[j].1);
+            if s > max_sim_to_chosen[j] {
+                max_sim_to_chosen[j] = s;
+            }
+            if max_sim_to_chosen[j] < best_min_sim {
+                best_min_sim = max_sim_to_chosen[j];
+                next = Some(j);
+            }
+        }
+        match next {
+            Some(n) => cur = n,
+            None => break,
+        }
+    }
+    if rep_order.len() < k {
+        let mut rem: Vec<usize> = (0..k).filter(|&j| !chosen[j]).collect();
+        rem.sort_by(|&a, &b| max_sim_to_chosen[a].total_cmp(&max_sim_to_chosen[b]));
+        rep_order.extend(rem);
+    }
+
+    let mut out = Vec::with_capacity(items.len());
+    for &ci in &rep_order {
+        out.push(reps[ci].0);
+    }
+    let mut round = 0usize;
+    loop {
+        let mut added = false;
+        for &ci in &rep_order {
+            if let Some(&idx) = rest_buckets[ci].get(round) {
+                out.push(idx);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+        round += 1;
+    }
+    let unindexed_count = unindexed.len();
+    out.extend(unindexed);
+    (out, unindexed_count)
+}
+
+/// Least Alike First (outlier sort, D61): ranks images by lowest mean cosine
+/// similarity to all other indexed images in scope, in O(N) time.
+pub fn least_alike_order(items: &[(usize, Option<&[f32]>)]) -> (Vec<usize>, usize) {
+    let mut indexed: Vec<(usize, &[f32])> = Vec::new();
+    let mut unindexed: Vec<usize> = Vec::new();
+    let mut dim = 0usize;
+    for &(idx, v_opt) in items {
+        if let Some(v) = v_opt.filter(|v| !v.is_empty()) {
+            dim = v.len();
+            indexed.push((idx, v));
+        } else {
+            unindexed.push(idx);
+        }
+    }
+    if indexed.len() <= 1 {
+        let mut out: Vec<usize> = indexed.into_iter().map(|(i, _)| i).collect();
+        let u = unindexed.len();
+        out.extend(unindexed);
+        return (out, u);
+    }
+    let mut sum = vec![0.0f32; dim];
+    for &(_, v) in &indexed {
+        for (acc, &x) in sum.iter_mut().zip(v.iter()) {
+            *acc += x;
+        }
+    }
+    let denom = (indexed.len() - 1) as f32;
+    let mut scored: Vec<(usize, f32)> = indexed
+        .into_iter()
+        .map(|(idx, v)| (idx, (similarity(v, &sum) - 1.0) / denom))
+        .collect();
+    scored.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut out: Vec<usize> = scored.into_iter().map(|(i, _)| i).collect();
+    let u = unindexed.len();
+    out.extend(unindexed);
+    (out, u)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,5 +627,68 @@ mod tests {
             !counts_as_close(false, true, 0.85, 0.9),
             "the count doesn't"
         );
+    }
+
+    #[test]
+    fn distinct_order_spreads_series_and_picks_highest_resolution_representative() {
+        let v0 = at(0.0);
+        let v1 = at(1.0);
+        let v2 = at(2.0);
+        let v3 = at(3.0);
+        let v4 = at(4.0);
+        let v_a = at(90.0);
+        let v_b = at(180.0);
+        let items: Vec<(usize, Option<&[f32]>, u64)> = vec![
+            (0, Some(&v0), 1920 * 1080),
+            (1, Some(&v1), 3840 * 2160),
+            (2, Some(&v2), 1920 * 1080),
+            (3, Some(&v3), 1920 * 1080),
+            (4, Some(&v4), 1920 * 1080),
+            (5, Some(&v_a), 3840 * 2160),
+            (6, Some(&v_b), 3840 * 2160),
+            (7, None, 3840 * 2160),
+        ];
+        let (order, unindexed) = distinct_order(&items);
+        assert_eq!(unindexed, 1);
+        assert_eq!(*order.last().unwrap(), 7);
+        let mut first_three = order[..3].to_vec();
+        first_three.sort();
+        assert_eq!(first_three, vec![1, 5, 6]);
+    }
+
+    #[test]
+    fn least_alike_order_puts_outlier_first() {
+        let a = at(0.0);
+        let b = at(2.0);
+        let c = at(4.0);
+        let outlier = at(170.0);
+        let items: Vec<(usize, Option<&[f32]>)> = vec![
+            (0, Some(&a)),
+            (1, Some(&b)),
+            (2, Some(&c)),
+            (3, Some(&outlier)),
+            (4, None),
+        ];
+        let (order, unindexed) = least_alike_order(&items);
+        assert_eq!(unindexed, 1);
+        assert_eq!(order[0], 3);
+        assert_eq!(order[4], 4);
+    }
+
+    #[test]
+    fn neighbours_multi_scores_by_top_k_seeds() {
+        let vectors: Vectors = Arc::new(HashMap::from([
+            ("s1".into(), at(0.0)),
+            ("s2".into(), at(90.0)),
+            ("near_s1".into(), at(5.0)),
+            ("mid".into(), at(45.0)),
+            ("far".into(), at(180.0)),
+        ]));
+        let cands: Vec<(PathBuf, Option<String>)> = ["far", "near_s1", "mid"]
+            .into_iter()
+            .map(|n| (PathBuf::from(format!("/{n}.png")), Some(n.to_string())))
+            .collect();
+        let res = neighbours_multi(&["s1".into(), "s2".into()], &cands, &vectors).unwrap();
+        assert_eq!(res.last().unwrap().fingerprint, "far");
     }
 }

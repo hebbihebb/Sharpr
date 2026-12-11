@@ -134,6 +134,11 @@ fn build_context_menu_model(context: ImageMenu<'_>) -> gio::Menu {
             "filmstrip.table",
             Some("<Alt>t"),
         ));
+        make.append_item(&menu_item(
+            &format!("Show Similar to {n} Images"),
+            "filmstrip.show-similar",
+            Some("<Control><Shift>s"),
+        ));
     }
     let export = if single {
         "Export…".into()
@@ -520,11 +525,19 @@ impl FilmstripPane {
                         "aspect" => SortField::Aspect,
                         "widescreen" => SortField::WideScreen,
                         "detail" => SortField::RealDetail,
+                        "distinct" => SortField::Distinct,
+                        "least-alike" => SortField::LeastAlike,
                         _ => SortField::Name,
                     };
                     let sort_order = SortOrder::from_parts(
                         field,
-                        if matches!(field, SortField::WideScreen | SortField::RealDetail) {
+                        if matches!(
+                            field,
+                            SortField::WideScreen
+                                | SortField::RealDetail
+                                | SortField::Distinct
+                                | SortField::LeastAlike
+                        ) {
                             false
                         } else {
                             f.imp().current_sort_order.get().descending()
@@ -596,6 +609,14 @@ impl FilmstripPane {
         sort_section.append(
             Some("Real Detail"),
             Some("filmstrip-sort.sort-field::detail"),
+        );
+        sort_section.append(
+            Some("Distinct First"),
+            Some("filmstrip-sort.sort-field::distinct"),
+        );
+        sort_section.append(
+            Some("Least Alike"),
+            Some("filmstrip-sort.sort-field::least-alike"),
         );
         menu.append_section(Some("Sort By"), &sort_section);
 
@@ -1142,14 +1163,21 @@ impl FilmstripPane {
             let w = self.downgrade();
             show_similar.connect_activate(move |_, _| {
                 let Some(widget) = w.upgrade() else { return };
-                let path = widget
+                let paths = widget
                     .imp()
                     .menu_ctx
                     .borrow()
                     .as_ref()
-                    .map(|c| c.clicked_path.to_string_lossy().into_owned());
-                if let Some(path) = path {
-                    let _ = widget.activate_action("win.show-similar", Some(&path.to_variant()));
+                    .map(|c| c.action_paths.clone())
+                    .unwrap_or_default();
+                if paths.len() >= 2 {
+                    if let Some(win) = widget.root().and_downcast::<SharprWindow>() {
+                        let label = format!("{} images", paths.len());
+                        win.show_similar_many(paths, label, true, false);
+                    }
+                } else if let Some(path) = paths.first() {
+                    let s = path.to_string_lossy().into_owned();
+                    let _ = widget.activate_action("win.show-similar", Some(&s.to_variant()));
                 }
             });
         }

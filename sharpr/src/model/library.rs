@@ -34,6 +34,10 @@ pub enum SortField {
     WideScreen,
     /// Real detail (D48): lowest first by default.
     RealDetail,
+    /// Distinct first diversity sort (D60): spreads visual clusters first.
+    Distinct,
+    /// Least alike first (D61): visual outliers in the current scope first.
+    LeastAlike,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -51,6 +55,10 @@ pub enum SortOrder {
     WideScreenDesc,
     RealDetailAsc,
     RealDetailDesc,
+    DistinctAsc,
+    DistinctDesc,
+    LeastAlikeAsc,
+    LeastAlikeDesc,
 }
 
 impl SortOrder {
@@ -62,6 +70,8 @@ impl SortOrder {
             Self::AspectAsc | Self::AspectDesc => SortField::Aspect,
             Self::WideScreenAsc | Self::WideScreenDesc => SortField::WideScreen,
             Self::RealDetailAsc | Self::RealDetailDesc => SortField::RealDetail,
+            Self::DistinctAsc | Self::DistinctDesc => SortField::Distinct,
+            Self::LeastAlikeAsc | Self::LeastAlikeDesc => SortField::LeastAlike,
         }
     }
 
@@ -74,6 +84,8 @@ impl SortOrder {
                 | Self::AspectDesc
                 | Self::WideScreenDesc
                 | Self::RealDetailDesc
+                | Self::DistinctDesc
+                | Self::LeastAlikeDesc
         )
     }
 
@@ -91,6 +103,10 @@ impl SortOrder {
             (SortField::WideScreen, true) => Self::WideScreenDesc,
             (SortField::RealDetail, false) => Self::RealDetailAsc,
             (SortField::RealDetail, true) => Self::RealDetailDesc,
+            (SortField::Distinct, false) => Self::DistinctAsc,
+            (SortField::Distinct, true) => Self::DistinctDesc,
+            (SortField::LeastAlike, false) => Self::LeastAlikeAsc,
+            (SortField::LeastAlike, true) => Self::LeastAlikeDesc,
         }
     }
 }
@@ -1156,7 +1172,12 @@ pub fn compare_rows(order: SortOrder, a: &SortRow, b: &SortRow) -> std::cmp::Ord
             order.field() == SortField::WideScreen,
             order.descending(),
         ),
-        SortOrder::RealDetailAsc | SortOrder::RealDetailDesc => match (a.detail, b.detail) {
+        SortOrder::RealDetailAsc
+        | SortOrder::RealDetailDesc
+        | SortOrder::DistinctAsc
+        | SortOrder::DistinctDesc
+        | SortOrder::LeastAlikeAsc
+        | SortOrder::LeastAlikeDesc => match (a.detail, b.detail) {
             (Some(a), Some(b)) if order.descending() => b.cmp(&a),
             (Some(a), Some(b)) => a.cmp(&b),
             (Some(_), None) => Ordering::Less,
