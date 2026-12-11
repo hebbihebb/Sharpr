@@ -435,6 +435,24 @@ impl AppSettings {
             .map_err(|error| error.to_string())
     }
 
+    pub fn workbench_bridge_enabled(&self) -> bool {
+        self.settings.boolean("workbench-bridge-enabled")
+    }
+
+    pub fn set_workbench_bridge_enabled(&self, enabled: bool) {
+        let _ = self
+            .settings
+            .set_boolean("workbench-bridge-enabled", enabled);
+    }
+
+    pub fn workbench_bridge_url(&self) -> String {
+        self.settings.string("workbench-bridge-url").to_string()
+    }
+
+    pub fn set_workbench_bridge_url(&self, url: &str) {
+        let _ = self.settings.set_string("workbench-bridge-url", url.trim());
+    }
+
     pub fn set_library_root(&mut self, path: Option<PathBuf>) {
         self.library_root = path;
         let value = self

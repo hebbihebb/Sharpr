@@ -76,6 +76,7 @@ struct ImageMenu<'a> {
     send_to_work: bool,
     send_home: bool,
     open_workbench: Option<i64>,
+    comfy_presets: Vec<(String, String, bool)>,
 }
 
 fn build_context_menu_model(context: ImageMenu<'_>) -> gio::Menu {
@@ -184,6 +185,23 @@ fn build_context_menu_model(context: ImageMenu<'_>) -> gio::Menu {
         );
         item.set_action_and_target_value(Some("win.open-linked-workbench"), Some(&id.to_variant()));
         work.append_item(&item);
+    }
+    if single && !context.comfy_presets.is_empty() {
+        let comfy_menu = gio::Menu::new();
+        for (preset_id, label, requires_mask) in &context.comfy_presets {
+            let text = if *requires_mask {
+                format!("{label}…")
+            } else {
+                label.clone()
+            };
+            let item = gio::MenuItem::new(Some(&text), None);
+            item.set_action_and_target_value(
+                Some("filmstrip.run-comfy-preset"),
+                Some(&preset_id.to_variant()),
+            );
+            comfy_menu.append_item(&item);
+        }
+        work.append_submenu(Some("ComfyUI Preset"), &comfy_menu);
     }
     let file_actions = gio::Menu::new();
     if single {
@@ -1274,6 +1292,29 @@ impl FilmstripPane {
         });
         group.add_action(&send_home);
 
+        let run_comfy =
+            gio::SimpleAction::new("run-comfy-preset", Some(&String::static_variant_type()));
+        let weak = self.downgrade();
+        run_comfy.connect_activate(move |_, param| {
+            let Some(strip) = weak.upgrade() else { return };
+            let Some(window) = strip.root().and_downcast::<super::window::SharprWindow>() else {
+                return;
+            };
+            let Some(preset_id) = param.and_then(|v| v.get::<String>()) else {
+                return;
+            };
+            let path = strip
+                .imp()
+                .menu_ctx
+                .borrow()
+                .as_ref()
+                .map(|context| context.clicked_path.clone());
+            if let Some(path) = path {
+                window.request_run_comfy_preset(&preset_id, path);
+            }
+        });
+        group.add_action(&run_comfy);
+
         let rename = gio::SimpleAction::new("rename", None);
         {
             let w = self.downgrade();
@@ -1976,6 +2017,11 @@ impl FilmstripPane {
         let open_workbench = single
             .then(|| win.image_workbench(first, from_viewer))
             .flatten();
+        let comfy_presets = if single {
+            win.comfy_menu_presets()
+        } else {
+            Vec::new()
+        };
         popover.set_menu_model(Some(&build_context_menu_model(ImageMenu {
             count: action_paths.len(),
             guide,
@@ -1986,6 +2032,7 @@ impl FilmstripPane {
                 .all(|path| win.work_path_kind(path) == WorkPathKind::Ordinary),
             send_home: single && matches!(win.work_path_kind(first), WorkPathKind::InWorkbench(_)),
             open_workbench,
+            comfy_presets,
         })));
         self.action_set_enabled("filmstrip.add-to-collection", state.library_index.is_some());
         *self.imp().menu_ctx.borrow_mut() = Some(MenuContext {

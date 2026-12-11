@@ -1,7 +1,6 @@
 mod app;
 mod bench;
 mod buckets;
-#[allow(dead_code)] // Wired into UI in PR 2 & PR 3
 mod comfy;
 mod config;
 mod copies;

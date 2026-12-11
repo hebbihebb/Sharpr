@@ -111,6 +111,17 @@ impl SharprWindow {
             .map(|row| row.workbench.clone())
     }
 
+    pub(super) fn workbench_folder_for_id(&self, id: i64) -> Option<PathBuf> {
+        let work = &self.imp().workbenches;
+        work.rows
+            .borrow()
+            .iter()
+            .map(|row| &row.workbench)
+            .chain(work.opened.borrow().iter())
+            .find(|wb| wb.id == id)
+            .map(|wb| wb.folder.path.clone())
+    }
+
     pub(super) fn workbench_scope(&self) -> workbench::Scope {
         let state = self.imp().state.borrow();
         workbench::Scope {
@@ -121,6 +132,7 @@ impl SharprWindow {
     }
 
     pub(super) fn setup_workbench_sidebar(&self, sidebar: &SidebarPane) {
+        self.setup_comfy_actions();
         let weak = self.downgrade();
         self.imp()
             .state

@@ -23,8 +23,7 @@ use serde_json::{json, Value};
 use crate::export::{decode_oriented, OutputFormat, Pending};
 
 pub use client::{ComfyError, Endpoint};
-#[allow(unused_imports)] // Wired into UI in PR 2 & PR 3
-pub use preset::{discover_presets, load_preset, Preset, PresetMode};
+pub use preset::{discover_presets, Preset, PresetMode};
 
 const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
@@ -404,6 +403,7 @@ fn fetch_output_image(
 
 #[cfg(test)]
 mod tests {
+    use super::preset::load_preset;
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;

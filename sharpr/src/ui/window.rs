@@ -36,6 +36,7 @@ pub(crate) mod bench_script;
 mod bucket_repeat;
 mod bucket_sidebar;
 mod bucket_startup;
+mod comfy_controller;
 mod compare_controller;
 mod edit_buckets;
 mod file_jobs_controller;

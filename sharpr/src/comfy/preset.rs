@@ -26,7 +26,6 @@ pub struct NodeBindings {
 pub struct Preset {
     pub id: String,
     pub label: String,
-    pub path: PathBuf,
     pub output_subfolder: String,
     pub mode: PresetMode,
     pub requires_mask: bool,
@@ -147,7 +146,6 @@ pub fn load_preset(path: &Path) -> Result<Preset, ComfyError> {
     Ok(Preset {
         id: stem,
         label,
-        path: path.to_path_buf(),
         output_subfolder,
         mode,
         requires_mask,

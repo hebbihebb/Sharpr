@@ -629,12 +629,29 @@ impl TablePage {
                 }
                 if count == 1 {
                     let file = gio::Menu::new();
-                    if canvas
-                        .root()
-                        .and_downcast::<super::window::SharprWindow>()
-                        .is_some_and(|win| win.table_can_send_home(&paths))
-                    {
-                        append(&file, "Send Home…", "win.send-home", "<Control><Shift>p");
+                    if let Some(win) = canvas.root().and_downcast::<super::window::SharprWindow>() {
+                        if win.table_can_send_home(&paths) {
+                            append(&file, "Send Home…", "win.send-home", "<Control><Shift>p");
+                        }
+                        let comfy_presets = win.comfy_menu_presets();
+                        if !comfy_presets.is_empty() {
+                            let comfy_menu = gio::Menu::new();
+                            for (preset_id, label, requires_mask) in &comfy_presets {
+                                let text = if *requires_mask {
+                                    format!("{label}…")
+                                } else {
+                                    label.clone()
+                                };
+                                let target = format!("{preset_id}\n{}", paths[0].to_string_lossy());
+                                let item = gio::MenuItem::new(Some(&text), None);
+                                item.set_action_and_target_value(
+                                    Some("win.table-run-comfy-preset"),
+                                    Some(&target.to_variant()),
+                                );
+                                comfy_menu.append_item(&item);
+                            }
+                            file.append_submenu(Some("ComfyUI Preset"), &comfy_menu);
+                        }
                     }
                     append(&file, "Rename…", "win.table-rename", "F2");
                     menu.append_section(None, &file);

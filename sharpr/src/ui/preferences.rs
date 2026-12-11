@@ -77,6 +77,7 @@ pub fn build_preferences_dialog(parent: &SharprWindow) -> libadwaita::Preference
 
     library_page.add(&build_visual_search_group(parent));
     library_page.add(&build_edit_buckets_group(parent));
+    library_page.add(&build_comfy_bridge_group(parent));
 
     dialog.add(&library_page);
 
@@ -129,6 +130,151 @@ fn build_edit_buckets_group(parent: &SharprWindow) -> libadwaita::PreferencesGro
         });
     }
     group.add(&row);
+    group
+}
+
+/// Opt-in LAN ComfyUI Workbench Bridge (D59): zero workflow parameters here,
+/// only server URL, connection test, and presets folder access.
+fn build_comfy_bridge_group(parent: &SharprWindow) -> libadwaita::PreferencesGroup {
+    let group = libadwaita::PreferencesGroup::new();
+    group.set_title("ComfyUI Workbench Bridge");
+    group.set_description(Some(
+        "Opt-in LAN bridge for external workflows (SeedVR2 upscaling, diffusion cleanup). \
+         Export API-format JSON workflows from ComfyUI into the presets folder; outputs land \
+         in your Workbench automatically.",
+    ));
+
+    let enabled_row = libadwaita::SwitchRow::new();
+    enabled_row.set_title("Enable LAN ComfyUI Bridge");
+    enabled_row
+        .set_subtitle("Off by default. Connects only to private LAN or loopback http:// servers.");
+    enabled_row.set_active(
+        parent
+            .app_state()
+            .borrow()
+            .settings
+            .workbench_bridge_enabled(),
+    );
+    {
+        let parent = parent.clone();
+        enabled_row.connect_active_notify(move |row| {
+            parent
+                .app_state()
+                .borrow()
+                .settings
+                .set_workbench_bridge_enabled(row.is_active());
+        });
+    }
+    group.add(&enabled_row);
+
+    let url_row = libadwaita::EntryRow::new();
+    url_row.set_title("Server URL (e.g. http://192.168.8.104:8188)");
+    url_row.set_text(&parent.app_state().borrow().settings.workbench_bridge_url());
+    url_row.set_show_apply_button(true);
+    {
+        let parent = parent.clone();
+        url_row.connect_apply(move |row| {
+            parent
+                .app_state()
+                .borrow()
+                .settings
+                .set_workbench_bridge_url(&row.text());
+        });
+    }
+    {
+        let parent = parent.clone();
+        url_row.connect_changed(move |row| {
+            parent
+                .app_state()
+                .borrow()
+                .settings
+                .set_workbench_bridge_url(&row.text());
+        });
+    }
+    group.add(&url_row);
+
+    let status_row = libadwaita::ActionRow::new();
+    status_row.set_title("Connection & Presets");
+    let presets_dir_text = crate::comfy::presets_dir()
+        .map(|p| {
+            let count = crate::comfy::discover_presets(&p)
+                .into_iter()
+                .filter(Result::is_ok)
+                .count();
+            format!("{count} preset(s) in {}", p.display())
+        })
+        .unwrap_or_else(|| "Presets folder unavailable".into());
+    status_row.set_subtitle(&presets_dir_text);
+
+    let test_btn = gtk4::Button::with_label("Test");
+    test_btn.add_css_class("flat");
+    test_btn.set_valign(gtk4::Align::Center);
+    test_btn.set_tooltip_text(Some("Test LAN connection to ComfyUI /system_stats"));
+    {
+        let url_row = url_row.downgrade();
+        let status_row = status_row.downgrade();
+        let test_btn_weak = test_btn.downgrade();
+        test_btn.connect_clicked(move |_| {
+            let (Some(url_row), Some(status_row), Some(btn)) = (
+                url_row.upgrade(),
+                status_row.upgrade(),
+                test_btn_weak.upgrade(),
+            ) else {
+                return;
+            };
+            let url = url_row.text().to_string();
+            btn.set_sensitive(false);
+            status_row.set_subtitle("Testing connection…");
+            let (tx, rx) = async_channel::bounded(1);
+            std::thread::spawn(move || {
+                let _ = tx.send_blocking(crate::comfy::test_connection(&url));
+            });
+            let status_weak = status_row.downgrade();
+            let btn_weak = btn.downgrade();
+            gtk4::glib::MainContext::default().spawn_local(async move {
+                let result = rx.recv().await;
+                if let Some(btn) = btn_weak.upgrade() {
+                    btn.set_sensitive(true);
+                }
+                let Some(row) = status_weak.upgrade() else {
+                    return;
+                };
+                match result {
+                    Ok(Ok(info)) => {
+                        row.set_subtitle(&format!(
+                            "Connected · ComfyUI {} · {} ({} MiB)",
+                            info.comfyui_version, info.device_name, info.vram_total_mib
+                        ));
+                    }
+                    Ok(Err(err)) => {
+                        row.set_subtitle(&err.to_string());
+                    }
+                    Err(_) => {
+                        row.set_subtitle("Connection test interrupted");
+                    }
+                }
+            });
+        });
+    }
+    status_row.add_suffix(&test_btn);
+
+    let open_btn = gtk4::Button::with_label("Open Folder");
+    open_btn.add_css_class("flat");
+    open_btn.set_valign(gtk4::Align::Center);
+    open_btn.set_tooltip_text(Some("Open ~/.config/sharpr/comfy-workflows/"));
+    open_btn.connect_clicked(|_| {
+        if let Some(dir) = crate::comfy::presets_dir() {
+            let _ = std::fs::create_dir_all(&dir);
+            let file = gtk4::gio::File::for_path(&dir);
+            let _ = gtk4::gio::AppInfo::launch_default_for_uri(
+                &file.uri(),
+                gtk4::gio::AppLaunchContext::NONE,
+            );
+        }
+    });
+    status_row.add_suffix(&open_btn);
+    group.add(&status_row);
+
     group
 }
 
