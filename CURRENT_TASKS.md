@@ -1,6 +1,18 @@
 # Current Tasks
 
-## Active: None (awaiting next milestone)
+## Active: `feature/ai-workbench-bridge` (implemented & verified, awaiting manual trial / deploy)
+
+All 6 PRs from [`AI_FEATURES_RFC.md`](AI_FEATURES_RFC.md) (D59–D63) plus Codex cross-provider review fixes are committed on `feature/ai-workbench-bridge` (branched from `main@0a07cc5`, zero new Cargo dependencies):
+
+1. **PR 1 (`da5b1f6`):** Zero-dependency LAN ComfyUI API client (`src/comfy/`), 3-tier API-format preset loader, and native 1:1 ROI + CIE-Lab Laplacian pyramid stitcher.
+2. **PR 2 (`63fe161`):** Opt-in Zero-UI ComfyUI Workbench Bridge (`workbench-bridge-enabled = false`) in Preferences, image/Table menus, and Receipt Line progress/cancel.
+3. **PR 3 (`fe8a340`):** Darkroom `CLEAN` Mask Mode overlay (`R` box, `B` brush, `[ ]` size, `Ctrl+Z` undo, `Enter` run).
+4. **PR 4 (`bd372b4`):** Pure-vector curation features (`Distinct First`, `Least Alike`, multi-image & bucket `Find More Like These`).
+5. **PR 5 (`cc00aed`):** Bars & Borders (`bordered` / `-bordered` chip, Info content readout, Crop-to-Content) + OKLab perceptual `Brightness` sort (`image_look` table).
+6. **PR 6 (`08da337`):** Subject-aware 16:9 placement (`export/auto_frame.rs`) for 16:9 Guide & Crop Copy + `C` centre shortcut.
+7. **Review hardening (`4bef320`):** Workbench/disabled-folder/symlink validation + Send Home origin registration, targeted cancel (`/interrupt` with `prompt_id` only if executing + post-stitch cancel check), `LoadImageMask` `channel="red"`, `SaveImageWebsocket` binary capture, off-thread preset cache & mask rasterization, Mask Mode request/stamp guards, strict HTTP/WS framing, non-truncating ROI edge-pad & alpha preservation, folder-open Brightness/vector sort persistence, and smooth-gradient framing threshold.
+
+**Next:** Close running Sharpr instance on `petabyte` to run native launcher deploy (`python3 tools/install-native-launcher.py --remote gigabyte`), test manually against `http://192.168.8.104:8188`, then accept/merge to `main`.
 
 **Performance PRs 1–4** were **accepted, merged into `main`, pushed, and deployed natively** (`ef48a81`..`a7ef813`). Reference study remains on `perf/neon-exploration` (`PERF_BASELINE.md`, `PERF_RESULTS.md`). Next in `ROADMAP.md`: item 37 (finish leaving Libadwaita piece by piece).
 
