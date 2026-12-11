@@ -36,7 +36,7 @@ pub(crate) mod bench_script;
 mod bucket_repeat;
 mod bucket_sidebar;
 mod bucket_startup;
-mod comfy_controller;
+pub(crate) mod comfy_controller;
 mod compare_controller;
 mod edit_buckets;
 mod file_jobs_controller;
@@ -567,9 +567,13 @@ mod imp {
         /// The crop in progress in the viewer, if any (Phase 6).
         pub crop_session: RefCell<Option<crate::ui::crop_mode::CropSession>>,
         pub mask_session: RefCell<Option<crate::ui::mask_mode::MaskSession>>,
+        /// Cached LAN ComfyUI presets loaded off the GTK main thread (D59).
+        pub comfy_presets: RefCell<Vec<crate::comfy::Preset>>,
         /// Counts crop requests; a preview that arrives after another
         /// request, or after the image changed, is dropped.
         pub crop_request: Cell<u64>,
+        /// Counts mask-mode open requests to drop stale async previews.
+        pub mask_request: Cell<u64>,
         /// A crop's preview is being prepared.
         pub crop_preparing: Cell<bool>,
         /// The file-operations worker, started by the first file action.
@@ -648,7 +652,9 @@ mod imp {
                 search_strong: RefCell::new(Vec::new()),
                 crop_session: RefCell::new(None),
                 mask_session: RefCell::new(None),
+                comfy_presets: RefCell::new(Vec::new()),
                 crop_request: Cell::new(0),
+                mask_request: Cell::new(0),
                 crop_preparing: Cell::new(false),
                 file_jobs: RefCell::new(None),
                 workbenches: Default::default(),
@@ -1983,6 +1989,14 @@ impl SharprWindow {
                         }
                         if is_active_folder_load(&state_rx.borrow(), &path_rx, load_token) {
                             win.finish_table_source(&scope);
+                            let active_field = state_rx.borrow().sort_order.field();
+                            if matches!(
+                                active_field,
+                                crate::model::library::SortField::Distinct
+                                    | crate::model::library::SortField::LeastAlike
+                            ) {
+                                win.run_browse_query(String::new(), true);
+                            }
                         }
                     }
 

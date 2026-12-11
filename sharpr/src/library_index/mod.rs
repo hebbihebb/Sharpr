@@ -96,7 +96,10 @@ fn sort_indexed(
             row.height = dimensions.map(|d| d.1);
         }
     }
-    let details = if order.field() == crate::model::library::SortField::RealDetail {
+    let details = if matches!(
+        order.field(),
+        crate::model::library::SortField::RealDetail | crate::model::library::SortField::Brightness
+    ) {
         details()
     } else {
         HashMap::new()
@@ -418,7 +421,11 @@ impl LibraryIndex {
         metadata_pending.sort_by_cached_key(|b| b.filename.to_lowercase());
 
         sort_indexed(&mut rows, sort_order, &self.dimensions, &|| {
-            self.detail_short_sides().unwrap_or_default()
+            if sort_order.field() == crate::model::library::SortField::Brightness {
+                self.brightness_sort_keys().unwrap_or_default()
+            } else {
+                self.detail_short_sides().unwrap_or_default()
+            }
         });
         Ok((rows, stale_count, metadata_pending))
     }
@@ -581,7 +588,11 @@ impl LibraryIndex {
         let rows = stmt.query_map(params![path_to_string(folder)], indexed_image_from_row)?;
         let mut rows: Vec<_> = rows.collect::<rusqlite::Result<_>>()?;
         sort_indexed(&mut rows, sort_order, &self.dimensions, &|| {
-            self.detail_short_sides().unwrap_or_default()
+            if sort_order.field() == crate::model::library::SortField::Brightness {
+                self.brightness_sort_keys().unwrap_or_default()
+            } else {
+                self.detail_short_sides().unwrap_or_default()
+            }
         });
         Ok(rows)
     }

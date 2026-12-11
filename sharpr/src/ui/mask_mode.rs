@@ -122,7 +122,11 @@ pub fn start(
     source: PathBuf,
     workbench_dir: PathBuf,
     workbench_id: Option<i64>,
+    outside_workbench: bool,
 ) {
+    if !window.allow_file_paths([source.as_path()]) {
+        return;
+    }
     let Some(viewer) = window.imp_viewer() else {
         return;
     };
@@ -130,11 +134,18 @@ pub fn start(
         .then(|| viewer.imp().picture.paintable())
         .flatten();
     let need_preview = shown.is_none();
+    let request = window.imp().mask_request.get().wrapping_add(1);
+    window.imp().mask_request.set(request);
+    let viewing = viewer.current_path();
 
-    let (tx, rx) = async_channel::bounded::<Result<((u32, u32), Option<gdk4::Texture>), String>>(1);
+    type Prepared = ((u32, u32), (u64, i64), Option<gdk4::Texture>);
+    let (tx, rx) = async_channel::bounded::<Result<Prepared, String>>(1);
     let source_worker = source.clone();
     std::thread::spawn(move || {
         let result = (|| {
+            let stamp = std::fs::metadata(&source_worker)
+                .map(|m| crate::fingerprint::file_stamp(&m))
+                .map_err(|e| e.to_string())?;
             let dims = crate::export::oriented_source_dimensions(&source_worker)
                 .map_err(|e| e.to_string())?;
             let preview = if need_preview {
@@ -158,7 +169,7 @@ pub fn start(
             } else {
                 None
             };
-            Ok((dims, preview.map(|t| t.upcast::<gdk4::Texture>())))
+            Ok((dims, stamp, preview.map(|t| t.upcast::<gdk4::Texture>())))
         })();
         let _ = tx.send_blocking(result);
     });
@@ -169,8 +180,15 @@ pub fn start(
         let Some(win) = weak_win.upgrade() else {
             return;
         };
+        if win.imp().mask_request.get() != request {
+            return;
+        }
+        let moved_on = win.imp_viewer().is_none_or(|v| v.current_path() != viewing);
+        if moved_on || win.mask_session().is_some() || win.crop_session().is_some() {
+            return;
+        }
         match res {
-            Ok((dims, tex)) => {
+            Ok((dims, stamp, tex)) => {
                 let paintable: gdk4::Paintable = if let Some(t) = tex {
                     t.upcast()
                 } else if let Some(p) = shown {
@@ -182,8 +200,10 @@ pub fn start(
                     &win,
                     preset,
                     source,
+                    stamp,
                     workbench_dir,
                     workbench_id,
+                    outside_workbench,
                     dims,
                     paintable,
                 );
@@ -200,12 +220,15 @@ pub fn start(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open(
     window: &SharprWindow,
     preset: Preset,
     source: PathBuf,
+    source_stamp: (u64, i64),
     workbench_dir: PathBuf,
     workbench_id: Option<i64>,
+    outside_workbench: bool,
     dims: (u32, u32),
     paintable: gdk4::Paintable,
 ) {
@@ -611,16 +634,20 @@ fn open(
             if ops.is_empty() {
                 return;
             }
-            let (w, h) = state.dims;
-            let mask = rasterize_mask(&ops, w, h);
+            let dims = state.dims;
             close();
             if let Some(win) = window.upgrade() {
                 win.dispatch_comfy_job(
                     preset.clone(),
                     source.clone(),
-                    Some((mask, w, h)),
+                    Some(crate::ui::window::comfy_controller::PendingMask {
+                        ops,
+                        dims,
+                        source_stamp,
+                    }),
                     workbench_dir.clone(),
                     workbench_id,
+                    outside_workbench,
                 );
             }
         })

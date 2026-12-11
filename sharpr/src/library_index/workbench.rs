@@ -313,6 +313,37 @@ impl LibraryIndex {
         })
     }
 
+    /// Records an advisory origin for a source image run through the ComfyUI
+    /// Workbench Bridge from outside a Workbench, so Send Home knows where to
+    /// return the result and move the original into `originals/`.
+    pub fn record_bridge_origin(
+        &self,
+        workbench_id: i64,
+        original_path: &Path,
+        origin_folder: &Path,
+        fingerprint: &str,
+    ) -> rusqlite::Result<()> {
+        let filename = original_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("original");
+        let relative = format!("originals/{filename}");
+        self.conn()?.execute(
+            "INSERT OR IGNORE INTO workbench_origins
+             (workbench_id, original_path, origin_folder, original_fingerprint, relative_path, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'in_work')",
+            params![
+                workbench_id,
+                path_to_string(original_path),
+                path_to_string(origin_folder),
+                fingerprint,
+                relative,
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn retains_workbench_origin(&self, id: i64, relative: &Path) -> rusqlite::Result<bool> {
         self.conn()?.query_row(
             "SELECT EXISTS(SELECT 1 FROM workbench_origins WHERE workbench_id = ?1 AND relative_path = ?2)",

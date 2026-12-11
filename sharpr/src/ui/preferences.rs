@@ -163,6 +163,7 @@ fn build_comfy_bridge_group(parent: &SharprWindow) -> libadwaita::PreferencesGro
                 .borrow()
                 .settings
                 .set_workbench_bridge_enabled(row.is_active());
+            parent.refresh_comfy_presets_async();
         });
     }
     group.add(&enabled_row);

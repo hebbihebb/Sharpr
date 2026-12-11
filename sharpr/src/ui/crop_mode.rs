@@ -146,11 +146,22 @@ pub fn start(window: &SharprWindow, source: PathBuf, frame: Option<(f64, f64, f6
                 .map_err(|e| e.to_string())?;
             let dims = crate::export::oriented_source_dimensions(&worker_source)
                 .map_err(|e| e.to_string())?;
-            let content_frame = if detect_content_box {
+            let thumb_content = if detect_content_box {
                 crate::look_metrics::measure_path(&worker_source)
                     .and_then(|look| look.content_frame())
             } else {
                 None
+            };
+            let decoded_for_crop = if need_preview || thumb_content.is_some() {
+                Some(crate::export::decode_oriented(&worker_source).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+            // Refine thumbnail-detected bars on the full-resolution image so
+            // Crop-to-Content lands on exact pixels rather than 160 px steps.
+            let content_frame = match (thumb_content, decoded_for_crop.as_ref()) {
+                (Some(_), Some(img)) => crate::look_metrics::refine_content_frame_full(img),
+                (other, _) => other,
             };
             let auto_slide = if detect_content_box && content_frame.is_none() {
                 crate::export::auto_frame::suggest_slide_for_path(&worker_source, (16, 9))
@@ -159,10 +170,7 @@ pub fn start(window: &SharprWindow, source: PathBuf, frame: Option<(f64, f64, f6
                 0.5
             };
             let preview = if need_preview {
-                // The viewer can't show it, or shows another image: decode
-                // an oriented preview here instead.
-                let image =
-                    crate::export::decode_oriented(&worker_source).map_err(|e| e.to_string())?;
+                let image = decoded_for_crop.expect("decoded above");
                 let (w, h) = crate::visual_search::prepare::fit_within(
                     image.width(),
                     image.height(),
@@ -974,11 +982,18 @@ impl CropSession {
         (self.save)();
     }
 
-    /// Re-centres the selection in the image for the current aspect (D63).
+    /// Re-centres the current selection inside the image without altering its
+    /// width, height, or aspect mode (D63).
     pub fn center(&self) {
-        self.crop
-            .rect
-            .set(CropRect::centered(self.crop.dims, self.crop.aspect.get()));
+        let cur = self.crop.rect.get();
+        let (bw, bh) = self.crop.dims;
+        let centered = CropRect {
+            x: bw.saturating_sub(cur.width) / 2,
+            y: bh.saturating_sub(cur.height) / 2,
+            width: cur.width,
+            height: cur.height,
+        };
+        self.crop.rect.set(centered);
         (self.update_size)();
         self.canvas.queue_draw();
     }

@@ -399,6 +399,17 @@ pub(crate) fn patch_prompt(
             ComfyError::Preset("This preset requires a mask, but none was provided".into())
         })?;
         set_node_input_str(&mut graph, mask_node, "image", mask_name)?;
+        // Sharpr uploads an RGB grayscale mask (white = masked, black = keep).
+        // Force `LoadImageMask` to read `red` so a template left on `alpha`
+        // never silently produces an all-zero mask.
+        if graph
+            .get(mask_node)
+            .and_then(|n| n.get("class_type"))
+            .and_then(Value::as_str)
+            == Some("LoadImageMask")
+        {
+            set_node_input_str(&mut graph, mask_node, "channel", "red")?;
+        }
     }
 
     if preset.randomize_seeds {

@@ -1,9 +1,11 @@
 //! Zero-UI ComfyUI Workbench Bridge controller (D59).
 //!
-//! Discovers API-format presets from `~/.config/sharpr/comfy-workflows/`,
-//! dispatches them on a background thread with live Receipt Line progress and
-//! cancellation, and publishes outputs atomically into the image's Workbench
-//! so `root_watch`, `reconcile`, and the Table Mode Arrived tray handle review.
+//! Discovers API-format presets from `~/.config/sharpr/comfy-workflows/` off
+//! the GTK main thread, dispatches them on a background thread with live
+//! Receipt Line progress and cancellation, validates Workbench roots/symlinks
+//! and disabled folders, and publishes outputs atomically into the image's
+//! Workbench so `root_watch`, `reconcile`, and the Table Mode Arrived tray
+//! handle review.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,14 +14,24 @@ use std::sync::{Arc, Mutex};
 use gtk4::subclass::prelude::ObjectSubclassIsExt;
 use gtk4::{gio, glib, prelude::*};
 
-use crate::comfy::{self, ComfyError, Preset, ProgressEvent};
+use crate::comfy::{self, ComfyError, Preset, ProgressEvent, RunGuard};
+use crate::ui::mask_mode::MaskOp;
 use crate::ui::receipt::{Receipt, ReceiptKey};
 use crate::ui::window::SharprWindow;
 
 use super::WorkPathKind;
 
+/// Mask specification rasterized on the worker thread (never on GTK main).
+pub(crate) struct PendingMask {
+    pub ops: Vec<MaskOp>,
+    pub dims: (u32, u32),
+    pub source_stamp: (u64, i64),
+}
+
 impl SharprWindow {
     pub(super) fn setup_comfy_actions(&self) {
+        self.refresh_comfy_presets_async();
+
         let action =
             gio::SimpleAction::new("run-comfy-preset", Some(&String::static_variant_type()));
         let weak = self.downgrade();
@@ -57,8 +69,40 @@ impl SharprWindow {
         self.add_action(&table_action);
     }
 
-    /// Valid ComfyUI presets for context menus, or empty when the opt-in bridge
-    /// is disabled or no valid presets exist (D58: menus hide unavailable actions).
+    /// Scans `~/.config/sharpr/comfy-workflows/` on a background thread and
+    /// updates the cached preset list without touching disk on GTK.
+    pub(crate) fn refresh_comfy_presets_async(&self) {
+        let enabled = self
+            .imp()
+            .state
+            .borrow()
+            .settings
+            .workbench_bridge_enabled();
+        if !enabled {
+            self.imp().comfy_presets.borrow_mut().clear();
+            return;
+        }
+        let Some(dir) = comfy::presets_dir() else {
+            return;
+        };
+        let (tx, rx) = async_channel::bounded::<Vec<Preset>>(1);
+        std::thread::spawn(move || {
+            let presets: Vec<Preset> = comfy::discover_presets(&dir)
+                .into_iter()
+                .filter_map(Result::ok)
+                .collect();
+            let _ = tx.send_blocking(presets);
+        });
+        let weak = self.downgrade();
+        glib::MainContext::default().spawn_local(async move {
+            let Ok(presets) = rx.recv().await else { return };
+            let Some(win) = weak.upgrade() else { return };
+            *win.imp().comfy_presets.borrow_mut() = presets;
+        });
+    }
+
+    /// Cached ComfyUI presets for context menus (zero disk I/O on GTK), or
+    /// empty when the opt-in bridge is disabled (D58).
     pub(crate) fn comfy_menu_presets(&self) -> Vec<(String, String, bool)> {
         let enabled = self
             .imp()
@@ -69,19 +113,22 @@ impl SharprWindow {
         if !enabled {
             return Vec::new();
         }
-        let Some(dir) = comfy::presets_dir() else {
-            return Vec::new();
-        };
-        comfy::discover_presets(&dir)
-            .into_iter()
-            .filter_map(Result::ok)
-            .map(|p| (p.id, p.label, p.requires_mask))
+        // Keep the cache fresh asynchronously for the next menu open.
+        self.refresh_comfy_presets_async();
+        self.imp()
+            .comfy_presets
+            .borrow()
+            .iter()
+            .map(|p| (p.id.clone(), p.label.clone(), p.requires_mask))
             .collect()
     }
 
     /// Runs a named ComfyUI preset on `source_path`. Mask-requiring presets
     /// open Mask Mode first; others dispatch straight to the LAN server.
     pub(crate) fn request_run_comfy_preset(&self, preset_id: &str, source_path: PathBuf) {
+        if !self.allow_file_paths([source_path.as_path()]) {
+            return;
+        }
         let (enabled, server_url, work_root) = {
             let state = self.imp().state.borrow();
             (
@@ -98,28 +145,40 @@ impl SharprWindow {
             self.show_comfy_notice("Set a ComfyUI server URL in Preferences first");
             return;
         }
-        let Some(dir) = comfy::presets_dir() else {
-            self.show_comfy_notice("Cannot locate ComfyUI presets folder");
-            return;
-        };
-        let preset = comfy::discover_presets(&dir)
-            .into_iter()
-            .filter_map(Result::ok)
-            .find(|p| p.id == preset_id);
+        let preset = self
+            .imp()
+            .comfy_presets
+            .borrow()
+            .iter()
+            .find(|p| p.id == preset_id)
+            .cloned();
         let Some(preset) = preset else {
             self.show_comfy_notice(&format!("ComfyUI preset {preset_id:?} was not found"));
             return;
         };
 
-        let (workbench_dir, workbench_id) =
+        let (workbench_dir, workbench_id, outside_workbench) =
             self.resolve_comfy_workbench_dir(&source_path, &work_root);
 
         if preset.requires_mask {
-            self.open_mask_mode_for_comfy(preset, source_path, workbench_dir, workbench_id);
+            self.open_mask_mode_for_comfy(
+                preset,
+                source_path,
+                workbench_dir,
+                workbench_id,
+                outside_workbench,
+            );
             return;
         }
 
-        self.dispatch_comfy_job(preset, source_path, None, workbench_dir, workbench_id);
+        self.dispatch_comfy_job(
+            preset,
+            source_path,
+            None,
+            workbench_dir,
+            workbench_id,
+            outside_workbench,
+        );
     }
 
     /// Opens Mask Mode (PR 3) so the user draws a box/brush mask before dispatch.
@@ -129,30 +188,50 @@ impl SharprWindow {
         source_path: PathBuf,
         workbench_dir: PathBuf,
         workbench_id: Option<i64>,
+        outside_workbench: bool,
     ) {
-        crate::ui::mask_mode::start(self, preset, source_path, workbench_dir, workbench_id);
+        crate::ui::mask_mode::start(
+            self,
+            preset,
+            source_path,
+            workbench_dir,
+            workbench_id,
+            outside_workbench,
+        );
     }
 
     pub(crate) fn dispatch_comfy_job(
         &self,
         preset: Preset,
         source_path: PathBuf,
-        mask_luma: Option<(Vec<u8>, u32, u32)>,
+        pending_mask: Option<PendingMask>,
         workbench_dir: PathBuf,
         workbench_id: Option<i64>,
+        outside_workbench: bool,
     ) {
-        let server_url = self.imp().state.borrow().settings.workbench_bridge_url();
+        if !self.allow_file_paths([source_path.as_path()]) {
+            return;
+        }
+        let (server_url, scope, index, disabled) = {
+            let st = self.imp().state.borrow();
+            (
+                st.settings.workbench_bridge_url(),
+                self.workbench_scope(),
+                st.library_index.clone(),
+                st.disabled_folders.clone(),
+            )
+        };
         let label = preset.label.clone();
         let subfolder = preset.output_subfolder.clone();
 
-        let status = Arc::new(Mutex::new(format!("ComfyUI · {label} · Uploading…")));
+        let status = Arc::new(Mutex::new(format!("ComfyUI · {label} · Preparing…")));
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_btn = cancel.clone();
         let status_poll = status.clone();
 
         let progress_guard = self.imp().receipt_line.borrow().as_ref().map(|line| {
             line.progress(
-                &format!("ComfyUI · {label} · Uploading…"),
+                &format!("ComfyUI · {label} · Preparing…"),
                 move || {
                     cancel_btn.store(true, Ordering::Relaxed);
                 },
@@ -160,51 +239,77 @@ impl SharprWindow {
             )
         });
 
-        let (tx, rx) = async_channel::bounded::<Result<PathBuf, ComfyError>>(1);
+        let (tx, rx) = async_channel::bounded::<Result<(PathBuf, Option<i64>), ComfyError>>(1);
         let status_worker = status.clone();
         let label_worker = label.clone();
         std::thread::spawn(move || {
-            let mask_ref = mask_luma
-                .as_ref()
-                .map(|(bytes, w, h)| (bytes.as_slice(), *w, *h));
-            let res = comfy::run_preset(
-                &server_url,
-                &preset,
-                &source_path,
-                mask_ref,
-                &workbench_dir,
-                &cancel,
-                |ev| {
-                    let msg = match ev {
-                        ProgressEvent::Uploading => {
-                            format!("ComfyUI · {label_worker} · Uploading…")
+            let outcome = (|| -> Result<(PathBuf, Option<i64>), ComfyError> {
+                // Validate Workbench root, symlinks, library root, and disabled
+                // folders, and record origin when run outside a Workbench.
+                let (_, ensured_id) = crate::workbench::ensure_bridge_output_dir(
+                    &scope,
+                    index.as_deref(),
+                    &workbench_dir,
+                    &preset.output_subfolder,
+                    outside_workbench.then_some(source_path.as_path()),
+                )
+                .map_err(ComfyError::Io)?;
+
+                let (mask_luma, expected_stamp) = if let Some(pm) = pending_mask {
+                    let bytes = crate::ui::mask_mode::rasterize_mask(&pm.ops, pm.dims.0, pm.dims.1);
+                    (Some((bytes, pm.dims.0, pm.dims.1)), Some(pm.source_stamp))
+                } else {
+                    (None, None)
+                };
+                let mask_ref = mask_luma
+                    .as_ref()
+                    .map(|(bytes, w, h)| (bytes.as_slice(), *w, *h));
+                let guard = RunGuard {
+                    disabled_folders: disabled,
+                    expected_stamp,
+                };
+                let output = comfy::run_preset_guarded(
+                    &server_url,
+                    &preset,
+                    &source_path,
+                    mask_ref,
+                    &workbench_dir,
+                    &guard,
+                    &cancel,
+                    |ev| {
+                        let msg = match ev {
+                            ProgressEvent::Uploading => {
+                                format!("ComfyUI · {label_worker} · Uploading…")
+                            }
+                            ProgressEvent::Queued { .. } => {
+                                format!("ComfyUI · {label_worker} · Queued…")
+                            }
+                            ProgressEvent::Executing { .. } => {
+                                format!("ComfyUI · {label_worker} · Running…")
+                            }
+                            ProgressEvent::Step { value, max, .. } => {
+                                let pct =
+                                    ((u64::from(value) * 100) / u64::from(max.max(1))).min(100);
+                                format!("ComfyUI · {label_worker} · {value}/{max} ({pct}%)")
+                            }
+                            ProgressEvent::Downloading => {
+                                format!("ComfyUI · {label_worker} · Downloading…")
+                            }
+                            ProgressEvent::Stitching => {
+                                format!("ComfyUI · {label_worker} · Stitching 4K…")
+                            }
+                            ProgressEvent::Finished { .. } => {
+                                format!("ComfyUI · {label_worker} · Done")
+                            }
+                        };
+                        if let Ok(mut g) = status_worker.lock() {
+                            *g = msg;
                         }
-                        ProgressEvent::Queued { .. } => {
-                            format!("ComfyUI · {label_worker} · Queued…")
-                        }
-                        ProgressEvent::Executing { .. } => {
-                            format!("ComfyUI · {label_worker} · Running…")
-                        }
-                        ProgressEvent::Step { value, max, .. } => {
-                            let pct = ((u64::from(value) * 100) / u64::from(max.max(1))).min(100);
-                            format!("ComfyUI · {label_worker} · {value}/{max} ({pct}%)")
-                        }
-                        ProgressEvent::Downloading => {
-                            format!("ComfyUI · {label_worker} · Downloading…")
-                        }
-                        ProgressEvent::Stitching => {
-                            format!("ComfyUI · {label_worker} · Stitching 4K…")
-                        }
-                        ProgressEvent::Finished { .. } => {
-                            format!("ComfyUI · {label_worker} · Done")
-                        }
-                    };
-                    if let Ok(mut guard) = status_worker.lock() {
-                        *guard = msg;
-                    }
-                },
-            );
-            let _ = tx.send_blocking(res);
+                    },
+                )?;
+                Ok((output, workbench_id.or(ensured_id)))
+            })();
+            let _ = tx.send_blocking(outcome);
         });
 
         let weak = self.downgrade();
@@ -213,7 +318,7 @@ impl SharprWindow {
             drop(progress_guard);
             let Some(win) = weak.upgrade() else { return };
             match outcome {
-                Ok(Ok(output)) => {
+                Ok(Ok((output, resolved_wb_id))) => {
                     win.refresh_workbenches();
                     let name = output
                         .file_name()
@@ -221,7 +326,7 @@ impl SharprWindow {
                         .unwrap_or("output.png");
                     let receipt = Receipt::new(&format!("Saved {name} in {subfolder}/"));
                     receipt.set_timeout(8);
-                    if let Some(id) = workbench_id {
+                    if let Some(id) = resolved_wb_id {
                         let win_open = win.downgrade();
                         receipt.add_action("Open", Some(ReceiptKey::Open), move || {
                             if let Some(w) = win_open.upgrade() {
@@ -254,10 +359,10 @@ impl SharprWindow {
         &self,
         source_path: &Path,
         work_root: &Path,
-    ) -> (PathBuf, Option<i64>) {
+    ) -> (PathBuf, Option<i64>, bool) {
         if let WorkPathKind::InWorkbench(id) = self.work_path_kind(source_path) {
             if let Some(dir) = self.workbench_folder_for_id(id) {
-                return (dir, Some(id));
+                return (dir, Some(id), false);
             }
         }
         let stem = source_path
@@ -267,7 +372,7 @@ impl SharprWindow {
             .unwrap_or("workbench");
         let dir = work_root.join(stem);
         let id = self.workbench_at_folder(&dir).map(|wb| wb.id);
-        (dir, id)
+        (dir, id, true)
     }
 
     fn show_comfy_notice(&self, message: &str) {

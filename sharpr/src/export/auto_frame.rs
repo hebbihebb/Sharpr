@@ -52,14 +52,6 @@ pub fn suggest_slide_rgba(rgba: &[u8], width: u32, height: u32, aspect: (u32, u3
     for y in 0..h {
         let ym1 = y.saturating_sub(1);
         let yp1 = (y + 1).min(h - 1);
-        // Gentle upper-third preference on vertical slides so heads/subjects
-        // in portraits are favoured over empty foregrounds.
-        let v_prior = if slide_vertical {
-            let yn = y as f64 / (h - 1).max(1) as f64;
-            1.0 + 0.12 * (1.0 - (yn - 0.36).abs()).max(0.0)
-        } else {
-            1.0
-        };
         for x in 0..w {
             let xm1 = x.saturating_sub(1);
             let xp1 = (x + 1).min(w - 1);
@@ -81,7 +73,7 @@ pub fn suggest_slide_rgba(rgba: &[u8], width: u32, height: u32, aspect: (u32, u3
             let db = f32::from(rgba[idx + 2]) / 255.0 - mean_b;
             let color_dist = (dr * dr + dg * dg + db * db).sqrt();
 
-            let energy = f64::from(0.70 * grad + 0.30 * color_dist) * v_prior;
+            let energy = f64::from(0.75 * grad + 0.25 * color_dist);
             let bin = if slide_vertical { y } else { x };
             profile[bin] += energy;
             total_energy += energy;
@@ -109,9 +101,12 @@ pub fn suggest_slide_rgba(rgba: &[u8], width: u32, height: u32, aspect: (u32, u3
         prefix[i + 1] = prefix[i] + e;
     }
     let mean_line = (total_energy / axis_len as f64).max(1e-9);
+    let center_start = slack / 2;
+    let center_interior = (prefix[center_start + win] - prefix[center_start]) / total_energy;
 
-    let mut best_start = slack / 2;
+    let mut best_start = center_start;
     let mut best_score = f64::NEG_INFINITY;
+    let mut best_interior = center_interior;
     for start in 0..=slack {
         let end = start + win;
         let interior = (prefix[end] - prefix[start]) / total_energy;
@@ -122,7 +117,15 @@ pub fn suggest_slide_rgba(rgba: &[u8], width: u32, height: u32, aspect: (u32, u3
         if score > best_score {
             best_score = score;
             best_start = start;
+            best_interior = interior;
         }
+    }
+
+    // Only depart from dead centre when moving the window captures a genuinely
+    // localized subject (+6% of total saliency over centred); smooth gradients
+    // and uniform textures stay centred.
+    if best_interior - center_interior < 0.06 {
+        return 0.5;
     }
 
     (best_start as f64 / slack as f64).clamp(0.0, 1.0)
@@ -192,5 +195,18 @@ mod tests {
 
         let exact = vec![128u8; 160 * 90 * 4];
         assert!((suggest_slide_rgba(&exact, 160, 90, (16, 9)) - 0.5).abs() < 1e-6);
+
+        // Smooth linear gradient (no localized subject) stays dead centre.
+        let (w, h) = (160u32, 120u32);
+        let mut grad = vec![255u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                grad[idx] = x as u8;
+                grad[idx + 1] = y as u8;
+                grad[idx + 2] = 150;
+            }
+        }
+        assert!((suggest_slide_rgba(&grad, w, h, (16, 9)) - 0.5).abs() < 1e-6);
     }
 }

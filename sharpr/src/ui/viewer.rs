@@ -1361,10 +1361,9 @@ impl ViewerPane {
         imp.load_gen.set(load_gen);
         imp.full_size.set(None);
         imp.full_res_requested.set(false);
-        imp.guide_manual.set(None);
         imp.guide_auto_slide.set(0.5);
         *imp.current_path.borrow_mut() = Some(path.clone());
-        if imp.guide_on.get() {
+        if imp.guide_on.get() && imp.guide_manual.get().is_none() {
             self.refresh_guide_auto_slide();
         }
         imp.metadata_chip.clear();

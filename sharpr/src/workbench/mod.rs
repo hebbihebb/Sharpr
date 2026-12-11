@@ -375,3 +375,61 @@ pub fn create_subfolder(
     dir.verify(&mounts)?;
     Ok(path)
 }
+
+/// Validates and creates `<workbench_dir>/<subfolder>` under `scope` using the
+/// full symlink, local-mount, library-root, and disabled-folder checks. When
+/// `source_outside` is given, registers the Workbench and records its advisory
+/// origin so Send Home works cleanly without moving the original up front.
+pub fn ensure_bridge_output_dir(
+    scope: &Scope,
+    index: Option<&LibraryIndex>,
+    workbench_dir: &Path,
+    subfolder: &str,
+    source_outside: Option<&Path>,
+) -> Result<(PathBuf, Option<i64>), String> {
+    let mounts = Mounts::read().map_err(text)?;
+    let work_dir = scope
+        .work_root(&mounts, true)?
+        .ok_or_else(|| "Work folder is unavailable".to_string())?;
+    if workbench_dir.parent() != Some(scope.root.as_path()) {
+        return Err("Target Workbench must live directly inside the Work folder".into());
+    }
+    let wb_name = workbench_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "Invalid Workbench folder name".to_string())?;
+    let wb_name = folder_name(wb_name)?;
+    let sub_name = folder_name(subfolder)?;
+
+    scope.library_root(workbench_dir)?;
+    let (wb_dir, _) = ensure_child(&work_dir, Path::new(wb_name)).map_err(text)?;
+    wb_dir.verify(&mounts)?;
+
+    let out_path = workbench_dir.join(sub_name);
+    scope.library_root(&out_path)?;
+    let (sub_dir, _) = ensure_child(&wb_dir, Path::new(sub_name)).map_err(text)?;
+    sub_dir.verify(&mounts)?;
+
+    let folder = wb_dir.folder().map_err(text)?;
+    let workbench_id = if let Some(idx) = index {
+        let wb = idx.register_workbench(&scope.root, &folder).map_err(text)?;
+        if let Some(src) = source_outside {
+            if let Some(origin_folder) = src.parent() {
+                let fp = std::fs::metadata(src)
+                    .ok()
+                    .and_then(|m| {
+                        let (size, mtime) = crate::fingerprint::file_stamp(&m);
+                        idx.fresh_fingerprint(src, size, mtime).ok().flatten()
+                    })
+                    .or_else(|| crate::fingerprint::hash_file(src).ok())
+                    .unwrap_or_default();
+                let _ = idx.record_bridge_origin(wb.id, src, origin_folder, &fp);
+            }
+        }
+        Some(wb.id)
+    } else {
+        None
+    };
+
+    Ok((out_path, workbench_id))
+}

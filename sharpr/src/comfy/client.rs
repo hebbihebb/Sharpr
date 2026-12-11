@@ -277,7 +277,28 @@ pub(crate) fn http_request(
 
     let mut raw = Vec::new();
     let mut buf = [0u8; 32 * 1024];
+    let mut headers_end: Option<usize> = None;
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    let mut status = 0u16;
+
     loop {
+        if let Some(split) = headers_end {
+            let body_raw = &raw[split + 4..];
+            if chunked {
+                if let Some(body) = try_decode_chunked_complete(body_raw)? {
+                    return Ok(HttpResponse { status, body });
+                }
+            } else if let Some(expected_len) = content_length {
+                if body_raw.len() >= expected_len {
+                    return Ok(HttpResponse {
+                        status,
+                        body: body_raw[..expected_len].to_vec(),
+                    });
+                }
+            }
+        }
+
         let now = Instant::now();
         if now >= deadline {
             return Err(ComfyError::Unreachable(
@@ -287,7 +308,22 @@ pub(crate) fn http_request(
         let _ = stream.set_read_timeout(Some(deadline.saturating_duration_since(now)));
         match stream.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if headers_end.is_none() {
+                    if let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let parsed = parse_http_headers(&raw[..split])?;
+                        status = parsed.status;
+                        content_length = parsed.content_length;
+                        chunked = parsed.chunked;
+                        headers_end = Some(split);
+                    } else if raw.len() > 64 * 1024 {
+                        return Err(ComfyError::Protocol(
+                            "ComfyUI HTTP response headers exceeded 64 KiB".into(),
+                        ));
+                    }
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
                 return Err(ComfyError::Unreachable(format!(
@@ -297,16 +333,39 @@ pub(crate) fn http_request(
         }
     }
 
-    parse_http_response(&raw)
-}
-
-fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, ComfyError> {
-    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+    let Some(split) = headers_end else {
         return Err(ComfyError::Protocol(
             "Malformed HTTP response from ComfyUI (missing header terminator)".into(),
         ));
     };
-    let head_str = String::from_utf8_lossy(&raw[..split]);
+    let body_raw = &raw[split + 4..];
+    let body = if chunked {
+        try_decode_chunked_complete(body_raw)?.ok_or_else(|| {
+            ComfyError::Protocol("Truncated chunked HTTP response from ComfyUI".into())
+        })?
+    } else if let Some(expected_len) = content_length {
+        if body_raw.len() < expected_len {
+            return Err(ComfyError::Protocol(format!(
+                "Truncated HTTP body from ComfyUI (got {} of {expected_len} bytes)",
+                body_raw.len()
+            )));
+        }
+        body_raw[..expected_len].to_vec()
+    } else {
+        body_raw.to_vec()
+    };
+
+    Ok(HttpResponse { status, body })
+}
+
+struct ParsedHeaders {
+    status: u16,
+    content_length: Option<usize>,
+    chunked: bool,
+}
+
+fn parse_http_headers(header_bytes: &[u8]) -> Result<ParsedHeaders, ComfyError> {
+    let head_str = String::from_utf8_lossy(header_bytes);
     let mut lines = head_str.split("\r\n");
     let status_line = lines.next().unwrap_or_default();
     let status = status_line
@@ -318,32 +377,38 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, ComfyError> {
         })?;
 
     let mut chunked = false;
+    let mut content_length = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("transfer-encoding")
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("transfer-encoding")
                 && v.to_ascii_lowercase().contains("chunked")
             {
                 chunked = true;
+            } else if key.eq_ignore_ascii_case("content-length") {
+                if let Ok(len) = v.trim().parse::<usize>() {
+                    content_length = Some(len);
+                }
             }
         }
     }
 
-    let body_raw = &raw[split + 4..];
-    let body = if chunked {
-        decode_chunked(body_raw)?
-    } else {
-        body_raw.to_vec()
-    };
-
-    Ok(HttpResponse { status, body })
+    Ok(ParsedHeaders {
+        status,
+        content_length,
+        chunked,
+    })
 }
 
-fn decode_chunked(input: &[u8]) -> Result<Vec<u8>, ComfyError> {
+/// Decodes an HTTP/1.1 chunked body, returning `Ok(None)` if more bytes are
+/// still needed, `Ok(Some(body))` once the terminal `0\r\n` + trailer end
+/// (`\r\n`) arrives, or `Err` on malformed framing.
+fn try_decode_chunked_complete(input: &[u8]) -> Result<Option<Vec<u8>>, ComfyError> {
     let mut out = Vec::new();
     let mut pos = 0;
-    while pos < input.len() {
+    loop {
         let Some(rel) = input[pos..].windows(2).position(|w| w == b"\r\n") else {
-            return Err(ComfyError::Protocol("Truncated chunked HTTP body".into()));
+            return Ok(None);
         };
         let len_line = std::str::from_utf8(&input[pos..pos + rel])
             .map_err(|_| ComfyError::Protocol("Invalid chunk size encoding".into()))?;
@@ -352,18 +417,25 @@ fn decode_chunked(input: &[u8]) -> Result<Vec<u8>, ComfyError> {
             .map_err(|_| ComfyError::Protocol(format!("Invalid chunk size {len_hex:?}")))?;
         pos += rel + 2;
         if size == 0 {
-            break;
+            // Terminal chunk must end with an empty trailer line (`\r\n`) or
+            // trailer headers followed by `\r\n\r\n`.
+            let rest = &input[pos..];
+            if rest.starts_with(b"\r\n") || rest.windows(4).any(|w| w == b"\r\n\r\n") {
+                return Ok(Some(out));
+            }
+            return Ok(None);
         }
-        if pos + size > input.len() {
-            return Err(ComfyError::Protocol("Truncated chunk payload".into()));
+        if pos + size + 2 > input.len() {
+            return Ok(None);
+        }
+        if &input[pos + size..pos + size + 2] != b"\r\n" {
+            return Err(ComfyError::Protocol(
+                "Malformed chunk terminator in HTTP response".into(),
+            ));
         }
         out.extend_from_slice(&input[pos..pos + size]);
-        pos += size;
-        if input.get(pos..pos + 2) == Some(b"\r\n") {
-            pos += 2;
-        }
+        pos += size + 2;
     }
-    Ok(out)
 }
 
 pub(crate) fn get_json(endpoint: &Endpoint, path_suffix: &str) -> Result<Value, ComfyError> {

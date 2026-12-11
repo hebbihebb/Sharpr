@@ -56,35 +56,6 @@ pub fn run_pass(
     }
     let cached = index.cached_fingerprints().map_err(|e| e.to_string())?;
     let done = index.details().map_err(|e| e.to_string())?;
-    // Sibling lightweight thumbnail pass for bars/borders & brightness (D63):
-    // ~0.1 ms per cached thumbnail, yielding immediately to visible thumbnails.
-    if let Ok(done_looks) = index.looks() {
-        let mut seen_look: HashSet<String> = HashSet::new();
-        for path in &paths {
-            if canceled() {
-                return Err("Measuring canceled".into());
-            }
-            if busy() {
-                break;
-            }
-            let Ok(metadata) = std::fs::metadata(path) else {
-                continue;
-            };
-            let stamp = crate::fingerprint::file_stamp(&metadata);
-            let Some((size, mtime, hash)) = cached.get(path.to_string_lossy().as_ref()) else {
-                continue;
-            };
-            if (*size, *mtime) != stamp
-                || done_looks.contains_key(hash)
-                || !seen_look.insert(hash.clone())
-            {
-                continue;
-            }
-            if let Some(look) = crate::look_metrics::measure_path(path) {
-                let _ = index.store_look(hash, &look);
-            }
-        }
-    }
     let mut state = Progress {
         running: true,
         ..Default::default()
@@ -161,6 +132,41 @@ pub fn run_pass(
             state.per_second = Some(measured_now as f64 / seconds);
         }
         progress(state);
+    }
+    // Lightweight cached-thumbnail pass for bars/borders & brightness (D63):
+    // runs AFTER Real Detail so it never delays detail indexing, never triggers
+    // full decodes, yields to visible thumbnails, and rechecks the file stamp
+    // before writing under a fingerprint.
+    if !canceled() && !busy() {
+        if let Ok(done_looks) = index.looks() {
+            let mut seen_look: HashSet<String> = HashSet::new();
+            for path in &paths {
+                if canceled() || busy() {
+                    break;
+                }
+                let Ok(metadata) = std::fs::metadata(path) else {
+                    continue;
+                };
+                let stamp = crate::fingerprint::file_stamp(&metadata);
+                let Some((size, mtime, hash)) = cached.get(path.to_string_lossy().as_ref()) else {
+                    continue;
+                };
+                if (*size, *mtime) != stamp
+                    || done_looks.contains_key(hash)
+                    || !seen_look.insert(hash.clone())
+                {
+                    continue;
+                }
+                if let Some(look) = crate::look_metrics::measure_cached_only(path) {
+                    let unchanged = std::fs::metadata(path)
+                        .ok()
+                        .is_some_and(|m| crate::fingerprint::file_stamp(&m) == stamp);
+                    if unchanged {
+                        let _ = index.store_look(hash, &look);
+                    }
+                }
+            }
+        }
     }
     state.running = false;
     Ok(state)

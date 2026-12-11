@@ -486,6 +486,21 @@ impl LibraryIndex {
         rows.collect()
     }
 
+    /// Cached OKLab brightness sort keys (`0..=10_000`) by file path for folder
+    /// opening when `SortField::Brightness` is active (D63).
+    pub fn brightness_sort_keys(&self) -> rusqlite::Result<HashMap<String, u32>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT f.path, CAST(ROUND(MIN(1.0, MAX(0.0, l.brightness_mean)) * 10000.0) AS INTEGER)
+             FROM file_fingerprints f JOIN image_look l ON l.fingerprint = f.hash
+             WHERE l.version = ?1",
+        )?;
+        let rows = stmt.query_map(params![crate::look_metrics::VERSION], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
+        })?;
+        rows.collect()
+    }
+
     /// The real-detail estimate for one fingerprint, if measured.
     pub fn detail_of(&self, fingerprint: &str) -> rusqlite::Result<Option<crate::detail::Stored>> {
         let row = self

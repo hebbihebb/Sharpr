@@ -154,16 +154,31 @@ pub fn measure_rgba(rgba: &[u8], width: u32, height: u32) -> Option<ImageLook> {
     })
 }
 
+/// Strictly cached-thumbnail path: never triggers a full image decode on the
+/// browse worker or ahead of Real Detail indexing.
+pub fn measure_cached_only(path: &Path) -> Option<ImageLook> {
+    let (rgba, w, h) = crate::thumbnails::worker::load_cached_rgba(path)?;
+    measure_rgba(&rgba, w, h)
+}
+
 /// Fast path: measures from the cached 160 px thumbnail when available, falling
 /// back to a small oriented decode only when uncached.
 pub fn measure_path(path: &Path) -> Option<ImageLook> {
-    if let Some((rgba, w, h)) = crate::thumbnails::worker::load_cached_rgba(path) {
-        return measure_rgba(&rgba, w, h);
+    if let Some(look) = measure_cached_only(path) {
+        return Some(look);
     }
     let img = crate::export::decode_oriented(path).ok()?;
     let thumb = img.thumbnail(160, 160).to_rgba8();
     let (w, h) = thumb.dimensions();
     measure_rgba(thumb.as_raw(), w, h)
+}
+
+/// Refines a thumbnail-detected border content frame on the full-resolution
+/// oriented image so Crop-to-Content trims bars to exact full-resolution pixels.
+pub fn refine_content_frame_full(img: &image::DynamicImage) -> Option<(f64, f64, f64, f64)> {
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    measure_rgba(rgba.as_raw(), w, h)?.content_frame()
 }
 
 fn line_stats_row(rgba: &[u8], w: usize, y: usize) -> ([f32; 3], f32) {

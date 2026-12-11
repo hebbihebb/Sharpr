@@ -1302,18 +1302,24 @@ impl SharprWindow {
                                 if let Some(cached_look) = look_map.get(h).copied() {
                                     Some(cached_look)
                                 } else if let Some(measured) =
-                                    crate::look_metrics::measure_path(&path)
+                                    crate::look_metrics::measure_cached_only(&path)
                                 {
-                                    if let Some(idx) = index.as_ref() {
-                                        let _ = idx.store_look(h, &measured);
+                                    let unchanged =
+                                        std::fs::metadata(&path).ok().is_some_and(|m| {
+                                            crate::fingerprint::file_stamp(&m) == stamp
+                                        });
+                                    if unchanged {
+                                        if let Some(idx) = index.as_ref() {
+                                            let _ = idx.store_look(h, &measured);
+                                        }
+                                        look_map.insert(h.clone(), measured);
                                     }
-                                    look_map.insert(h.clone(), measured);
                                     Some(measured)
                                 } else {
                                     None
                                 }
                             } else {
-                                crate::look_metrics::measure_path(&path)
+                                crate::look_metrics::measure_cached_only(&path)
                             }
                         } else {
                             None
@@ -1406,6 +1412,7 @@ impl SharprWindow {
                             raw,
                             &stamps,
                             &fingerprints,
+                            &disabled,
                             searcher.as_ref(),
                             &superseded,
                             &rejected,
@@ -1653,6 +1660,7 @@ fn similar_result(
     raw: Vec<RawImageEntry>,
     stamps: &[(u64, i64)],
     fingerprints: &std::collections::HashMap<String, (u64, i64, String)>,
+    disabled: &[PathBuf],
     searcher: Option<&crate::visual_search::search::Searcher>,
     superseded: &dyn Fn() -> bool,
     rejected: &dyn Fn(&Path) -> bool,
@@ -1679,6 +1687,7 @@ fn similar_result(
         raw,
         stamps,
         fingerprints,
+        disabled,
         searcher,
         superseded,
         rejected,
@@ -1856,6 +1865,7 @@ fn similar_result_multi(
     raw: Vec<RawImageEntry>,
     stamps: &[(u64, i64)],
     fingerprints: &std::collections::HashMap<String, (u64, i64, String)>,
+    disabled: &[PathBuf],
     searcher: Option<&crate::visual_search::search::Searcher>,
     superseded: &dyn Fn() -> bool,
     rejected: &dyn Fn(&Path) -> bool,
@@ -1911,6 +1921,7 @@ fn similar_result_multi(
     let seed_pairs: Vec<(PathBuf, String)> = target
         .seeds
         .iter()
+        .filter(|p| !disabled.iter().any(|d| p.starts_with(d)))
         .filter_map(|p| {
             let m = std::fs::metadata(p).ok()?;
             let fp = current(p, crate::fingerprint::file_stamp(&m))?;
@@ -1939,45 +1950,52 @@ fn similar_result_multi(
     };
 
     let mut listed = Vec::new();
-    let mut non_version_rank = 0usize;
+    let mut ranks: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for neighbour in ranked {
         if superseded() {
             return Err(crate::visual_search::search::SUPERSEDED.into());
         }
-        let keep = match level {
-            Level::Similar => true,
-            Level::Exact => {
-                let nvec = vectors.get(&neighbour.fingerprint);
-                seed_cutoffs.iter().any(|(sp, sfp, _)| {
-                    let s = nvec
-                        .and_then(|nv| {
-                            vectors
-                                .get(sfp)
-                                .map(|sv| crate::visual_search::similarity(sv, nv))
-                        })
-                        .unwrap_or(0.0);
-                    crate::copies::version_of(
-                        (sp, sfp),
-                        (&neighbour.path, &neighbour.fingerprint),
-                        s,
-                        &readers,
-                    )
-                })
-            }
-            Level::Close => {
-                let nvec = vectors.get(&neighbour.fingerprint);
-                let stands_out = seed_cutoffs.iter().any(|(_, sfp, cutoff)| {
-                    nvec.and_then(|nv| {
+        let nvec = vectors.get(&neighbour.fingerprint);
+        let is_version = matches!(level, Level::Exact | Level::Close)
+            && seed_cutoffs.iter().any(|(sp, sfp, _)| {
+                let s = nvec
+                    .and_then(|nv| {
                         vectors
                             .get(sfp)
-                            .map(|sv| crate::visual_search::similarity(sv, nv) >= *cutoff)
+                            .map(|sv| crate::visual_search::similarity(sv, nv))
                     })
-                    .unwrap_or(false)
-                });
-                let close =
-                    non_version_rank < crate::visual_search::similar::CLOSE_AT_LEAST || stands_out;
-                non_version_rank += 1;
-                close
+                    .unwrap_or(0.0);
+                crate::copies::version_of(
+                    (sp, sfp),
+                    (&neighbour.path, &neighbour.fingerprint),
+                    s,
+                    &readers,
+                )
+            });
+        // Versions take no rank, and identical fingerprints share one rank
+        // slot just like single-image Show Similar.
+        let rank = (!is_version).then(|| {
+            let next = ranks.len();
+            *ranks.entry(neighbour.fingerprint.clone()).or_insert(next)
+        });
+        let keep = match level {
+            Level::Similar => true,
+            Level::Exact => is_version,
+            Level::Close => {
+                if is_version {
+                    true
+                } else {
+                    let stands_out = seed_cutoffs.iter().any(|(_, sfp, cutoff)| {
+                        nvec.and_then(|nv| {
+                            vectors
+                                .get(sfp)
+                                .map(|sv| crate::visual_search::similarity(sv, nv) >= *cutoff)
+                        })
+                        .unwrap_or(false)
+                    });
+                    rank.unwrap_or(usize::MAX) < crate::visual_search::similar::CLOSE_AT_LEAST
+                        || stands_out
+                }
             }
         };
         if keep {
@@ -2032,9 +2050,15 @@ fn compute_vector_sort_ranks(
         }
         _ => return std::collections::HashMap::new(),
     };
+    // Leave unindexed images absent (`None`) so SortRow's comparator always
+    // places unindexed rows last in both ascending and descending orders.
     let mut ranks = std::collections::HashMap::with_capacity(ordered.len());
-    for (rank, idx) in ordered.into_iter().enumerate() {
-        ranks.insert(raw[idx].path.clone(), rank as u32);
+    let mut rank = 0u32;
+    for idx in ordered {
+        if vec_for(&raw[idx], stamps[idx]).is_some() {
+            ranks.insert(raw[idx].path.clone(), rank);
+            rank += 1;
+        }
     }
     ranks
 }

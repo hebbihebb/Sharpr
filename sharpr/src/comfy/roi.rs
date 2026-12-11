@@ -80,17 +80,18 @@ pub fn compute_roi(
 
     let want_w = (mask_w + 2 * pad).max(min_side);
     let want_h = (mask_h + 2 * pad).max(min_side);
-    let max_img_w = ((img_w / mult) * mult).max(img_w.min(mult));
-    let max_img_h = ((img_h / mult) * mult).max(img_h.min(mult));
 
-    let rw = round_up_mult(want_w, mult).min(max_img_w).min(img_w);
-    let rh = round_up_mult(want_h, mult).min(max_img_h).min(img_h);
+    // Never shrink ROI below `mask_w`/`mask_h` on non-64-multiple image edges:
+    // keep the full needed ROI inside `img_w × img_h`, and pad up to a multiple
+    // of 64 only in the model buffer sent to ComfyUI.
+    let rw = round_up_mult(want_w, mult).min(img_w);
+    let rh = round_up_mult(want_h, mult).min(img_h);
 
     let x0 = cx.saturating_sub(rw / 2).min(img_w.saturating_sub(rw));
     let y0 = cy.saturating_sub(rh / 2).min(img_h.saturating_sub(rh));
 
     let (model_width, model_height) = if rw <= max_side && rh <= max_side {
-        (rw, rh)
+        (round_up_mult(rw, mult), round_up_mult(rh, mult))
     } else {
         let scale = (f64::from(max_side) / f64::from(rw.max(rh))).min(1.0);
         let mw = round_down_mult((f64::from(rw) * scale).round() as u32, mult).max(mult);
@@ -139,6 +140,24 @@ pub fn extract_roi_pair(
 
     if roi.is_native_scale() {
         (img_crop, mask_crop)
+    } else if roi.model_width >= roi.width && roi.model_height >= roi.height {
+        // Edge-pad right/bottom to the next multiple of 64 at 1:1 native scale.
+        let mut img_pad = RgbImage::new(roi.model_width, roi.model_height);
+        let mut mask_pad = RgbImage::new(roi.model_width, roi.model_height);
+        for y in 0..roi.model_height {
+            let sy = y.min(roi.height - 1);
+            for x in 0..roi.model_width {
+                let sx = x.min(roi.width - 1);
+                img_pad.put_pixel(x, y, *img_crop.get_pixel(sx, sy));
+                let m = if x < roi.width && y < roi.height {
+                    *mask_crop.get_pixel(x, y)
+                } else {
+                    Rgb([0, 0, 0])
+                };
+                mask_pad.put_pixel(x, y, m);
+            }
+        }
+        (img_pad, mask_pad)
     } else {
         let img_res = image::imageops::resize(
             &img_crop,
@@ -171,13 +190,22 @@ pub fn stitch_roi_seamless(
     feather_px: u32,
 ) -> RgbImage {
     let mut out = full_rgb.clone();
-    let resized_inp;
+    let adjusted_inp;
     let inp_ref = if inpainted_roi.width() == roi.width && inpainted_roi.height() == roi.height {
         inpainted_roi
+    } else if inpainted_roi.width() == roi.model_width
+        && inpainted_roi.height() == roi.model_height
+        && roi.model_width >= roi.width
+        && roi.model_height >= roi.height
+    {
+        // Crop back the right/bottom 64-multiple edge pad at 1:1 native scale.
+        adjusted_inp =
+            image::imageops::crop_imm(inpainted_roi, 0, 0, roi.width, roi.height).to_image();
+        &adjusted_inp
     } else {
-        resized_inp =
+        adjusted_inp =
             image::imageops::resize(inpainted_roi, roi.width, roi.height, FilterType::Lanczos3);
-        &resized_inp
+        &adjusted_inp
     };
 
     let w = roi.width as usize;

@@ -86,9 +86,46 @@ pub fn test_connection(server_url: &str) -> Result<ServerInfo, ComfyError> {
 }
 
 /// Requests immediate cancellation of a queued or running ComfyUI prompt.
-pub fn cancel_remote(endpoint: &Endpoint, prompt_id: &str) {
+/// Only interrupts active execution if our prompt was actually running, and
+/// passes `prompt_id` so another user's ComfyUI job is never aborted.
+pub fn cancel_remote(endpoint: &Endpoint, prompt_id: &str, was_executing: bool) {
     let _ = client::post_json(endpoint, "/queue", &json!({ "delete": [prompt_id] }));
-    let _ = client::post_json(endpoint, "/interrupt", &json!({}));
+    if was_executing {
+        let _ = client::post_json(endpoint, "/interrupt", &json!({ "prompt_id": prompt_id }));
+    }
+}
+
+/// Optional safety guard checked before upload and right before publish.
+#[derive(Debug, Default, Clone)]
+pub struct RunGuard {
+    pub disabled_folders: Vec<PathBuf>,
+    pub expected_stamp: Option<(u64, i64)>,
+}
+
+impl RunGuard {
+    fn check_not_disabled(&self, path: &Path) -> Result<(), ComfyError> {
+        if self.disabled_folders.iter().any(|d| path.starts_with(d)) {
+            return Err(ComfyError::Io(format!(
+                "Folder is disabled: {}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_source_stamp(&self, source: &Path) -> Result<(), ComfyError> {
+        let Some(expected) = self.expected_stamp else {
+            return Ok(());
+        };
+        let meta = std::fs::metadata(source)
+            .map_err(|e| ComfyError::Io(format!("Cannot inspect {}: {e}", source.display())))?;
+        if crate::fingerprint::file_stamp(&meta) != expected {
+            return Err(ComfyError::Io(
+                "Source image changed on disk since Mask Mode opened; run cancelled".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Dispatches `source_path` (and optional full-resolution grayscale `mask_luma`)
@@ -96,6 +133,7 @@ pub fn cancel_remote(endpoint: &Endpoint, prompt_id: &str) {
 /// into `<workbench_dir>/<preset.output_subfolder>/` via `export::Pending`.
 ///
 /// Originals are strictly read-only and never modified.
+#[cfg(test)]
 pub fn run_preset(
     server_url: &str,
     preset: &Preset,
@@ -103,12 +141,38 @@ pub fn run_preset(
     mask_luma: Option<(&[u8], u32, u32)>,
     workbench_dir: &Path,
     cancel: &Arc<AtomicBool>,
+    on_progress: impl FnMut(ProgressEvent),
+) -> Result<PathBuf, ComfyError> {
+    run_preset_guarded(
+        server_url,
+        preset,
+        source_path,
+        mask_luma,
+        workbench_dir,
+        &RunGuard::default(),
+        cancel,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_preset_guarded(
+    server_url: &str,
+    preset: &Preset,
+    source_path: &Path,
+    mask_luma: Option<(&[u8], u32, u32)>,
+    workbench_dir: &Path,
+    guard: &RunGuard,
+    cancel: &Arc<AtomicBool>,
     mut on_progress: impl FnMut(ProgressEvent),
 ) -> Result<PathBuf, ComfyError> {
     let endpoint = Endpoint::parse_lan(server_url)?;
     if cancel.load(Ordering::Relaxed) {
         return Err(ComfyError::Cancelled);
     }
+    guard.check_not_disabled(source_path)?;
+    guard.check_not_disabled(workbench_dir)?;
+    guard.check_source_stamp(source_path)?;
 
     on_progress(ProgressEvent::Uploading);
 
@@ -119,7 +183,7 @@ pub fn run_preset(
         .filter(|s| !s.is_empty())
         .unwrap_or("image");
 
-    let (full_rgb_for_stitch, roi_box, uploaded_image, uploaded_mask) = match preset.mode {
+    let (full_decoded_for_stitch, roi_box, uploaded_image, uploaded_mask) = match preset.mode {
         PresetMode::FullImage => {
             let img_bytes = prepare_upload_png_bytes(source_path)?;
             let up_img = client::upload_image_png(
@@ -154,14 +218,14 @@ pub fn run_preset(
             let decoded = decode_oriented(source_path).map_err(|e| {
                 ComfyError::Io(format!("Failed decoding {}: {e}", source_path.display()))
             })?;
-            let full_rgb = decoded.to_rgb8();
-            if full_rgb.width() != mw || full_rgb.height() != mh {
+            if decoded.width() != mw || decoded.height() != mh {
                 return Err(ComfyError::Preset(format!(
                     "Mask size ({mw}x{mh}) does not match image size ({}x{})",
-                    full_rgb.width(),
-                    full_rgb.height()
+                    decoded.width(),
+                    decoded.height()
                 )));
             }
+            let full_rgb = decoded.to_rgb8();
             let rbox = roi::compute_roi(m_bytes, mw, mh, preset.roi_pad, preset.roi_max_side)?;
             let (roi_img, roi_mask) = roi::extract_roi_pair(&full_rgb, m_bytes, rbox);
             let roi_png = encode_rgb_png(&roi_img)?;
@@ -176,7 +240,7 @@ pub fn run_preset(
                 &format!("sharpr_{token}_{stem}_mask.png"),
                 &mask_png,
             )?;
-            (Some(full_rgb), Some(rbox), up_img, Some(up_mask))
+            (Some((decoded, full_rgb)), Some(rbox), up_img, Some(up_mask))
         }
     };
 
@@ -212,16 +276,28 @@ pub fn run_preset(
     });
 
     // Stream execution events until our prompt_id completes (`executing` with node == null).
+    // Also capture ComfyUI `SaveImageWebsocket` binary image frames (8-byte header + image).
+    let mut saw_executing = false;
+    let mut ws_output_image: Option<Vec<u8>> = None;
     loop {
-        let msg = match socket.recv_text(cancel, WS_IDLE_TIMEOUT) {
-            Ok(Some(m)) => m,
+        let msg = match socket.recv_message(cancel, WS_IDLE_TIMEOUT) {
+            Ok(Some(ws::WsMessage::Text(m))) => m,
+            Ok(Some(ws::WsMessage::Binary(bin))) => {
+                if saw_executing && bin.len() > 8 {
+                    let ev_kind = u32::from_be_bytes([bin[0], bin[1], bin[2], bin[3]]);
+                    if ev_kind == 1 {
+                        ws_output_image = Some(bin[8..].to_vec());
+                    }
+                }
+                continue;
+            }
             Ok(None) => {
                 return Err(ComfyError::Unreachable(
                     "ComfyUI closed WebSocket before job finished".into(),
                 ));
             }
             Err(ComfyError::Cancelled) => {
-                cancel_remote(&endpoint, &prompt_id);
+                cancel_remote(&endpoint, &prompt_id, saw_executing);
                 return Err(ComfyError::Cancelled);
             }
             Err(e) => return Err(e),
@@ -238,6 +314,9 @@ pub fn run_preset(
 
         match ev_type {
             "progress" if ev_pid == Some(prompt_id.as_str()) || ev_pid.is_none() => {
+                if ev_pid == Some(prompt_id.as_str()) {
+                    saw_executing = true;
+                }
                 if let Some(d) = data {
                     let value = d.get("value").and_then(Value::as_u64).unwrap_or(0) as u32;
                     let max = d.get("max").and_then(Value::as_u64).unwrap_or(0) as u32;
@@ -255,9 +334,12 @@ pub fn run_preset(
                 let node = data.and_then(|d| d.get("node")).and_then(Value::as_str);
                 match node {
                     None => break,
-                    Some(n) => on_progress(ProgressEvent::Executing {
-                        node: n.to_string(),
-                    }),
+                    Some(n) => {
+                        saw_executing = true;
+                        on_progress(ProgressEvent::Executing {
+                            node: n.to_string(),
+                        });
+                    }
                 }
             }
             "execution_error" if ev_pid == Some(prompt_id.as_str()) => {
@@ -279,10 +361,17 @@ pub fn run_preset(
     }
 
     on_progress(ProgressEvent::Downloading);
-    let img_bytes = fetch_output_image(&endpoint, &prompt_id, &preset.bindings.output_node)?;
+    let img_bytes = match fetch_output_image(&endpoint, &prompt_id, &preset.bindings.output_node) {
+        Ok(bytes) => bytes,
+        Err(err) => ws_output_image.ok_or(err)?,
+    };
 
-    let final_png_bytes = match (preset.mode, full_rgb_for_stitch, roi_box) {
-        (PresetMode::RoiInpaint, Some(full_rgb), Some(rbox)) => {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ComfyError::Cancelled);
+    }
+
+    let final_png_bytes = match (preset.mode, full_decoded_for_stitch, roi_box) {
+        (PresetMode::RoiInpaint, Some((decoded, full_rgb)), Some(rbox)) => {
             on_progress(ProgressEvent::Stitching);
             let roi_out = image::load_from_memory(&img_bytes)
                 .map_err(|e| {
@@ -292,16 +381,50 @@ pub fn run_preset(
             let (m_bytes, _, _) = mask_luma.expect("checked above");
             let stitched =
                 roi::stitch_roi_seamless(&full_rgb, &roi_out, m_bytes, rbox, preset.feather_px);
-            let dyn_img = DynamicImage::ImageRgb8(stitched);
+            let dyn_img = if decoded.color().has_alpha() {
+                let mut rgba = decoded.to_rgba8();
+                for (y, row) in stitched.rows().enumerate() {
+                    for (x, rgb) in row.enumerate() {
+                        let px = rgba.get_pixel_mut(x as u32, y as u32);
+                        px.0[0] = rgb.0[0];
+                        px.0[1] = rgb.0[1];
+                        px.0[2] = rgb.0[2];
+                    }
+                }
+                DynamicImage::ImageRgba8(rgba)
+            } else {
+                DynamicImage::ImageRgb8(stitched)
+            };
             // Reuse Sharpr's D47 PNG encoder to preserve source ICC/cICP/gamma chunks!
             OutputFormat::Png
                 .encode(source_path, &dyn_img, true, 100)
-                .unwrap_or_else(|_| encode_rgb_png(dyn_img.as_rgb8().unwrap()).unwrap_or_default())
+                .map_err(|e| ComfyError::Io(format!("Failed encoding stitched PNG: {e}")))?
         }
-        _ => img_bytes,
+        _ => {
+            // Validate output image bytes; if ComfyUI returned non-PNG (e.g. JPEG/WebP),
+            // decode and re-encode cleanly as PNG so the `.png` extension is honest.
+            if img_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                image::load_from_memory_with_format(&img_bytes, ImageFormat::Png).map_err(|e| {
+                    ComfyError::Protocol(format!("Corrupt PNG output from ComfyUI: {e}"))
+                })?;
+                img_bytes
+            } else {
+                let decoded = image::load_from_memory(&img_bytes).map_err(|e| {
+                    ComfyError::Protocol(format!("Invalid output image from ComfyUI: {e}"))
+                })?;
+                OutputFormat::Png
+                    .encode(source_path, &decoded, true, 100)
+                    .map_err(|e| ComfyError::Io(format!("Failed encoding output PNG: {e}")))?
+            }
+        }
     };
 
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ComfyError::Cancelled);
+    }
+
     let dest_dir = workbench_dir.join(&preset.output_subfolder);
+    guard.check_not_disabled(&dest_dir)?;
     std::fs::create_dir_all(&dest_dir)
         .map_err(|e| ComfyError::Io(format!("Cannot create {}: {e}", dest_dir.display())))?;
 

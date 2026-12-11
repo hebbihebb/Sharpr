@@ -100,6 +100,7 @@ impl SharprWindow {
         let Some(index) = index else {
             return;
         };
+        let gen = self.imp().inline_search_generation.get();
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
             let paths = crate::buckets::view(&index, bucket_id, &roots, &disabled)
@@ -111,6 +112,16 @@ impl SharprWindow {
         glib::MainContext::default().spawn_local(async move {
             let Ok(paths) = rx.recv().await else { return };
             let Some(win) = weak.upgrade() else { return };
+            if win.imp().inline_search_generation.get() != gen
+                || file_actions_blocked(win.upcast_ref())
+            {
+                return;
+            }
+            let disabled = win.imp().state.borrow().disabled_folders.clone();
+            let paths: Vec<PathBuf> = paths
+                .into_iter()
+                .filter(|p| !disabled.iter().any(|d| p.starts_with(d)))
+                .collect();
             if paths.is_empty() {
                 win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                     "{bucket_name} has no visible images to match"

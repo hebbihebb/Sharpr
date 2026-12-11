@@ -13,6 +13,13 @@ use std::time::{Duration, Instant};
 use super::client::{random_u64, ComfyError, Endpoint, CONNECT_TIMEOUT};
 
 const POLL_TIMEOUT: Duration = Duration::from_millis(250);
+const MAX_WS_TEXT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_WS_BINARY_BYTES: usize = 128 * 1024 * 1024;
+
+pub(crate) enum WsMessage {
+    Text(String),
+    Binary(Vec<u8>),
+}
 
 pub(crate) struct MiniWs {
     stream: TcpStream,
@@ -66,12 +73,33 @@ impl MiniWs {
             buf.extend_from_slice(&tmp[..n]);
         };
 
-        let status_line = String::from_utf8_lossy(&buf[..header_end]);
-        let first_line = status_line.lines().next().unwrap_or_default();
+        let head_str = String::from_utf8_lossy(&buf[..header_end]);
+        let mut lines = head_str.split("\r\n");
+        let first_line = lines.next().unwrap_or_default();
         if !first_line.contains(" 101 ") {
             return Err(ComfyError::Protocol(format!(
                 "ComfyUI rejected WebSocket upgrade: {first_line}"
             )));
+        }
+        let mut has_upgrade = false;
+        let mut has_connection = false;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("upgrade")
+                    && v.to_ascii_lowercase().contains("websocket")
+                {
+                    has_upgrade = true;
+                } else if k.trim().eq_ignore_ascii_case("connection")
+                    && v.to_ascii_lowercase().contains("upgrade")
+                {
+                    has_connection = true;
+                }
+            }
+        }
+        if !has_upgrade || !has_connection {
+            return Err(ComfyError::Protocol(
+                "ComfyUI WebSocket upgrade response missing Upgrade/Connection headers".into(),
+            ));
         }
 
         let rest = buf.split_off(header_end + 4);
@@ -79,17 +107,16 @@ impl MiniWs {
         Ok(Self { stream, buf: rest })
     }
 
-    /// Reads the next complete UTF-8 text message, ignoring binary preview
-    /// frames and answering Ping frames automatically. Returns `Ok(None)` on a
-    /// clean close frame, or `Err(ComfyError::Cancelled)` if `cancel` becomes
-    /// true while waiting.
-    pub(crate) fn recv_text(
+    /// Reads the next complete WebSocket text or binary message, answering Ping
+    /// frames automatically. Returns `Ok(None)` on a clean close frame, or
+    /// `Err(ComfyError::Cancelled)` if `cancel` becomes true while waiting.
+    pub(crate) fn recv_message(
         &mut self,
         cancel: &AtomicBool,
         idle_timeout: Duration,
-    ) -> Result<Option<String>, ComfyError> {
+    ) -> Result<Option<WsMessage>, ComfyError> {
         let mut assembled: Vec<u8> = Vec::new();
-        let mut assembling_text = false;
+        let mut assembling_opcode: Option<u8> = None;
         let mut last_activity = Instant::now();
 
         loop {
@@ -104,6 +131,11 @@ impl MiniWs {
             let opcode = hdr[0] & 0x0f;
             let masked = (hdr[1] & 0x80) != 0;
             let mut len = u64::from(hdr[1] & 0x7f);
+            if opcode >= 0x8 && (!fin || len > 125) {
+                return Err(ComfyError::Protocol(
+                    "Invalid WebSocket control frame (fragmented or > 125 bytes)".into(),
+                ));
+            }
             if len == 126 {
                 let Some(ext) =
                     self.read_exact_poll(2, cancel, &mut last_activity, idle_timeout)?
@@ -121,8 +153,12 @@ impl MiniWs {
                     ext[0], ext[1], ext[2], ext[3], ext[4], ext[5], ext[6], ext[7],
                 ]);
             }
-            // Cap single frame at 32 MiB to prevent unbounded allocation.
-            if len > 32 * 1024 * 1024 {
+            let limit = match opcode {
+                0x2 => MAX_WS_BINARY_BYTES,
+                0x0 if assembling_opcode == Some(0x2) => MAX_WS_BINARY_BYTES,
+                _ => MAX_WS_TEXT_BYTES,
+            };
+            if len > limit as u64 {
                 return Err(ComfyError::Protocol(format!(
                     "WebSocket frame too large ({len} bytes)"
                 )));
@@ -153,43 +189,62 @@ impl MiniWs {
 
             match opcode {
                 0x1 => {
-                    // Text frame
-                    if fin && !assembling_text {
-                        return Ok(Some(String::from_utf8_lossy(&payload).into_owned()));
+                    if fin && assembling_opcode.is_none() {
+                        return Ok(Some(WsMessage::Text(
+                            String::from_utf8_lossy(&payload).into_owned(),
+                        )));
                     }
                     assembled.clear();
                     assembled.extend_from_slice(&payload);
-                    assembling_text = true;
+                    assembling_opcode = Some(0x1);
                     if fin {
-                        return Ok(Some(String::from_utf8_lossy(&assembled).into_owned()));
-                    }
-                }
-                0x0 => {
-                    // Continuation frame
-                    if assembling_text {
-                        assembled.extend_from_slice(&payload);
-                        if fin {
-                            return Ok(Some(String::from_utf8_lossy(&assembled).into_owned()));
-                        }
+                        return Ok(Some(WsMessage::Text(
+                            String::from_utf8_lossy(&assembled).into_owned(),
+                        )));
                     }
                 }
                 0x2 => {
-                    // Binary preview frame from ComfyUI — ignore
-                    assembling_text = false;
+                    if fin && assembling_opcode.is_none() {
+                        return Ok(Some(WsMessage::Binary(payload)));
+                    }
                     assembled.clear();
+                    assembled.extend_from_slice(&payload);
+                    assembling_opcode = Some(0x2);
+                    if fin {
+                        return Ok(Some(WsMessage::Binary(std::mem::take(&mut assembled))));
+                    }
+                }
+                0x0 => {
+                    if let Some(op) = assembling_opcode {
+                        let cap = if op == 0x2 {
+                            MAX_WS_BINARY_BYTES
+                        } else {
+                            MAX_WS_TEXT_BYTES
+                        };
+                        if assembled.len().saturating_add(payload.len()) > cap {
+                            return Err(ComfyError::Protocol(
+                                "Fragmented WebSocket message exceeded size limit".into(),
+                            ));
+                        }
+                        assembled.extend_from_slice(&payload);
+                        if fin {
+                            let data = std::mem::take(&mut assembled);
+                            return Ok(Some(if op == 0x2 {
+                                WsMessage::Binary(data)
+                            } else {
+                                WsMessage::Text(String::from_utf8_lossy(&data).into_owned())
+                            }));
+                        }
+                    }
                 }
                 0x8 => {
-                    // Close frame
                     let _ = self.send_masked_frame(0x8, &[]);
                     return Ok(None);
                 }
                 0x9 => {
-                    // Ping -> Pong
                     let _ = self.send_masked_frame(0xA, &payload);
                 }
-                0xA => {
-                    // Pong -> ignore
-                }
+                0xA => {}
                 other => {
                     return Err(ComfyError::Protocol(format!(
                         "Unsupported WebSocket opcode 0x{other:x}"
