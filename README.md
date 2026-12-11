@@ -1,35 +1,39 @@
 # Sharpr
 
-A fast, private image library for Linux, for finding, curating, and preparing wallpaper-grade images from large, messy collections. Built with Rust, GTK4, and Libadwaita.
+A fast, offline image library and curation instrument for Linux — for finding, sorting, judging, and preparing wallpaper-grade images from large, messy collections. Built with Rust, GTK4, and SQLite.
 
-![Sharpr in dark mode: the folder sidebar, the filmstrip, and the image viewer](./screenshot.webp)
+![Sharpr: the library sidebar, filmstrip, and image viewer](./screenshot.webp)
 
-Sharpr is for people with thousands of downloaded images, generated artwork, and photos, whose file names are meaningless and whose metadata can't be trusted. You browse real folders, describe what you're looking for in plain words, and keep the good ones in hand-picked buckets. Everything runs on your own computer.
+Sharpr is built for collections of thousands of downloaded images, generated artwork, and photos whose filenames are meaningless and whose metadata can't be trusted. You browse real folders, search by describing what an image shows, organize candidates in content-fingerprinted buckets or on a spatial sorting table, round-trip edits through external tools with Workbenches, and export clean copies — all privately on your own machine.
 
 ## What It Does
 
-- **Browse folders quickly.** Choose one library folder; its subfolders appear in the sidebar. The filmstrip and viewer stay responsive in folders of thousands of images, with a wide scroll handle for jumping through them. Thumbnails load visible-first in the background, and very large images open without freezing.
-- **Find images by describing them.** Type `woman on a sofa`, `dark mountain landscape`, or `watercolor`, and Sharpr ranks images by what they show, not by their names. It runs the EmbeddingGemma 2 model locally through [llama.cpp](https://github.com/ggml-org/llama.cpp).
-- **Filter by typing.** Words such as `4k`, `below 4k`, `png`, `jxl`, `16:9`, `portrait`, or `landscape` become removable chips: `mountains 4k png 16:9` finds 4K PNG mountains in 16:9. Search covers the current folder or bucket, with a switch for the whole library.
-- **Keep images in buckets.** Buckets are hand-picked groups, nested if you like, and they never move or copy your files. Ctrl+Shift+B adds to the last bucket again. Crop, export and Duplicate put each original and its copy in an Edits bucket, so you can compare them wherever the copy was saved. Rename and Move carry bucket membership and legacy tags to the new path. A bucket also remembers each image by its content, so it keeps it after the file is moved or renamed outside Sharpr.
-- **Compare** two or more images, two at a time: side by side, a draggable split, or A/B flip, with zoom and pan locked together and a row of candidate thumbnails. Keep the better one with the arrow keys until the best is left; the survivors stay selected.
-- **Prepare wallpapers.** Crop a copy or batch-export a selection as PNG by default, with WebP and Original format choices. Export can fit within a size such as 3840×2160, only shrinking larger images, and runs in the background. Every copy is a new, uniquely named file.
-- **Clean up copies.** Find exact copies, and resized or converted copies of the same picture (crops and variants are left alone), keep the highest resolution, and move the rest to the trash after you confirm.
-- **View** JPEG, PNG, WebP, JPEG XL, GIF, TIFF, and BMP, with zoom, fullscreen, and a corner readout that expands into file details and EXIF on hover. The large image has the same right-click menu as the filmstrip. Copy to Clipboard prepares the image in the background and reports decoding errors.
+- **Fast multi-root browsing.** Point Sharpr at one or more library root folders (each colour-coded in the sidebar) and disable any subfolder you want excluded from scans, search, and indexing. Visible thumbnails decode first under a bounded memory window so huge folders stay responsive and scrollbar jumps fill immediately without blank rows. Adjacent images prefetch in parallel through sandboxed `glycin` loaders so stepping through 4K/8K wallpapers feels instant.
+- **Offline visual search & typed filters.** Start typing anywhere (or press `Ctrl+F`) to search by content — `mountains at dusk`, `woman on a sofa`, `watercolor` — powered locally by EmbeddingGemma 2 through [llama.cpp](https://github.com/ggml-org/llama.cpp). Recognised filter words (`4k`, `below 4k`, `png`, `jxl`, `16:9`, `portrait`, `landscape`, `upscaled`) turn into removable chips, and `-` excludes matches (`tower -water`, `-png`, `-16:9`, `-work`). Search covers the current folder or bucket first, with a switch for the whole library, and reports index coverage and match strength honestly.
+- **Show Similar.** Press `Ctrl+Shift+S` on any image to find **Exact** versions (copies, resizes, conversions, crops, edits), **Close** series (bursts and visual variants), or **Similar** images across the current view or the whole library using stored vectors only.
+- **Content-fingerprinted buckets.** Hand-picked, nestable groups (with parent inheritance) that never move or copy your files. `Ctrl+Shift+B` repeats the last bucket. Membership follows each image's content fingerprint (`XXH3-128`), so reorganising or renaming files in your file manager doesn't break your buckets. Crops, exports, and duplicates made outside Work are automatically grouped with their originals under an **Edits** bucket (configurable in Preferences).
+- **Workbenches for external tools.** Keep active editing or upscaling projects in real folders under `~/Pictures/Work/`. **Send to Work** (`Ctrl+Shift+W`) moves originals into a Workbench's `originals/` folder while remembering where they came from. Workbenches watch the disk live as external tools drop files into subfolders (`upscaled/`, `rejected/`, etc.). **Send Home** (`Ctrl+Shift+P`) moves your chosen winner back to its origin folder (optionally under the original's name while keeping the original safely in `originals/`), moves bucket membership along with it, notifies Wallslæd over the local session bus if running (`Relink`), and supports full Undo.
+- **Table Mode & Peek.** Press `Alt+T` to open any folder, bucket, Workbench, search, or selection on a zoomable, pannable dark sorting canvas. Lasso cards (`Shift+drag`), stack them into piles (`G`), **Auto-Group** loose cards by visual similarity (`A`, with optional pile-only suggested names), fold/unfold piles (`C`), **Save Pile as Bucket** (`Ctrl+B` on a pile head), and place newly arrived files from the **Arrived** tray. Whole Workbenches persist their canvas layout automatically; other views keep a session board. Press `Space` on any card for **Peek** — full-resolution inspection at Fit, 100%, 200%, or 400%.
+- **Pairwise Compare.** Select 2–50 images and press `Ctrl+Shift+C` to compare two at a time in **Side by Side**, draggable **Split**, or **Flip** (`Space`) mode with locked zoom/pan and a candidate thumbnail strip. Keep the winner with `←` / `→` (`Ctrl+Z` undoes) until the best remain selected, without touching any files.
+- **Real detail, duplicate cleanup & upgrade replacement.**
+  - **Real detail:** In the background, Sharpr estimates how much detail an image actually holds (`Real detail ≈ 1920×1080 · looks upscaled`). Type `4k upscaled` to spot fake 4K images, or sort by Real Detail.
+  - **Find Copies…:** Finds exact copies plus resized or converted copies of the same picture (leaving crops and variants alone), marks the highest resolution to keep, lets you Compare groups, and moves checked extras to the system trash with confirmation and Undo.
+  - **Replace Originals:** Right-click a folder or bucket of external upscales in the sidebar to match each upgrade against its original, review every pair in Compare (`R` Replace, `S` Skip, `B` Keep Both), and swap them into place on confirmation with buckets, Wallslæd `Relink`, trash, and Undo.
+- **16:9 Guide, Crop Copy & parallel Batch Export.** Toggle a movable, resizable **16:9 Guide** (`Ctrl+G`) over the viewer, then open **Crop Copy** (`Ctrl+Shift+G`) with full zoom/pan starting from the guide. **Export** (`Ctrl+E`) runs 4-way in parallel with optional **Fit Within** downscaling (never upscaling). Both default to **PNG** (preserving 8/16-bit depth and compatible ICC profiles), with explicit **WebP** (lossless or lossy) and **Original** format choices.
+- **Broad format support & quiet darkroom UI.** Views JPEG, PNG, WebP, JPEG XL, AVIF, HEIC/HEIF, GIF, TIFF, BMP, and ICO. Dark-only neutral canvas with a hover-to-expand Info readout (`Ctrl+I`), extension-safe Rename (`F2`), a monospace **Receipt Line** at the foot of the viewer with live `Undo` (`Ctrl+Z`) and `Open` (`Ctrl+Shift+O`), and a searchable, mode-aware **Keys Sheet** (`Ctrl+?`).
 
-## Why It Works Well
+## Guarantees
 
-- **Search that understands pictures.** In a blind test of 30 real queries across subjects, styles, moods, and people, 85–88% of the top 20 results were relevant, and 95% of the top 5. Each search takes about 15 ms. The status line under the search box says how strong the matches are and how much of the library is indexed, so "no good match" never passes for a real result.
-- **Fast on a graphics card.** With a GPU, a library of 6,000 images is indexed in about 20 minutes, about 17 times faster than on the processor, and with the same results. Without one, indexing runs on the processor in the background at the lowest priority. Either way, it resumes where it stopped.
-- **Private by design.** Sharpr makes no network connections. The model runs in a local process that only Sharpr can reach. Sharpr never downloads anything; you install the model files yourself.
-- **Your files stay yours.** Sharpr never modifies, re-encodes, renames, or moves an original image on its own. Copies are new files that never overwrite anything, and deleting only moves files to the system trash, with Undo. Your folders remain the source of truth.
-- **Your curation survives.** Bucket membership follows each image's content fingerprint, so reorganising folders in your file manager doesn't break your buckets. Files that can't be found are counted, never dropped. First-time bucket upgrades run in the background with a verified backup.
+- **Private and offline.** Sharpr makes no network calls and never downloads models. Visual search runs `llama-server` as a managed local child process bound to loopback only, from files you install yourself.
+- **Originals are never modified.** Every crop, export, or duplicate creates a new, uniquely named file and never overwrites an existing one. Deleting only moves files to the system trash on explicit action, with Undo.
+- **Folders remain the source of truth.** Caches, thumbnails, real-detail estimates, and visual vectors are rebuildable; your files and folders stay ordinary files on disk.
 
 ## Requirements
 
-- Linux with GTK 4.16+, Libadwaita 1.8+ and Pango 1.56+ (GNOME 50 or a current Fedora). The Flatpak targets the GNOME 50 runtime.
-- For visual search: the EmbeddingGemma 2 GGUF files (Q8_0 model and multimodal projector) and a `llama-server` build. A Vulkan build of `llama-server` enables GPU indexing.
-- A minimum window size of 1024 × 600.
+- Linux with GTK 4.16+, Libadwaita 1.8+, and Pango 1.56+ (GNOME 50 or current Fedora). The Flatpak targets the GNOME 50 runtime.
+- Rust 1.94+ (`sharpr/rust-toolchain.toml` pins `1.100.1` for native development).
+- Optional, for visual search: the EmbeddingGemma 2 GGUF files (`Q8_0` model + multimodal projector) and a `llama-server` build (Vulkan build enables GPU indexing).
+- Minimum window size: 1024 × 600.
 
 ## Building
 
@@ -54,11 +58,11 @@ bash build-flatpak.sh                # builds with bounded memory, then installs
 flatpak run io.github.hebbihebb.Sharpr
 ```
 
-This needs the GNOME 50 SDK and the Rust stable SDK extension. The Flatpak builds its own `llama-server` from pinned source, a processor build and a Vulkan build for GPU indexing, and Sharpr always runs it offline. Commit before syncing: the build uses HEAD only.
+Requires the GNOME 50 Platform/SDK and matching `rust-stable` SDK extension. The Flatpak builds its own CPU and Vulkan `llama-server` binaries from pinned source and always runs offline. Commit before syncing: `sync-flatpak-source.sh` exports `HEAD`.
 
 ## Setting Up Visual Search
 
-Sharpr looks for the model in `~/.local/share/sharpr-models/embeddinggemma-2/`. The install script copies the files there and verifies each one:
+Sharpr looks for the model in `~/.local/share/sharpr-models/embeddinggemma-2/`. The helper script copies and verifies the files:
 
 ```bash
 python3 tools/install-visual-search-model.py \
@@ -68,37 +72,40 @@ python3 tools/install-visual-search-model.py \
 ```
 
 - `--models` holds `embeddinggemma-2-Q8_0.gguf` and `mmproj-embeddinggemma-2-Q8_0.gguf`.
-- `--runtime` and `--gpu-runtime` hold a `llama-server` binary with its `lib*.so*` files, such as the processor and Vulkan builds from the llama.cpp releases.
+- `--runtime` and `--gpu-runtime` hold a `llama-server` binary with its `lib*.so*` libraries (from llama.cpp releases).
 
-Indexing then starts on its own. Main Menu → Library → Library Overview shows its progress; Preferences → Library → Use Graphics Card turns GPU indexing off. Until the model is installed, search matches file names.
+Indexing starts automatically in the background at the lowest priority and resumes across restarts (Preferences → Use Graphics Card toggles GPU indexing; Main Menu → Library → Library Overview shows progress). Until the model is installed, search matches filenames and filter chips.
 
 ## Keyboard Shortcuts
 
+Press **`Ctrl+?`** anywhere to open the searchable, mode-aware Keys Sheet. Highlights:
+
 | Shortcut | Action |
 | --- | --- |
-| Start typing, or Ctrl+F | Search |
-| Alt+← / Alt+→ | Previous / next image |
-| Ctrl+B | Add the selection to a bucket |
-| Ctrl+Shift+B | Add to the last bucket again |
-| Ctrl+Shift+C | Compare the selection |
-| Ctrl+A | Select all images shown |
-| Ctrl+E | Export the selection |
-| Ctrl+I | Image info |
-| Shift+F10 or Menu | Image menu: copies, Compare, file actions |
-| Scroll / Ctrl+0 | Zoom at the pointer / fit the image |
-| F2 | Rename |
-| Delete | Move the selection to the trash |
-| F9 | Toggle the library sidebar |
-| Double-click or F11 | Fullscreen presentation; Escape exits after closing Info |
-| Ctrl+? | All shortcuts |
+| Start typing, or `Ctrl+F` | Search & typed filter chips (`4k`, `png`, `16:9`, `upscaled`, `-word`) |
+| `Alt+←` / `Alt+→` | Previous / next image |
+| `Scroll` / `Ctrl+0` | Zoom at pointer / fit to viewer |
+| `Alt+T` | Open Table Mode (sorting canvas) |
+| `Space` (on Table / Compare) | Peek full-res card / Flip Compare pair |
+| `Ctrl+Shift+C` | Compare selection (2–50 images) |
+| `Ctrl+B` / `Ctrl+Shift+B` | Add to bucket / add to last bucket again |
+| `Ctrl+Shift+S` | Show Similar |
+| `Ctrl+Shift+W` / `Ctrl+Shift+P` | Send to Work / Send Home (in Workbench) |
+| `Ctrl+Shift+O` | Open image's or receipt's Workbench |
+| `Ctrl+G` / `Ctrl+Shift+G` | Toggle 16:9 guide / Crop Copy |
+| `Ctrl+E` | Batch Export selection |
+| `Ctrl+I` | Pin Info readout |
+| `Ctrl+Z` | Undo active receipt line (Browse) or layout change (Table) |
+| `F2` / `Delete` | Rename (extension-safe) / Move to trash |
+| `F9` / `F11` / `Esc` | Toggle sidebar / Fullscreen / Back out |
 
 ## Where Your Data Lives
 
 | What | Where |
 | --- | --- |
-| Library index, buckets, and fingerprints | `~/.local/share/sharpr/library-index.sqlite` |
-| Visual search index (safe to delete; it rebuilds) | `~/.local/share/sharpr/visual-search.sqlite` |
-| Model files | `~/.local/share/sharpr-models/` |
+| Library index, buckets, fingerprints, Workbench links & layouts | `~/.local/share/sharpr/library-index.sqlite` |
+| Visual search index (rebuildable) | `~/.local/share/sharpr/visual-search.sqlite` |
+| Visual search model files | `~/.local/share/sharpr-models/` |
 | Settings | GSettings, `io.github.hebbihebb.Sharpr` |
 | Thumbnails and logs | `~/.cache/sharpr/` |
 
