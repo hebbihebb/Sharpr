@@ -9667,7 +9667,7 @@ fn keys_sheet_follows_the_mode_filters_and_gives_focus_back() {
     assert_eq!(app.windows().len(), 1);
     let groups = crate::ui::keys_sheet::shown_groups(card.upcast_ref());
     assert_eq!(&groups[..3], ["MODES", "BROWSE", "WORK"]);
-    assert_eq!(groups.len(), 8);
+    assert_eq!(groups.len(), crate::ui::keys::Group::ALL.len());
     let all_rows = crate::ui::keys_sheet::shown_rows(card.upcast_ref());
     assert_eq!(all_rows, crate::ui::keys::KEYS.len());
     let filter = find_widgets::<gtk4::Entry>(card.upcast_ref()).remove(0);
@@ -10810,5 +10810,113 @@ fn d58_final_screenshots() {
     resize(1920, 1080);
     shot("04-send-home-sheet");
     window.close_sheet();
+    window.close();
+}
+
+/// A bucket moved under another shows its images there too; moved back out
+/// it stands alone, and deleting a parent takes its sub-buckets. No image
+/// file changes.
+#[test]
+#[ignore = "requires isolated GSettings/data directories and a graphical session"]
+fn nested_buckets_move_in_and_out_and_delete_with_their_parent() {
+    let (root, window) = phase4_window("nested-buckets", 2);
+    let files = [root.join("0.png"), root.join("1.png")];
+    let originals = files.each_ref().map(|path| std::fs::read(path).unwrap());
+    let index = window.app_state().borrow().library_index.clone().unwrap();
+    let find = |name: &str| {
+        index
+            .list_collections()
+            .unwrap()
+            .into_iter()
+            .find(|bucket| bucket.name == name)
+    };
+    let shown = |id: i64| {
+        let mut paths = crate::buckets::view(&index, id, std::slice::from_ref(&root), &[])
+            .unwrap()
+            .paths;
+        paths.sort();
+        paths
+    };
+    for (name, path) in [("Places", &files[0]), ("Iceland", &files[1])] {
+        window.create_collection_with_paths(name.into(), Vec::new(), vec![path.clone()]);
+        pump_until(|| find(name).is_some_and(|bucket| !shown(bucket.id).is_empty()));
+    }
+    let (places, iceland) = (find("Places").unwrap().id, find("Iceland").unwrap().id);
+    assert_eq!(shown(places), files[..1]);
+
+    window.reparent_collection(iceland, Some(places));
+    pump_until(|| find("Iceland").unwrap().parent_id == Some(places));
+    assert_eq!(shown(places), files, "the parent shows both");
+    assert_eq!(shown(iceland), files[1..]);
+
+    // A bucket can't go inside its own sub-bucket.
+    assert!(crate::buckets::reparent_bucket(&index, places, Some(iceland)).is_err());
+
+    window.reparent_collection(iceland, None);
+    pump_until(|| find("Iceland").unwrap().parent_id.is_none());
+    assert_eq!(shown(places), files[..1]);
+
+    window.reparent_collection(iceland, Some(places));
+    pump_until(|| find("Iceland").unwrap().parent_id == Some(places));
+    index.delete_collection(places).unwrap();
+    assert!(find("Places").is_none() && find("Iceland").is_none());
+    for (path, bytes) in files.iter().zip(&originals) {
+        assert_eq!(&std::fs::read(path).unwrap(), bytes);
+    }
+    window.close();
+}
+
+/// Mask Mode answers its own keys, the Keys Sheet knows about it, Run needs
+/// a mask, and leaving it changes nothing on disk.
+#[test]
+#[ignore = "requires isolated GSettings/data directories and a graphical session"]
+fn mask_mode_keys_and_cancel_leave_the_original_alone() {
+    use crate::ui::keys::Mode;
+    let (root, window) = phase4_window("mask-mode", 1);
+    let source = root.join("0.png");
+    let original = std::fs::read(&source).unwrap();
+    let workflow = isolated_fixture("mask-preset").with_extension("json");
+    std::fs::write(
+        &workflow,
+        r#"{
+            "1": {"class_type": "LoadImage", "inputs": {"image": "x.png"},
+                  "_meta": {"title": "SHARPR_INPUT"}},
+            "2": {"class_type": "LoadImageMask", "inputs": {"image": "m.png", "channel": "red"},
+                  "_meta": {"title": "SHARPR_MASK"}},
+            "3": {"class_type": "SaveImage", "inputs": {"images": ["1", 0], "filename_prefix": "x"},
+                  "_meta": {"title": "SHARPR_OUTPUT"}}
+        }"#,
+    )
+    .unwrap();
+    let preset = crate::comfy::preset::load_preset(&workflow).unwrap();
+    assert!(preset.requires_mask);
+    let viewer = window.imp_viewer().unwrap();
+    pump_until(|| viewer.current_path().as_ref() == Some(&source));
+    assert_eq!(window.keys_mode(), Mode::Browse);
+    window.open_mask_mode_for_comfy(preset, source.clone(), root.join("Work"), None, true);
+    pump_until(|| window.mask_session().is_some());
+    assert_eq!(window.keys_mode(), Mode::Clean);
+
+    let none = gdk4::ModifierType::empty();
+    let press = |key| window.handle_mode_key(key, none) == glib::Propagation::Stop;
+    let tool_on = |name: &str| {
+        find_widgets::<gtk4::ToggleButton>(window.upcast_ref())
+            .into_iter()
+            .find(|button| button.label().as_deref() == Some(name))
+            .unwrap()
+            .is_active()
+    };
+    assert!(tool_on("Box"));
+    assert!(press(gdk4::Key::b) && tool_on("Brush") && !tool_on("Box"));
+    assert!(press(gdk4::Key::bracketleft) && press(gdk4::Key::bracketright));
+    assert!(press(gdk4::Key::r) && tool_on("Box"));
+    assert!(press(gdk4::Key::Return));
+    settle(200);
+    assert!(window.mask_session().is_some(), "Run waits for a mask");
+    assert!(press(gdk4::Key::Escape));
+    pump_until(|| window.mask_session().is_none());
+    assert_eq!(window.keys_mode(), Mode::Browse);
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+    assert!(!root.join("Work").exists());
     window.close();
 }

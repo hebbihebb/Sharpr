@@ -14,10 +14,11 @@ pub enum Group {
     Compare,
     Replace,
     Crop,
+    Clean,
 }
 
 impl Group {
-    pub const ALL: [Group; 8] = [
+    pub const ALL: [Group; 9] = [
         Group::Modes,
         Group::Browse,
         Group::Work,
@@ -26,6 +27,7 @@ impl Group {
         Group::Compare,
         Group::Replace,
         Group::Crop,
+        Group::Clean,
     ];
 
     pub fn title(self) -> &'static str {
@@ -38,6 +40,7 @@ impl Group {
             Group::Compare => "Compare",
             Group::Replace => "Replace",
             Group::Crop => "Crop",
+            Group::Clean => "Clean",
         }
     }
 }
@@ -50,6 +53,8 @@ pub enum Mode {
     Compare,
     Replace,
     Crop,
+    /// Mask Mode, whose bar reads CLEAN.
+    Clean,
 }
 
 /// The sheet's section order for `mode`: the mode's own sections first,
@@ -61,6 +66,7 @@ pub fn order(mode: Mode) -> Vec<Group> {
         Mode::Compare => &[Group::Compare],
         Mode::Replace => &[Group::Replace],
         Mode::Crop => &[Group::Crop],
+        Mode::Clean => &[Group::Clean],
     };
     let mut order = first.to_vec();
     order.extend(Group::ALL.iter().filter(|group| !first.contains(group)));
@@ -409,6 +415,19 @@ pub static KEYS: &[Key] = &[
         "Ten steps at a time",
         "with Shift too to resize"
     ),
+    key!("crop.center", "c", Crop, "Centre the selection"),
+    // Clean: painting a mask for a ComfyUI preset.
+    key!("clean.run", "Return", Clean, "Run the preset"),
+    key!("clean.cancel", "Escape", Clean, "Cancel"),
+    key!("clean.box", "r", Clean, "Box"),
+    key!("clean.brush", "b", Clean, "Brush"),
+    key!(
+        "clean.size",
+        "bracketleft|bracketright",
+        Clean,
+        "Smaller / larger brush"
+    ),
+    key!("clean.undo", "<Control>z", Clean, "Undo the last stroke"),
 ];
 
 /// The one line telling the two kinds of Undo apart.
@@ -577,6 +596,7 @@ mod tests {
         assert_eq!(order(Mode::Compare)[0], Group::Compare);
         assert_eq!(order(Mode::Replace)[0], Group::Replace);
         assert_eq!(order(Mode::Crop)[0], Group::Crop);
+        assert_eq!(order(Mode::Clean)[0], Group::Clean);
         assert_eq!(
             &order(Mode::Browse)[..3],
             &[Group::Modes, Group::Browse, Group::Work]
@@ -587,6 +607,7 @@ mod tests {
             Mode::Compare,
             Mode::Replace,
             Mode::Crop,
+            Mode::Clean,
         ] {
             let mut groups = order(mode);
             groups.sort();

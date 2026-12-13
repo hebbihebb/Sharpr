@@ -673,6 +673,29 @@ mod tests {
     }
 
     #[test]
+    fn lossless_webp_keeps_transparency_exactly() {
+        let dir = test_dir("webp-alpha");
+        // Every alpha value, over colours that change on every pixel.
+        let image = image::RgbaImage::from_fn(256, 16, |x, y| {
+            image::Rgba([(x * 7) as u8, (y * 15) as u8, (x ^ y) as u8, x as u8])
+        });
+        let bytes = webp_bytes(&image.clone().into(), true, 100).unwrap();
+        let path = dir.join("alpha.webp");
+        std::fs::write(&path, bytes).unwrap();
+        let decoded = decode_oriented(&path).unwrap().to_rgba8();
+        assert_eq!(decoded.dimensions(), image.dimensions());
+        for (x, y, before) in image.enumerate_pixels() {
+            let after = decoded.get_pixel(x, y);
+            assert_eq!(after[3], before[3], "alpha at {x},{y}");
+            // WebP may drop the colour under a fully transparent pixel.
+            if before[3] > 0 {
+                assert_eq!(after, before, "colour at {x},{y}");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn png_exif_orientation_controls_dimensions_and_crop_pixels() {
         use image::ImageEncoder;
         let dir = test_dir("png-exif");

@@ -1323,6 +1323,8 @@ impl SharprWindow {
         use crate::ui::keys::Mode;
         if self.table_active() {
             Mode::Table
+        } else if self.mask_session().is_some() {
+            Mode::Clean
         } else if self.crop_session().is_some() {
             Mode::Crop
         } else if is_comparing(self.upcast_ref()) {
