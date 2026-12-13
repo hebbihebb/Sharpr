@@ -34,7 +34,8 @@ pub(super) fn build_color_swatch_row(
     flowbox.set_column_spacing(4);
     flowbox.set_selection_mode(gtk4::SelectionMode::None);
     flowbox.set_halign(gtk4::Align::Start);
-    let buttons: Rc<RefCell<Vec<(String, gtk4::Button)>>> = Rc::default();
+    type SwatchButtons = Rc<RefCell<Vec<(String, glib::WeakRef<gtk4::Button>)>>>;
+    let buttons: SwatchButtons = Rc::default();
 
     for &color in SWATCH_PALETTE {
         let dot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
@@ -52,17 +53,19 @@ pub(super) fn build_color_swatch_row(
         let c = color.to_string();
         button.connect_clicked(move |_| {
             *selected_for_click.borrow_mut() = Some(c.clone());
-            for (item_color, btn) in all.borrow().iter() {
-                if item_color == &c {
-                    btn.add_css_class("selected");
-                } else {
-                    btn.remove_css_class("selected");
+            for (item_color, btn_weak) in all.borrow().iter() {
+                if let Some(btn) = btn_weak.upgrade() {
+                    if item_color == &c {
+                        btn.add_css_class("selected");
+                    } else {
+                        btn.remove_css_class("selected");
+                    }
                 }
             }
         });
         buttons
             .borrow_mut()
-            .push((color.to_string(), button.clone()));
+            .push((color.to_string(), button.downgrade()));
         flowbox.insert(&button, -1);
     }
     (flowbox.upcast(), selected_color)

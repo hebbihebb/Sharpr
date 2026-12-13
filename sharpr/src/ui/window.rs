@@ -1304,6 +1304,19 @@ impl SharprWindow {
     /// selection. False when there was nothing to leave (fullscreen is
     /// next, in the shortcut).
     pub(crate) fn browse_escape(&self) -> bool {
+        // Dismiss any open collapsed overlay sidebar before touching Info,
+        // search, or selection.
+        for split in [
+            &self.imp().presentation_outer_split,
+            &self.imp().presentation_inner_split,
+        ] {
+            if let Some(split) = split.borrow().as_ref() {
+                if split.is_collapsed() && split.shows_sidebar() {
+                    split.set_show_sidebar(false);
+                    return true;
+                }
+            }
+        }
         if self
             .imp()
             .viewer
@@ -2485,11 +2498,13 @@ impl SharprWindow {
             .build();
 
         self.setup_mode_panel_guards(&outer_split, &inner_split);
-        let outer_split_c = outer_split.clone();
+        let outer_split_weak = outer_split.downgrade();
         inner_split.connect_collapsed_notify(move |inner| {
             if inner.is_collapsed() {
-                outer_split_c.set_collapsed(true);
-                outer_split_c.set_show_sidebar(false);
+                if let Some(outer) = outer_split_weak.upgrade() {
+                    outer.set_collapsed(true);
+                    outer.set_show_sidebar(false);
+                }
             }
         });
 

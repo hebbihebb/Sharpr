@@ -344,12 +344,34 @@ impl SheetHost {
                 | gdk::ModifierType::ALT_MASK
                 | gdk::ModifierType::SHIFT_MASK,
         );
+        let focused_in_card = || {
+            let card = self.card()?;
+            let window = self.window.upgrade()?;
+            gtk4::prelude::GtkWindowExt::focus(&window)
+                .filter(|f| *f != *card.upcast_ref::<gtk4::Widget>() && f.is_ancestor(&card))
+        };
+        if plain && matches!(key, gdk::Key::space | gdk::Key::KP_Space) {
+            if let Some(focus) = focused_in_card() {
+                if focus.activate() {
+                    return glib::Propagation::Stop;
+                }
+            }
+            return glib::Propagation::Stop;
+        }
         if plain
             && matches!(
                 key,
                 gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter
             )
         {
+            if let Some(focus) = focused_in_card() {
+                let is_text_input = focus.is::<gtk4::Text>()
+                    || focus.is::<gtk4::Editable>()
+                    || focus.is::<gtk4::TextView>();
+                if !is_text_input && focus.activate() {
+                    return glib::Propagation::Stop;
+                }
+            }
             if let Some(btn) = default_button.and_then(|w| w.upgrade()) {
                 if btn.is_sensitive() {
                     btn.emit_clicked();
@@ -362,10 +384,30 @@ impl SheetHost {
                 self.close();
                 glib::Propagation::Stop
             }
-            gdk::Key::Tab
-            | gdk::Key::ISO_Left_Tab
-            | gdk::Key::KP_Tab
-            | gdk::Key::Left
+            gdk::Key::Tab | gdk::Key::ISO_Left_Tab | gdk::Key::KP_Tab
+                if !modifiers
+                    .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK) =>
+            {
+                let dir = if key == gdk::Key::ISO_Left_Tab
+                    || modifiers.contains(gdk::ModifierType::SHIFT_MASK)
+                {
+                    gtk4::DirectionType::TabBackward
+                } else {
+                    gtk4::DirectionType::TabForward
+                };
+                if let Some(card) = self.card() {
+                    if !card.child_focus(dir) {
+                        if let Some(window) = self.window.upgrade() {
+                            gtk4::prelude::GtkWindowExt::set_focus(&window, None::<&gtk4::Widget>);
+                        }
+                        if !card.child_focus(dir) {
+                            self.focus_card();
+                        }
+                    }
+                }
+                glib::Propagation::Stop
+            }
+            gdk::Key::Left
             | gdk::Key::Right
             | gdk::Key::Up
             | gdk::Key::Down
@@ -380,6 +422,14 @@ impl SheetHost {
             }
             _ => glib::Propagation::Stop,
         }
+    }
+
+    fn focus_is_inside_card(&self) -> bool {
+        let (Some(card), Some(window)) = (self.card(), self.window.upgrade()) else {
+            return false;
+        };
+        gtk4::prelude::GtkWindowExt::focus(&window)
+            .is_some_and(|f| f == *card.upcast_ref::<gtk4::Widget>() || f.is_ancestor(&card))
     }
 
     fn focus_card(&self) {
@@ -401,23 +451,16 @@ impl SheetHost {
     }
 
     /// Focus moved outside the top card (a pane refocusing itself on idle,
-    /// say): bring it back.
+    /// or Tab reaching the end of the window): bring it back.
     fn keep_focus_inside(&self) {
-        let Some(card) = self.card() else { return };
-        let Some(window) = self.window.upgrade() else {
-            return;
-        };
-        let outside = gtk4::prelude::GtkWindowExt::focus(&window).is_some_and(|focus| {
-            focus != *card.upcast_ref::<gtk4::Widget>() && !focus.is_ancestor(&card)
-        });
-        if !outside || self.reclaim_queued.replace(true) {
+        if !self.is_open() || self.focus_is_inside_card() || self.reclaim_queued.replace(true) {
             return;
         }
         let weak = self.me.clone();
         glib::idle_add_local_once(move || {
             let Some(host) = weak.upgrade() else { return };
             host.reclaim_queued.set(false);
-            if host.is_open() {
+            if host.is_open() && !host.focus_is_inside_card() {
                 host.focus_card();
             }
         });

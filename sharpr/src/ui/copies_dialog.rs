@@ -24,7 +24,7 @@ struct Choice {
     path: PathBuf,
     stamp: (u64, i64),
     group: usize,
-    check: gtk4::CheckButton,
+    check: glib::WeakRef<gtk4::CheckButton>,
 }
 
 type Checks = Rc<RefCell<Vec<Choice>>>;
@@ -141,12 +141,14 @@ pub fn present(window: &SharprWindow) {
     }
 
     let progress = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+    let finished = Arc::new(AtomicBool::new(false));
     {
         let progress = progress.clone();
         let search_desc = search_desc.downgrade();
         let canceled = canceled.clone();
+        let finished = finished.clone();
         glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
-            if canceled.load(Ordering::Relaxed) {
+            if canceled.load(Ordering::Relaxed) || finished.load(Ordering::Relaxed) {
                 return glib::ControlFlow::Break;
             }
             let Some(desc) = search_desc.upgrade() else {
@@ -198,6 +200,7 @@ pub fn present(window: &SharprWindow) {
             .recv()
             .await
             .unwrap_or_else(|_| Err("The search stopped unexpectedly.".into()));
+        finished.store(true, Ordering::Relaxed);
         let (Some(window), Some(root)) = (window.upgrade(), root_weak.upgrade()) else {
             return;
         };
@@ -319,13 +322,17 @@ fn results_page(
             let checks = all.borrow();
             for (i, choice) in checks.iter().enumerate() {
                 let first = i == 0 || checks[i - 1].group != choice.group;
-                choice.check.set_active(!first);
+                if let Some(check) = choice.check.upgrade() {
+                    check.set_active(!first);
+                }
             }
         });
         let checks = checks.clone();
         select_none.connect_clicked(move |_| {
             for choice in checks.borrow().iter() {
-                choice.check.set_active(false);
+                if let Some(check) = choice.check.upgrade() {
+                    check.set_active(false);
+                }
             }
         });
     }
@@ -344,24 +351,33 @@ fn results_page(
 
     let refresh = {
         let checks = checks.clone();
-        let selected = selected.clone();
-        let trash = trash.clone();
+        let selected = selected.downgrade();
+        let trash = trash.downgrade();
         move || {
             let checks = checks.borrow();
-            let chosen: Vec<_> = checks.iter().filter(|c| c.check.is_active()).collect();
+            let chosen: Vec<_> = checks
+                .iter()
+                .filter(|c| c.check.upgrade().is_some_and(|b| b.is_active()))
+                .collect();
             let size: u64 = chosen.iter().map(|c| c.stamp.0).sum();
-            selected.set_text(&format!(
-                "{} ticked · {}",
-                images_text(chosen.len()),
-                bytes(size)
-            ));
-            trash.set_sensitive(!chosen.is_empty());
+            if let Some(selected) = selected.upgrade() {
+                selected.set_text(&format!(
+                    "{} ticked · {}",
+                    images_text(chosen.len()),
+                    bytes(size)
+                ));
+            }
+            if let Some(trash) = trash.upgrade() {
+                trash.set_sensitive(!chosen.is_empty());
+            }
         }
     };
     refresh();
     for choice in checks.borrow().iter() {
         let refresh = refresh.clone();
-        choice.check.connect_toggled(move |_| refresh());
+        if let Some(check) = choice.check.upgrade() {
+            check.connect_toggled(move |_| refresh());
+        }
     }
 
     {
@@ -376,7 +392,7 @@ fn results_page(
             let mut plan = vec![crate::copies::TrashGroup::default(); groups];
             for choice in checks.iter() {
                 let entry = (choice.path.clone(), choice.stamp);
-                if choice.check.is_active() {
+                if choice.check.upgrade().is_some_and(|b| b.is_active()) {
                     plan[choice.group].extras.push(entry);
                 } else {
                     plan[choice.group].kept.push(entry);
@@ -405,32 +421,33 @@ fn compare_button(
     );
     let paths: Vec<PathBuf> = group.files.iter().map(|f| f.path.clone()).collect();
     let window = window.downgrade();
-    let sheet_root = sheet_root.clone();
+    let sheet_root = sheet_root.downgrade();
     let paused = paused_for_compare.clone();
     let checks = checks.clone();
     button.connect_clicked(move |_| {
-        let Some(window) = window.upgrade() else {
+        let (Some(window), Some(root)) = (window.upgrade(), sheet_root.upgrade()) else {
             return;
         };
         paused.set(true);
         window.close_sheet();
         // Detach from the old card so we can re-present the exact same widget.
-        if let Some(old_parent) = sheet_root.parent().and_downcast::<gtk4::Box>() {
-            old_parent.remove(&sheet_root);
+        if let Some(old_parent) = root.parent().and_downcast::<gtk4::Box>() {
+            old_parent.remove(&root);
         }
-        let sheet_root = sheet_root.clone();
         let paused = paused.clone();
         let checks = checks.clone();
         let parent = window.downgrade();
         window.compare_then(paths.clone(), move |survivors| {
             for choice in checks.borrow().iter() {
                 if choice.group == group_index {
-                    choice.check.set_active(!survivors.contains(&choice.path));
+                    if let Some(check) = choice.check.upgrade() {
+                        check.set_active(!survivors.contains(&choice.path));
+                    }
                 }
             }
             paused.set(false);
             if let Some(parent) = parent.upgrade() {
-                parent.present_sheet(Sheet::new(NAME, "Copies", &sheet_root));
+                parent.present_sheet(Sheet::new(NAME, "Copies", &root));
             }
         });
     });
@@ -497,9 +514,11 @@ fn group_section(
         row.add_suffix(&check);
         // Clicking anywhere on the row toggles the check button.
         let click = gtk4::GestureClick::new();
-        let check_c = check.clone();
+        let check_w = check.downgrade();
         click.connect_released(move |_, _, _, _| {
-            check_c.set_active(!check_c.is_active());
+            if let Some(check) = check_w.upgrade() {
+                check.set_active(!check.is_active());
+            }
         });
         row.root.add_controller(click);
         section.add(&row.root);
@@ -507,7 +526,7 @@ fn group_section(
             path: file.path.clone(),
             stamp: file.stamp,
             group: group_index,
-            check,
+            check: check.downgrade(),
         });
     }
     section

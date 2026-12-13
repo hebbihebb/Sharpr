@@ -10932,17 +10932,22 @@ fn all_sheets_keyboard_operable_esc_and_focus_restore() {
                 .is_some_and(|f| f == *card.upcast_ref::<gtk4::Widget>() || f.is_ancestor(&card))
         });
 
-        // 2. Repeated Tab movement must stay inside the sheet card.
-        for _ in 0..8 {
-            let _ = card.child_focus(gtk4::DirectionType::TabForward);
-            settle(20);
-            let focus = gtk4::prelude::GtkWindowExt::focus(&window)
-                .expect("focus must remain active inside sheet");
-            assert!(
-                focus == *card.upcast_ref::<gtk4::Widget>() || focus.is_ancestor(&card),
-                "{label}: Tab escaped sheet card to {:?}",
-                focus.type_()
-            );
+        // 2. Window-level Tab and Shift+Tab must stay inside the sheet card.
+        for dir in [
+            gtk4::DirectionType::TabForward,
+            gtk4::DirectionType::TabBackward,
+        ] {
+            for _ in 0..6 {
+                let _ = window.child_focus(dir);
+                settle(20);
+                let focus = gtk4::prelude::GtkWindowExt::focus(&window)
+                    .expect("focus must remain active inside sheet");
+                assert!(
+                    focus == *card.upcast_ref::<gtk4::Widget>() || focus.is_ancestor(&card),
+                    "{label}: {dir:?} escaped sheet card to {:?}",
+                    focus.type_()
+                );
+            }
         }
 
         // 3. Escape closes the sheet.
@@ -10987,17 +10992,151 @@ fn all_sheets_keyboard_operable_esc_and_focus_restore() {
     verify_sheet("keys", &|| {
         window.toggle_keys_sheet();
     });
-    verify_sheet("confirm-stacked", &|| {
-        crate::ui::sheets::push_confirm(
-            &window,
-            "test-confirm",
-            "Confirm Action?",
-            "Body text.",
-            "Cancel",
-            Some(("Do It", crate::ui::sheets::Tone::Suggested)),
-            || {},
+
+    // Keyboard activation of Switch in Preferences (Space and Enter).
+    {
+        let host = window.sheet_host().expect("sheet host");
+        crate::ui::preferences::present(&window);
+        pump_until(|| window.has_modal_sheet());
+        let card = host.card().expect("preferences card");
+        let switch = find_widgets::<gtk4::Switch>(card.upcast_ref())
+            .into_iter()
+            .find(|s| s.is_mapped() && s.is_sensitive())
+            .expect("preferences switch");
+        assert!(switch.grab_focus());
+        pump_until(|| {
+            gtk4::prelude::GtkWindowExt::focus(&window)
+                .is_some_and(|w| w == *switch.upcast_ref::<gtk4::Widget>())
+        });
+        let before = switch.is_active();
+        assert_eq!(
+            host.handle_key(gdk4::Key::space, gdk4::ModifierType::empty()),
+            glib::Propagation::Stop
         );
-    });
+        pump_until(|| switch.is_active() != before);
+        assert_eq!(
+            host.handle_key(gdk4::Key::Return, gdk4::ModifierType::empty()),
+            glib::Propagation::Stop
+        );
+        pump_until(|| switch.is_active() == before);
+        host.close();
+        pump_until(|| !window.has_modal_sheet());
+    }
+
+    // Keyboard activation of OFL Expander in About Sharpr (Space and Enter).
+    {
+        let host = window.sheet_host().expect("sheet host");
+        crate::ui::help_window::show_about(&window);
+        pump_until(|| window.has_modal_sheet());
+        let card = host.card().expect("about card");
+        let expander = find_widgets::<gtk4::Expander>(card.upcast_ref())
+            .into_iter()
+            .next()
+            .expect("about OFL expander");
+        assert!(expander.grab_focus());
+        pump_until(|| {
+            gtk4::prelude::GtkWindowExt::focus(&window)
+                .is_some_and(|w| w == *expander.upcast_ref::<gtk4::Widget>())
+        });
+        assert!(!expander.is_expanded());
+        assert_eq!(
+            host.handle_key(gdk4::Key::space, gdk4::ModifierType::empty()),
+            glib::Propagation::Stop
+        );
+        pump_until(|| expander.is_expanded());
+        assert_eq!(
+            host.handle_key(gdk4::Key::Return, gdk4::ModifierType::empty()),
+            glib::Propagation::Stop
+        );
+        pump_until(|| !expander.is_expanded());
+        host.close();
+        pump_until(|| !window.has_modal_sheet());
+    }
+
+    // Stacked confirmation over an already-open live sheet restores focus to the
+    // underlying sheet on first Esc, then to the original trigger on second Esc.
+    {
+        assert!(trigger.grab_focus());
+        pump_until(|| {
+            gtk4::prelude::GtkWindowExt::focus(&window)
+                .is_some_and(|w| w == *trigger.upcast_ref::<gtk4::Widget>())
+        });
+        let host = window.sheet_host().expect("sheet host");
+        crate::ui::library_overview::present(&window);
+        pump_until(|| host.name() == Some(crate::ui::library_overview::NAME));
+        let overview_card = host.card().expect("overview card");
+        let rebuild_btn = find_widgets::<gtk4::Button>(overview_card.upcast_ref())
+            .into_iter()
+            .find(|b| b.label().as_deref() == Some("Rebuild…"))
+            .expect("Rebuild button");
+        assert!(rebuild_btn.grab_focus());
+        pump_until(|| {
+            gtk4::prelude::GtkWindowExt::focus(&window)
+                .is_some_and(|w| w == *rebuild_btn.upcast_ref::<gtk4::Widget>())
+        });
+        rebuild_btn.emit_clicked();
+        pump_until(|| host.name() == Some("confirm-rebuild-index"));
+        assert_eq!(
+            host.handle_key(gdk4::Key::Escape, gdk4::ModifierType::empty()),
+            glib::Propagation::Stop
+        );
+        pump_until(|| host.name() == Some(crate::ui::library_overview::NAME));
+        pump_until(|| {
+            gtk4::prelude::GtkWindowExt::focus(&window)
+                .is_some_and(|w| w == *rebuild_btn.upcast_ref::<gtk4::Widget>())
+        });
+        assert_eq!(
+            host.handle_key(gdk4::Key::Escape, gdk4::ModifierType::empty()),
+            glib::Propagation::Stop
+        );
+        pump_until(|| !window.has_modal_sheet());
+        pump_until(|| {
+            gtk4::prelude::GtkWindowExt::focus(&window)
+                .is_some_and(|w| w == *trigger.upcast_ref::<gtk4::Widget>())
+        });
+    }
+
+    // Browse Escape dismisses an open collapsed sidebar overlay before clearing selection.
+    {
+        let outer = window
+            .imp()
+            .presentation_outer_split
+            .borrow()
+            .clone()
+            .unwrap();
+        let filmstrip = window.imp().filmstrip.borrow().clone().unwrap();
+        outer.set_collapsed(true);
+        outer.set_show_sidebar(true);
+        {
+            let mut st = state.borrow_mut();
+            st.selected_paths = [sub.join("one.png"), sub.join("two.png")]
+                .into_iter()
+                .collect();
+            st.selection_explicit = true;
+        }
+        filmstrip.refresh_multi_selection_visuals();
+        pump_until(|| state.borrow().selection_explicit && outer.shows_sidebar());
+        assert!(window.browse_escape());
+        assert!(
+            !outer.shows_sidebar(),
+            "first Escape must close the collapsed sidebar overlay"
+        );
+        assert!(
+            state.borrow().selection_explicit,
+            "first Escape must not clear the explicit selection while overlay was open"
+        );
+        assert!(
+            window.browse_escape(),
+            "second Escape must clear explicit selection (allowed={}, explicit={}, paths={})",
+            window.browse_shortcut_allowed(),
+            state.borrow().selection_explicit,
+            state.borrow().selected_paths.len(),
+        );
+        assert!(
+            !state.borrow().selection_explicit,
+            "second Escape must clear the explicit selection"
+        );
+    }
 
     window.close();
 }
