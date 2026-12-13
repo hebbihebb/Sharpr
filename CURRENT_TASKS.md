@@ -1,10 +1,12 @@
 # Current Tasks
 
-## Active: None
+## Active: Item 37 — Remove Libadwaita (`feature/remove-libadwaita`)
+
+Implemented and verified on `feature/remove-libadwaita` (pending review and user acceptance; not merged): zero Libadwaita dependencies or links, pure GTK4 4.20+ with Sharpr's own darkroom stylesheet, `SplitView`, unified `SheetHost`/`sheets.rs`, and arrow-free popovers.
 
 ## Next
 
-Item 37 in `ROADMAP.md`: remove Libadwaita. The user decides when it starts.
+Review and accept `feature/remove-libadwaita`. Optional ideas are in `ROADMAP.md` → Backlog.
 
 ## Performance
 

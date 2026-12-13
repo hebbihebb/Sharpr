@@ -2,7 +2,7 @@
 
 ## Design Direction
 
-Sharpr should feel like a calm, fast, precise darkroom instrument with its own look and interaction model. How it looks and behaves is `design.md` (D46: heading fully off Libadwaita, dark only; D58: GNOME HIG and Libadwaita UI conventions are no longer a constraint); the workflows and the eight UX principles are in `product.md`:
+Sharpr should feel like a calm, fast, precise darkroom instrument with its own look and interaction model. How it looks and behaves is `design.md` (D46: pure GTK4, dark only; D58: GNOME HIG and Libadwaita UI conventions are not used); the workflows and the eight UX principles are in `product.md`:
 - find
 - curate in buckets
 - prepare wallpapers
@@ -14,7 +14,7 @@ This file covers how to build them in GTK.
 
 ## UI Rules
 
-- Build UI from Sharpr's components (`design.md`) on plain GTK4: GTK widgets, actions, popovers, overlays and accessibility behavior. Add no new Libadwaita widgets (D46); one already in use stays until its replacement is done, styled to match.
+- Build UI from Sharpr's components (`design.md`, `ui/sheets.rs`, `ui/split_view.rs`, `ui/sheet_host.rs`) on plain GTK4: GTK widgets, actions, arrow-free popovers, overlays and accessibility behavior. Zero Libadwaita dependencies or types (D46).
 - Use `GAction`s for menu commands and their sensitivity.
 - Compare accepts N ≥ 2 selected images and shows two at a time (D8). Left/Right arrows and Keep Left/Keep Right retain that side and dismiss the other; Undo restores the last choice. Compare never changes files (D28).
 - Search, filters, and sort apply to the current folder or bucket unless the user explicitly picks the whole library. Clearing a search restores the scope, selection, scroll position, and current sort.
@@ -47,20 +47,21 @@ See `architecture.md`. In UI code this means:
 
 ## Styling And Layout
 
-- Use Sharpr's tokens in `sharpr/data/style.css` (`design.md`), not colour literals or new Adwaita variables. Sharpr is dark only (D46): `look::force_dark` forces `ForceDark` and reverts any later scheme change, while high contrast is still detected. Overlays must stay readable in dark and high contrast.
+- Use Sharpr's tokens in `sharpr/data/style.css` (`design.md`), never raw colour literals outside the token block. Sharpr is dark only (D46): `look::force_dark` enforces `gtk4::InterfaceColorScheme::Dark` and reverts any later scheme change, while high contrast is detected via `gtk_interface_contrast`, `HighContrast` theme name, or `SHARPR_HIGH_CONTRAST=1`. Overlays must stay readable in dark and high contrast.
 - Support the 1024 × 600 logical-pixel minimum window size.
 
-## Current Implementation And Transitional Widgets (D26–D27, D46, D58)
+## Pure-GTK4 Components (D46, D58)
 
-- Sharpr's shared stylesheet is `sharpr/data/style.css`; `sharpr/src/ui/look.rs` owns its single provider and validated dynamic colour rules; the main window has `.sharpr` and `.sharpr-mono-all`. Remaining Libadwaita widgets (Preferences, Export dialog, split views, confirmation alerts, style manager high-contrast hook) are transitional until replaced piece by piece (D46, Roadmap item 37).
-- `sharpr/data/fonts/` contains the official JetBrains Mono v2.304 variable fonts and OFL licence, embedded in GResource. `ui/fonts.rs` registers them once with Pango (≥ 1.56), using process-owned anonymous files held open for later font reads. No desktop font installation or user-cache extraction is needed. CSS prefers `JetBrains Mono`; the platform monospace face remains a fallback. About includes the font licence.
-- Keyboard Shortcuts uses Sharpr's plain-GTK4 mode-aware **Keys Sheet** (`ui/keys.rs`, `ui/keys_sheet.rs`, keeping `win.show-help-overlay`). Preferences still uses transitional `AdwPreferencesDialog` styled with `.sharpr-sheet` (keeping `win.show-preferences`).
-- Quick pickers use popovers and dismiss on click-away. In-window `.sharpr-sheet` forms (Keys Sheet, Send to Work, Send Home) share focus containment, Escape dismissal, and a unified modal gate alongside remaining Adwaita dialogs.
-- `ui/sheet_host.rs` is the one in-window sheet host (`SharprWindow::present_sheet`/`close_sheet`): a scrim over the window content and a centred card. While a sheet is open the content can't be targeted or focused, Tab and arrows stay in the card, Escape closes it and every other key stops at the backdrop, so window shortcuts never act behind it. Focus goes back to the opener, or to the filmstrip if the opener has gone. `has_modal_sheet()` covers both the host and the remaining Adwaita dialogs.
-- Send to Work, its new-subfolder form, Send Home and the outside-move "Which Workbench?" picker are host sheets built by `workbench_sidebar::sheet` (bar with the mode word and `Close Esc`, Cancel and a default button that plain Enter submits). Their native folder choosers are modal on the main window and the sheet stays mapped through Select/Cancel; a reply that arrives after the sheet closed is ignored.
+- Sharpr's shared stylesheet is `sharpr/data/style.css`; `sharpr/src/ui/look.rs` owns its single provider, dark/high-contrast handling, end-only window-control decoration layout, and validated dynamic colour rules; the main window (`gtk4::ApplicationWindow` with a hidden CSD titlebar) has `.sharpr` and `.sharpr-mono-all`.
+- `ui/split_view.rs` provides the pure-GTK4 collapsible `SplitView` widget (outer sidebar at 1500 px threshold, inner filmstrip at 800 px threshold) with an overlay scrim that dismisses on click or Escape.
+- `sharpr/data/fonts/` contains the official JetBrains Mono v2.304 variable fonts and OFL licence, embedded in GResource. `ui/fonts.rs` registers them once with Pango (≥ 1.56), using process-owned anonymous files held open for later font reads. No desktop font installation or user-cache extraction is needed. CSS prefers `JetBrains Mono`; the platform monospace face remains a fallback. About (`ui/help_window.rs::show_about`) includes the font licence.
+- Every modal screen (Preferences, Library Overview, Find Copies, Export, Rename, Bucket dialogs, Help Hub, User Guide, About Sharpr, Keys Sheet, Work forms, Replace summary, Tag offers, and stacked confirmation prompts) runs in the unified in-window `SheetHost` (`ui/sheet_host.rs`) built from `ui/sheets.rs`.
+- `ui/sheet_host.rs` is the sole modal sheet host (`SharprWindow::present_sheet` / `push_sheet` / `close_sheet`): a dim scrim over the window content and a stack of centred `.sharpr-sheet-card` cards. While any sheet is open the content can't be targeted or focused, Tab stays inside the top card, plain Enter activates `default_button`, Escape closes the top sheet, and every other key stops at the backdrop. Closing restores focus to the previous stacked sheet or original opener (falling back to the filmstrip if gone). `has_modal_sheet()` queries `SheetHost` directly.
+- Quick pickers and menus use arrow-free `gtk4::Popover` / `gtk4::PopoverMenu` (`set_has_arrow(false)`) and dismiss on click-away.
+- Send to Work, its new-subfolder form, Send Home and the outside-move "Which Workbench?" picker are host sheets built by `workbench_sidebar::sheet` (delegating to `sheets::card` + `sheets::footer`). Their native folder choosers are modal on the main window and the sheet stays mapped through Select/Cancel; a reply that arrives after the sheet closed is ignored.
 - Every Sharpr shortcut is listed once in `ui/keys.rs`, which gives its id, GTK trigger, Linux keycap (`Ctrl+⇧C`, never `⌃`) and group. Labels and tooltips take caps from there (`keys::cap_of`). Name new `ShortcutController`s `sharpr-*`: the off-screen test `keys_rs_covers_every_registered_shortcut` fails on any registered trigger the registry lacks.
-- Notices use the **Receipt Line** (`ui/receipt.rs`), not toasts. It shows the newest live receipt with at most two keyed actions, a countdown while an Undo is live and a × to dismiss. Browse `Ctrl+Z` and `Ctrl+Shift+O` act only on the visible receipt. A background job holds a `Progress` guard, which ends its receipt when dropped, even if the worker disappears.
-- Export uses plain GTK format/option controls (D47) in the existing compact `AdwDialog` with `.sharpr-sheet`, sharing the main window's native surface. Keep that same form mapped throughout Select/Cancel in the native folder chooser; never recreate a grabbing popup on return. D25's click-away cancellation uses the earlier window capture handler, scoped to export and removed when the sheet closes. Cancel, Escape and the close button also cancel; only Export starts work.
+- Notices use the **Receipt Line** (`ui/receipt.rs`). It shows the newest live receipt with at most two keyed actions, a countdown while an Undo is live and a × to dismiss. Browse `Ctrl+Z` and `Ctrl+Shift+O` act only on the visible receipt. A background job holds a `Progress` guard, which ends its receipt when dropped, even if the worker disappears.
+- Export (`ui/export_dialog.rs`) runs in `SheetHost` with `close_on_backdrop = true` and stays mapped throughout Select/Cancel in the native folder chooser; never recreate a grabbing popup on return. Cancel, Escape, clicking the backdrop, and the close button cancel; only Export starts work.
 - One Sort and Filter menu adds the same removable chips as typing filter words. The old independent Filter popover and its separate filtering state are removed; chip matching is the single filtering path. Displayed dimension caching and aspect sorting remain on the browse worker.
 
 ## Contextual Viewer Header (D28)

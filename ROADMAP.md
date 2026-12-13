@@ -29,7 +29,7 @@ A brief states **Goal** (what must work), **Done when** (the evidence that ends 
 
 | # | Task |
 | --- | --- |
-| 37 | Remove Libadwaita from Sharpr, keeping GTK4 (D46, D58). Not started; the user decides when |
+| 37 | Remove Libadwaita from Sharpr, keeping GTK4 (D46, D58). Implemented and verified on `feature/remove-libadwaita` (awaiting acceptance) |
 
 ## Item Briefs
 

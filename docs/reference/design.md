@@ -4,10 +4,9 @@ How Sharpr looks and behaves on screen. Read it before any user-facing change, t
 
 ## Direction (D46, D58)
 
-- **Sharpr has its own darkroom-instrument standard, not GNOME's (D58).** GNOME HIG and Libadwaita UI patterns are neither a reference nor a constraint. GTK4 is Sharpr's native rendering and accessibility engine only; interaction design is benchmarked against precision image tools and governed by the seven principles below. Libadwaita is on its way out and stays only until each remaining part has been replaced.
-- **Dark only.** Sharpr is a tool for looking at images, on a neutral dark canvas. It has one theme, designed and tested once. High contrast, reduced motion, accessible names, and complete keyboard paths remain required.
-- **Gradually, never in one go.** New UI is built from Sharpr components on plain GTK4. UI an agent is already changing moves over at the same time. Replacing what Libadwaita still provides (toasts, dialogs, split views, sheets, rows, the style manager) happens cleanly piece by piece. No gratuitous rewrites, as `AGENTS.md` says.
-- **Until a part is replaced, it is styled to match.** A Libadwaita widget that is still in use wears Sharpr's tokens and geometry, so the window never looks half and half.
+- **Sharpr has its own darkroom-instrument standard, not GNOME's (D58).** GNOME HIG and Libadwaita UI patterns are neither a reference nor a constraint. GTK4 (4.20+) is Sharpr's native rendering and accessibility engine; interaction design is benchmarked against precision image tools and governed by the seven principles below. Libadwaita has been completely removed (D46, item 37).
+- **Dark only.** Sharpr is a tool for looking at images, on a neutral dark canvas. It has one theme, designed and tested once. High contrast (`gtk-interface-contrast`, `HighContrast` theme, or `SHARPR_HIGH_CONTRAST=1`), reduced motion, accessible names, and complete keyboard paths remain required.
+- **Self-contained components.** Every window chrome element, collapsible split pane (`ui/split_view.rs`), modal sheet (`ui/sheet_host.rs`, `ui/sheets.rs`), menu/picker, and surface token is owned by Sharpr on plain GTK4.
 
 ## Principles
 
@@ -21,32 +20,33 @@ How Sharpr looks and behaves on screen. Read it before any user-facing change, t
 
 ## Tokens
 
-The tokens live in `sharpr/data/style.css`. New CSS uses token names, never colour literals; only the token block holds raw values. Today some values are still literals or Libadwaita variables (`--accent-color`, `--window-fg-color`, `--error-color`); they move into tokens when their area is changed.
+The tokens live in `sharpr/data/style.css`. New CSS uses token names, never colour literals; only the token block holds raw values. No Libadwaita CSS variables exist in Sharpr.
 
 ### Colour
 
 | Token | Value | Use |
 | --- | --- | --- |
-| `--sharpr-canvas-bg` | `#1c1c1e` | Behind images: viewer, Compare, crop |
-| `--sharpr-canvas-fg` | white | Text drawn on the canvas |
-| `--sharpr-osd-bg`, `--sharpr-osd-line` | `rgba(16, 16, 18, 0.84)`, inset hairline `rgba(255,255,255,0.08)` | Readout card, captions, key hints, anything over an image |
-| `--sharpr-text`, `-2`, `-3` | white at 0.92 / 0.70 / 0.60 | Main, secondary and dim text over images. Chrome on the window background uses `alpha(currentColor, …)` until Sharpr is dark only (item 36) |
-| `--sharpr-hairline` | `alpha(currentColor, 0.10)` | Under bars, between panes |
-| `--sharpr-hover`, `--sharpr-press` | `alpha(currentColor, 0.06)` / `0.12` | List rows, flat buttons |
-| `--sharpr-accent`, `-bg`, `-fg` | Libadwaita's accent, for now (aliases) | Selection, current item, chips, the marked value |
-| `--sharpr-focus` | `--sharpr-accent` | The 1 px keyboard-focus outline (2 px high-contrast accent in high contrast) |
-| `--sharpr-pill-bg` | `rgba(0, 0, 0, 0.55)` | Small pills over images: filmstrip index, Compare halves |
-| `--sharpr-hint-bg` | `rgba(16, 16, 18, 0.72)` | Floating key hints over the canvas |
-| `--sharpr-warning` | `#f0a83a` | The below-4K hint and other cautions |
-| `--sharpr-error` | Libadwaita's error colour, for now (alias) | Negative chips, failures, error empty states |
-| `--sharpr-hc-bg`, `--sharpr-hc-fg` | black, white | High-contrast surfaces and text; no other colour literals in high-contrast rules |
-| Bucket colours | `palette.rs` | A bucket's own colour, its dots and pills |
+| `--sharpr-bg`, `--sharpr-sidebar-bg` | `#1e1e20`, `#222225` | Main window and sidebar chrome |
+| `--sharpr-surface`, `-2`, `-hover`, `-active` | `#252528` / `#2e2e32` / `#36363b` / `#3f3f46` | Elevated sheets, popovers, controls, pressed states |
+| `--sharpr-canvas-bg`, `--sharpr-canvas-fg` | `#1c1c1e`, `#ffffff` | Behind images: viewer, Compare, crop |
+| `--sharpr-osd-bg`, `--sharpr-osd-line` | `rgba(16, 16, 18, 0.86)`, inset hairline `rgba(255,255,255,0.10)` | Readout card, captions, key hints, anything over an image |
+| `--sharpr-text`, `-2`, `-3` | white at 0.92 / 0.70 / 0.56 | Main, secondary, and dim text |
+| `--sharpr-hairline`, `-strong` | white at 0.11 / 0.24 | Under bars, between panes, card/popover/control edges |
+| `--sharpr-hover`, `--sharpr-press` | white at 0.06 / 0.12 | List rows, flat buttons |
+| `--sharpr-accent`, `-bg`, `-hover`, `-fg` | `#62a0ea` / `#3584e4` / `#4790ea` / `#ffffff` | Selection, active toggle, suggested action, focus outline |
+| `--sharpr-focus` | `--sharpr-accent` | The 1 px keyboard-focus outline (2 px `--sharpr-hc-accent` in high contrast) |
+| `--sharpr-pill-bg` | `rgba(0, 0, 0, 0.58)` | Small pills over images: filmstrip index, Compare halves |
+| `--sharpr-hint-bg` | `rgba(16, 16, 18, 0.76)` | Floating key hints over the canvas |
+| `--sharpr-warning`, `--sharpr-success` | `#f0a83a`, `#57e389` | Below-4K cautions; Keep markers |
+| `--sharpr-error`, `-bg`, `-hover`, `-fg` | `#ff7b63` / `#c01c28` / `#d42633` / `#ffffff` | Negative chips, destructive actions, errors |
+| `--sharpr-hc-bg`, `-fg`, `-accent` | `#000000`, `#ffffff`, `#7dcfff` | High-contrast surfaces, text, borders, and focus |
+| Bucket colours | `palette.rs` | A bucket's own colour, its swatches, dots and pills |
 
-Still to define as tokens: the window and sidebar surfaces, and success. When Libadwaita's accent and error colours go, only the `--sharpr-accent` and `--sharpr-error` aliases change. Sharpr forces the dark scheme at start (`look::force_dark`) and reverts any later light preference; high contrast is still followed.
+Sharpr forces GTK's dark interface colour scheme at start (`look::force_dark`, `gtk-interface-color-scheme`) and reverts any later light preference; high contrast is followed dynamically via `look::is_high_contrast()`.
 
 ### Shape and size
 
-- **Corners:** `--sharpr-radius` 4 px for buttons, entries, rows, cells, square window controls (hairline on hover), and the readout. Chips use 3 px. Popovers use 8 px.
+- **Corners:** `--sharpr-radius` 4 px uniformly for buttons, entries, switches, rows, cells, popovers, sheets, square window controls (hairline on hover), and the readout. Chips and radio/check boxes use `--sharpr-radius-sm` (3 px). Popovers are arrow-free (`set_has_arrow(false)`).
 - **Spacing:** a 2 px step, used mostly at 2, 4, 6, 8 and 12 px. Tight is the default.
 - **Heights:** top bars 42 px, with one hairline running straight across every column. Buttons 26 px. Chips 22 px. Sidebar rows 24 px, menu rows 26 px, picker rows 28–34 px, sheet rows 40 px.
 - **Smallest window:** 1024 × 600 logical pixels. Every screen must work at that size.
@@ -75,10 +75,10 @@ Each pattern lists where it lives today. Build new UI from these. If a pattern i
 | **Filmstrip cell** | A thumbnail with a faint tile while loading, the selection as a 2 px accent outline, small index and bucket pills | `.sharpr-filmstrip`, `.multi-selected`, `.sharpr-thumbnail-loading` |
 | **Readout card** | The corner pill on the canvas: one line (resolution · format, Below 4K, buckets) that shows while the pointer moves and expands into Info on hover; click or Ctrl+I pins it (D18) | `.metadata-osd`, `ui/metadata_chip.rs` |
 | **Chip** | A small square-cornered tag in the mono face, tinted with the accent (negative: the error colour), with × to remove; its label can turn back into text | `.sharpr-filter-chip`, Rename's extension chip |
-| **Menu** | A compact popover menu: 26 px rows, 4 px padding, ordered Look → Judge/Make → Keep → Work → File → Remove | `popover.menu` |
-| **Picker** | A popover for a quick choice (bucket, folder, Table Arrange/Pile), dismissed by clicking away | `popover.sharpr-picker` |
-| **Sheet** | A focused editing surface in the main window with its own close control, focus containment, and Escape (Rename, D40; Keys Sheet; Send to Work; Send Home; Preferences; Export). Host sheets have a bar with the dim mode word and `Close Esc`, and Enter submits the default button | `.sharpr-sheet`, `ui/sheet_host.rs`, `ui/window/rename_sheet.rs`, `ui/keys_sheet.rs`, `workbench_sidebar::sheet` |
-| **Keys sheet** | A mode-aware, instant-filterable monospace keyboard reference driven by `ui/keys.rs`, opening directly on the active mode's section and replacing `AdwShortcutsDialog` (D58) | `ui/keys.rs`, `ui/keys_sheet.rs` |
+| **Menu** | A compact arrow-free popover menu: 26 px rows, 4 px padding, ordered Look → Judge/Make → Keep → Work → File → Remove | `popover.menu` |
+| **Picker** | An arrow-free floating popover for a quick choice (bucket, folder, Table Save/Rename Pile), dismissed by clicking away | `popover.sharpr-picker` |
+| **Sheet** | Every modal screen in Sharpr (Preferences, Library Overview, Find Copies, Export, Rename, New/Rename/Color/Move Bucket, Help, User Guide, About, Keys Sheet, Work forms, Replace summary, Tag offers) lives in the stacked in-window `SheetHost` with a 42 px uppercase title bar + `Close Esc`, full-width hairline footer, Tab containment, default Enter button, Escape dismissal, and focus restoration | `.sharpr-sheet`, `ui/sheet_host.rs`, `ui/sheets.rs` |
+| **Keys sheet** | A mode-aware, instant-filterable monospace keyboard reference driven by `ui/keys.rs`, opening directly on the active mode's section (D58) | `ui/keys.rs`, `ui/keys_sheet.rs` |
 | **Peek HUD** | An accessible on-image bottom bar during Table Peek combining filename, dimensions, zoom pills (`Fit 100 200 400`), step buttons, and `Esc` close (D58) | `ui/table_page.rs`, `ui/table/canvas.rs` |
 | **Key hints** | A line of keys floating at the bottom of the canvas, only where keys aren't shown on controls (crop zoom/pan/drag) | `.sharpr-keys`, `.sharpr-keys-osd` |
 | **Key cap** | A key in a small hairline box, in the mono face, on the control it triggers (Linux notation: `Ctrl+⇧C` on compact caps, `Ctrl+Shift+C` in prose) | `look::keycap`, `.sharpr-keycap`, `ui/keys.rs` |
@@ -86,8 +86,8 @@ Each pattern lists where it lives today. Build new UI from these. If a pattern i
 | **Caption** | An image's name and facts on the OSD surface in its outer canvas corner, not targetable, so pan and zoom pass through; a value that is better than the other image's is marked in the accent | `.sharpr-compare-caption` |
 | **Candidate strip** | A centred horizontal thumbnail row, current items marked L/R, with the remaining count beside it; hovering or focusing a thumbnail shows its L and R halves, and L/R pick from the keyboard | `ui/compare_page/candidates.rs` (D29, D45) |
 | **Status line** | One quiet line under the bar that says what a search or scan did and how much it covered (principle 5) | Search status |
-| **Receipt line** | A sharp 4 px monospace notice at the viewer bottom edge with up to two keyed actions (e.g., `Open Ctrl+⇧O` and `Undo Ctrl+Z`), live Browse `Ctrl+Z` while visible, and inline progress/cancel for background jobs; replaces Libadwaita toasts (D46, D58) | `ui/receipt.rs` |
-| **Confirmation** | States the effect and names what is affected before anything destructive | Libadwaita alert dialogs, to be replaced (D46) |
+| **Receipt line** | A sharp 4 px monospace notice at the viewer bottom edge with up to two keyed actions (e.g., `Open Ctrl+⇧O` and `Undo Ctrl+Z`), live Browse `Ctrl+Z` while visible, and inline progress/cancel for background jobs (D46, D58) | `ui/receipt.rs` |
+| **Confirmation** | Stacked in-window confirmation card (`sheets::push_confirm`) stating the effect and naming affected items before destructive actions; Escape cancels and returns focus to the underlying sheet or opener | `ui/sheets.rs` |
 
 ## Layout
 

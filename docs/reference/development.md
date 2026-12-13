@@ -4,7 +4,7 @@ Commands for building, running, testing, and packaging Sharpr. Run them from `sh
 
 ## Setup
 
-- **Fedora packages:** `gtk4-devel`, `libadwaita-devel` (Libadwaita ≥ 1.8, until item 37 removes it), `pkg-config`, `gcc`. Pango ≥ 1.56 is required for application-font loading (already supplied by current Fedora and GNOME 50).
+- **Fedora packages:** `gtk4-devel` (GTK ≥ 4.20), `pkg-config`, `gcc`. Pango ≥ 1.56 is required for application-font loading (already supplied by current Fedora and GNOME 50). No Libadwaita dependency.
 - **Rust:** `rust-toolchain.toml` pins 1.100.1, so every machine builds, formats and lints alike; install it with `rustup toolchain install 1.100.1 --component rustfmt,clippy`. `Cargo.toml` still declares 1.94 as the package's minimum (the Flatpak uses its SDK's own Rust and ignores the pin). To move the pin, install the new version on both machines and fix what its clippy reports in the same change.
 - **Cargo tools:** `cargo-nextest`, `cargo-deny`, `cargo-machete`. Their versions may differ between machines; `deny.toml` states the settings whose defaults have changed.
 - **Flatpak builds:** `flatpak-builder` and `flatpak-cargo-generator` (in `~/.local/bin`).
@@ -30,7 +30,7 @@ mkdir -p .tmp/remote-build
 (set -o pipefail; tools/gigabyte.sh -- ./check.sh 2>&1 | tee .tmp/remote-build/check.log)
 ```
 
-The server builds and tests on Ubuntu 26.04.1 with GTK 4.22, Libadwaita 1.9 and glibc 2.43. The x86-64 binary also runs against Fedora 45's GTK 4.24, Libadwaita 1.10 and glibc 2.44. The native installer checks the linked libraries before activation. The Fedora smoke test covers application startup with the compiled schema on the target machine. Use the GNOME 50 Flatpak for packaging checks and distributable bundles. This setup needs no Fedora image or Docker changes.
+The server builds and tests on Ubuntu 26.04.1 with GTK 4.22 and glibc 2.43. The x86-64 binary also runs against Fedora 45's GTK 4.24 and glibc 2.44. The native installer checks the linked libraries before activation. The Fedora smoke test covers application startup with the compiled schema on the target machine. Use the GNOME 50 Flatpak for packaging checks and distributable bundles. This setup needs no Fedora image or Docker changes.
 
 The runner streams the current worktree over SSH as a tar file for checks. Git selects tracked and non-ignored untracked files, including uncommitted edits. For `--release` and `--flatpak`, it requires a clean worktree and sends `git archive` of the exact commit. It uses rsync on gigabyte to update a source mirror and remove stale files. Each worktree gets its own `~/build/sharpr-remote/<worktree-id>/target/` on gigabyte and shares the server's `~/.cargo` registry cache. Nothing needs to be pushed to GitHub to build.
 
