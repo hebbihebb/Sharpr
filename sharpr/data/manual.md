@@ -1,6 +1,6 @@
 # Sharpr Manual
 
-Sharpr is a fast, offline image curation instrument for Linux: find, judge, sort and prepare wallpaper-grade images. Visual search runs a model on your own computer, from files you install yourself; its managed runtime uses loopback only. Originals are never modified, and nothing is deleted except by moving it to the system trash when you ask.
+Sharpr is a fast, offline image curation instrument for Linux: find, judge, sort and prepare wallpaper-grade images. Visual search runs a model on your own computer, from files you install yourself; its managed runtime uses loopback only. The one thing that can reach another computer is the ComfyUI bridge, which is off until you turn it on and talks only to a server on your own network. Originals are never modified, and nothing is deleted except by moving it to the system trash when you ask.
 
 Every key is listed in the Keys Sheet: press **Ctrl+?** (or Main Menu → Help → Keyboard Shortcuts). It opens on the keys of the mode you are in, and typing filters it.
 
@@ -43,6 +43,10 @@ Filter words such as `4k`, `png` or `16:9` become chips and narrow the results f
 Whole-library results say how they relate to Work: a small label over the thumbnail reads `In Work/<name>` for a file in a Workbench, `Work: <name>` for an image sent home from one, `Copy in Work/<name>`, or `Near-duplicate here` (in the warning colour) for a leftover original beside its edit. Files under a `rejected/` folder of a Workbench come after every other result. Type `-work` to leave Workbench files out; it becomes a "Not in Work" chip.
 
 **Show Similar** (Ctrl+Shift+S, or the image menu) finds the pictures that look like that one, over the folder or bucket you're in or the whole library when **Whole library** is ticked. A "similar to …" chip shows the image, which comes first. **Exact** lists versions of the picture: copies, and resized, converted, cropped or edited ones. **Close** adds the nearest pictures, at least a dozen, and whole series that stand out, such as bursts and AI variants. **Similar** (the default) lists every other picture closest first, 200 at a time. Info says how many pictures across the library stand out as close to the image, such as "6 close images"; click it for Show Similar at Close over the whole library.
+
+With several images selected, the image menu offers **Show Similar to N Images**: pictures close to the group as a whole. Right-click a bucket → **Find More Like This Bucket…** does the same with its images, over the whole library, leaving out the ones already in it.
+
+**Sorting by look.** Three entries in the Sort and Filter menu order the images you are viewing by what they show. **Distinct First** puts the most different pictures first, so near-repeats and series fall to the end. **Least Alike** starts with the images that fit the others least, to find what doesn't belong in a bucket. **Brightness** orders them by how light or dark they are. The first two need the visual-search index.
 
 Visual search needs the EmbeddingGemma 2 model, installed once into the model folder shown in Main Menu → Library → Library Overview…, which also shows indexing progress and can rebuild the index. Indexing runs in the background at the lowest priority, on the graphics card when a GPU build is installed (Preferences → Use Graphics Card): about 20 minutes for 6,000 images, against several hours on the processor. Until the model is installed, or before any images are indexed, search matches file names only and says so.
 
@@ -113,15 +117,31 @@ The review is Compare in replace mode. Captions read **ORIGINAL** and **UPGRADE*
 
 Nothing changes until you confirm the list at the end. Each upgrade then moves into its original's folder under the original's name with its own extension (`sunset.jpg` becomes `sunset.png`), takes over the original's buckets, and the original goes to the system trash. **Undo** on the receipt line puts the files, their places and their buckets back. Files that changed after the preview are skipped, and so is a pair on another drive. If Wallslæd is running, its favourites and "never show" choices follow the file.
 
+## ComfyUI Bridge
+
+If you run ComfyUI on this computer or another one on your network, Sharpr can send it an image and collect the result. It is off by default, and it accepts only `http://` addresses on this computer or your local network. The Flatpak has no network access, so the bridge needs the native build.
+
+- In ComfyUI, export a workflow in API format (Workflow → Export (API)) into `~/.config/sharpr/comfy-workflows/`. Each file becomes one preset.
+- In Preferences → **ComfyUI Workbench Bridge**, turn on **Enable LAN ComfyUI Bridge** and enter the server's address. **Test** checks the connection; **Open Folder** opens the presets folder.
+- Right-click an image or a Table card and choose the preset under **ComfyUI Preset**.
+
+The receipt line shows progress with **Cancel**, then the saved file with **Open**. Results land in the image's Workbench, in a subfolder named after the preset; for an image outside Work, Sharpr makes the Workbench `Work/<image name>/`. The image you sent is never changed. Compare the result and use Send Home as with any other edit.
+
+Sharpr finds the nodes to fill in by itself when the workflow has one `LoadImage` and one `SaveImage`. Otherwise, title the nodes in ComfyUI: `SHARPR_INPUT`, `SHARPR_MASK`, `SHARPR_OUTPUT` and `SHARPR_SEED`. A file `<workflow>.preset.json` beside the workflow can set its label, output subfolder and node numbers.
+
+**Clean.** A preset that needs a mask, such as logo removal, first opens the image with a **CLEAN** bar. Cover what should go with **Box R** or **Brush B** (`[` and `]` change the brush size), then **Run Enter**. **Undo Ctrl+Z** takes back the last stroke, **Clear** all of them, and **Cancel Esc** leaves without sending anything.
+
 ## Export And Crop
 
 Select images and press Ctrl+E, or choose **Export…** on the image menu. **Format** starts at **PNG**, with **WebP** and **Original** as alternatives; WebP offers lossless (the default) or a lossy quality. Choose the folder (**Wallpapers** is one click), and optionally **Fit Within** a size such as 3840×2160, which only shrinks larger images. Progress shows on the receipt line with **Cancel**, which keeps finished images and leaves no partial file. Each copy has a unique name; originals never change.
 
 **Precision and colour.** PNG keeps 8/16-bit samples, transparency, compatible ICC profiles and PNG colour chunks; pixels are saved upright. JPEG XL, AVIF and HEIC colour-profile metadata is not copied, and AVIF/HEIC decode at 8-bit. PNG cannot hold floating-point/HDR values and says so rather than quantizing them. WebP is 8-bit and drops colour profiles. Original JPEG, AVIF and HEIC outputs are re-encoded at maximum quality.
 
-**16:9 Guide** (Ctrl+G) outlines the largest 16:9 area over the image and dims the rest. Drag a corner to resize it or its outline to move it. While it shows, Crop Copy of the viewed image starts on the guide. The guide changes no files.
+**16:9 Guide** (Ctrl+G) outlines the largest 16:9 area over the image and dims the rest. Drag a corner to resize it or its outline to move it. While it shows, Crop Copy of the viewed image starts on the guide. Both the guide and a 16:9 crop start on the subject when it clearly sits to one side. The guide changes no files.
 
-**Crop Copy…** (Ctrl+Shift+G) crops in the viewer at full size. The bar shows **CROP**, the aspect, live pixel dimensions, the format, the destination, **Cancel Esc** and **Save Copy Enter**. Drag the selection or its corners, or use the arrows to move it, Shift+arrows to resize it, and Alt for ten steps at a time. Save Copy writes the selected full-resolution pixels to the export folder without resizing.
+**Crop Copy…** (Ctrl+Shift+G) crops in the viewer at full size. The bar shows **CROP**, the aspect, live pixel dimensions, the format, the destination, **Cancel Esc** and **Save Copy Enter**. Drag the selection or its corners, or use the arrows to move it, Shift+arrows to resize it, and Alt for ten steps at a time. **C** centres the selection without changing its size. Save Copy writes the selected full-resolution pixels to the export folder without resizing.
+
+**Bars and borders.** Sharpr notices plain bars or a border around a picture. Info then shows the size of the content inside, and Crop Copy starts on that content unless the 16:9 guide is showing. Type `bordered` in search to find these images, or `-bordered` to leave them out.
 
 ## File Actions
 
@@ -129,4 +149,4 @@ Select images and press Ctrl+E, or choose **Export…** on the image menu. **For
 
 ## Preferences And Help
 
-Preferences holds the library roots and the graphics-card indexing setting. Library Overview holds counts, indexing progress and the model folder. Main Menu → Help offers the Keys Sheet, this guide, About, and the legacy tag maintenance tools.
+Preferences holds the library roots, the graphics-card indexing setting and the ComfyUI bridge. Library Overview holds counts, indexing progress and the model folder. Main Menu → Help offers the Keys Sheet, this guide, About, and the legacy tag maintenance tools.
