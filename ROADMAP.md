@@ -38,8 +38,8 @@ Open items only.
 
 **51. D56 performance check of D58.** D58 was verified with tests and screenshots only.
 - **Goal:** know whether the D58 design pass slowed Sharpr down.
-- **Done when:** a paired `tools/baseline.py` run (`--binary before=… --binary after=…`), release builds of `e4f0e0b` (before D58) and `56e5844` (D58 merged), all four variants, is compared against the limits in `CURRENT_TASKS.md` → Baseline, and the result is recorded there. A lone failing metric is rerun once before it counts; a confirmed regression becomes its own fix item.
-- **Guardrails:** measurement only, no code changes. Run on petabyte (performance stays on petabyte).
+- **Done when:** a paired `tools/baseline.py` run (`--binary before=… --binary after=…`), release builds of `e4f0e0b` (before D58) and `56e5844` (D58 merged), all four variants, is checked against the limits its own `before` runs set, and the result is recorded there. A lone failing metric is rerun once before it counts; a confirmed regression becomes its own fix item.
+- **Guardrails:** measurement only, no code changes. Run on gigabyte with `tools/gigabyte-baseline.sh`; its numbers cannot be compared with the petabyte ones in `CURRENT_TASKS.md` → Baseline.
 
 ## Backlog
 

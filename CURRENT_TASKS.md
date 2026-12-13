@@ -10,7 +10,7 @@
 
 ## Baseline (D56), December 7, 2026
 
-`main` at `336c175`, release build, off screen (Cairo renderer), six runs of each variant. A later change fails a metric when its median is over the limit in brackets: baseline median + the largest of 5%, twice the spread, and a small floor. Prefer a paired run (`--binary before=… --binary after=…`). Full figures and spreads: `.tmp/baselines/pooled/report.md` (not in Git).
+Measured on `petabyte`; do not compare runs from gigabyte with it. `main` at `336c175`, release build, off screen (Cairo renderer), six runs of each variant. A later change fails a metric when its median is over the limit in brackets: baseline median + the largest of 5%, twice the spread, and a small floor. Prefer a paired run (`--binary before=… --binary after=…`). Full figures and spreads: `.tmp/baselines/pooled/report.md` (not in Git).
 
 | Median (limit) | Warm, idle | Cold, idle | Warm, indexing | Cold, indexing |
 | --- | ---: | ---: | ---: | ---: |
@@ -51,7 +51,7 @@ Batch two passed batch one's limits on 227 of 228 comparisons (the other: 142 ms
 
 **Not measured:** the desktop's graphics-card renderer; input handling before the shortcut; a cold operating-system file cache; startup during indexing (indexing starts later); HEIC browsing; graphics memory.
 
-`feature/remote-build` moves compilation, functional checks and native release builds to gigabyte. See [Remote builds on gigabyte](docs/reference/development.md#remote-builds-on-gigabyte). Item 41 and the canvas performance gates still run on petabyte.
+`feature/remote-build` moves compilation, functional checks and native release builds to gigabyte. See [Remote builds on gigabyte](docs/reference/development.md#remote-builds-on-gigabyte). Performance comparisons run there too, with `tools/gigabyte-baseline.sh`.
 
 ## Recently accepted and merged
 

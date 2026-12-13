@@ -21,7 +21,7 @@ Debug builds are unoptimized, so image decoding and filmstrip speed look much sl
 
 ## Remote builds on gigabyte
 
-Run the commands below from the repository root on `petabyte`. Use gigabyte for compilation, checks and off-screen GTK tests. Run the Work Order item 41 baselines and canvas performance gates on `petabyte` with a remote-built release so the timings describe the everyday machine.
+Run the commands below from the repository root on `petabyte`. Use gigabyte for compilation, checks, off-screen GTK tests and performance comparisons. `petabyte` is the laptop the user works on: a benchmark there slows them down, and a browser or video playing disturbs the numbers.
 
 ```bash
 tools/gigabyte.sh -- cargo build --locked
@@ -52,7 +52,7 @@ tools/gigabyte.sh -- bash -ec '
 
 Deploy from a clean, committed checkout on `petabyte` using `python3 tools/install-native-launcher.py --remote gigabyte`. Follow the native launcher instructions below for closing the app and rollback. The locked release build happens on gigabyte and streams the executable back. The installer pairs it with the schema from the same commit, compiles the schema locally, and switches `current` to the versioned installation. Launch Sharpr from the laptop's application menu to test it. For a disposable installation, add `--prefix "$PWD/.tmp/sharpr-test"` and run its `current/sharpr` with `GSETTINGS_SCHEMA_DIR` pointing to `current/schemas` and isolated XDG directories. A release binary without an install is also available via `tools/gigabyte.sh --release .tmp/remote-build/sharpr`.
 
-For Flatpak packaging, provision the GNOME 50 Platform and SDK and the SDK's matching `rust-stable` extension on gigabyte, then run `tools/gigabyte.sh --flatpak .tmp/remote-build/Sharpr.flatpak` from a clean tree. The existing Flatpak wrapper keeps its four jobs and uses a 4 GiB free-memory floor on gigabyte. The runner uses passwordless sudo to mask the user systemd private socket in a private mount namespace, then drops back to the SSH user before building. Flatpak's build subprocesses stay in the capped scope. The wrapper retains its cache, installs the app for the server user and exports a bundle over SSH. GNOME Remote Desktop on port 3391 is available for optional Ubuntu or Flatpak UI triage against a disposable library. Normal desktop acceptance and performance checks belong on `petabyte`, where Sharpr is used.
+For Flatpak packaging, provision the GNOME 50 Platform and SDK and the SDK's matching `rust-stable` extension on gigabyte, then run `tools/gigabyte.sh --flatpak .tmp/remote-build/Sharpr.flatpak` from a clean tree. The existing Flatpak wrapper keeps its four jobs and uses a 4 GiB free-memory floor on gigabyte. The runner uses passwordless sudo to mask the user systemd private socket in a private mount namespace, then drops back to the SSH user before building. Flatpak's build subprocesses stay in the capped scope. The wrapper retains its cache, installs the app for the server user and exports a bundle over SSH. GNOME Remote Desktop on port 3391 is available for optional Ubuntu or Flatpak UI triage against a disposable library. Normal desktop acceptance belongs on `petabyte`, where Sharpr is used.
 
 ## Tests
 
@@ -245,16 +245,40 @@ To check filmstrip performance, do the same steps in the same folders before and
 
 `tools/baseline.py` makes D56 checkable (Work Order item 41). It drives a release build through one fixed browse-and-search session, off screen, and reports medians, run-to-run spread and a regression limit for each metric.
 
+**Compare two builds on gigabyte.** This is the normal check for a change:
+
 ```bash
-python3 tools/baseline.py                      # build this checkout; 3 runs of each variant, about 30 minutes
-python3 tools/baseline.py --reps 5 --variants warm-idle,cold-idle
-# Paired comparison, the right check for a change: build each side, keep each binary, then
-python3 tools/baseline.py --binary before=PATH --binary after=PATH
+# In a clean checkout of each commit (a git worktree under .tmp/ for the older one):
+tools/gigabyte.sh --bench /path/to/before
+tools/gigabyte.sh --bench /path/to/after
+tools/gigabyte-baseline.sh --out .tmp/perf --reps 5 --variants warm-idle,cold-idle \
+  --binary before=/path/to/before --binary after=/path/to/after
+```
+
+`.tmp/perf` must be prepared once on `petabyte`, from the live library. This runs a session of several minutes there, so first ask the user to leave the laptop idle:
+
+```bash
+python3 tools/baseline.py --out .tmp/perf --prepare-only --binary before=/path/to/before
+```
+
+The runner copies the library's pictures, the prepared data and the search model to `gigabyte:~/build/sharpr-bench/home` (about 30 GB, only changes after the first time). With passwordless sudo it mounts that folder as the home folder in a private mount namespace, then drops back to the SSH user, so every path matches and nothing else on gigabyte sees it. It holds the Sharpr job lock throughout, needs 16 GiB of available RAM, and sets no CPU quota. The reports come back to `.tmp/perf/runs/`.
+
+**What gigabyte can hide:** its desktop processor has more cache and no laptop power limit; its ext4 disk makes real copies before each run, which warms the file cache; it has older GTK and Libadwaita; and its containers can disturb a run, so use five repetitions. Never compare its numbers with ones from `petabyte`.
+
+These only read finished reports and may run anywhere:
+
+```bash
 python3 tools/baseline.py --compare OLD/results.json NEW/results.json
 python3 tools/baseline.py --pool RUNS_DIR RUNS_DIR   # one report from several batches
 ```
 
-- **Build:** the session is driven from inside the app by `src/ui/window/bench_script.rs`, compiled only with `--features bench-script` and idle unless `SHARPR_BENCH_SCRIPT` is set; shipped builds do not contain it. For `--binary`, build with `cargo build --release --locked --features bench-script` and copy `target/release/sharpr` aside. A build of a commit older than this tool cannot be measured.
+**Only when the user agrees to leave the laptop idle**, measure on `petabyte` itself, with builds made on gigabyte:
+
+```bash
+python3 tools/baseline.py --reps 5 --variants warm-idle,cold-idle --binary before=PATH --binary after=PATH
+```
+
+- **Build:** the session is driven from inside the app by `src/ui/window/bench_script.rs`, compiled only with `--features bench-script` and idle unless `SHARPR_BENCH_SCRIPT` is set; shipped builds do not contain it. `tools/gigabyte.sh --bench OUTPUT` makes such a build of the current commit. Build on gigabyte: a program built on Fedora may not start on its older Ubuntu libraries. A build of a commit older than this tool cannot be measured.
 - **Data:** the first run copies the live data, cache and settings into `.tmp/baselines/template/` (databases opened read-only; the settings go into a keyfile, reduced to the active library), then primes the copy's index and thumbnails. Every run starts from a fresh copy of that template. `--reprepare` takes a new copy. The pictures are only read; the report says whether any image under the roots changed while it ran.
 - **Folders:** three frozen fixtures made from reflink copies (small: 40 images; large: 2,400; mixed: JPEG, PNG, WebP, JPEG XL, GIF, BMP, TIFF, AVIF, no HEIC), plus the library's own largest folders for startup, stepping and rapid switching. They are recorded in `plan.json`; numbers compare only between runs with the same plan.
 - **Isolation:** each run is one app instance under `tools/gtk-offscreen.py` (private compositor, D-Bus and runtime directory) inside a 6 GB `systemd-run` scope without swap; no build or run starts until 6,000 MB are available (the release build uses 4 jobs). The tool refuses to start while Sharpr is running and refuses a library with a root under `~/Network`.
@@ -277,7 +301,7 @@ What the metrics mean:
 
 **Regression limit:** a metric fails when its median exceeds the baseline median plus the largest of 5%, twice the baseline's spread, and a floor. Spread is maximum minus minimum; from five runs it leaves out the one run furthest from the median. The floors are 16 ms for times, 25 MB for memory, 1 for counts, 25 ms for the worst stall.
 
-**Limits of the numbers:** the off-screen display uses GTK's Cairo renderer, not the desktop's graphics-card renderer; keys and scrolling are made inside the app, so input handling before the shortcut is not timed; and they depend on this laptop and library. Compare only runs from the same machine and plan, preferably paired, with nothing else heavy running.
+**Limits of the numbers:** the off-screen display uses GTK's Cairo renderer, not the desktop's graphics-card renderer; keys and scrolling are made inside the app, so input handling before the shortcut is not timed; and they depend on the machine and library. Compare only runs from the same machine and plan, preferably paired, with nothing else heavy running.
 
 The workflow abilities to keep are listed in `parity-checklist.md`.
 

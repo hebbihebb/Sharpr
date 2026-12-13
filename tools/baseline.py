@@ -15,6 +15,7 @@ read: the session browses and searches, nothing else. See
 docs/reference/development.md, "Performance Baselines".
 """
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -754,8 +755,11 @@ def environment(binaries):
     if output('git', 'status', '--porcelain'):
         commit += ' (with uncommitted changes)'
     return {
-        'checkout': commit,
-        'binaries': ', '.join(f'{k}={v}' for k, v in binaries.items()),
+        'machine': os.uname().nodename,
+        'checkout': commit or 'not a checkout',
+        'binaries': ', '.join(
+            f'{k}={v} (sha256 {hashlib.sha256(v.read_bytes()).hexdigest()[:12]})'
+            for k, v in binaries.items()),
         'kernel': os.uname().release,
         'processors': os.cpu_count(),
         'display': 'headless Mutter 1920x1080, GSK cairo renderer (tools/gtk-offscreen.py)',
@@ -836,15 +840,17 @@ def main():
                 run_dir = runs_dir / f'{label}-{variant}-{rep}'
                 print(f'run {rep}/{args.reps}: {label} {variant}', flush=True)
                 state = fresh_state(out, run_dir, variant)
-                events, meta = run_app(binaries[label], schemas, state,
-                                       session(plan, variant), plan, run_dir, 1500)
+                try:
+                    events, meta = run_app(binaries[label], schemas, state,
+                                           session(plan, variant), plan, run_dir, 1500)
+                finally:
+                    # The copies are large and rebuildable; the logs are kept.
+                    shutil.rmtree(state, ignore_errors=True)
                 values, found, notes = metrics(events, meta)
                 (run_dir / 'metrics.json').write_text(
                     json.dumps({'metrics': values, 'problems': found, 'notes': notes}, indent=1))
                 collected[label][variant].append(values)
                 problems[label][variant] += [f'run {rep}: {p}' for p in found]
-                # The copies are large and rebuildable; the logs are kept.
-                shutil.rmtree(state)
 
     after = library_stamps(plan['library'])
     changed = sorted(set(before.items()) ^ set(after.items()))

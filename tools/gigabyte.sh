@@ -5,6 +5,7 @@ set -euo pipefail
 usage() {
   echo "Usage: $0 [--host HOST] -- COMMAND [ARG ...]"
   echo "       $0 [--host HOST] --release OUTPUT [COMMIT]"
+  echo "       $0 [--host HOST] --bench OUTPUT     # release build for tools/gigabyte-baseline.sh"
   echo "       $0 [--host HOST] --flatpak OUTPUT"
 }
 
@@ -16,7 +17,7 @@ fi
 case ${1:-} in
   --help|-h) usage; exit 0 ;;
   --) mode=run; shift; (($#)) || { usage >&2; exit 2; } ;;
-  --release|--flatpak)
+  --release|--bench|--flatpak)
     mode=${1#--}; shift
     if (($# != 1)) && [[ $mode != release || $# != 2 ]]; then
       usage >&2; exit 2
@@ -80,9 +81,11 @@ cd "$workspace/source/sharpr"
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 export CARGO_TARGET_DIR="$workspace/target" CARGO_BUILD_JOBS=8 CMAKE_BUILD_PARALLEL_LEVEL=8
 case $mode in
-  release)
-    echo "Building release $commit on $(hostname)" >&2
-    cargo build --release --locked </dev/null >&2
+  release|bench)
+    echo "Building $mode $commit on $(hostname)" >&2
+    features=()
+    [[ $mode == release ]] || features=(--features bench-script)
+    cargo build --release --locked "${features[@]}" </dev/null >&2
     cat "$CARGO_TARGET_DIR/release/sharpr"
     ;;
   flatpak)
@@ -116,7 +119,7 @@ case $mode in
 esac
 BASH
 )
-printf -v remote_command '%q ' systemd-run --user --scope --quiet \
+printf -v remote_command '%q ' systemd-run --user --scope --quiet --expand-environment=no \
   -p MemoryMax=12G -p MemorySwapMax=0 -p CPUQuota=800% -p CPUWeight=25 \
   nice -n 10 bash -c "$remote_script" bash "$key" "$mode" "$commit" "$@"
 
@@ -124,7 +127,7 @@ if [[ $mode != run ]]; then
   partial=$(mktemp -- "${output}.XXXXXXXX")
   trap 'rm -f -- "$partial"' EXIT
   git archive "$commit" | ssh -T -- "$host" "$remote_command" >"$partial"
-  if [[ $mode == release ]]; then chmod 755 "$partial"; fi
+  if [[ $mode != flatpak ]]; then chmod 755 "$partial"; fi
   mv -fT -- "$partial" "$output"
 else
   git ls-files -z --deduplicate --cached --others --exclude-standard |

@@ -53,7 +53,7 @@ Run GTK tests/screenshots off-screen via `tools/gtk-offscreen.py` (never on the 
 | Dependencies | `cargo deny check`, `cargo machete`, regenerate `packaging/cargo-sources.json` |
 | Release | `./check.sh`, GTK test run, full Flatpak build (`flatpak-build` skill) |
 
-- Always run `cargo build` in `sharpr/` before handoff. From petabyte, use `tools/gigabyte.sh -- cargo build --locked` and run functional checks on gigabyte. Keep performance measurements on petabyte. See [Remote builds on gigabyte](docs/reference/development.md#remote-builds-on-gigabyte).
+- **Run every build, test and benchmark on gigabyte, not on petabyte:** petabyte is the laptop the user is working on, which slows them down and disturbs the numbers. Always run `tools/gigabyte.sh -- cargo build --locked` before handoff, tests the same way, and `tools/gigabyte-baseline.sh` for performance. Measuring on petabyte, or preparing benchmark data there, needs the user's agreement to leave it idle; ask for that when a major cache, memory or scheduling change needs confirming on the laptop. See [Remote builds on gigabyte](docs/reference/development.md#remote-builds-on-gigabyte).
 - **Deploy (standing approval):** the launcher runs `~/.local/opt/sharpr/current`, not the checkout build. Run `python3 tools/install-native-launcher.py --remote gigabyte` on a committed candidate without asking if `pgrep -x sharpr` finds nothing; if Sharpr is running, ask first.
 - Follow global Single-Pick Validation on handoff: evidence, one decisive check if user eyes are needed, Accept / Improve / Reject.
 
