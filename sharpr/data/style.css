@@ -1,293 +1,372 @@
-/* Sharpr: one stylesheet, dark only (D46, D58). Raw colour values live in
-   the token block below; everything else names a token. */
-.collection-child-row {
-    opacity: 0.94;
-}
-.collection-root-row {
-    opacity: 1.0;
-}
-.collection-disclosure {
-    min-width: 20px;
-    min-height: 20px;
-    padding: 0;
-}
-
-/* Things over an image sit on the OSD surface: dark whatever the image,
-   sharp, no glow (design.md, Tokens). */
-window.sharpr .zoom-osd {
-  padding: 5px 9px;
-  border-radius: var(--sharpr-radius);
-  font-family: var(--sharpr-mono);
-  font-size: 12px;
-}
-window.sharpr .osd {
-  background-color: var(--sharpr-osd-bg);
-  box-shadow: inset 0 0 0 1px var(--sharpr-osd-line);
-  color: var(--sharpr-text);
-}
-
-window.sharpr .filmstrip-index-label {
-  font-size: 11px;
-  font-weight: 500;
-  padding: 2px 6px;
-  background-color: var(--sharpr-pill-bg);
-  color: var(--sharpr-canvas-fg);
-  border-radius: var(--sharpr-radius);
-}
-.multi-selected {
-  outline: 2px solid var(--sharpr-accent);
-  outline-offset: -2px;
-  border-radius: 4px;
-}
-
-/* The live D18 resolution meter in the expanded readout. */
-window.sharpr .metadata-osd-quality-score,
-window.sharpr .metadata-osd-quality-class {
-  font-weight: 600;
-}
-window.sharpr .metadata-osd-segment {
-  min-width: 11px;
-  min-height: 6px;
-  border-radius: 1px;
-  background-color: alpha(currentColor, 0.20);
-}
-window.sharpr .metadata-osd-segment.active {
-  background-color: alpha(currentColor, 0.90);
-}
-
-@keyframes ops-indicator-spin {
-  from { -gtk-icon-transform: rotate(0deg); }
-  to { -gtk-icon-transform: rotate(1turn); }
-}
-.ops-indicator-busy {
-  animation: ops-indicator-spin 1s linear infinite;
-}
+/* Sharpr: one self-contained darkroom stylesheet, pure GTK4, dark only (D46, D58).
+   Raw colour values live in the token block below; everything else names a token. */
 
 window.sharpr {
+  --sharpr-bg: #1e1e20;
+  --sharpr-sidebar-bg: #222225;
+  --sharpr-surface: #252528;
+  --sharpr-surface-2: #2e2e32;
+  --sharpr-surface-hover: #36363b;
+  --sharpr-surface-active: #3f3f46;
   --sharpr-canvas-bg: #1c1c1e;
-  --sharpr-canvas-fg: white;
-  --sharpr-warning: #f0a83a;
-  --sharpr-mono: "JetBrains Mono", "Adwaita Mono", monospace;
-  --sharpr-radius: 4px;
-  /* Over images (design.md, Tokens). */
-  --sharpr-osd-bg: rgba(16, 16, 18, 0.84);
-  --sharpr-osd-line: rgba(255, 255, 255, 0.08);
-  /* Index pills over thumbnails, and the crop key hints. */
-  --sharpr-pill-bg: rgba(0, 0, 0, 0.55);
-  --sharpr-hint-bg: rgba(16, 16, 18, 0.72);
-  --sharpr-hc-bg: black;
-  --sharpr-hc-fg: white;
-  --sharpr-hc-accent: #7dcfff;
-  /* Text: main, secondary, dim. */
+  --sharpr-canvas-fg: #ffffff;
+  --sharpr-scrim: rgba(0, 0, 0, 0.56);
   --sharpr-text: rgba(255, 255, 255, 0.92);
   --sharpr-text-2: rgba(255, 255, 255, 0.70);
-  --sharpr-text-3: rgba(255, 255, 255, 0.60);
-  --sharpr-hairline: alpha(currentColor, 0.10);
-  --sharpr-hover: alpha(currentColor, 0.06);
-  --sharpr-press: alpha(currentColor, 0.12);
-  /* Sheets: the card's surface and the dim behind it (D58). */
-  --sharpr-surface: #242426;
-  --sharpr-scrim: rgba(0, 0, 0, 0.55);
-  /* The accent is Libadwaita's until it goes (D46); only these change then. */
-  --sharpr-accent: var(--accent-color);
-  --sharpr-accent-bg: var(--accent-bg-color);
-  --sharpr-accent-fg: var(--accent-fg-color);
-  /* Keyboard focus: a 1 px accent line on square 4 px corners. */
+  --sharpr-text-3: rgba(255, 255, 255, 0.56);
+  --sharpr-hairline: rgba(255, 255, 255, 0.11);
+  --sharpr-hairline-strong: rgba(255, 255, 255, 0.24);
+  --sharpr-hover: rgba(255, 255, 255, 0.06);
+  --sharpr-press: rgba(255, 255, 255, 0.12);
+  --sharpr-osd-bg: rgba(16, 16, 18, 0.86);
+  --sharpr-osd-line: rgba(255, 255, 255, 0.10);
+  --sharpr-pill-bg: rgba(0, 0, 0, 0.58);
+  --sharpr-hint-bg: rgba(16, 16, 18, 0.76);
+  --sharpr-accent: #62a0ea;
+  --sharpr-accent-bg: #3584e4;
+  --sharpr-accent-hover: #4790ea;
+  --sharpr-accent-fg: #ffffff;
   --sharpr-focus: var(--sharpr-accent);
-  /* Failures said where they happened. */
-  --sharpr-error: var(--error-color);
+  --sharpr-warning: #f0a83a;
+  --sharpr-success: #57e389;
+  --sharpr-error: #ff7b63;
+  --sharpr-error-bg: #c01c28;
+  --sharpr-error-hover: #d42633;
+  --sharpr-error-fg: #ffffff;
+  --sharpr-hc-bg: #000000;
+  --sharpr-hc-fg: #ffffff;
+  --sharpr-hc-accent: #7dcfff;
+  --sharpr-mono: "JetBrains Mono", monospace;
+  --sharpr-radius: 4px;
+  --sharpr-radius-sm: 3px;
+  background-color: var(--sharpr-bg);
+  color: var(--sharpr-text);
+  caret-color: var(--sharpr-text);
 }
 
-/* The top row: one flat bar per column, all 42 px, so the hairline below
-   runs straight across. */
-headerbar.sharpr-top {
+/* Base GTK4 darkroom primitives */
+window.sharpr selection { background-color: var(--sharpr-accent-bg); color: var(--sharpr-accent-fg); }
+window.sharpr .dim-label { color: var(--sharpr-text-3); }
+window.sharpr .caption { font-size: 0.82em; }
+window.sharpr .caption-heading { font-size: 0.82em; font-weight: 700; }
+window.sharpr .heading { font-weight: 600; }
+window.sharpr .title-2 { font-size: 18px; font-weight: 700; }
+window.sharpr .title-4 { font-size: 14px; font-weight: 700; }
+window.sharpr .error { color: var(--sharpr-error); }
+window.sharpr .warning { color: var(--sharpr-warning); }
+window.sharpr .success { color: var(--sharpr-success); }
+window.sharpr .card { border-radius: var(--sharpr-radius); box-shadow: inset 0 0 0 1px var(--sharpr-hairline); }
+window.sharpr separator { background-color: var(--sharpr-hairline); min-width: 1px; min-height: 1px; }
+
+window.sharpr button,
+window.sharpr menubutton > button,
+window.sharpr dropdown > button {
+  background-image: none;
+  background-color: var(--sharpr-surface-2);
+  color: var(--sharpr-text);
+  border: none;
+  box-shadow: inset 0 0 0 1px var(--sharpr-hairline);
+  border-radius: var(--sharpr-radius);
+  min-height: 26px;
+  padding: 2px 10px;
+  text-shadow: none;
+  -gtk-icon-shadow: none;
+}
+window.sharpr button:hover,
+window.sharpr menubutton > button:hover,
+window.sharpr dropdown > button:hover { background-color: var(--sharpr-surface-hover); }
+window.sharpr button:active,
+window.sharpr menubutton > button:active,
+window.sharpr menubutton > button:checked,
+window.sharpr dropdown > button:active {
+  background-color: var(--sharpr-surface-active);
+  box-shadow: inset 0 0 0 1px var(--sharpr-hairline-strong);
+}
+window.sharpr button.toggle:checked {
+  background-color: color-mix(in srgb, var(--sharpr-accent-bg) 28%, var(--sharpr-surface-2));
+  box-shadow: inset 0 0 0 1px var(--sharpr-accent);
+  color: var(--sharpr-text);
+  font-weight: 600;
+}
+window.sharpr button:disabled,
+window.sharpr menubutton > button:disabled,
+window.sharpr dropdown > button:disabled { opacity: 0.42; }
+
+window.sharpr button.flat,
+window.sharpr menubutton > button.flat { background-color: transparent; box-shadow: none; }
+window.sharpr button.flat:hover,
+window.sharpr menubutton > button.flat:hover { background-color: var(--sharpr-hover); }
+window.sharpr button.flat:active,
+window.sharpr button.flat:checked,
+window.sharpr menubutton > button.flat:active,
+window.sharpr menubutton > button.flat:checked { background-color: var(--sharpr-press); box-shadow: none; }
+
+window.sharpr button.suggested-action {
+  background-color: var(--sharpr-accent-bg);
+  color: var(--sharpr-accent-fg);
+  box-shadow: none;
+  font-weight: 600;
+}
+window.sharpr button.suggested-action:hover { background-color: var(--sharpr-accent-hover); }
+window.sharpr button.destructive-action {
+  background-color: var(--sharpr-error-bg);
+  color: var(--sharpr-error-fg);
+  box-shadow: none;
+  font-weight: 600;
+}
+window.sharpr button.destructive-action:hover { background-color: var(--sharpr-error-hover); }
+window.sharpr button.circular { border-radius: 999px; }
+window.sharpr button.link { background-color: transparent; box-shadow: none; color: var(--sharpr-accent); padding: 2px 4px; }
+window.sharpr button.link:hover { background-color: var(--sharpr-hover); }
+
+window.sharpr .linked > button { border-radius: 0; margin: 0; }
+window.sharpr .linked > button:first-child { border-top-left-radius: var(--sharpr-radius); border-bottom-left-radius: var(--sharpr-radius); }
+window.sharpr .linked > button:last-child { border-top-right-radius: var(--sharpr-radius); border-bottom-right-radius: var(--sharpr-radius); }
+
+window.sharpr button.sharpr-swatch {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 2px;
+  background-color: transparent;
+  box-shadow: none;
+}
+window.sharpr button.sharpr-swatch.selected {
+  box-shadow: inset 0 0 0 2px var(--sharpr-text);
+}
+window.sharpr .sharpr-swatch-dot {
+  min-width: 18px;
+  min-height: 18px;
+  border-radius: var(--sharpr-radius-sm);
+}
+
+window.sharpr entry,
+window.sharpr spinbutton {
+  background-image: none;
+  background-color: var(--sharpr-surface-2);
+  color: var(--sharpr-text);
+  border: none;
+  box-shadow: inset 0 0 0 1px var(--sharpr-hairline);
+  border-radius: var(--sharpr-radius);
+  min-height: 28px;
+  padding: 0 8px;
+}
+window.sharpr entry placeholder,
+window.sharpr entry > image { color: var(--sharpr-text-3); }
+window.sharpr spinbutton { padding: 0; }
+window.sharpr spinbutton > text { padding: 0 8px; min-width: 48px; background: transparent; color: var(--sharpr-text); }
+window.sharpr spinbutton > button {
+  background-color: transparent;
+  box-shadow: inset 1px 0 0 0 var(--sharpr-hairline);
+  border-radius: 0;
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0;
+}
+window.sharpr spinbutton > button:hover { background-color: var(--sharpr-hover); }
+window.sharpr spinbutton > button:last-child { border-top-right-radius: var(--sharpr-radius); border-bottom-right-radius: var(--sharpr-radius); }
+
+/* Sharp 4 px instrument switches */
+window.sharpr switch {
+  background-image: none;
+  background-color: var(--sharpr-surface-2);
+  box-shadow: inset 0 0 0 1px var(--sharpr-hairline-strong);
+  border-radius: var(--sharpr-radius);
+  min-width: 38px;
+  min-height: 20px;
+  padding: 2px;
+  border: none;
+  color: transparent;
+}
+window.sharpr switch:checked { background-color: var(--sharpr-accent-bg); box-shadow: none; }
+window.sharpr switch > image { color: transparent; }
+window.sharpr switch > slider {
+  background-image: none;
+  background-color: #ffffff;
+  border-radius: 2px;
+  min-width: 16px;
+  min-height: 16px;
+  margin: 0;
+  border: none;
+  box-shadow: none;
+}
+window.sharpr switch:disabled { opacity: 0.42; }
+
+window.sharpr checkbutton { color: var(--sharpr-text); border-spacing: 6px; }
+window.sharpr checkbutton > check,
+window.sharpr checkbutton > radio {
+  background-image: none;
+  background-color: var(--sharpr-surface-2);
+  border: none;
+  box-shadow: inset 0 0 0 1px var(--sharpr-hairline-strong);
+  min-width: 16px;
+  min-height: 16px;
+  color: var(--sharpr-accent-fg);
+}
+window.sharpr checkbutton > check { border-radius: var(--sharpr-radius-sm); }
+window.sharpr checkbutton > radio { border-radius: 999px; }
+window.sharpr checkbutton > check:checked,
+window.sharpr checkbutton > radio:checked { background-color: var(--sharpr-accent-bg); box-shadow: none; }
+window.sharpr checkbutton:disabled { opacity: 0.42; }
+
+window.sharpr list,
+window.sharpr listview { background-color: transparent; color: var(--sharpr-text); }
+window.sharpr .navigation-sidebar { background-color: transparent; padding: 2px; }
+window.sharpr .navigation-sidebar > row { border-radius: var(--sharpr-radius); color: var(--sharpr-text); padding: 2px 6px; }
+window.sharpr .navigation-sidebar > row:hover { background-color: var(--sharpr-hover); }
+window.sharpr .navigation-sidebar > row:selected { background-color: var(--sharpr-press); }
+
+window.sharpr scrollbar { background-color: transparent; border: none; }
+window.sharpr scrollbar slider {
+  background-color: rgba(255, 255, 255, 0.22);
+  border-radius: var(--sharpr-radius);
+  min-width: 6px;
+  min-height: 28px;
+  margin: 2px;
+  border: none;
+}
+window.sharpr scrollbar slider:hover { background-color: rgba(255, 255, 255, 0.36); }
+window.sharpr scrollbar slider:active { background-color: rgba(255, 255, 255, 0.50); }
+
+tooltip.background {
+  background-color: var(--sharpr-osd-bg);
+  color: var(--sharpr-text);
+  border-radius: var(--sharpr-radius);
+  box-shadow: inset 0 0 0 1px var(--sharpr-osd-line);
+  border: none;
+}
+
+window.sharpr scale trough { background-color: var(--sharpr-surface-2); border-radius: var(--sharpr-radius-sm); min-height: 4px; min-width: 4px; }
+window.sharpr scale highlight { background-color: var(--sharpr-accent-bg); border-radius: var(--sharpr-radius-sm); }
+window.sharpr scale slider { background-color: var(--sharpr-text); border-radius: var(--sharpr-radius); min-width: 12px; min-height: 12px; border: none; box-shadow: none; }
+
+/* Split view */
+window.sharpr .sharpr-split-scrim { background-color: rgba(0, 0, 0, 0.45); }
+window.sharpr .sharpr-split-sidebar { background-color: var(--sharpr-sidebar-bg); box-shadow: inset -1px 0 var(--sharpr-hairline); }
+window.sharpr .sharpr-split-sidebar.sharpr-split-overlay {
+  background-color: var(--sharpr-surface);
+  box-shadow: inset -1px 0 var(--sharpr-hairline-strong), 6px 0 20px rgba(0, 0, 0, 0.55);
+}
+
+/* Top bars & compact square window controls (D58) */
+window.sharpr headerbar.sharpr-top {
+  background-image: none;
+  background-color: transparent;
+  border: none;
   min-height: 42px;
   padding: 0 4px;
-  box-shadow: inset 0 -1px alpha(currentColor, 0.10);
-}
-/* A pane with two top bars (the viewer's header and chip bar) gets 3 px
-   above and below from Libadwaita, which would push its hairline down. */
-window.sharpr toolbarview > .top-bar .collapse-spacing {
-  padding-top: 0;
-  padding-bottom: 0;
-}
-/* Libadwaita pads the inside 6-7 px; with 4 px the window buttons fit. */
-headerbar.sharpr-top > windowhandle > box {
-  padding: 4px 6px;
-}
-headerbar.sharpr-top button,
-headerbar.sharpr-top menubutton > button {
-  min-height: 26px;
-  min-width: 26px;
-  padding: 2px 6px;
-}
-headerbar.sharpr-top entry {
-  min-height: 28px;
-}
-
-/* Sharp corners: the name, taken literally. */
-window.sharpr button:not(.circular),
-window.sharpr menubutton > button,
-window.sharpr entry,
-window.sharpr spinbutton,
-window.sharpr dropdown > button,
-window.sharpr .navigation-sidebar > row {
-  border-radius: var(--sharpr-radius);
-}
-/* Square window buttons (D58): no round GNOME pills, a hairline on hover. */
-window.sharpr windowcontrols > button,
-window.sharpr windowcontrols > button > image {
-  border-radius: var(--sharpr-radius);
-}
-window.sharpr windowcontrols > button:hover > image {
-  box-shadow: inset 0 0 0 1px alpha(currentColor, 0.25);
-}
-/* One focus ring everywhere: 1 px accent, following the 4 px corners. */
-window.sharpr *:focus-visible {
-  outline-color: var(--sharpr-focus);
-  outline-width: 1px;
-  outline-offset: -1px;
-}
-window.sharpr entry:focus-within {
-  outline-color: var(--sharpr-focus);
-  outline-width: 1px;
-  outline-offset: -1px;
-}
-/* Window buttons a little smaller, so every bar is the same 42 px. */
-headerbar.sharpr-top windowcontrols > button {
-  padding: 3px;
-}
-headerbar.sharpr-top windowcontrols > button > image {
-  padding: 3px;
-}
-window.sharpr popover > contents {
-  border-radius: 8px;
-}
-window.sharpr .osd.toolbar {
-  border-radius: 6px;
-}
-
-/* The readout face: numbers, filters, the corner pill, key hints. */
-window.sharpr .numeric,
-window.sharpr .sharpr-keys,
-window.sharpr .metadata-osd {
-  font-family: var(--sharpr-mono);
-}
-/* The variant: the readout face everywhere. */
-window.sharpr.sharpr-mono-all,
-window.sharpr.sharpr-mono-all * {
-  font-family: var(--sharpr-mono);
-}
-window.sharpr.sharpr-mono-all {
-  font-size: 0.94em;
-}
-
-/* Compact menus: 26 px rows, tight padding. */
-popover.menu > contents {
-  padding: 4px;
-}
-popover.menu modelbutton {
-  min-height: 26px;
-  padding: 0 8px;
-  border-radius: 3px;
-  font-size: 0.93em;
-}
-popover.menu separator {
-  margin: 3px 2px;
-}
-popover.menu label.title {
-  font-size: 0.85em;
-  padding: 2px 8px;
-}
-
-/* Compact pickers. */
-popover.sharpr-picker > contents {
-  padding: 8px;
-}
-popover.sharpr-picker button {
-  min-height: 26px;
-  padding: 2px 10px;
-}
-popover.sharpr-picker row {
-  min-height: 28px;
-}
-/* Libadwaita's settings rows are 50 px tall; 34 px in a picker. */
-popover.sharpr-picker row > box.header {
-  min-height: 34px;
-}
-popover.sharpr-picker row button {
-  min-height: 22px;
-  padding: 2px 8px;
-}
-
-/* Preferences and shortcuts share the main window's face and geometry.
-   The content scrolls within the sheet at the minimum window size. */
-window.sharpr .sharpr-sheet headerbar {
-  min-height: 42px;
-  box-shadow: inset 0 -1px alpha(currentColor, 0.10);
-}
-window.sharpr .sharpr-sheet row > box.header {
-  min-height: 40px;
-}
-window.sharpr .sharpr-sheet button:not(.circular) {
-  min-height: 26px;
-  padding: 2px 10px;
-}
-window.sharpr .sharpr-sheet list.boxed-list {
-  border-radius: var(--sharpr-radius);
-}
-
-/* The in-window sheet (D58): a dim backdrop and one square-cornered card
-   with a hairline; nothing glows. */
-window.sharpr .sharpr-sheet-backdrop {
-  background-color: var(--sharpr-scrim);
-}
-window.sharpr .sharpr-sheet-card {
-  background-color: var(--sharpr-surface);
-  border-radius: var(--sharpr-radius);
-  box-shadow: inset 0 0 0 1px var(--sharpr-hairline);
-}
-window.sharpr .sharpr-sheet-bar {
-  min-height: 42px;
-  padding: 0 8px 0 12px;
   box-shadow: inset 0 -1px var(--sharpr-hairline);
 }
-window.sharpr .sharpr-sheet-bar entry {
-  min-height: 26px;
+window.sharpr headerbar.sharpr-top > windowhandle > box { padding: 4px 6px; }
+window.sharpr headerbar.sharpr-top button,
+window.sharpr headerbar.sharpr-top menubutton > button { min-height: 26px; min-width: 26px; padding: 2px 6px; }
+window.sharpr headerbar.sharpr-top entry { min-height: 28px; }
+window.sharpr headerbar.sharpr-top windowcontrols > button {
+  background-color: transparent;
+  box-shadow: none;
+  min-width: 22px;
+  min-height: 22px;
+  padding: 2px;
+  margin: 0 1px;
   border-radius: var(--sharpr-radius);
 }
-
-/* The Keys Sheet: three monospace columns, dim 11 px headings. */
-window.sharpr .sharpr-keys-columns {
-  padding: 14px 16px 10px 16px;
+window.sharpr windowcontrols > button > image {
+  background-color: var(--sharpr-hover);
+  border-radius: var(--sharpr-radius);
+  padding: 3px;
 }
-window.sharpr .sharpr-keys-heading {
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  color: alpha(currentColor, 0.60);
-  margin-bottom: 2px;
-}
-window.sharpr .sharpr-keys-row {
-  min-height: 20px;
-  font-size: 12px;
-}
-window.sharpr .sharpr-keys-note {
-  font-size: 11px;
-  color: alpha(currentColor, 0.60);
-}
-window.sharpr .sharpr-keys-empty {
-  padding: 24px;
-  color: alpha(currentColor, 0.65);
-}
-window.sharpr .sharpr-keys-footnote {
-  padding: 6px 16px 8px 16px;
-  font-size: 11px;
-  color: alpha(currentColor, 0.65);
-  box-shadow: inset 0 1px var(--sharpr-hairline);
+window.sharpr windowcontrols > button:hover > image {
+  background-color: var(--sharpr-press);
+  box-shadow: inset 0 0 0 1px var(--sharpr-hairline-strong);
 }
 
-/* The receipt line at the viewer's foot (D58): one sharp OSD line. */
+window.sharpr *:focus-visible,
+window.sharpr entry:focus-within {
+  outline-color: var(--sharpr-focus);
+  outline-style: solid;
+  outline-width: 1px;
+  outline-offset: -1px;
+}
+
+/* Typography */
+window.sharpr .numeric,
+window.sharpr .sharpr-keys,
+window.sharpr .metadata-osd { font-family: var(--sharpr-mono); }
+window.sharpr.sharpr-mono-all,
+window.sharpr.sharpr-mono-all * { font-family: var(--sharpr-mono); }
+window.sharpr.sharpr-mono-all { font-size: 0.94em; }
+
+/* Unified popovers, menus, and pickers (4 px darkroom chrome) */
+window.sharpr popover > contents {
+  background-color: var(--sharpr-surface);
+  color: var(--sharpr-text);
+  border: none;
+  border-radius: var(--sharpr-radius);
+  box-shadow: inset 0 0 0 1px var(--sharpr-hairline-strong), 0 6px 20px rgba(0, 0, 0, 0.45);
+}
+window.sharpr popover.menu > contents { padding: 4px; }
+window.sharpr popover.menu modelbutton { min-height: 26px; padding: 0 8px; border-radius: var(--sharpr-radius-sm); font-size: 0.93em; color: var(--sharpr-text); }
+window.sharpr popover.menu modelbutton:hover { background-color: var(--sharpr-hover); }
+window.sharpr popover.menu modelbutton:active { background-color: var(--sharpr-press); }
+window.sharpr popover.menu modelbutton:disabled { opacity: 0.42; }
+window.sharpr popover.menu modelbutton accelerator { color: var(--sharpr-text-3); margin-left: 16px; }
+window.sharpr popover.menu radio,
+window.sharpr popover.menu check {
+  background-image: none;
+  background-color: transparent;
+  box-shadow: inset 0 0 0 1px var(--sharpr-hairline-strong);
+  color: var(--sharpr-text);
+}
+window.sharpr popover.menu radio:checked,
+window.sharpr popover.menu check:checked {
+  background-color: var(--sharpr-surface-2);
+  box-shadow: inset 0 0 0 1px var(--sharpr-accent);
+  color: var(--sharpr-text);
+}
+window.sharpr popover.menu separator { margin: 3px 2px; }
+window.sharpr popover.menu label.title { font-size: 11px; font-weight: 600; letter-spacing: 0.04em; color: var(--sharpr-text-3); padding: 4px 8px 2px 8px; }
+window.sharpr popover.sharpr-picker > contents { padding: 8px; }
+window.sharpr popover.sharpr-picker button { min-height: 26px; padding: 2px 10px; }
+window.sharpr popover.sharpr-picker list { background-color: var(--sharpr-bg); border-radius: var(--sharpr-radius); box-shadow: inset 0 0 0 1px var(--sharpr-hairline); }
+window.sharpr popover.sharpr-picker row { min-height: 30px; padding: 2px 6px; }
+window.sharpr popover.sharpr-picker row:hover { background-color: var(--sharpr-hover); }
+window.sharpr popover.sharpr-picker row + row { box-shadow: inset 0 1px var(--sharpr-hairline); }
+window.sharpr popover.sharpr-picker row button { min-height: 22px; padding: 2px 8px; }
+
+/* In-window modal sheets */
+window.sharpr .sharpr-sheet-backdrop { background-color: var(--sharpr-scrim); }
+window.sharpr .sharpr-sheet-card {
+  background-color: var(--sharpr-surface);
+  color: var(--sharpr-text);
+  border-radius: var(--sharpr-radius);
+  box-shadow: inset 0 0 0 1px var(--sharpr-hairline-strong), 0 12px 32px rgba(0, 0, 0, 0.55);
+}
+window.sharpr .sharpr-sheet-bar { min-height: 42px; padding: 0 8px 0 12px; box-shadow: inset 0 -1px var(--sharpr-hairline); }
+window.sharpr .sharpr-sheet-bar entry { min-height: 26px; border-radius: var(--sharpr-radius); }
+window.sharpr .sharpr-sheet-footer { padding: 8px 12px; box-shadow: inset 0 1px var(--sharpr-hairline); }
+
+/* Unified instrument sections & rows */
+window.sharpr .sharpr-group-heading { font-size: 11px; font-weight: 600; letter-spacing: 0.06em; color: var(--sharpr-text-3); }
+window.sharpr .sharpr-group-desc { font-size: 11px; color: var(--sharpr-text-3); }
+window.sharpr .sharpr-group-box { background-color: var(--sharpr-bg); border-radius: var(--sharpr-radius); box-shadow: inset 0 0 0 1px var(--sharpr-hairline); }
+window.sharpr .sharpr-group-box > row,
+window.sharpr .sharpr-group-box > .sharpr-row { min-height: 38px; padding: 6px 10px; }
+window.sharpr .sharpr-group-box > row + row,
+window.sharpr .sharpr-group-box > .sharpr-row + .sharpr-row { box-shadow: inset 0 1px var(--sharpr-hairline); }
+window.sharpr .sharpr-group-box > row:hover { background-color: var(--sharpr-hover); }
+window.sharpr .sharpr-row-title { font-size: 13px; color: var(--sharpr-text); }
+window.sharpr .sharpr-row-subtitle,
+window.sharpr .sharpr-prop-label { font-size: 11px; color: var(--sharpr-text-3); }
+window.sharpr .sharpr-prop-value { font-size: 12px; color: var(--sharpr-text); }
+
+/* Keys Sheet */
+window.sharpr .sharpr-keys-columns { padding: 14px 16px 10px 16px; }
+window.sharpr .sharpr-keys-heading { font-size: 11px; font-weight: 600; letter-spacing: 0.06em; color: var(--sharpr-text-3); margin-bottom: 2px; }
+window.sharpr .sharpr-keys-row { min-height: 20px; font-size: 12px; }
+window.sharpr .sharpr-keys-note { font-size: 11px; color: var(--sharpr-text-3); }
+window.sharpr .sharpr-keys-empty { padding: 24px; color: var(--sharpr-text-3); }
+window.sharpr .sharpr-keys-footnote { padding: 6px 16px 8px 16px; font-size: 11px; color: var(--sharpr-text-3); box-shadow: inset 0 1px var(--sharpr-hairline); }
+
+/* Receipt Line */
 window.sharpr .sharpr-receipt {
   min-height: 30px;
   padding: 0 4px 0 12px;
@@ -298,73 +377,42 @@ window.sharpr .sharpr-receipt {
   font-family: var(--sharpr-mono);
   font-size: 12px;
 }
-window.sharpr .sharpr-receipt button {
-  min-height: 22px;
-  padding: 0 6px;
-  border-radius: var(--sharpr-radius);
-  color: var(--sharpr-text);
-}
-window.sharpr .sharpr-receipt .sharpr-keycap {
-  color: var(--sharpr-text-2);
-  box-shadow: inset 0 0 0 1px var(--sharpr-osd-line);
-}
-window.sharpr .sharpr-receipt-countdown {
-  color: var(--sharpr-text-3);
-  font-size: 11px;
-}
-window.sharpr .sharpr-receipt-close {
-  min-width: 22px;
-  color: var(--sharpr-text-3);
-}
+window.sharpr .sharpr-receipt button { min-height: 22px; padding: 0 6px; border-radius: var(--sharpr-radius); color: var(--sharpr-text); }
+window.sharpr .sharpr-receipt .sharpr-keycap { color: var(--sharpr-text-2); box-shadow: inset 0 0 0 1px var(--sharpr-osd-line); }
+window.sharpr .sharpr-receipt-countdown { color: var(--sharpr-text-3); font-size: 11px; }
+window.sharpr .sharpr-receipt-close { min-width: 22px; color: var(--sharpr-text-3); }
+window.sharpr .sharpr-manual-table label { font-size: 12px; }
 
-/* User Guide tables wrap inside the sheet. */
-window.sharpr .sharpr-manual-table label {
-  font-size: 12px;
-}
+/* Sidebar & Filmstrip */
+.collection-child-row { opacity: 0.94; }
+.collection-root-row { opacity: 1.0; }
+.collection-disclosure { min-width: 20px; min-height: 20px; padding: 0; }
+window.sharpr .sharpr-sidebar .navigation-sidebar > row { min-height: 24px; padding: 0 6px; }
+window.sharpr .sharpr-sidebar label { font-size: 13px; }
+window.sharpr .sharpr-section-heading { min-height: 20px; margin: 8px 6px 4px 12px; }
+window.sharpr .sharpr-section-heading label { font-size: 11px; font-weight: 600; letter-spacing: 0.06em; color: var(--sharpr-text-3); }
+window.sharpr .sharpr-section-heading button { min-width: 20px; min-height: 20px; padding: 0; }
+window.sharpr .sharpr-sidebar-hint { margin: 0 12px 4px 12px; font-size: 11px; color: var(--sharpr-text-3); }
+window.sharpr .sharpr-sidebar-hint.error { color: var(--sharpr-error); }
+window.sharpr .sharpr-sidebar .caption.dim-label { font-family: var(--sharpr-mono); font-size: 11px; }
+window.sharpr .sharpr-filmstrip .caption { font-size: 11px; }
+window.sharpr .filmstrip-index-label { font-size: 11px; font-weight: 500; padding: 2px 6px; background-color: var(--sharpr-pill-bg); color: var(--sharpr-canvas-fg); border-radius: var(--sharpr-radius); }
+.multi-selected { outline: 2px solid var(--sharpr-accent); outline-offset: -2px; border-radius: var(--sharpr-radius); }
+window.sharpr scrollbar.sharpr-fast-scroll.vertical { padding: 0; }
+window.sharpr scrollbar.sharpr-fast-scroll.vertical trough { margin: 2px; }
+window.sharpr scrollbar.sharpr-fast-scroll.vertical slider { min-width: 10px; min-height: 44px; margin: 0; border: none; border-radius: var(--sharpr-radius); }
+.sharpr-thumbnail-loading { background-color: rgba(255, 255, 255, 0.07); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06); border-radius: var(--sharpr-radius); }
+.sharpr-filmstrip listview > row:hover { background-color: var(--sharpr-hover); }
+.sharpr-filmstrip listview > row:active { background-color: var(--sharpr-press); }
+window.sharpr .sharpr-selection-strip { min-height: 26px; padding: 0 4px; box-shadow: inset 0 1px var(--sharpr-hairline); }
+window.sharpr .sharpr-selection-strip button { min-height: 22px; padding: 0 6px; }
+window.sharpr .sharpr-selection-count { font-size: 12px; padding: 0 4px; }
+window.sharpr .sharpr-row-table { min-height: 18px; min-width: 18px; padding: 0 2px; opacity: 0; }
+window.sharpr .navigation-sidebar > row:hover .sharpr-row-table,
+window.sharpr .navigation-sidebar > row:selected .sharpr-row-table,
+window.sharpr .sharpr-row-table:hover { opacity: 1; }
 
-/* A tighter sidebar: it is for jumping, not reading. */
-window.sharpr .sharpr-sidebar .navigation-sidebar > row {
-  min-height: 24px;
-  padding: 0 6px;
-}
-window.sharpr .sharpr-sidebar label {
-  font-size: 13px;
-}
-/* One section heading for Folders, Work and Buckets: 11 px, tracked, dim,
-   at most one 20 px icon at its end. */
-window.sharpr .sharpr-section-heading {
-  min-height: 20px;
-  margin: 8px 6px 4px 12px;
-}
-window.sharpr .sharpr-section-heading label {
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  color: alpha(currentColor, 0.60);
-}
-window.sharpr .sharpr-section-heading button {
-  min-width: 20px;
-  min-height: 20px;
-  padding: 0;
-}
-/* A quiet line where a sidebar list has nothing, or could not be read. */
-window.sharpr .sharpr-sidebar-hint {
-  margin: 0 12px 4px 12px;
-  font-size: 11px;
-  color: alpha(currentColor, 0.55);
-}
-window.sharpr .sharpr-sidebar-hint.error {
-  color: var(--sharpr-error);
-}
-window.sharpr .sharpr-sidebar .caption.dim-label {
-  font-family: var(--sharpr-mono);
-  font-size: 11px;
-}
-window.sharpr .sharpr-filmstrip .caption {
-  font-size: 11px;
-}
-
-/* Filter chips: small square-cornered tags in the readout face. */
+/* Search chips, cues & Rename extension chip */
 window.sharpr .sharpr-filter-chip > button {
   min-height: 22px;
   padding: 0 5px;
@@ -372,456 +420,132 @@ window.sharpr .sharpr-filter-chip > button {
   font-family: var(--sharpr-mono);
   font-size: 12px;
   font-weight: 500;
-  color: var(--window-fg-color);
-  background: color-mix(in srgb, var(--accent-bg-color) 14%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-color) 45%, transparent);
-}
-window.sharpr .sharpr-filter-chip > button:first-child {
-  border-top-left-radius: 3px;
-  border-bottom-left-radius: 3px;
-  padding-left: 7px;
-}
-window.sharpr .sharpr-filter-chip > button:last-child {
-  border-top-right-radius: 3px;
-  border-bottom-right-radius: 3px;
-  min-width: 18px;
-  padding: 0 3px;
-  -gtk-icon-size: 12px;
-}
-window.sharpr .sharpr-filter-chip.negative > button {
-  background: color-mix(in srgb, var(--error-bg-color) 14%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--error-color) 45%, transparent);
-}
-
-/* Whole-library search: where a result stands against Work, over its thumbnail. */
-window.sharpr .filmstrip-search-cue {
-  font-family: var(--sharpr-mono);
-  font-size: 10px;
-  padding: 1px 5px;
-  border-radius: var(--sharpr-radius);
-  background: var(--sharpr-osd-bg);
-  box-shadow: inset 0 0 0 1px var(--sharpr-osd-line);
   color: var(--sharpr-text);
+  background-color: color-mix(in srgb, var(--sharpr-accent-bg) 16%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sharpr-accent) 48%, transparent);
 }
-window.sharpr .filmstrip-search-cue.warning-cue {
-  box-shadow: inset 0 0 0 1px var(--sharpr-warning);
-  color: var(--sharpr-warning);
+window.sharpr .sharpr-filter-chip > button:first-child { border-top-left-radius: var(--sharpr-radius-sm); border-bottom-left-radius: var(--sharpr-radius-sm); padding-left: 7px; }
+window.sharpr .sharpr-filter-chip > button:last-child { border-top-right-radius: var(--sharpr-radius-sm); border-bottom-right-radius: var(--sharpr-radius-sm); min-width: 18px; padding: 0 3px; -gtk-icon-size: 12px; }
+window.sharpr .sharpr-filter-chip.negative > button {
+  background-color: color-mix(in srgb, var(--sharpr-error-bg) 18%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sharpr-error) 50%, transparent);
 }
-/* A moved edit beside its original: a quiet line under the header. */
-window.sharpr .sharpr-outside-notice {
-  margin: 0 12px 6px 12px;
-  padding: 2px 8px;
-  border-radius: var(--sharpr-radius);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sharpr-warning) 45%, transparent);
-}
-
-/* Rename: the extension is a fixed chip beside the name, in the chips' face. */
-window.sharpr .sharpr-rename entry {
-  font-family: var(--sharpr-mono);
-}
+window.sharpr .filmstrip-search-cue { font-family: var(--sharpr-mono); font-size: 10px; padding: 1px 5px; border-radius: var(--sharpr-radius); background: var(--sharpr-osd-bg); box-shadow: inset 0 0 0 1px var(--sharpr-osd-line); color: var(--sharpr-text); }
+window.sharpr .filmstrip-search-cue.warning-cue { box-shadow: inset 0 0 0 1px var(--sharpr-warning); color: var(--sharpr-warning); }
+window.sharpr .sharpr-outside-notice { margin: 0 12px 6px 12px; padding: 2px 8px; border-radius: var(--sharpr-radius); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sharpr-warning) 45%, transparent); }
+window.sharpr .sharpr-rename entry { font-family: var(--sharpr-mono); }
 window.sharpr .sharpr-rename button.sharpr-extension-chip {
   min-height: 22px;
   padding: 0 7px;
-  border-radius: 3px;
+  border-radius: var(--sharpr-radius-sm);
   font-family: var(--sharpr-mono);
   font-size: 12px;
   font-weight: 500;
-  color: var(--window-fg-color);
-  background: color-mix(in srgb, var(--accent-bg-color) 14%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-color) 45%, transparent);
+  color: var(--sharpr-text);
+  background-color: color-mix(in srgb, var(--sharpr-accent-bg) 16%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sharpr-accent) 48%, transparent);
 }
 
-/* The corner pill: a compact readout, sharp, no glow. */
-window.sharpr .metadata-osd {
-  padding: 5px 9px;
-  border-radius: var(--sharpr-radius);
-  background-color: var(--sharpr-osd-bg);
-  box-shadow: inset 0 0 0 1px var(--sharpr-osd-line);
-  color: var(--sharpr-text);
-  font-size: 12px;
-}
-window.sharpr .metadata-osd-meta {
-  font-size: 12px;
-  color: var(--sharpr-text);
-}
-window.sharpr .metadata-osd-below {
-  font-size: 10px;
-  font-weight: 700;
-  color: var(--sharpr-warning);
-  padding: 0 4px;
-  border-radius: 2px;
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sharpr-warning) 60%, transparent);
-}
-window.sharpr .metadata-osd-buckets {
-  font-size: 11px;
-  color: var(--sharpr-text-3);
-}
-/* The linked Workbench line: `↗ Work/<name> · N images`, its key while
-   Info is open. */
-window.sharpr button.sharpr-work-link {
-  min-height: 20px;
-  padding: 0 4px;
-  margin-left: -4px;
-  color: var(--sharpr-text-2);
-  font-size: 11px;
-}
-window.sharpr button.sharpr-work-link:hover {
-  color: var(--sharpr-text);
-}
-window.sharpr .metadata-osd .sharpr-keycap {
-  color: var(--sharpr-text-3);
-  box-shadow: inset 0 0 0 1px var(--sharpr-osd-line);
-}
+/* Canvas, OSD, Readout & Operations Indicator */
+.sharpr-canvas { background-color: var(--sharpr-canvas-bg); }
+window.sharpr .zoom-osd { padding: 5px 9px; border-radius: var(--sharpr-radius); font-family: var(--sharpr-mono); font-size: 12px; }
+window.sharpr .osd { background-color: var(--sharpr-osd-bg); box-shadow: inset 0 0 0 1px var(--sharpr-osd-line); color: var(--sharpr-text); }
+window.sharpr .osd.toolbar { border-radius: var(--sharpr-radius); }
+window.sharpr .metadata-osd { padding: 5px 9px; border-radius: var(--sharpr-radius); background-color: var(--sharpr-osd-bg); box-shadow: inset 0 0 0 1px var(--sharpr-osd-line); color: var(--sharpr-text); font-size: 12px; }
+window.sharpr .metadata-osd-meta { font-size: 12px; color: var(--sharpr-text); }
+window.sharpr .metadata-osd-below { font-size: 10px; font-weight: 700; color: var(--sharpr-warning); padding: 0 4px; border-radius: 2px; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sharpr-warning) 60%, transparent); }
+window.sharpr .metadata-osd-buckets { font-size: 11px; color: var(--sharpr-text-3); }
+window.sharpr .metadata-osd-quality-score,
+window.sharpr .metadata-osd-quality-class { font-weight: 600; }
+window.sharpr .metadata-osd-segment { min-width: 11px; min-height: 6px; border-radius: 1px; background-color: rgba(255, 255, 255, 0.20); }
+window.sharpr .metadata-osd-segment.active { background-color: rgba(255, 255, 255, 0.90); }
+window.sharpr button.sharpr-work-link { min-height: 20px; padding: 0 4px; margin-left: -4px; color: var(--sharpr-text-2); font-size: 11px; }
+window.sharpr button.sharpr-work-link:hover { color: var(--sharpr-text); }
+window.sharpr .metadata-osd .sharpr-keycap { color: var(--sharpr-text-3); box-shadow: inset 0 0 0 1px var(--sharpr-osd-line); }
+.sharpr-chip { transition: opacity 250ms ease-out; }
+.sharpr-chip.sharpr-idle { opacity: 0; transition: opacity 600ms ease-in; }
+@keyframes ops-indicator-spin { from { -gtk-icon-transform: rotate(0deg); } to { -gtk-icon-transform: rotate(1turn); } }
+.ops-indicator-busy { animation: ops-indicator-spin 1s linear infinite; }
 
-/* Key hints in Compare and crop. */
-/* A wide handle in a tight column: Libadwaita's trough margin and transparent
-   slider border would otherwise pad it to about 46 px. */
-window.sharpr scrollbar.sharpr-fast-scroll.vertical {
-  padding: 0;
-}
-window.sharpr scrollbar.sharpr-fast-scroll.vertical trough {
-  margin: 2px;
-}
-window.sharpr scrollbar.sharpr-fast-scroll.vertical slider {
-  min-width: 10px;
-  min-height: 44px;
-  margin: 0;
-  border: none;
-  border-radius: 4px;
-}
-/* Compare (D45): captions in the outer corners, Keep on the centre line,
-   a centred candidate strip whose thumbnails show L and R halves. */
-window.sharpr .compare-candidates listview {
-  background: transparent;
-}
-window.sharpr .compare-candidates row {
-  padding: 2px;
-}
-window.sharpr .compare-candidate {
-  padding: 4px;
-  border: 1px solid transparent;
-  border-radius: var(--sharpr-radius);
-}
-window.sharpr .compare-candidate.compare-current {
-  border-color: var(--sharpr-accent);
-}
-window.sharpr .compare-side {
-  padding: 1px 5px;
-  border-radius: var(--sharpr-radius);
-  background: var(--sharpr-accent-bg);
-  color: var(--sharpr-accent-fg);
-  font-weight: bold;
-}
-window.sharpr .compare-halves {
-  opacity: 0;
-  transition: opacity 120ms ease-out;
-}
+/* Compare, Table, Peek, Crop & Mode Bars */
+window.sharpr .compare-candidates listview { background: transparent; }
+window.sharpr .compare-candidates row { padding: 2px; }
+window.sharpr .compare-candidate { padding: 4px; border: 1px solid transparent; border-radius: var(--sharpr-radius); }
+window.sharpr .compare-candidate.compare-current { border-color: var(--sharpr-accent); }
+window.sharpr .compare-side { padding: 1px 5px; border-radius: var(--sharpr-radius); background: var(--sharpr-accent-bg); color: var(--sharpr-accent-fg); font-weight: bold; }
+window.sharpr .compare-halves { opacity: 0; transition: opacity 120ms ease-out; }
 window.sharpr .compare-candidate:hover .compare-halves,
-window.sharpr .compare-candidates row:focus-within .compare-halves {
-  opacity: 1;
-}
-window.sharpr .compare-half {
-  min-height: 0;
-  min-width: 0;
-  padding: 0;
-  border-radius: 0;
-  font-family: var(--sharpr-mono);
-  font-size: 12px;
-  font-weight: 700;
-  color: var(--sharpr-text);
-  background: var(--sharpr-pill-bg);
-}
-window.sharpr .compare-half:first-child {
-  border-top-left-radius: 3px;
-  border-bottom-left-radius: 3px;
-  box-shadow: inset -1px 0 var(--sharpr-osd-line);
-}
-window.sharpr .compare-half:last-child {
-  border-top-right-radius: 3px;
-  border-bottom-right-radius: 3px;
-}
-window.sharpr .compare-half:hover {
-  background: color-mix(in srgb, var(--sharpr-accent-bg) 70%, transparent);
-  color: var(--sharpr-accent-fg);
-}
-window.sharpr .sharpr-compare-count {
-  font-size: 11px;
-  color: alpha(currentColor, 0.65);
-  margin-left: 4px;
-}
-/* Table Mode's Arrived tray: files waiting to be placed, on the OSD surface. */
+window.sharpr .compare-candidates row:focus-within .compare-halves { opacity: 1; }
+window.sharpr .compare-half { min-height: 0; min-width: 0; padding: 0; border-radius: 0; font-family: var(--sharpr-mono); font-size: 12px; font-weight: 700; color: var(--sharpr-text); background: var(--sharpr-pill-bg); box-shadow: none; }
+window.sharpr .compare-half:first-child { border-top-left-radius: var(--sharpr-radius-sm); border-bottom-left-radius: var(--sharpr-radius-sm); box-shadow: inset -1px 0 var(--sharpr-osd-line); }
+window.sharpr .compare-half:last-child { border-top-right-radius: var(--sharpr-radius-sm); border-bottom-right-radius: var(--sharpr-radius-sm); }
+window.sharpr .compare-half:hover { background: color-mix(in srgb, var(--sharpr-accent-bg) 70%, transparent); color: var(--sharpr-accent-fg); }
+window.sharpr .sharpr-compare-count { font-size: 11px; color: var(--sharpr-text-3); margin-left: 4px; }
 window.sharpr .sharpr-arrived,
-window.sharpr .sharpr-peek-hud {
-  padding: 4px 6px;
-  border-radius: var(--sharpr-radius);
-  background-color: var(--sharpr-osd-bg);
-  box-shadow: inset 0 0 0 1px var(--sharpr-osd-line);
-  font-family: var(--sharpr-mono);
-  color: var(--sharpr-text);
-}
-window.sharpr .sharpr-arrived-list {
-  padding: 0 6px 2px 6px;
-  color: var(--sharpr-text-2);
-}
+window.sharpr .sharpr-peek-hud { padding: 4px 6px; border-radius: var(--sharpr-radius); background-color: var(--sharpr-osd-bg); box-shadow: inset 0 0 0 1px var(--sharpr-osd-line); font-family: var(--sharpr-mono); color: var(--sharpr-text); }
+window.sharpr .sharpr-arrived-list { padding: 0 6px 2px 6px; color: var(--sharpr-text-2); }
 window.sharpr button.sharpr-arrived-row,
-window.sharpr .sharpr-peek-hud button {
-  min-height: 22px;
-  padding: 0 6px;
-  border-radius: var(--sharpr-radius);
-}
-window.sharpr .sharpr-peek-caption {
-  padding: 0 6px;
-}
-window.sharpr .sharpr-peek-hud button.active-zoom {
-  color: var(--sharpr-accent);
-  box-shadow: inset 0 0 0 1px currentColor;
-}
-window.sharpr .sharpr-peek-hud.animated {
-  transition: opacity 250ms ease-out;
-}
-window.sharpr .sharpr-peek-hud.animated.idle:not(:hover):not(:focus-within) {
-  opacity: 0.72;
-  transition: opacity 600ms ease-in;
-}
+window.sharpr .sharpr-peek-hud button { min-height: 22px; padding: 0 6px; border-radius: var(--sharpr-radius); }
+window.sharpr .sharpr-peek-caption { padding: 0 6px; }
+window.sharpr .sharpr-peek-hud button.active-zoom { color: var(--sharpr-accent); box-shadow: inset 0 0 0 1px currentColor; }
+window.sharpr .sharpr-peek-hud.animated { transition: opacity 250ms ease-out; }
+window.sharpr .sharpr-peek-hud.animated.idle:not(:hover):not(:focus-within) { opacity: 0.72; transition: opacity 600ms ease-in; }
 window.sharpr .sharpr-compare-caption,
-window.sharpr .sharpr-compare-error {
-  padding: 5px 9px;
-  border-radius: var(--sharpr-radius);
-  background-color: var(--sharpr-osd-bg);
-  box-shadow: inset 0 0 0 1px var(--sharpr-osd-line);
-  font-family: var(--sharpr-mono);
-  font-size: 12px;
-  color: var(--sharpr-text);
-}
+window.sharpr .sharpr-compare-error { padding: 5px 9px; border-radius: var(--sharpr-radius); background-color: var(--sharpr-osd-bg); box-shadow: inset 0 0 0 1px var(--sharpr-osd-line); font-family: var(--sharpr-mono); font-size: 12px; color: var(--sharpr-text); }
 window.sharpr .sharpr-compare-caption-resolution,
-window.sharpr .sharpr-compare-caption-details {
-  font-size: 11px;
-  color: var(--sharpr-text-2);
-}
-window.sharpr .sharpr-compare-caption-resolution.marked {
-  color: var(--sharpr-accent);
-  font-weight: 700;
-}
-window.sharpr .sharpr-compare-error {
-  padding: 10px 14px;
-}
-window.sharpr .sharpr-compare-last {
-  font-size: 11px;
-  color: alpha(currentColor, 0.65);
-}
-window.sharpr button.sharpr-compare-keep {
-  min-height: 30px;
-  padding: 2px 14px;
-}
-/* A key on the control it triggers (design.md, Key cap). */
-window.sharpr .sharpr-keycap {
-  font-family: var(--sharpr-mono);
-  font-size: 11px;
-  min-width: 10px;
-  padding: 0 4px;
-  border-radius: 3px;
-  color: alpha(currentColor, 0.70);
-  box-shadow: inset 0 0 0 1px alpha(currentColor, 0.25);
-}
-window.sharpr .sharpr-keys {
-  font-size: 11px;
-  color: alpha(currentColor, 0.65);
-}
+window.sharpr .sharpr-compare-caption-details { font-size: 11px; color: var(--sharpr-text-2); }
+window.sharpr .sharpr-compare-caption-resolution.marked { color: var(--sharpr-accent); font-weight: 700; }
+window.sharpr .sharpr-compare-error { padding: 10px 14px; }
+window.sharpr .sharpr-compare-last { font-size: 11px; color: var(--sharpr-text-3); }
+window.sharpr button.sharpr-compare-keep { min-height: 30px; padding: 2px 14px; }
+window.sharpr .sharpr-keycap { font-family: var(--sharpr-mono); font-size: 11px; min-width: 10px; padding: 0 4px; border-radius: var(--sharpr-radius-sm); color: var(--sharpr-text-2); box-shadow: inset 0 0 0 1px var(--sharpr-hairline-strong); }
+window.sharpr .sharpr-keys { font-size: 11px; color: var(--sharpr-text-3); }
+window.sharpr headerbar.sharpr-top.sharpr-mode-active { box-shadow: inset 0 -1px var(--sharpr-accent); }
+window.sharpr .sharpr-mode-word { font-size: 11px; font-weight: 600; letter-spacing: 0.06em; color: var(--sharpr-text-3); margin: 0 4px 0 2px; }
+window.sharpr .sharpr-mode-source { font-weight: 600; }
+window.sharpr .sharpr-mode-meta { color: var(--sharpr-text-3); }
+window.sharpr .sharpr-mode-meta.warning { color: var(--sharpr-warning); }
+window.sharpr headerbar.sharpr-top button.sharpr-table-entry { color: inherit; }
+window.sharpr .sharpr-keys-osd { background-color: var(--sharpr-hint-bg); color: var(--sharpr-text-2); padding: 3px 10px; border-radius: var(--sharpr-radius); }
+window.sharpr .sharpr-empty-state { margin: 16px 12px; }
+window.sharpr .sharpr-empty-title { font-size: 12px; color: var(--sharpr-text); }
+window.sharpr .sharpr-empty-detail { font-size: 11px; color: var(--sharpr-text-3); }
+window.sharpr .sharpr-empty-state.error .sharpr-empty-title { color: var(--sharpr-error); }
+window.sharpr .sharpr-empty-state.loading .sharpr-empty-title { color: var(--sharpr-text-3); }
 
-/* A mode owns the viewer's bar: its hairline turns to the accent, and a
-   dim word names the mode (design.md, Top bar; D58). */
-headerbar.sharpr-top.sharpr-mode-active {
-  box-shadow: inset 0 -1px var(--sharpr-accent);
+/* High contrast mode (pure black/white surfaces, explicit edges, 2 px focus) */
+window.sharpr.sharpr-high-contrast {
+  --sharpr-bg: var(--sharpr-hc-bg);
+  --sharpr-sidebar-bg: var(--sharpr-hc-bg);
+  --sharpr-surface: var(--sharpr-hc-bg);
+  --sharpr-surface-2: var(--sharpr-hc-bg);
+  --sharpr-surface-hover: #1c1c1e;
+  --sharpr-surface-active: #2a2a2e;
+  --sharpr-osd-bg: var(--sharpr-hc-bg);
+  --sharpr-osd-line: var(--sharpr-hc-fg);
+  --sharpr-hint-bg: var(--sharpr-hc-bg);
+  --sharpr-pill-bg: var(--sharpr-hc-bg);
+  --sharpr-text: var(--sharpr-hc-fg);
+  --sharpr-text-2: var(--sharpr-hc-fg);
+  --sharpr-text-3: var(--sharpr-hc-fg);
+  --sharpr-hairline: var(--sharpr-hc-fg);
+  --sharpr-hairline-strong: var(--sharpr-hc-fg);
+  --sharpr-accent: var(--sharpr-hc-accent);
+  --sharpr-focus: var(--sharpr-hc-accent);
 }
-window.sharpr .sharpr-mode-word {
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  color: alpha(currentColor, 0.60);
-  margin: 0 4px 0 2px;
-}
-window.sharpr .sharpr-mode-source {
-  font-weight: 600;
-}
-window.sharpr .sharpr-mode-meta {
-  color: alpha(currentColor, 0.65);
-}
-window.sharpr .sharpr-mode-meta.warning {
-  color: var(--sharpr-warning);
-}
-/* Table Alt+T on the filmstrip's bar: neutral ink, never the accent. */
-headerbar.sharpr-top button.sharpr-table-entry {
-  color: inherit;
-}
-
-/* Honest filmstrip states (design.md principle 6): loading, empty, failed
-   and not indexed each read differently; one calm monospace line and a
-   dim caption, never a large icon page. */
-window.sharpr .sharpr-empty-state {
-  margin: 16px 12px;
-}
-window.sharpr .sharpr-empty-title {
-  font-size: 12px;
-  color: alpha(currentColor, 0.80);
-}
-window.sharpr .sharpr-empty-detail {
-  font-size: 11px;
-  color: alpha(currentColor, 0.55);
-}
-window.sharpr .sharpr-empty-state.error .sharpr-empty-title {
-  color: var(--sharpr-error);
-}
-window.sharpr .sharpr-empty-state.loading .sharpr-empty-title {
-  color: alpha(currentColor, 0.55);
-}
-
-/* The selection strip at the filmstrip's foot (D58): 26 px, a hairline
-   above, shown only for two or more images chosen on purpose. */
-window.sharpr .sharpr-selection-strip {
-  min-height: 26px;
-  padding: 0 4px;
-  box-shadow: inset 0 1px var(--sharpr-hairline);
-}
-window.sharpr .sharpr-selection-strip button {
-  min-height: 22px;
-  padding: 0 6px;
-}
-window.sharpr .sharpr-selection-count {
-  font-size: 12px;
-  padding: 0 4px;
-}
-
-/* A Workbench row's ▦ shows on hover or selection. */
-window.sharpr .sharpr-row-table {
-  min-height: 18px;
-  min-width: 18px;
-  padding: 0 2px;
-  opacity: 0;
-}
-window.sharpr .navigation-sidebar > row:hover .sharpr-row-table,
-window.sharpr .navigation-sidebar > row:selected .sharpr-row-table,
-window.sharpr .sharpr-row-table:hover {
-  opacity: 1;
-}
-window.sharpr .sharpr-keys-osd {
-  background-color: var(--sharpr-hint-bg);
-  color: var(--sharpr-text-2);
-  padding: 3px 10px;
-  border-radius: var(--sharpr-radius);
-}
-
-/* A neutral canvas behind images, in both themes. */
-.sharpr-canvas {
-  background-color: var(--sharpr-canvas-bg);
-}
-
-/* The corner chip shows while the pointer moves, and fades when still. */
-.sharpr-chip {
-  transition: opacity 250ms ease-out;
-}
-.sharpr-chip.sharpr-idle {
-  opacity: 0;
-  transition: opacity 600ms ease-in;
-}
-
-/* Thumbnail placeholders and feedback do not participate in scheduling. */
-.sharpr-thumbnail-loading {
-  background-color: alpha(currentColor, 0.07);
-  box-shadow: inset 0 0 0 1px alpha(currentColor, 0.06);
-  border-radius: 4px;
-}
-.sharpr-filmstrip listview > row:hover {
-  background-color: alpha(currentColor, 0.06);
-}
-.sharpr-filmstrip listview > row:active {
-  background-color: alpha(currentColor, 0.12);
-}
-window.sharpr.sharpr-high-contrast .metadata-osd,
-window.sharpr.sharpr-high-contrast .zoom-osd,
-window.sharpr.sharpr-high-contrast .osd,
-window.sharpr.sharpr-high-contrast .sharpr-keys-osd {
-  background-color: var(--sharpr-hc-bg);
-  color: var(--sharpr-hc-fg);
-  box-shadow: inset 0 0 0 1px var(--sharpr-hc-fg);
-}
-window.sharpr.sharpr-high-contrast button.sharpr-work-link,
-window.sharpr.sharpr-high-contrast .metadata-osd .sharpr-keycap,
-window.sharpr.sharpr-high-contrast .sharpr-section-heading label,
-window.sharpr.sharpr-high-contrast .sharpr-sidebar-hint,
-window.sharpr.sharpr-high-contrast .sharpr-empty-title,
-window.sharpr.sharpr-high-contrast .sharpr-empty-detail { color: var(--sharpr-hc-fg); }
-window.sharpr.sharpr-high-contrast .sharpr-sidebar-hint.error,
-window.sharpr.sharpr-high-contrast .sharpr-empty-state.error .sharpr-empty-title { color: var(--sharpr-error); }
 window.sharpr.sharpr-high-contrast *:focus-visible,
-window.sharpr.sharpr-high-contrast entry:focus-within {
-  outline-color: var(--sharpr-hc-accent);
-  outline-width: 2px;
-  outline-offset: -2px;
-}
-window.sharpr.sharpr-high-contrast windowcontrols > button > image {
-  box-shadow: inset 0 0 0 1px var(--sharpr-hc-fg);
-}
-window.sharpr.sharpr-high-contrast .metadata-osd-meta, window.sharpr.sharpr-high-contrast .metadata-osd-buckets,
-window.sharpr.sharpr-high-contrast .sharpr-keys { color: inherit; opacity: 1; }
-window.sharpr.sharpr-high-contrast .filmstrip-index-label { box-shadow: inset 0 0 0 1px var(--sharpr-hc-fg); }
+window.sharpr.sharpr-high-contrast entry:focus-within { outline-color: var(--sharpr-hc-accent); outline-width: 2px; outline-offset: -2px; }
+window.sharpr.sharpr-high-contrast windowcontrols > button > image,
+window.sharpr.sharpr-high-contrast .filmstrip-index-label,
+window.sharpr.sharpr-high-contrast switch { box-shadow: inset 0 0 0 1px var(--sharpr-hc-fg); }
 window.sharpr.sharpr-high-contrast .multi-selected { outline-width: 3px; }
-window.sharpr.sharpr-high-contrast .sharpr-compare-caption,
-window.sharpr.sharpr-high-contrast .sharpr-compare-error {
-  background-color: var(--sharpr-hc-bg);
+window.sharpr.sharpr-high-contrast button.toggle:checked {
+  background-color: var(--sharpr-hc-fg);
+  color: var(--sharpr-hc-bg);
   box-shadow: inset 0 0 0 1px var(--sharpr-hc-fg);
 }
-window.sharpr.sharpr-high-contrast .sharpr-compare-caption-resolution,
-window.sharpr.sharpr-high-contrast .sharpr-compare-caption-details,
-window.sharpr.sharpr-high-contrast .sharpr-compare-count,
-window.sharpr.sharpr-high-contrast .sharpr-compare-last,
-window.sharpr.sharpr-high-contrast .sharpr-keycap { color: var(--sharpr-hc-fg); }
-window.sharpr.sharpr-high-contrast .sharpr-keycap { box-shadow: inset 0 0 0 1px var(--sharpr-hc-fg); }
-window.sharpr.sharpr-high-contrast .compare-half { background: var(--sharpr-hc-bg); color: var(--sharpr-hc-fg); }
-window.sharpr.sharpr-high-contrast .sharpr-mode-word,
-window.sharpr.sharpr-high-contrast .sharpr-mode-meta { color: var(--sharpr-hc-fg); }
-window.sharpr.sharpr-high-contrast .sharpr-mode-meta.warning { color: var(--sharpr-warning); }
-window.sharpr.sharpr-high-contrast headerbar.sharpr-top.sharpr-mode-active {
-  box-shadow: inset 0 -2px var(--sharpr-accent);
-}
-window.sharpr.sharpr-high-contrast .sharpr-selection-strip { box-shadow: inset 0 1px var(--sharpr-hc-fg); }
-window.sharpr.sharpr-high-contrast .sharpr-row-table { opacity: 1; }
-window.sharpr.sharpr-high-contrast .sharpr-arrived,
-window.sharpr.sharpr-high-contrast .filmstrip-search-cue,
-window.sharpr.sharpr-high-contrast .sharpr-outside-notice,
-window.sharpr.sharpr-high-contrast .sharpr-peek-hud {
-  color: var(--sharpr-hc-fg);
-  background-color: var(--sharpr-hc-bg);
-  box-shadow: inset 0 0 0 1px var(--sharpr-hc-fg);
-}
-window.sharpr.sharpr-high-contrast .sharpr-arrived-list {
-  color: var(--sharpr-hc-fg);
-}
+window.sharpr.sharpr-high-contrast headerbar.sharpr-top.sharpr-mode-active { box-shadow: inset 0 -2px var(--sharpr-hc-accent); }
+window.sharpr.sharpr-high-contrast .sharpr-row-table,
+window.sharpr.sharpr-high-contrast .sharpr-peek-hud.animated.idle { opacity: 1; transition: none; }
 window.sharpr.sharpr-high-contrast .filmstrip-search-cue.warning-cue,
-window.sharpr.sharpr-high-contrast .sharpr-outside-notice {
-  box-shadow: inset 0 0 0 1px var(--sharpr-warning);
-}
-window.sharpr.sharpr-high-contrast .sharpr-peek-hud button.active-zoom {
-  color: var(--sharpr-hc-accent);
-}
-window.sharpr.sharpr-high-contrast .sharpr-peek-hud.animated.idle {
-  opacity: 1;
-  transition: none;
-}
-window.sharpr.sharpr-high-contrast .sharpr-sheet-card {
-  background-color: var(--sharpr-hc-bg);
-  color: var(--sharpr-hc-fg);
-  box-shadow: inset 0 0 0 1px var(--sharpr-hc-fg);
-}
-window.sharpr.sharpr-high-contrast .sharpr-keys-heading,
-window.sharpr.sharpr-high-contrast .sharpr-keys-note,
-window.sharpr.sharpr-high-contrast .sharpr-keys-footnote,
-window.sharpr.sharpr-high-contrast .sharpr-keys-empty { color: var(--sharpr-hc-fg); }
-window.sharpr.sharpr-high-contrast .sharpr-receipt {
-  color: var(--sharpr-hc-fg);
-  background-color: var(--sharpr-hc-bg);
-  box-shadow: inset 0 0 0 1px var(--sharpr-hc-fg);
-}
-window.sharpr.sharpr-high-contrast .sharpr-receipt button,
-window.sharpr.sharpr-high-contrast .sharpr-receipt-countdown,
-window.sharpr.sharpr-high-contrast .sharpr-receipt-close,
-window.sharpr.sharpr-high-contrast .sharpr-receipt .sharpr-keycap { color: var(--sharpr-hc-fg); }
+window.sharpr.sharpr-high-contrast .sharpr-outside-notice { box-shadow: inset 0 0 0 1px var(--sharpr-warning); }

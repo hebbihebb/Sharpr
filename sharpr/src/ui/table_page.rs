@@ -99,6 +99,9 @@ impl TablePage {
         arrange.set_tooltip_text(Some("Auto-Group, Tidy, Explode and layout Undo"));
         let arrange_menu = gio::Menu::new();
         arrange.set_menu_model(Some(&arrange_menu));
+        if let Some(popover) = arrange.popover() {
+            popover.set_has_arrow(false);
+        }
         {
             let weak = canvas.downgrade();
             arrange.set_create_popup_func(move |_| {
@@ -116,6 +119,9 @@ impl TablePage {
         pile.set_visible(false);
         let pile_menu = gio::Menu::new();
         pile.set_menu_model(Some(&pile_menu));
+        if let Some(popover) = pile.popover() {
+            popover.set_has_arrow(false);
+        }
         {
             let weak = canvas.downgrade();
             pile.set_create_popup_func(move |_| {
@@ -422,6 +428,7 @@ impl TablePage {
         content.append(&buttons);
 
         let popover = gtk4::Popover::new();
+        popover.set_has_arrow(false);
         popover.add_css_class("sharpr-picker");
         popover.add_css_class("sharpr-save-pile");
         popover.set_child(Some(&content));
@@ -504,6 +511,8 @@ impl TablePage {
         entry.update_property(&[gtk4::accessible::Property::Label("Pile name")]);
 
         let popover = gtk4::Popover::new();
+        popover.set_has_arrow(false);
+        popover.add_css_class("sharpr-picker");
         popover.set_child(Some(&entry));
         popover.set_parent(&self.canvas);
         popover.set_pointing_to(Some(&gdk::Rectangle::new(
@@ -670,6 +679,7 @@ impl TablePage {
         }
 
         let popover = gtk4::PopoverMenu::from_model(Some(&menu));
+        popover.set_has_arrow(false);
         popover.set_parent(canvas);
         popover.set_pointing_to(Some(&anchor));
         popover.connect_closed(|popover| {
