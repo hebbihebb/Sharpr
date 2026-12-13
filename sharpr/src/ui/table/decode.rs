@@ -55,8 +55,7 @@ pub struct PeekPixels {
     pub crop_origin: (u32, u32),
 }
 
-/// The 160 px thumbnail from the filmstrip's own disk cache (made by it, or
-/// by the spike's preparation step).
+/// The 160 px thumbnail from the filmstrip's own disk cache.
 fn cached_thumbnail(path: &Path, gpu_limit: u32) -> Option<Pixels> {
     let (rgba, w, h) = crate::thumbnails::worker::load_cached_rgba(path)?;
     let (width, height) = Tier::Thumb.size_for_limit(w, h, gpu_limit);

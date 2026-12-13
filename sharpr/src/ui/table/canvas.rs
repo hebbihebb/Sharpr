@@ -133,12 +133,6 @@ impl BarState {
     }
 }
 
-pub struct CardSource {
-    pub path: PathBuf,
-    /// The image's upright pixel size.
-    pub size: (u32, u32),
-}
-
 /// Optional cues supplied by the view or Workbench. Zero dimensions mean unknown.
 #[derive(Clone, Default)]
 pub struct CardMeta {
@@ -169,28 +163,6 @@ impl Failure {
             Self::TooLarge => decode::TOO_LARGE,
         }
     }
-}
-
-/// What the harness reads after each frame.
-#[derive(Default)]
-pub struct Stats {
-    pub snapshot_ms: f64,
-    pub visible: usize,
-    pub textured: usize,
-    pub lod: Vec<LodEvent>,
-    pub decode_ms: Vec<(Tier, f64)>,
-    pub texture_bytes: usize,
-    /// Set when Peek has drawn its full-resolution crop.
-    pub peek_shown: bool,
-    pub peek_zoom: f64,
-    pub frames: u64,
-}
-
-pub struct LodEvent {
-    pub card: CardId,
-    pub from: Option<Tier>,
-    pub to: Tier,
-    pub ms: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -276,8 +248,6 @@ pub struct State {
     thumbs: Lane,
     lods: Lane,
     uploads: VecDeque<Done>,
-    /// Since when a card has wanted a tier it lacks, and what it had then.
-    waiting: HashMap<(CardId, Tier), (Instant, Option<Tier>, u64)>,
     press: Option<Press>,
     drag: Option<Drag>,
     lasso: Option<Rect>,
@@ -304,11 +274,9 @@ mod imp {
     #[derive(Default)]
     pub struct TableCanvas {
         pub state: RefCell<Option<State>>,
-        pub stats: Rc<RefCell<Stats>>,
         pub ticking: Cell<bool>,
         pub file_scan_generation: Cell<u64>,
         pub minimap: Cell<bool>,
-        pub spike_stats: Cell<bool>,
         pub reported_zoom: Cell<u32>,
         pub zoom_label: glib::WeakRef<gtk4::Label>,
         pub compare_action: glib::WeakRef<gio::SimpleAction>,
@@ -410,28 +378,6 @@ fn texture(pixels: Pixels) -> gdk::Texture {
 }
 
 impl TableCanvas {
-    pub fn stats(&self) -> Rc<RefCell<Stats>> {
-        self.imp().stats.clone()
-    }
-
-    /// Entry point for the accepted spike, which supplies its own fixture sizes.
-    pub fn load(&self, sources: Vec<CardSource>, busy: Option<BusyProbe>) {
-        self.imp().spike_stats.set(true);
-        self.open(
-            sources
-                .into_iter()
-                .map(|source| {
-                    let meta = CardMeta {
-                        resolution: source.size,
-                        ..CardMeta::default()
-                    };
-                    (source.path, meta)
-                })
-                .collect(),
-            busy,
-        );
-    }
-
     pub fn open(&self, sources: Vec<(PathBuf, CardMeta)>, busy: Option<BusyProbe>) {
         let (paths, meta): (Vec<_>, Vec<_>) = sources.into_iter().unzip();
         let sizes: Vec<_> = meta.iter().map(|m| m.resolution).collect();
@@ -476,7 +422,6 @@ impl TableCanvas {
             thumbs,
             lods,
             uploads: VecDeque::new(),
-            waiting: HashMap::new(),
             press: None,
             drag: None,
             lasso: None,
@@ -521,11 +466,6 @@ impl TableCanvas {
             .file_scan_generation
             .set(generation.wrapping_add(1));
         self.imp().status.take();
-        let mut stats = self.imp().stats.borrow_mut();
-        stats.texture_bytes = 0;
-        stats.visible = 0;
-        stats.textured = 0;
-        drop(stats);
         self.queue_draw();
         self.trim_after_paint();
         Some(state.session)
@@ -1086,7 +1026,6 @@ impl TableCanvas {
                 result: tx,
             });
         }
-        self.imp().stats.borrow_mut().peek_shown = false;
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
             let Ok(result) = rx.recv().await else { return };
@@ -1149,7 +1088,6 @@ impl TableCanvas {
         if !closed {
             return;
         }
-        self.imp().stats.borrow_mut().peek_shown = false;
         self.report_peek();
         self.grab_focus();
         self.queue_draw();
@@ -1231,13 +1169,6 @@ impl TableCanvas {
                 || state.session.board.card(done.card).path != done.path
             {
                 return;
-            }
-            if self.imp().spike_stats.get() {
-                self.imp()
-                    .stats
-                    .borrow_mut()
-                    .decode_ms
-                    .push((done.tier, done.decode_ms));
             }
             state.session.file_stamps.insert(done.card, done.stamp);
             if let Some(size) = done.original_size {
@@ -1329,7 +1260,6 @@ impl TableCanvas {
             changed = true;
         }
         let more = !state.uploads.is_empty() || state.zoom_anim.is_some();
-        self.imp().stats.borrow_mut().texture_bytes = state.textures.total();
         if changed {
             self.queue_draw();
         }
@@ -1978,7 +1908,6 @@ fn draw_minimap(snapshot: &gtk4::Snapshot, state: &State, viewport: Rect, palett
 }
 
 fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
-    let started = Instant::now();
     let palette = if canvas.imp().high_contrast.get() {
         &HIGH_CONTRAST
     } else {
@@ -2012,10 +1941,6 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
 
     let mut candidates: Vec<(f64, CardId, Tier)> = Vec::new();
     let peek_open = state.peek.is_some();
-    let mut visible = 0usize;
-    let mut textured = 0usize;
-    let mut lod_events = Vec::new();
-    let now = Instant::now();
     let lifted: Vec<CardId> = match &state.drag {
         Some(Drag::Cards { ids, .. }) => ids.clone(),
         _ => Vec::new(),
@@ -2032,7 +1957,6 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
         if !r.intersects(&viewport) {
             return;
         }
-        visible += 1;
         let wanted = Tier::wanted(r.h * scale);
         if lifted.contains(&id) {
             snapshot.append_color(&color(LIFT_SHADOW), &grect(&r.translated(5.0, 5.0)));
@@ -2043,7 +1967,6 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
             .map(|(t, tier)| (t.clone(), tier));
         match &best {
             Some((texture, _)) => {
-                textured += 1;
                 let magnified = r.h * scale / f64::from(texture.height().max(1));
                 let filter = if magnified >= 2.0 {
                     gsk::ScalingFilter::Nearest
@@ -2126,27 +2049,6 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
                 (None, None) => {}
             }
             snapshot.pop();
-        }
-        if !canvas.imp().spike_stats.get() {
-            // Timing records belong to the spike only.
-        } else if have == Some(wanted) {
-            if let Some((since, from, _)) = state.waiting.remove(&(id, wanted)) {
-                if from.is_some_and(|from| from < wanted) || wanted == Tier::Thumb {
-                    lod_events.push(LodEvent {
-                        card: id,
-                        from,
-                        to: wanted,
-                        ms: now.duration_since(since).as_secs_f64() * 1000.0,
-                    });
-                }
-            }
-        } else {
-            let frame = state.frame;
-            state
-                .waiting
-                .entry((id, wanted))
-                .and_modify(|e| e.2 = frame)
-                .or_insert((now, have, frame));
         }
         if state.session.board.selection.contains(&id) {
             outline(
@@ -2292,8 +2194,6 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
     }
     candidates.extend(folded_wants.into_iter().map(|(d, id)| (d, id, Tier::Thumb)));
     state.draw_list = list;
-    let frame = state.frame;
-    state.waiting.retain(|_, e| e.2 == frame);
 
     if let Some(lasso) = &state.lasso {
         snapshot.append_color(&color(palette.lasso), &grect(lasso));
@@ -2341,8 +2241,6 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
     state.thumbs.want(thumbs);
     state.lods.want(lods);
 
-    let mut peek_shown = false;
-    let mut peek_zoom = 0.0;
     if let Some(peek) = &state.peek {
         snapshot.append_color(
             &color((
@@ -2354,7 +2252,6 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
             &grect(&viewport),
         );
         if let Some(shown) = &peek.shown {
-            peek_zoom = peek.zoom;
             let (texture, rect, filter) = if peek.zoom <= 0.0 {
                 let (iw, ih) = (f64::from(shown.fit.width()), f64::from(shown.fit.height()));
                 let s = (w / iw).min(h / ih);
@@ -2365,7 +2262,6 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
                     gsk::ScalingFilter::Trilinear,
                 )
             } else {
-                peek_shown = true;
                 // The crop is the image's centre; draw it centred at `zoom`
                 // device pixels per image pixel.
                 let (cw, ch) = (f64::from(shown.crop_size.0), f64::from(shown.crop_size.1));
@@ -2384,19 +2280,6 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
             snapshot.append_scaled_texture(texture, filter, &grect(&rect));
             snapshot.pop();
         }
-    } else if canvas.imp().spike_stats.get() {
-        osd(
-            canvas,
-            snapshot,
-            palette,
-            &format!(
-                "{:.0}%  ·  {} cards  ·  {} piles",
-                camera.zoom * 100.0,
-                state.session.board.len(),
-                state.session.board.piles().len()
-            ),
-            (12.0, h - 34.0),
-        );
     }
     if !peek_open {
         if canvas.imp().minimap.get() {
@@ -2414,7 +2297,6 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
             );
         }
     }
-    let texture_bytes = state.textures.total();
     let bar = bar_state_of(&state.session.board, peek_open);
     let compare_available = bar.can_compare();
     drop(guard);
@@ -2424,30 +2306,7 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
     }
     canvas.report_compare_available(compare_available);
     canvas.report_bar(bar);
-    if !canvas.imp().spike_stats.get() {
-        canvas.report_zoom(camera.zoom);
-        return;
-    }
-    let mut stats = canvas.imp().stats.borrow_mut();
-    stats.snapshot_ms = started.elapsed().as_secs_f64() * 1000.0;
-    stats.visible = visible;
-    stats.textured = textured;
-    stats.texture_bytes = texture_bytes;
-    stats.peek_shown = peek_shown;
-    stats.peek_zoom = peek_zoom;
-    stats.frames += 1;
-    for event in &lod_events {
-        crate::bench_event!(
-            "table.lod_upgrade",
-            serde_json::json!({
-                "card": event.card,
-                "from": event.from.map(Tier::name),
-                "to": event.to.name(),
-                "ms": event.ms,
-            })
-        );
-    }
-    stats.lod.extend(lod_events);
+    canvas.report_zoom(camera.zoom);
 }
 
 fn label(canvas: &TableCanvas, snapshot: &gtk4::Snapshot, text: &str, at: (f64, f64), ink: Ink) {
@@ -2497,9 +2356,7 @@ fn install_controllers(canvas: &TableCanvas) {
                 if let Some(state) = canvas.imp().state.borrow_mut().as_mut() {
                     state.pointer = (x, y);
                     state.pointer_on_canvas = true;
-                    if !canvas.imp().spike_stats.get() {
-                        canvas.queue_draw();
-                    }
+                    canvas.queue_draw();
                 }
             }
         });

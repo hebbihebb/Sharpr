@@ -223,6 +223,7 @@ impl<T> TextureBudget<T> {
         self.used[tier as usize]
     }
 
+    #[cfg(test)]
     pub fn total(&self) -> usize {
         self.used.iter().sum()
     }
