@@ -182,6 +182,57 @@ fn publish_prepared(
     Ok(Some(output))
 }
 
+/// Lets export workers start a source only while it is close to the next one
+/// to be published, so one slow image cannot leave a whole batch of finished
+/// outputs waiting in memory.
+struct ExportWindow {
+    /// The next source index to publish, and whether the export has stopped.
+    state: std::sync::Mutex<(usize, bool)>,
+    moved: std::sync::Condvar,
+    size: usize,
+}
+
+impl ExportWindow {
+    fn new(size: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new((0, false)),
+            moved: std::sync::Condvar::new(),
+            size,
+        }
+    }
+
+    /// Waits until source `index` may start; false when the export stopped.
+    fn wait_for(&self, index: usize) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self
+            .moved
+            .wait_while(state, |(next, stopped)| {
+                !*stopped && index >= *next + self.size
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        !state.1
+    }
+
+    fn published(&self, next: usize) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).0 = next;
+        self.moved.notify_all();
+    }
+
+    fn stop(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+        self.moved.notify_all();
+    }
+}
+
+/// Releases waiting workers however the publishing loop ends, panics included.
+struct StopOnDrop<'a>(&'a ExportWindow);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
 /// Decodes, resizes, and encodes up to 4 images in parallel (bounded window so
 /// memory stays capped) while reserving and publishing output files in exact
 /// source order on the caller thread.
@@ -194,7 +245,7 @@ fn export_images_parallel(
     report: &mut BatchReport,
 ) {
     use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -206,24 +257,30 @@ fn export_images_parallel(
     // never even start decoding on workers.
     let precheck: Vec<Result<(), String>> = sources.iter().map(|s| check(Some(s))).collect();
     let next_idx = AtomicUsize::new(0);
-    let stop = AtomicBool::new(false);
+    let window = ExportWindow::new(workers * 2);
     let (tx, rx) =
         std::sync::mpsc::sync_channel::<(usize, Result<PreparedExport, String>)>(workers * 2);
 
     std::thread::scope(|scope| {
+        let _release = StopOnDrop(&window);
         for _ in 0..workers {
             let tx = tx.clone();
             let next_idx = &next_idx;
-            let stop = &stop;
+            let window = &window;
             let precheck = &precheck;
             scope.spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
+                loop {
                     let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                    if i >= sources.len() {
+                    if i >= sources.len() || !window.wait_for(i) {
                         break;
                     }
                     let outcome = match &precheck[i] {
-                        Ok(()) => prepare_export_bytes(&sources[i], options),
+                        // A decoder that panics must still answer for its
+                        // image, or every later one would wait for it.
+                        Ok(()) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            prepare_export_bytes(&sources[i], options)
+                        }))
+                        .unwrap_or_else(|_| Err("This image could not be decoded".into())),
                         Err(e) => Err(e.clone()),
                     };
                     if tx.send((i, outcome)).is_err() {
@@ -238,7 +295,6 @@ fn export_images_parallel(
         let mut expected = 0usize;
         while expected < sources.len() {
             if canceled() {
-                stop.store(true, Ordering::Relaxed);
                 report.canceled = true;
                 break;
             }
@@ -254,7 +310,6 @@ fn export_images_parallel(
                                 report.written_from.push(source.clone());
                             }
                             Ok(None) => {
-                                stop.store(true, Ordering::Relaxed);
                                 report.canceled = true;
                                 break;
                             }
@@ -264,6 +319,7 @@ fn export_images_parallel(
                     Err(error) => report.failed.push((source.clone(), error)),
                 }
                 expected += 1;
+                window.published(expected);
                 progress(expected, sources.len());
                 continue;
             }
@@ -274,7 +330,7 @@ fn export_images_parallel(
                 Err(_) => break,
             }
         }
-        stop.store(true, Ordering::Relaxed);
+        window.stop();
         // Drain receiver while workers wind down so no sender blocks.
         while rx.try_recv().is_ok() {}
     });
@@ -295,6 +351,28 @@ fn export_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_window_holds_back_sources_until_earlier_ones_are_published() {
+        let window = ExportWindow::new(2);
+        assert!(window.wait_for(0) && window.wait_for(1));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let _release = StopOnDrop(&window);
+            for index in [2, 9] {
+                let (tx, window) = (tx.clone(), &window);
+                scope.spawn(move || tx.send((index, window.wait_for(index))).unwrap());
+            }
+            let short = std::time::Duration::from_millis(50);
+            assert!(rx.recv_timeout(short).is_err(), "nothing is published yet");
+            window.published(1);
+            let wait = std::time::Duration::from_secs(10);
+            assert_eq!(rx.recv_timeout(wait), Ok((2, true)));
+            assert!(rx.recv_timeout(short).is_err(), "9 is still too far ahead");
+            window.stop();
+            assert_eq!(rx.recv_timeout(wait), Ok((9, false)));
+        });
+    }
 
     #[test]
     fn png_crop_and_export_preserve_sixteen_bit_gradient_alpha_and_icc() {

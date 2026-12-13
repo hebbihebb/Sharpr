@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use r2d2::{Pool, PooledConnection};
 use r2d2_sqlite::SqliteConnectionManager;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::model::library::SortOrder;
 use crate::quality::QualityClass;
@@ -283,55 +283,17 @@ impl LibraryIndex {
         let mut conn = self.conn()?;
         let folder_path_str = path_to_string(folder);
 
-        // Read existing (path -> (file_size, modified_secs)) first so unchanged
-        // folders avoid taking the SQLite write lock or rewriting every row.
-        let existing: rustc_hash::FxHashMap<String, (i64, Option<i64>)> = {
-            let mut stmt = conn.prepare_cached(
-                "SELECT path, file_size, modified_secs FROM images WHERE folder_path = ?1",
-            )?;
-            let rows = stmt
-                .query_map(params![&folder_path_str], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        (row.get::<_, i64>(1)?, row.get::<_, Option<i64>>(2)?),
-                    ))
-                })?
-                .filter_map(Result::ok)
-                .collect();
-            rows
-        };
-
-        let mut current_paths = rustc_hash::FxHashSet::default();
-        current_paths.reserve(entries.len());
-        let mut to_upsert: Vec<(&BasicImageInfo, String)> = Vec::new();
-        for info in entries {
-            let path_str = path_to_string(&info.path);
-            let unchanged = existing
-                .get(&path_str)
-                .is_some_and(|&(sz, mt)| sz == info.file_size as i64 && mt == info.modified_secs);
-            if !unchanged {
-                to_upsert.push((info, path_str.clone()));
-            }
-            current_paths.insert(path_str);
-        }
-        let stale: Vec<&String> = existing
-            .keys()
-            .filter(|p| !current_paths.contains(*p))
-            .collect();
-        let stale_count = stale.len();
-
-        let folder_exists = !existing.is_empty()
-            || conn
-                .query_row(
-                    "SELECT 1 FROM folders WHERE path = ?1",
-                    params![&folder_path_str],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_some();
-
-        if !folder_exists || !to_upsert.is_empty() || !stale.is_empty() {
-            let tx = conn.transaction()?;
+        // Compare first without the write lock, so unchanged folders never
+        // wait for a writer or rewrite their rows.
+        let mut stale_count = 0;
+        if !FolderChanges::find(&conn, &folder_path_str, entries)?.is_empty() {
+            // Two scans of one folder can overlap. Compare again once this one
+            // holds the write lock, or it would miss rows the other just added.
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let FolderChanges {
+                to_upsert, stale, ..
+            } = FolderChanges::find(&tx, &folder_path_str, entries)?;
+            stale_count = stale.len();
 
             tx.execute(
                 "INSERT INTO folders (path, ignored, discovered_at, updated_at)
@@ -386,7 +348,7 @@ impl LibraryIndex {
 
             if !stale.is_empty() {
                 let mut stmt = tx.prepare_cached("DELETE FROM images WHERE path = ?1")?;
-                for path in stale {
+                for path in &stale {
                     stmt.execute(params![path])?;
                 }
             }
@@ -1048,6 +1010,60 @@ impl LibraryIndex {
     }
 }
 
+/// What a fresh listing of a folder changes in its index rows.
+struct FolderChanges<'a> {
+    folder_known: bool,
+    to_upsert: Vec<(&'a BasicImageInfo, String)>,
+    stale: Vec<String>,
+}
+
+impl<'a> FolderChanges<'a> {
+    fn find(
+        conn: &Connection,
+        folder: &str,
+        entries: &'a [BasicImageInfo],
+    ) -> rusqlite::Result<Self> {
+        let mut existing: rustc_hash::FxHashMap<String, (i64, Option<i64>)> = conn
+            .prepare_cached(
+                "SELECT path, file_size, modified_secs FROM images WHERE folder_path = ?1",
+            )?
+            .query_map(params![folder], |row| {
+                Ok((row.get(0)?, (row.get(1)?, row.get(2)?)))
+            })?
+            .filter_map(Result::ok)
+            .collect();
+        let folder_known = !existing.is_empty()
+            || conn
+                .query_row(
+                    "SELECT 1 FROM folders WHERE path = ?1",
+                    params![folder],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+        let mut to_upsert = Vec::new();
+        for info in entries {
+            let path = path_to_string(&info.path);
+            let unchanged = existing.remove(&path).is_some_and(|(size, modified)| {
+                size == info.file_size as i64 && modified == info.modified_secs
+            });
+            if !unchanged {
+                to_upsert.push((info, path));
+            }
+        }
+        // Whatever the listing did not claim is no longer on disk.
+        Ok(Self {
+            folder_known,
+            to_upsert,
+            stale: existing.into_keys().collect(),
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.folder_known && self.to_upsert.is_empty() && self.stale.is_empty()
+    }
+}
+
 pub fn basic_info_from_path(folder: &Path, path: PathBuf) -> BasicImageInfo {
     let filename = path
         .file_name()
@@ -1501,6 +1517,48 @@ mod tests {
                 assert_eq!(width, if changed { None } else { Some(1600) });
             }
         }
+    }
+
+    #[test]
+    fn overlapping_reconciles_leave_only_the_newer_listing() {
+        let dir = std::env::temp_dir().join(format!(
+            "sharpr-reconcile-race-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let idx = LibraryIndex::open_at(&dir.join("index.sqlite")).unwrap().0;
+        idx.upsert_folder(Path::new("/photos")).unwrap();
+        // Another scan has added a row but not committed it when the newer
+        // scan, which lists the renamed file, starts comparing.
+        let mut other = idx.conn().unwrap();
+        let tx = other
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute(
+            "INSERT INTO images (path, folder_path, filename, extension, file_size,
+                                 modified_secs, metadata_status, indexed_at)
+             VALUES ('/photos/before.png', '/photos', 'before.png', 'png', 1, 1, 'missing', 1)",
+            [],
+        )
+        .unwrap();
+        std::thread::scope(|scope| {
+            let newer = scope.spawn(|| {
+                idx.reconcile_folder(
+                    Path::new("/photos"),
+                    &[make_info("/photos", "after.png", 1, None)],
+                    SortOrder::NameAsc,
+                )
+                .unwrap()
+            });
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            tx.commit().unwrap();
+            let (rows, stale, _) = newer.join().unwrap();
+            assert_eq!(stale, 1);
+            let names: Vec<_> = rows.iter().map(|r| r.filename.as_str()).collect();
+            assert_eq!(names, ["after.png"]);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

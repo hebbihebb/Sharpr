@@ -16,10 +16,18 @@ use crate::ui::state::AppState;
 /// cache (~8 MB each at 1080p, so ~64 MB max).
 const VIEWER_CACHE_CAPACITY: usize = 8;
 
+/// A frame larger than this, and larger than a screen-sized copy, is *heavy*:
+/// 16-bit, float and non-sRGB images are shown at full size, where one 8K
+/// frame can take over 250 MB.
+const HEAVY_FRAME_BYTES: u64 = 48 * 1024 * 1024;
+
+/// Memory all cached heavy frames may take together.
+const HEAVY_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Maximum number of concurrent background prefetch decodes.
 const PREFETCH_CONCURRENCY: usize = 4;
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ViewerCacheKey {
     path: PathBuf,
     file_size: u64,
@@ -33,9 +41,39 @@ pub(crate) struct CachedViewerFrame {
     full_size: Option<(i32, i32)>,
 }
 
+impl CachedViewerFrame {
+    /// The frame's size in memory when it is heavy.
+    fn heavy_bytes(&self, screen: (u32, u32)) -> Option<u64> {
+        let pixels = self.texture.width() as u64 * self.texture.height() as u64;
+        let bytes = pixels * bytes_per_pixel(self.texture.format());
+        let screen_copy = screen.0 as u64 * screen.1 as u64 * 4;
+        (bytes > HEAVY_FRAME_BYTES.max(screen_copy)).then_some(bytes)
+    }
+}
+
+fn bytes_per_pixel(format: gdk4::MemoryFormat) -> u64 {
+    use gdk4::MemoryFormat as F;
+    match format {
+        F::R32g32b32a32Float | F::R32g32b32a32FloatPremultiplied => 16,
+        F::R32g32b32Float => 12,
+        F::R16g16b16a16
+        | F::R16g16b16a16Premultiplied
+        | F::R16g16b16a16Float
+        | F::R16g16b16a16FloatPremultiplied => 8,
+        F::R16g16b16 | F::R16g16b16Float => 6,
+        F::R8g8b8 | F::B8g8r8 => 3,
+        _ => 4,
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ViewerCache {
     entries: VecDeque<(ViewerCacheKey, CachedViewerFrame)>,
+    /// The size of every image known to decode to a heavy frame, kept after
+    /// the frame is dropped so the prefetcher does not decode it again.
+    heavy: rustc_hash::FxHashMap<ViewerCacheKey, u64>,
+    /// The shown image, then the ones decoded ahead, nearest first.
+    wanted: Vec<ViewerCacheKey>,
 }
 
 impl ViewerCache {
@@ -51,8 +89,58 @@ impl ViewerCache {
         self.entries.iter().any(|(k, _)| k == key)
     }
 
-    fn insert(&mut self, key: ViewerCacheKey, frame: CachedViewerFrame) {
+    /// Chooses which of `targets` (nearest first) to decode ahead: all of
+    /// them, except heavy ones that would not fit the budget beside the nearer
+    /// ones. The next image is always decoded ahead.
+    fn plan(&mut self, shown: ViewerCacheKey, targets: Vec<ViewerCacheKey>) -> Vec<ViewerCacheKey> {
+        let mut total = self.heavy.get(&shown).copied().unwrap_or(0);
+        let mut chosen = Vec::with_capacity(targets.len());
+        for (place, key) in targets.into_iter().enumerate() {
+            let bytes = self.heavy.get(&key).copied().unwrap_or(0);
+            if place == 0 || bytes == 0 || total + bytes <= HEAVY_CACHE_BYTES {
+                total += bytes;
+                chosen.push(key);
+            }
+        }
+        self.wanted = std::iter::once(shown)
+            .chain(chosen.iter().cloned())
+            .collect();
+        chosen
+    }
+
+    /// Keeps `frame`. A heavy one first pushes out heavy frames no longer
+    /// wanted; when that is not enough, the shown and the next image win over
+    /// those further ahead, and any other frame is dropped.
+    fn insert(&mut self, key: ViewerCacheKey, frame: CachedViewerFrame, shown: bool) {
         self.entries.retain(|(k, _)| k.path != key.path);
+        self.heavy.retain(|k, _| k.path != key.path);
+        if let Some(bytes) = frame.heavy_bytes(key.screen) {
+            self.heavy.insert(key.clone(), bytes);
+            let near = shown || self.wanted.iter().take(2).any(|k| *k == key);
+            loop {
+                // Each cached heavy frame: its place here, its place in
+                // `wanted`, and its size. Oldest first.
+                let cached: Vec<_> = self
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(at, (k, _))| {
+                        let size = *self.heavy.get(k)?;
+                        Some((at, self.wanted.iter().position(|w| w == k), size))
+                    })
+                    .collect();
+                let total: u64 = cached.iter().map(|(_, _, size)| size).sum();
+                if cached.is_empty() || total + bytes <= HEAVY_CACHE_BYTES {
+                    break;
+                }
+                let unwanted = cached.iter().find(|(_, place, _)| place.is_none());
+                let furthest = cached.iter().max_by_key(|(_, place, _)| *place);
+                match unwanted.or(furthest.filter(|_| near)) {
+                    Some(&(at, _, _)) => self.entries.remove(at),
+                    None => return,
+                };
+            }
+        }
         self.entries.push_back((key, frame));
         while self.entries.len() > VIEWER_CACHE_CAPACITY {
             self.entries.pop_front();
@@ -61,6 +149,7 @@ impl ViewerCache {
 
     fn invalidate_path(&mut self, path: &Path) {
         self.entries.retain(|(k, _)| k.path != path);
+        self.heavy.retain(|k, _| k.path != path);
     }
 }
 
@@ -1206,6 +1295,9 @@ impl ViewerPane {
             list
         };
 
+        let shown = self.cache_key_for(current_path, screen);
+        let targets = imp.viewer_cache.borrow_mut().plan(shown, targets);
+
         // Keep any in-flight prefetch that is still inside the new window (or
         // actively awaited by the foreground load), and cancel only tasks that
         // fell outside the window.
@@ -1248,21 +1340,24 @@ impl ViewerPane {
                     cancel_flag.clone(),
                 )
                 .await;
-                viewer.imp().inflight_prefetches.borrow_mut().remove(&key);
+                // A cancelled task is already off the list; the entry there
+                // now, if any, belongs to a newer decode of the same image.
                 if cancel_flag.load(Ordering::Relaxed) {
                     return;
                 }
+                viewer.imp().inflight_prefetches.borrow_mut().remove(&key);
                 match res {
                     Ok((texture, full_size)) => {
                         let cached = CachedViewerFrame {
                             texture: texture.clone(),
                             full_size,
                         };
+                        let shown = viewer.imp().current_path.borrow().as_ref() == Some(&key.path);
                         viewer
                             .imp()
                             .viewer_cache
                             .borrow_mut()
-                            .insert(key.clone(), cached);
+                            .insert(key.clone(), cached, shown);
 
                         // If the user stepped onto this image while it was
                         // prefetching, display it immediately and top up the window.
@@ -1341,9 +1436,9 @@ impl ViewerPane {
     /// Load and display a full-resolution image from `path`.
     ///
     /// Serves screen-sized textures synchronously from the predictive prefetch
-    /// cache when available; on a miss, decodes on the viewer worker pool
-    /// (fast in-process decoders for standard 8-bit sRGB with automatic
-    /// `glycin` fallback for colour-managed / 16-bit / AVIF / HEIC / JXL).
+    /// cache when available; on a miss, decodes every format through the
+    /// sandboxed `glycin` loader and scales large 8-bit sRGB images down to
+    /// the screen on the viewer worker pool.
     pub fn load_image(&self, path: PathBuf) {
         if self.imp().current_path.borrow().as_ref() == Some(&path) {
             return;
@@ -1448,6 +1543,7 @@ impl ViewerPane {
                             texture: texture.clone(),
                             full_size,
                         },
+                        true,
                     );
                     viewer.present_decoded(texture, full_size, started, false);
                     let next_path = path_clone.clone();
@@ -1996,6 +2092,75 @@ impl ViewerPane {
     fn set_adjustment_value(&self, adjustment: &gtk4::Adjustment, value: f64) {
         let max_value = (adjustment.upper() - adjustment.page_size()).max(adjustment.lower());
         adjustment.set_value(value.clamp(adjustment.lower(), max_value));
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    fn cached(name: &str, size: (i32, i32), deep: bool) -> (ViewerCacheKey, CachedViewerFrame) {
+        let (format, bpp) = if deep {
+            (gdk4::MemoryFormat::R16g16b16a16Premultiplied, 8)
+        } else {
+            (gdk4::MemoryFormat::R8g8b8a8Premultiplied, 4)
+        };
+        let stride = size.0 as usize * bpp;
+        let bytes = glib::Bytes::from_owned(vec![0u8; stride * size.1 as usize]);
+        let key = ViewerCacheKey {
+            path: name.into(),
+            file_size: 1,
+            modified_secs: None,
+            screen: (1920, 1080),
+        };
+        let texture = gdk4::MemoryTexture::new(size.0, size.1, format, &bytes, stride).upcast();
+        let frame = CachedViewerFrame {
+            texture,
+            full_size: None,
+        };
+        (key, frame)
+    }
+
+    fn names(cache: &ViewerCache) -> Vec<String> {
+        let name = |k: &ViewerCacheKey| k.path.display().to_string();
+        cache.entries.iter().map(|(k, _)| name(k)).collect()
+    }
+
+    #[test]
+    fn heavy_frames_share_a_budget_and_the_nearest_win() {
+        let mut cache = ViewerCache::default();
+        // 183 MB each at 16 bits per channel, so two fit the budget.
+        let size = (6000, 4000);
+        let key = |name: &str| cached(name, (1, 1), true).0;
+        let ahead = ["b", "c", "d", "e"].map(key).to_vec();
+
+        // Nothing is known yet, so the whole window is decoded ahead.
+        assert_eq!(cache.plan(key("a"), ahead.clone()), ahead);
+        for (name, shown) in [("a", true), ("c", false), ("d", false)] {
+            let (key, frame) = cached(name, size, true);
+            cache.insert(key, frame, shown);
+        }
+        assert_eq!(names(&cache), ["a", "c"], "d does not fit");
+        // The next image wins over the one further ahead.
+        let (next, frame) = cached("b", size, true);
+        cache.insert(next.clone(), frame, false);
+        assert_eq!(names(&cache), ["a", "b"]);
+
+        // Dropped frames are not decoded again, or it would never end.
+        assert_eq!(cache.plan(key("a"), ahead), vec![next, key("e")]);
+        let (small, frame) = cached("e", (1920, 1080), false);
+        cache.insert(small, frame, false);
+        assert_eq!(names(&cache), ["a", "b", "e"]);
+
+        // After a step the old image makes room for the new next one.
+        assert_eq!(cache.plan(key("b"), vec![key("c")]), vec![key("c")]);
+        let (next, frame) = cached("c", size, true);
+        cache.insert(next, frame, false);
+        assert_eq!(names(&cache), ["b", "e", "c"]);
+
+        cache.invalidate_path(Path::new("c"));
+        assert_eq!(names(&cache), ["b", "e"]);
+        assert!(!cache.heavy.contains_key(&key("c")));
     }
 }
 

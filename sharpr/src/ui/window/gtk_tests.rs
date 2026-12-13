@@ -6597,11 +6597,13 @@ fn replace_with_upgrade_full_flow() {
     window.undo_replacements(replaced);
     pump_until(|| original.exists() && new.exists() && !placed.exists());
     assert_eq!(std::fs::read(&original).unwrap(), original_bytes);
-    let mut after = index.all_bucket_members().unwrap();
-    let mut before = members_before;
-    after.sort_by(|a, b| a.last_path.cmp(&b.last_path));
-    before.sort_by(|a, b| a.last_path.cmp(&b.last_path));
-    assert_eq!(after, before, "bucket rows are back");
+    // The bucket rows follow the files, in a later transaction.
+    let sorted = |mut rows: Vec<crate::library_index::MemberRow>| {
+        rows.sort_by(|a, b| a.last_path.cmp(&b.last_path));
+        rows
+    };
+    let before = sorted(members_before);
+    pump_until(|| sorted(index.all_bucket_members().unwrap()) == before);
     confirm.close();
     pump_until(|| window.visible_dialog().is_none());
     // A broken upgrade never enables Replace, even when the original decoded.

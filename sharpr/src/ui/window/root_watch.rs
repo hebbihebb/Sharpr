@@ -39,6 +39,9 @@ const FOCUS_LOOK_EVERY: Duration = Duration::from_secs(3);
 #[derive(Default)]
 pub(super) struct RootWatch {
     pub(super) monitors: HashMap<PathBuf, gio::FileMonitor>,
+    /// Counts changes to the wanted folders, so a monitor queue made for an
+    /// older list stops instead of watching a folder since disabled or removed.
+    monitor_gen: u64,
     /// Whether each root is on a local drive, asked of GIO once per root.
     local_roots: HashMap<PathBuf, bool>,
     timer: Option<glib::SourceId>,
@@ -432,7 +435,7 @@ impl SharprWindow {
     /// from their old bytes: filmstrip, viewer and table. A Work image keeps
     /// its buckets, which a re-link would otherwise give to a copy of the old
     /// bytes. The passes run again afterwards.
-    fn refresh_edited_images(&self, paths: Vec<PathBuf>) {
+    pub(super) fn refresh_edited_images(&self, paths: Vec<PathBuf>) {
         if let Some(service) = self.imp().fingerprints.borrow().as_ref() {
             service.invalidate();
         }
@@ -728,8 +731,9 @@ impl SharprWindow {
         };
         let wanted: Vec<PathBuf> = wanted.into_iter().filter(local).collect();
         let wanted_set: rustc_hash::FxHashSet<PathBuf> = wanted.iter().cloned().collect();
-        let missing: std::collections::VecDeque<PathBuf> = {
+        let (missing, monitor_gen): (std::collections::VecDeque<PathBuf>, u64) = {
             let mut watch = self.imp().root_watch.borrow_mut();
+            watch.monitor_gen += 1;
             watch.monitors.retain(|folder, monitor| {
                 let keep = wanted_set.contains(folder);
                 if !keep {
@@ -737,10 +741,11 @@ impl SharprWindow {
                 }
                 keep
             });
-            wanted
+            let missing = wanted
                 .into_iter()
                 .filter(|folder| !watch.monitors.contains_key(folder))
-                .collect()
+                .collect();
+            (missing, watch.monitor_gen)
         };
         if missing.is_empty() {
             return;
@@ -754,6 +759,9 @@ impl SharprWindow {
             let Some(window) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
+            if window.imp().root_watch.borrow().monitor_gen != monitor_gen {
+                return glib::ControlFlow::Break;
+            }
             let mut q = queue.borrow_mut();
             for _ in 0..MONITORS_PER_SLICE {
                 let Some(folder) = q.pop_front() else {

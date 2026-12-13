@@ -1926,6 +1926,28 @@ impl SharprWindow {
                                     }),
                                 );
 
+                                // The cached rows may describe older bytes of a file that
+                                // kept its name; its decoded copies are out of date too.
+                                let changed: Vec<PathBuf> = if same_paths {
+                                    let st = state_rx.borrow();
+                                    rows.iter()
+                                        .filter(|row| {
+                                            st.library.entry_for_path(&row.path).is_some_and(|e| {
+                                                e.file_size() != row.file_size
+                                                    || e.modified_secs() != row.modified_secs
+                                            })
+                                        })
+                                        .map(|row| row.path.clone())
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
+                                if let (Some(win), false) =
+                                    (created_window.upgrade(), changed.is_empty())
+                                {
+                                    win.refresh_edited_images(changed);
+                                }
+
                                 if !same_paths {
                                     // Folder contents changed since the cached result —
                                     // save selection, reload, restore.
