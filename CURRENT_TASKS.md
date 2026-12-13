@@ -8,6 +8,8 @@
 
 - **Paired `main@18cb3e1` → landed `main` (`c195b5f`) on `petabyte`:** `peak_rss_mb` `3,117 → 711 MB` (`warm-idle`, `-77.2%`) and `3,921 → 1,526 MB` (`cold-idle`, `-61.1%`); cold `thumbnail_scroll_p95_ms` `26,023 → 358 ms` (`-98.6%`); `blank_visible_rows` `1 → 0`; `open_large_folder_ms` `292 → 63 ms` (`-78.4%`); `viewer_library_p95_ms` `633 → 53 ms` (`-91.6%`, 100% sandboxed `glycin`); `viewer_mixed_p95_ms` `537 → 87 ms` (`-83.7%`); `search_visual_first_ms` `2,908 → 1,406 ms` (`-51.7%`); `stalls_session_count` `15 → 5` (`cold-idle`, `-66.7%`).
 
+**Performance review fixes (December 13)** were **accepted and merged into `main`**: six findings from a GPT-6.3 Astra review of PRs 1–4 (bounded export and viewer memory, overlapping reconcile, stale monitors, prefetch and replaced-file races). `./check.sh` 476/476, off-screen GTK 64/64, and a paired five-run warm benchmark on gigabyte within every limit. Benchmarks now run on gigabyte (`tools/gigabyte-baseline.sh`).
+
 ## Baseline (D56), December 7, 2026
 
 Measured on `petabyte`; do not compare runs from gigabyte with it. `main` at `336c175`, release build, off screen (Cairo renderer), six runs of each variant. A later change fails a metric when its median is over the limit in brackets: baseline median + the largest of 5%, twice the spread, and a small floor. Prefer a paired run (`--binary before=… --binary after=…`). Full figures and spreads: `.tmp/baselines/pooled/report.md` (not in Git).
