@@ -4,7 +4,7 @@ Commands for building, running, testing, and packaging Sharpr. Run them from `sh
 
 ## Setup
 
-- **Fedora packages:** `gtk4-devel`, `libadwaita-devel` (Libadwaita ≥ 1.8 for the shortcuts sheet), `pkg-config`, `gcc`. Pango ≥ 1.56 is required for application-font loading (already supplied by current Fedora and GNOME 50).
+- **Fedora packages:** `gtk4-devel`, `libadwaita-devel` (Libadwaita ≥ 1.8, until item 37 removes it), `pkg-config`, `gcc`. Pango ≥ 1.56 is required for application-font loading (already supplied by current Fedora and GNOME 50).
 - **Rust:** `rust-toolchain.toml` pins 1.100.1, so every machine builds, formats and lints alike; install it with `rustup toolchain install 1.100.1 --component rustfmt,clippy`. `Cargo.toml` still declares 1.94 as the package's minimum (the Flatpak uses its SDK's own Rust and ignores the pin). To move the pin, install the new version on both machines and fix what its clippy reports in the same change.
 - **Cargo tools:** `cargo-nextest`, `cargo-deny`, `cargo-machete`. Their versions may differ between machines; `deny.toml` states the settings whose defaults have changed.
 - **Flatpak builds:** `flatpak-builder` and `flatpak-cargo-generator` (in `~/.local/bin`).
@@ -239,7 +239,7 @@ To summarize a log, run `python3 tools/bench-summary.py [LOG.jsonl]`; without an
 - thumbnail time
 - memory and CPU
 
-To check filmstrip performance, do the same steps in the same folders before and after a change, using release builds, and compare the two summaries. The Phase 0 baseline is in `CURRENT_TASKS.md`.
+To check filmstrip performance, do the same steps in the same folders before and after a change, using release builds, and compare the two summaries.
 
 ## Performance Baselines
 

@@ -223,3 +223,26 @@ Accepted by the user, merged into `main`, and deployed natively (`56e5844`):
 - **Phase 4 — Keys Sheet, User Guide & Receipt Line (`3fdbd93`):** Plain-GTK4 in-window `SheetHost`, single `ui/keys.rs` shortcut registry (85 shortcuts, Linux keycaps, automated drift test), mode-aware searchable `KeysSheet` retiring `AdwShortcutsDialog`, wrapping User Guide tables + rewritten `manual.md`, and bespoke monospace `ReceiptLine` retiring all Libadwaita toasts (up to 2 keyed actions `Open Ctrl+⇧O` + `Undo Ctrl+Z`, live Browse `Ctrl+Z`, Export disconnect cleanup, and `Find Copies` trash Undo).
 - **Phase 5 — Darkroom sheets, empty states & visual polish (`56e5844`):** Moved Send to Work / Send Home / subfolder / picker into `SheetHost`, replaced filmstrip `AdwStatusPage` with scoped monospace `EmptyState` (loading/empty/error/no-index), added scope-aware search placeholder, unified sidebar headings + filled workbench glyph + filled paths on all custom SVGs, refined readout link (`↗ Work/<name> · N images` + `Ctrl+⇧O`), enforced dark-only with square 4 px window controls, consolidated CSS tokens, and fixed focus/Escape restoration.
 - **Verification:** `cargo build --locked`, `./check.sh` (**458/458** tests), full off-screen GTK4 suite (**64/64** tests), and 18 dark + high-contrast screenshots at 1024×600 and 1920×1080.
+
+## December 11: performance PRs 1–4
+
+Accepted, merged and deployed (`ef48a81`..`a7ef813`). The reference study is on `perf/neon-exploration`.
+
+- **Filmstrip:** thumbnails on screen after a scroll jump come first (the old fixed 220 px row estimate prioritised the wrong rows), no blank bottom rows, a bounded thumbnail window and a 512 MB decode budget.
+- **Folders and settings:** debounced settings saves, SQLite writes only for differences, linear folder opening, file monitors added while idle.
+- **Viewer:** four-way parallel prefetch with cancellation, always through sandboxed glycin.
+- **Search, real detail and export:** model warm-up, cached vectors, parallel ranking, measuring and export.
+- **Measured on petabyte**, `18cb3e1` against `c195b5f`: peak memory 3,117 → 711 MB warm and 3,921 → 1,526 MB cold; cold scroll p95 26,023 → 358 ms; opening a large folder 292 → 63 ms; stepping p95 633 → 53 ms (wallpapers) and 537 → 87 ms (mixed); first visual search 2,908 → 1,406 ms.
+
+The December 7 baseline these replaced is in `CURRENT_TASKS.md` before December 13 (`git show 33a9a24:CURRENT_TASKS.md`).
+
+## December 11: local curation features and the ComfyUI bridge (D59–D63)
+
+Accepted, merged and deployed (`da5b1f6`..`7b57bcf`), with no new crates. The design is `ai-features-rfc-2026-12-11.md` in this folder.
+
+- **ComfyUI Workbench bridge (D59):** opt-in, local network only, API-format presets, progress on the receipt line, results in the Workbench; Mask Mode with full-resolution crops stitched back so that pixels outside the mask are untouched.
+- **Curation:** Distinct First (D60), similar to several images or a bucket and Least Alike (D61), subject-aware 16:9 placement (D62), `bordered` and Brightness (D63).
+
+## December 13: performance review fixes
+
+Accepted and merged (`72ef89a`, `0246f8a`). A GPT-6.3 Astra review of PRs 1–4 gave six findings, all fixed: export and viewer memory bounded by bytes, no overlapping reconciles, stale monitors removed, and prefetch and replaced-file races closed. `./check.sh` 476/476, GTK suite 64/64, and five paired warm runs on gigabyte within every limit. `tools/gigabyte-baseline.sh` now runs benchmarks on gigabyte.

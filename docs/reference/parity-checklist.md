@@ -29,7 +29,7 @@ Tests marked **GTK** are in `src/ui/window/gtk_tests.rs`; the others are unit te
 | Ability | Covered by |
 | --- | --- |
 | Add to bucket, open a bucket, search inside it | GTK `scoped_search_restores_folder_and_bucket_and_crop_dialog_renders`, `repeat_bucket_and_expanding_info_preserve_originals`, `late_bucket_write_preserves_newer_search_and_navigation` |
-| Nesting: parents show sub-bucket members; rename, reparent, delete | `buckets` `parents_show_sub_bucket_members_and_keep_their_own_on_child_removal`, `rename_reparent_and_delete_handle_members`; `library_index` `reparent_collection_allows_subtrees_but_rejects_cycles`, `delete_collection_removes_subtree`. **Gap 1 (interface)** |
+| Nesting: parents show sub-bucket members; rename, reparent, delete | `buckets` `parents_show_sub_bucket_members_and_keep_their_own_on_child_removal`, `rename_reparent_and_delete_handle_members`; `library_index` `reparent_collection_allows_subtrees_but_rejects_cycles`, `delete_collection_removes_subtree`; GTK `nested_buckets_move_in_and_out_and_delete_with_their_parent` |
 | Re-link: members follow moved and edited files by content | `buckets` `relink_fills_fingerprints_and_follows_moved_and_edited_files`, `a_member_moved_outside_sharpr_is_found_by_content_never_by_name`; GTK `a_member_moved_outside_sharpr_shows_in_the_open_bucket`, `moving_an_image_out_of_an_open_bucket_keeps_the_bucket` |
 | Missing members are kept while they may come back | `buckets` `missing_members_stay_while_they_may_come_back`, `a_member_gone_from_the_library_leaves_its_buckets_after_a_pass` |
 | Upgrade and tag conversion keep every member | GTK `bucket_upgrade_is_deferred_until_after_window_construction_and_preserves_data`, `failed_bucket_upgrade_preserves_data_and_keeps_bucket_controls_disabled`, `unused_tags_are_offered_as_buckets`; `buckets` `migration_keeps_every_member_and_leaves_tags_untouched` |
@@ -43,7 +43,7 @@ Tests marked **GTK** are in `src/ui/window/gtk_tests.rs`; the others are unit te
 | Filter words become chips, suggestions, negation | `model::search_query` tests; GTK `enter_turns_a_final_minus_word_into_a_chip` |
 | Result order, pages and scope | `ui::window::search_controller` tests; `visual_search::search` `ranking_orders_indexed_candidates_and_counts_coverage`, `a_negative_word_leaves_out_the_most_alike_tenth` |
 | Show Similar: Exact, Close, Similar, Whole library, Info's close count | GTK `show_similar_lists_close_images_through_search`; `visual_search::similar` tests |
-| Visual search ranks by content | GTK `visual_search_ranks_by_content`. **Gap 2** |
+| Visual search ranks by content | GTK `visual_search_ranks_by_content`. **Gap 1** |
 
 ## 4. Compare
 
@@ -59,10 +59,10 @@ Tests marked **GTK** are in `src/ui/window/gtk_tests.rs`; the others are unit te
 | --- | --- |
 | PNG, WebP and Original choices from menus, keys, guide and fullscreen | GTK `crop_and_export_choices_cover_menus_guide_fullscreen_and_keyboard`, `export_formats_run_in_the_background` |
 | Exact pixels, unique names, source bytes unchanged | `export::batch` `formats_handle_mixed_sources_names_failures_and_original_bytes`, `lossless_export_keeps_every_pixel_and_never_touches_the_original` |
-| 16-bit depth, alpha and ICC | `export::batch` `png_crop_and_export_preserve_sixteen_bit_gradient_alpha_and_icc`; `export` `png_and_tiff_crop_preserve_sixteen_bit_pixels_and_alpha`, `jpeg_xl_crop_retains_sixteen_bit_and_float_samples`, `jpeg_xl_crop_stays_jpeg_xl_with_exact_pixels`. **Gap 3 (WebP with alpha)** |
+| 16-bit depth, alpha and ICC | `export::batch` `png_crop_and_export_preserve_sixteen_bit_gradient_alpha_and_icc`; `export` `png_and_tiff_crop_preserve_sixteen_bit_pixels_and_alpha`, `jpeg_xl_crop_retains_sixteen_bit_and_float_samples`, `jpeg_xl_crop_stays_jpeg_xl_with_exact_pixels`. WebP alpha: `export` `lossless_webp_keeps_transparency_exactly` |
 | Orientation and crop framing | `export` `cropping_a_rotated_jpeg_takes_the_displayed_pixels`, `png_exif_orientation_controls_dimensions_and_crop_pixels`; GTK `guide_moves_resizes_and_crops_to_its_frame`, `crop_zooms_with_the_selection_attached` |
 | Failure and cancel leave no partial files | `export::batch` `cancelling_keeps_finished_images_and_leaves_no_partial_files`; `export` `removes_partial_output_when_encoding_fails`, `publishing_never_replaces_a_file_that_appeared_meanwhile` |
-| AVIF and HEIC keep their format | `export` `avif_and_heic_crops_keep_their_format`. **Gap 4** |
+| AVIF and HEIC keep their format | `export` `avif_and_heic_crops_keep_their_format` |
 
 ## 6. Find Copies, Trash and Undo
 
@@ -71,7 +71,7 @@ Tests marked **GTK** are in `src/ui/window/gtk_tests.rs`; the others are unit te
 | Groups copies, ticks nothing, trashes only on request, Compare returns | GTK `copies_are_found_and_trashed_only_on_request`; `copies` tests |
 | Files changed since the review are skipped | `file_jobs` `find_copies_trash_skips_files_changed_since_the_review` |
 | Filmstrip Trash and Undo; Undo never replaces a newer file | GTK `filmstrip_trash_can_be_undone`; `file_ops` `restore_puts_the_newest_trashed_copy_back`, `restore_never_replaces_a_file_at_the_original_name`; `file_jobs` `the_worker_runs_jobs_in_order_so_undo_follows_its_trash` |
-| Undo after a Find Copies trash | **Gap 5** |
+| Undo after a Find Copies trash | GTK `find_copies_trash_undo_restores_files_and_table_cards` |
 
 ## 7. Real detail (D48)
 
@@ -88,7 +88,7 @@ Tests marked **GTK** are in `src/ui/window/gtk_tests.rs`; the others are unit te
 | Pairing: exact, weak, several originals | `upgrade` pairing tests |
 | Review, one confirmation, swap, Undo restores files and bucket rows | GTK `replace_with_upgrade_full_flow`, `replace_review_focus_keys_and_bucket_view_refresh`; `upgrade` `replace_puts_the_upgrade_in_place_with_buckets_and_undo_restores_all`, `every_failure_point_puts_things_back`, `undo_refuses_when_the_new_file_name_is_taken` |
 | The relink pairs sent, on Replace and on Undo | `wallslaed` tests; `file_jobs` `replace_and_its_undo_run_as_jobs` (recorded, not sent) |
-| Wallslæd really receives them | **Gap 6** |
+| Wallslæd really receives them | **Gap 2** |
 
 ## 9. Originals stay byte-identical
 
@@ -98,9 +98,5 @@ Asserted by the export, crop, duplicate, Trash/Undo, Show Similar, clipboard and
 
 Use copies of a few pictures in a temporary library root, with an isolated data directory (`development.md`, Checkpoint Without Replacing The Launcher).
 
-1. **Bucket nesting in the interface.** Only the data layer is tested. Manual: create a bucket and a sub-bucket from the sidebar, add one image to each, open the parent (both show), move the sub-bucket to the top level, delete it; no file changes.
-2. **Visual search with the real model.** The GTK test checks ranking only with `SHARPR_TEST_MODEL_DIR` and `SHARPR_LLAMA_SERVER` set; without them it checks the file-name fallback. Run it with both set when search or the runtime changes. The baseline's searches record result counts but do not judge ranking.
-3. **WebP output of a transparent image.** No test. Manual: export and Crop Copy a PNG with partial transparency as WebP, lossless; the copy's pixels and alpha match.
-4. **AVIF and HEIC.** All four tests (crop, thumbnails, Compare, visual-search preparation) fail on this machine while writing their fixtures through glycin's sandbox (Work Order item 43), so none of them verifies anything until then. The baseline session does open and thumbnail AVIF files; HEIC is unverified. Manual: open an AVIF and a HEIC copy, check thumbnail, viewer and Compare, and Crop Copy each with Original.
-5. **Undo after Find Copies.** The GTK test trashes but does not press Undo. Manual: trash an extra copy from Find Copies, press Undo on the toast; the file is back, unchanged.
-6. **Wallslæd delivery.** Nothing tests the D-Bus call itself. Manual, with Wallslæd running and a favourite among the test copies only: Replace it with an upgrade of another extension, check that the favourite follows, Undo, check again.
+1. **Visual search with the real model.** The GTK test checks ranking only with `SHARPR_TEST_MODEL_DIR` and `SHARPR_LLAMA_SERVER` set; without them it checks the file-name fallback. Run it with both set when search or the runtime changes. The baseline's searches record result counts but do not judge ranking.
+2. **Wallslæd delivery.** Nothing tests the D-Bus call itself. Manual, with Wallslæd running and a favourite among the test copies only: Replace it with an upgrade of another extension, check that the favourite follows, Undo, check again.

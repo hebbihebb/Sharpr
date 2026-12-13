@@ -1,6 +1,6 @@
 # Sharpr Local AI Capabilities & Zero-UI ComfyUI Workbench Bridge — Technical RFC
 
-**Status:** Accepted (December 11, 2026 — No production code modified yet)  
+**Status:** Implemented and accepted December 11, 2026 (D59–D63). Kept as the design record; the shipped behaviour is in `docs/reference/`.
 **Target Codebase:** `main` at `34a7c0e` (`sharpr` 0.5.0, GTK4 0.11 / GDK 4.16 / transitional Libadwaita 1.8 → plain GTK4 per D46/D58, GNOME 50 Flatpak)  
 **Test Hardware:** `petabyte` (laptop: RTX 4060 Mobile 8 GB + Radeon 780M iGPU) → LAN `192.168.8.104` → `gigabyte` (server: RTX 5060 Ti 16 GB VRAM, ComfyUI 0.18.1, PyTorch 2.11.0+cu130)  
 **Saved Prototype Outputs & 4K Evidence:** `gigabyte:/home/hebbi/build/sharpr-ai-eval/`  

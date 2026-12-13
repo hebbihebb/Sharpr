@@ -1,5 +1,7 @@
 # Interface inventory and control dispositions
 
+Historical: written for Phase 9 and not updated for Workbenches, Table Mode or D58. `docs/reference/ui-gtk.md` describes the current interface.
+
 Phase 9's durable control map. The private Claude map originally counted 83
 controls in ten areas; its user marks are preserved in the Phase 9 section of
 `ROADMAP.md` as of `ceee664` (`git show ceee664:ROADMAP.md`). This map
