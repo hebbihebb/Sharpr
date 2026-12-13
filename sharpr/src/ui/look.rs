@@ -1,4 +1,5 @@
-//! One application stylesheet/provider, plus validated user-colour rules.
+//! One application stylesheet/provider, pure-GTK4 dark & high-contrast
+//! handling, and validated user-colour rules (D46, D58).
 use gtk4::{gdk, gio, prelude::*};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -82,30 +83,62 @@ pub fn color_class(color: &str, pill: bool) -> String {
     class
 }
 
-pub fn cairo_color(context: &gtk4::cairo::Context, (r, g, b, a): crate::palette::Ink) {
-    context.set_source_rgba(r, g, b, a);
-}
 pub fn gdk_color((r, g, b, a): crate::palette::Ink) -> gdk::RGBA {
     gdk::RGBA::new(r as f32, g as f32, b as f32, a as f32)
 }
 
 pub const HIGH_CONTRAST_CLASS: &str = "sharpr-high-contrast";
 
+/// Whether high contrast is requested by the desktop (GTK4 interface-contrast
+/// or HighContrast theme) or by `SHARPR_HIGH_CONTRAST=1` for off-screen tests.
+pub fn is_high_contrast() -> bool {
+    if std::env::var("SHARPR_HIGH_CONTRAST").as_deref() == Ok("1") {
+        return true;
+    }
+    let Some(settings) = gtk4::Settings::default() else {
+        return false;
+    };
+    if settings.gtk_interface_contrast() == gtk4::InterfaceContrast::More {
+        return true;
+    }
+    settings
+        .gtk_theme_name()
+        .is_some_and(|name| name.to_ascii_lowercase().contains("highcontrast"))
+}
+
+/// Window decoration layout keeping only the end-side buttons, so multi-column
+/// headers never place window controls on the viewer's start edge.
+pub fn end_only_decoration_layout() -> String {
+    let layout = gtk4::Settings::default()
+        .and_then(|s| s.gtk_decoration_layout())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| ":minimize,maximize,close".into());
+    if let Some((_, end)) = layout.split_once(':') {
+        let end = end.trim();
+        if !end.is_empty() {
+            return format!(":{end}");
+        }
+    }
+    ":minimize,maximize,close".into()
+}
+
 /// Sharpr is dark only (D46, D58): one theme, designed and tested once.
 /// A light desktop preference, or anything else asking for another scheme,
 /// is turned back to dark; high contrast still follows the desktop.
 pub fn force_dark() {
-    let style = libadwaita::StyleManager::default();
-    if style.color_scheme() != libadwaita::ColorScheme::ForceDark {
-        style.set_color_scheme(libadwaita::ColorScheme::ForceDark);
+    let Some(settings) = gtk4::Settings::default() else {
+        return;
+    };
+    if settings.gtk_interface_color_scheme() != gtk4::InterfaceColorScheme::Dark {
+        settings.set_gtk_interface_color_scheme(gtk4::InterfaceColorScheme::Dark);
     }
     thread_local! { static HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
     if HELD.with(|held| held.replace(true)) {
         return;
     }
-    style.connect_color_scheme_notify(|style| {
-        if style.color_scheme() != libadwaita::ColorScheme::ForceDark {
-            style.set_color_scheme(libadwaita::ColorScheme::ForceDark);
+    settings.connect_gtk_interface_color_scheme_notify(|settings| {
+        if settings.gtk_interface_color_scheme() != gtk4::InterfaceColorScheme::Dark {
+            settings.set_gtk_interface_color_scheme(gtk4::InterfaceColorScheme::Dark);
         }
     });
 }
@@ -114,7 +147,6 @@ pub fn install(widget: &impl IsA<gtk4::Widget>) {
     super::fonts::install(widget);
     with_style(|_| {});
     force_dark();
-    let style = libadwaita::StyleManager::default();
     let update = |widget: &gtk4::Widget, high: bool| {
         if high {
             widget.add_css_class(HIGH_CONTRAST_CLASS);
@@ -122,13 +154,21 @@ pub fn install(widget: &impl IsA<gtk4::Widget>) {
             widget.remove_css_class(HIGH_CONTRAST_CLASS);
         }
     };
-    update(widget.as_ref(), style.is_high_contrast());
-    let weak = widget.as_ref().downgrade();
-    style.connect_high_contrast_notify(move |style| {
-        if let Some(widget) = weak.upgrade() {
-            update(&widget, style.is_high_contrast());
-        }
-    });
+    update(widget.as_ref(), is_high_contrast());
+    if let Some(settings) = gtk4::Settings::default() {
+        let weak = widget.as_ref().downgrade();
+        settings.connect_gtk_interface_contrast_notify(move |_| {
+            if let Some(widget) = weak.upgrade() {
+                update(&widget, is_high_contrast());
+            }
+        });
+        let weak = widget.as_ref().downgrade();
+        settings.connect_gtk_theme_name_notify(move |_| {
+            if let Some(widget) = weak.upgrade() {
+                update(&widget, is_high_contrast());
+            }
+        });
+    }
     if let Some(display) = gdk::Display::default() {
         gtk4::IconTheme::for_display(&display)
             .add_resource_path("/io/github/hebbihebb/Sharpr/icons");

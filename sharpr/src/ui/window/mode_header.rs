@@ -21,7 +21,7 @@ impl ModeControls {
 }
 
 pub(super) struct ModeHeader {
-    header: libadwaita::HeaderBar,
+    header: gtk4::HeaderBar,
     start: gtk4::Box,
     end: gtk4::Box,
     browse: gtk4::Widget,
@@ -29,7 +29,7 @@ pub(super) struct ModeHeader {
 }
 
 impl ModeHeader {
-    pub fn new(header: &libadwaita::HeaderBar, chips: &gtk4::Revealer) -> Self {
+    pub fn new(header: &gtk4::HeaderBar, chips: &gtk4::Revealer) -> Self {
         let browse = header.title_widget().expect("browse header content");
         let start = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         let end = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
@@ -83,8 +83,8 @@ impl ModeHeader {
 impl SharprWindow {
     pub(super) fn setup_mode_panel_guards(
         &self,
-        outer: &libadwaita::OverlaySplitView,
-        inner: &libadwaita::OverlaySplitView,
+        outer: &crate::ui::split_view::SplitView,
+        inner: &crate::ui::split_view::SplitView,
     ) {
         for split in [outer, inner] {
             let window = self.downgrade();

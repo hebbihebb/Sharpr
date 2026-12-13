@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 use gtk4::gio;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
-use libadwaita::prelude::*;
 
 use crate::config::settings::LibraryConfig;
 use crate::library_index::Collection;
@@ -53,8 +52,8 @@ mod imp {
     use super::*;
 
     pub struct SidebarPane {
-        pub toolbar_view: libadwaita::ToolbarView,
-        pub header_bar: RefCell<Option<libadwaita::HeaderBar>>,
+        pub toolbar_view: gtk4::Box,
+        pub header_bar: RefCell<Option<gtk4::HeaderBar>>,
         pub folder_generation: Cell<u64>,
         pub list_box: gtk4::ListBox,
         pub collection_list: gtk4::ListBox,
@@ -97,7 +96,7 @@ mod imp {
     impl Default for SidebarPane {
         fn default() -> Self {
             Self {
-                toolbar_view: libadwaita::ToolbarView::new(),
+                toolbar_view: gtk4::Box::new(gtk4::Orientation::Vertical, 0),
                 header_bar: RefCell::new(None),
                 folder_generation: Cell::new(0),
                 list_box: gtk4::ListBox::new(),
@@ -197,10 +196,10 @@ impl SidebarPane {
     fn build_ui(&self, state: Rc<RefCell<AppState>>) {
         let imp = self.imp();
 
-        let header = libadwaita::HeaderBar::new();
-        header.set_show_end_title_buttons(false);
+        let header = gtk4::HeaderBar::new();
+        header.set_show_title_buttons(false);
 
-        imp.toolbar_view.add_top_bar(&header);
+        imp.toolbar_view.append(&header);
         *imp.header_bar.borrow_mut() = Some(header.clone());
 
         imp.list_box.add_css_class("navigation-sidebar");
@@ -318,7 +317,8 @@ impl SidebarPane {
         vbox.append(&imp.workbench_box);
         vbox.append(&imp.bucket_box);
 
-        imp.toolbar_view.set_content(Some(&vbox));
+        vbox.set_vexpand(true);
+        imp.toolbar_view.append(&vbox);
         imp.toolbar_view.set_parent(self);
     }
 
@@ -1004,7 +1004,7 @@ impl SidebarPane {
         menu.append_section(None, &delete_section);
 
         let popover = gtk4::PopoverMenu::from_model(Some(&menu));
-        popover.set_has_arrow(true);
+        popover.set_has_arrow(false);
         popover.set_position(gtk4::PositionType::Right);
         popover.set_parent(row);
         unsafe {
@@ -1084,28 +1084,27 @@ impl SidebarPane {
             let body = format!(
                 "\u{201c}{name}\u{201d} and any child buckets will be removed from the sidebar. The images themselves are not touched."
             );
-            let dialog = libadwaita::AlertDialog::new(Some("Delete Bucket?"), Some(&body));
-            dialog.add_response("cancel", "Cancel");
-            dialog.add_response("delete", "Delete");
-            dialog.set_close_response("cancel");
-            dialog.set_response_appearance("delete", libadwaita::ResponseAppearance::Destructive);
             let widget_weak2 = widget.downgrade();
-            dialog.connect_response(None, move |_, response| {
-                if response == "delete" {
-                    let widget_weak3 = widget_weak2.clone();
-                    glib::idle_add_local_once(move || {
-                        if let Some(w) = widget_weak3.upgrade() {
-                            w.emit_collection_delete_requested(id);
-                        }
-                    });
-                }
-            });
-            if let Some(root) = row.root() {
-                if let Some(window) = root.downcast_ref::<gtk4::Window>() {
-                    dialog.present(Some(window));
-                } else {
-                    dialog.present(None::<&gtk4::Window>);
-                }
+            if let Some(window) = row
+                .root()
+                .and_then(|root| root.downcast::<crate::ui::window::SharprWindow>().ok())
+            {
+                crate::ui::sheets::push_confirm(
+                    &window,
+                    "delete-bucket",
+                    "Delete Bucket?",
+                    &body,
+                    "Cancel",
+                    Some(("Delete", crate::ui::sheets::Tone::Destructive)),
+                    move || {
+                        let widget_weak3 = widget_weak2.clone();
+                        glib::idle_add_local_once(move || {
+                            if let Some(w) = widget_weak3.upgrade() {
+                                w.emit_collection_delete_requested(id);
+                            }
+                        });
+                    },
+                );
             }
         });
         group.add_action(&delete);
@@ -1219,7 +1218,7 @@ impl SidebarPane {
         }
 
         let popover = gtk4::PopoverMenu::from_model(None::<&gio::Menu>);
-        popover.set_has_arrow(true);
+        popover.set_has_arrow(false);
         popover.set_position(gtk4::PositionType::Right);
         popover.set_parent(row);
         unsafe {

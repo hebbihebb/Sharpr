@@ -194,7 +194,6 @@ fn scoped_search_restores_folder_and_bucket_and_crop_dialog_renders() {
         image.save(root.join(name)).unwrap();
     }
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -202,7 +201,7 @@ fn scoped_search_restores_folder_and_bucket_and_crop_dialog_renders() {
         .add_library("Test", root.clone(), FolderMode::TopLevel)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -577,10 +576,12 @@ fn scoped_search_restores_folder_and_bucket_and_crop_dialog_renders() {
         );
     }
     for (theme, scheme) in [
-        ("light-desktop", libadwaita::ColorScheme::Default),
-        ("dark", libadwaita::ColorScheme::ForceDark),
+        ("light-desktop", gtk4::InterfaceColorScheme::Default),
+        ("dark", gtk4::InterfaceColorScheme::Dark),
     ] {
-        libadwaita::StyleManager::default().set_color_scheme(scheme);
+        gtk4::Settings::default()
+            .unwrap()
+            .set_gtk_interface_color_scheme(scheme);
         assert_dark();
         for (width, height) in [(1600, 900), (1024, 600)] {
             window.set_default_size(width, height);
@@ -854,7 +855,6 @@ fn rapid_navigation_and_folder_switch_preserve_latest_view() {
         }
     }
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::bench::init();
     crate::bench::start_main_loop_probe();
     crate::register_resources();
@@ -864,7 +864,7 @@ fn rapid_navigation_and_folder_switch_preserve_latest_view() {
         .add_library("Navigation test", root, FolderMode::TopLevel)
         .unwrap();
     settings.set_active_library_last_folder(Some(first.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.NavigationTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -958,7 +958,6 @@ fn visual_search_ranks_by_content() {
         std::os::unix::fs::symlink(server.parent().unwrap(), dir.join("runtime")).unwrap();
     }
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -966,7 +965,7 @@ fn visual_search_ranks_by_content() {
         .add_library("Test", root.clone(), FolderMode::TopLevel)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -1166,7 +1165,6 @@ fn unused_tags_are_offered_as_buckets() {
         images.push(root.join(name));
     }
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -1174,7 +1172,7 @@ fn unused_tags_are_offered_as_buckets() {
         .add_library("Test", root.clone(), FolderMode::TopLevel)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -1195,40 +1193,28 @@ fn unused_tags_are_offered_as_buckets() {
     };
 
     window.offer_tags_as_buckets(false);
-    pump_until(|| window.visible_dialog().is_some());
-    let dialog = window
-        .visible_dialog()
-        .unwrap()
-        .downcast::<libadwaita::AlertDialog>()
-        .unwrap();
-    let list = dialog
-        .extra_child()
-        .unwrap()
-        .downcast::<gtk4::ScrolledWindow>()
-        .unwrap()
-        .child()
-        .and_then(|c| c.first_child().or(Some(c)))
-        .unwrap();
-    let list = if let Ok(list) = list.clone().downcast::<gtk4::ListBox>() {
-        list
-    } else {
-        list.parent().unwrap().downcast::<gtk4::ListBox>().unwrap()
-    };
-    let first = list
-        .row_at_index(0)
-        .unwrap()
-        .downcast::<libadwaita::ActionRow>()
-        .unwrap();
-    assert_eq!(first.title().as_str(), "mountain", "most images first");
-    assert_eq!(first.subtitle().unwrap().as_str(), "3 images");
-    assert!(!dialog.is_response_enabled("create"), "nothing chosen yet");
-    libadwaita::prelude::ActionRowExt::activate(&first);
-    pump_until(|| dialog.is_response_enabled("create"));
+    pump_until(|| window.has_modal_sheet());
+    let sheet = active_sheet(&window).unwrap();
+    let rows = find_sharpr_rows(sheet.upcast_ref());
+    let first = &rows[0];
+    assert_eq!(
+        row_title_text(first).as_deref(),
+        Some("mountain"),
+        "most images first"
+    );
+    assert_eq!(
+        row_subtitle(sheet.upcast_ref(), "mountain").as_deref(),
+        Some("3 images")
+    );
+    let create_btn = sheet_button(sheet.upcast_ref(), "Create Buckets");
+    assert!(!create_btn.is_sensitive(), "nothing chosen yet");
+    find_widgets::<gtk4::CheckButton>(first.upcast_ref())[0].set_active(true);
+    pump_until(|| create_btn.is_sensitive());
     let settle = std::time::Instant::now();
     pump_until(|| settle.elapsed() > std::time::Duration::from_millis(400));
     screenshot(&window, &root.parent().unwrap().join("tag-offers.png"));
-    dialog.emit_by_name::<()>("response", &[&"create"]);
-    dialog.close();
+    create_btn.emit_clicked();
+    pump_until(|| !window.has_modal_sheet());
     let index = window.imp().state.borrow().library_index.clone().unwrap();
     pump_until(|| {
         index
@@ -1261,19 +1247,48 @@ fn unused_tags_are_offered_as_buckets() {
     window.close();
 }
 
-/// The subtitle of the first `AdwActionRow` titled `title` under `widget`.
-fn row_subtitle(widget: &gtk4::Widget, title: &str) -> Option<String> {
-    if let Some(row) = widget.downcast_ref::<libadwaita::ActionRow>() {
-        if row.title().as_str() == title {
-            return row.subtitle().map(|s| s.to_string());
-        }
+fn active_sheet(window: &SharprWindow) -> Option<gtk4::Box> {
+    window.sheet_host().and_then(|h| h.card())
+}
+
+fn close_active_sheets(window: &SharprWindow) {
+    if let Some(host) = window.sheet_host() {
+        host.close_all();
     }
-    let mut child = widget.first_child();
-    while let Some(current) = child {
-        if let Some(found) = row_subtitle(&current, title) {
-            return Some(found);
+}
+
+fn sheet_button(sheet: &gtk4::Widget, label: &str) -> gtk4::Button {
+    find_widgets::<gtk4::Button>(sheet)
+        .into_iter()
+        .find(|b| b.label().as_deref() == Some(label))
+        .unwrap_or_else(|| panic!("sheet button {label:?} not found"))
+}
+
+fn find_sharpr_rows(widget: &gtk4::Widget) -> Vec<gtk4::Box> {
+    find_widgets::<gtk4::Box>(widget)
+        .into_iter()
+        .filter(|b| b.has_css_class("sharpr-row"))
+        .collect()
+}
+
+fn row_title_text(row: &gtk4::Box) -> Option<String> {
+    find_widgets::<gtk4::Label>(row.upcast_ref())
+        .into_iter()
+        .find(|l| l.has_css_class("sharpr-row-title") || l.has_css_class("sharpr-prop-label"))
+        .map(|l| l.text().to_string())
+}
+
+/// The subtitle/value of the first `.sharpr-row` titled `title` under `widget`.
+fn row_subtitle(widget: &gtk4::Widget, title: &str) -> Option<String> {
+    for row in find_sharpr_rows(widget) {
+        if row_title_text(&row).as_deref() == Some(title) {
+            return find_widgets::<gtk4::Label>(row.upcast_ref())
+                .into_iter()
+                .find(|l| {
+                    l.has_css_class("sharpr-row-subtitle") || l.has_css_class("sharpr-prop-value")
+                })
+                .map(|l| l.text().to_string());
         }
-        child = current.next_sibling();
     }
     None
 }
@@ -1292,7 +1307,6 @@ fn library_overview_counts_the_library() {
     }
     std::fs::copy(root.join("one.png"), root.join("one-copy.png")).unwrap();
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -1300,7 +1314,7 @@ fn library_overview_counts_the_library() {
         .add_library("Test", root.clone(), FolderMode::TopLevel)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -1321,8 +1335,8 @@ fn library_overview_counts_the_library() {
     .unwrap();
 
     crate::ui::library_overview::present(&window);
-    pump_until(|| window.visible_dialog().is_some());
-    let dialog: gtk4::Widget = window.visible_dialog().unwrap().upcast();
+    pump_until(|| window.has_modal_sheet());
+    let dialog: gtk4::Widget = active_sheet(&window).unwrap().upcast();
     pump_until(|| row_subtitle(&dialog, "Images").is_some_and(|s| s != "…"));
     assert!(row_subtitle(&dialog, "Images")
         .unwrap()
@@ -1369,7 +1383,6 @@ fn export_formats_run_in_the_background() {
     }
     let originals: Vec<Vec<u8>> = sources.iter().map(|p| std::fs::read(p).unwrap()).collect();
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     let mut export_settings = settings.webp_export.clone();
@@ -1380,7 +1393,7 @@ fn export_formats_run_in_the_background() {
         .add_library("Test", root.clone(), FolderMode::TopLevel)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -1391,10 +1404,13 @@ fn export_formats_run_in_the_background() {
     pump_until(|| window.imp().state.borrow().library.image_count() == 2 && window.is_mapped());
 
     crate::ui::export_dialog::present(&window, sources.clone());
-    pump_until(|| window.visible_dialog().is_some());
-    let dialog = window.visible_dialog().unwrap();
+    pump_until(|| window.has_modal_sheet());
+    let dialog = active_sheet(&window).unwrap();
     assert!(dialog.has_css_class("sharpr-sheet"));
-    assert_eq!(dialog.title(), "Export 2 Images");
+    assert_eq!(
+        window.sheet_host().unwrap().name(),
+        Some(crate::ui::export_dialog::NAME)
+    );
     pump_until(|| dialog.is_mapped());
     let main_surface = window.surface().unwrap();
     assert_eq!(
@@ -1405,16 +1421,18 @@ fn export_formats_run_in_the_background() {
         .iter()
         .any(|p| p.is_visible() && p.has_css_class("sharpr-picker")));
     for (theme, scheme) in [
-        ("light-desktop", libadwaita::ColorScheme::Default),
-        ("dark", libadwaita::ColorScheme::ForceDark),
+        ("light-desktop", gtk4::InterfaceColorScheme::Default),
+        ("dark", gtk4::InterfaceColorScheme::Dark),
     ] {
-        libadwaita::StyleManager::default().set_color_scheme(scheme);
+        gtk4::Settings::default()
+            .unwrap()
+            .set_gtk_interface_color_scheme(scheme);
         assert_dark();
         for (width, height) in [(1600, 900), (1024, 600)] {
             window.set_default_size(width, height);
             pump_until(|| window.width() == width && window.height() == height);
             settle(250);
-            let bounds = dialog.child().unwrap().compute_bounds(&window).unwrap();
+            let bounds = dialog.compute_bounds(&window).unwrap();
             assert!(bounds.width() <= width as f32 && bounds.height() <= height as f32);
             screenshot(
                 &window,
@@ -1425,43 +1443,30 @@ fn export_formats_run_in_the_background() {
             );
         }
     }
-    let button = |sheet: &libadwaita::Dialog, label: &str| {
-        find_widgets::<gtk4::Button>(sheet.upcast_ref())
-            .into_iter()
-            .find(|b| b.label().as_deref() == Some(label))
-            .unwrap()
-    };
+    let button = |sheet: &gtk4::Box, label: &str| sheet_button(sheet.upcast_ref(), label);
     button(&dialog, "Cancel").emit_clicked();
-    pump_until(|| window.visible_dialog().is_none());
+    pump_until(|| !window.has_modal_sheet());
     crate::ui::export_dialog::present(&window, sources.clone());
-    pump_until(|| window.visible_dialog().is_some());
-    let dialog = window.visible_dialog().unwrap();
+    pump_until(|| window.has_modal_sheet());
+    let dialog = active_sheet(&window).unwrap();
     settle(400);
-    let controllers = window.observe_controllers();
+    let backdrop = window.sheet_host().unwrap().widget().clone();
+    let controllers = backdrop.observe_controllers();
     let outside = (0..controllers.n_items())
         .filter_map(|i| controllers.item(i).and_downcast::<gtk4::GestureClick>())
-        .find(|c| c.name().as_deref() == Some("export-sheet-outside"))
+        .next()
         .unwrap();
-    let center = dialog
-        .child()
-        .unwrap()
-        .compute_bounds(&window)
-        .unwrap()
-        .center();
+    let center = dialog.compute_bounds(&backdrop).unwrap().center();
     outside.emit_by_name::<()>(
         "pressed",
         &[&1i32, &f64::from(center.x()), &f64::from(center.y())],
     );
-    assert_eq!(window.visible_dialog().as_ref(), Some(&dialog));
+    assert_eq!(active_sheet(&window).as_ref(), Some(&dialog));
     outside.emit_by_name::<()>("pressed", &[&1i32, &4.0f64, &4.0f64]);
-    pump_until(|| window.visible_dialog().is_none());
-    let controllers = window.observe_controllers();
-    assert!(!(0..controllers.n_items())
-        .filter_map(|i| controllers.item(i).and_downcast::<gtk4::GestureClick>())
-        .any(|c| c.name().as_deref() == Some("export-sheet-outside")));
+    pump_until(|| !window.has_modal_sheet());
     crate::ui::export_dialog::present(&window, sources.clone());
-    pump_until(|| window.visible_dialog().is_some());
-    let dialog = window.visible_dialog().unwrap();
+    pump_until(|| window.has_modal_sheet());
+    let dialog = active_sheet(&window).unwrap();
     let picker = find_widgets::<gtk4::DropDown>(dialog.upcast_ref())
         .into_iter()
         .find(|w| w.widget_name() == "output-format")
@@ -1508,7 +1513,7 @@ fn export_formats_run_in_the_background() {
         pump_until(|| !chooser.is_visible());
         settle(200);
         assert!(
-            window.visible_dialog().as_ref() == Some(&dialog) && dialog.is_mapped(),
+            active_sheet(&window).as_ref() == Some(&dialog) && dialog.is_mapped(),
             "the same export sheet must stay mapped after the chooser: {response:?}"
         );
         assert!(!lossless.is_active(), "folder choice keeps edited options");
@@ -1530,7 +1535,7 @@ fn export_formats_run_in_the_background() {
         }
     }
     button(&dialog, "Export").emit_clicked();
-    pump_until(|| window.visible_dialog().is_none());
+    pump_until(|| !window.has_modal_sheet());
     assert_eq!(
         window
             .app_state()
@@ -1567,7 +1572,6 @@ fn copies_are_found_and_trashed_only_on_request() {
         .save(root.join("other.png"))
         .unwrap();
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -1575,7 +1579,7 @@ fn copies_are_found_and_trashed_only_on_request() {
         .add_library("Test", root.clone(), FolderMode::TopLevel)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -1596,8 +1600,8 @@ fn copies_are_found_and_trashed_only_on_request() {
     .unwrap();
 
     crate::ui::copies_dialog::present(&window);
-    pump_until(|| window.visible_dialog().is_some());
-    let dialog: gtk4::Widget = window.visible_dialog().unwrap().upcast();
+    pump_until(|| window.has_modal_sheet());
+    let dialog: gtk4::Widget = active_sheet(&window).unwrap().upcast();
     pump_until(|| row_subtitle(&dialog, "keep copy.png").is_some());
     assert!(
         row_subtitle(&dialog, "other.png").is_none(),
@@ -1643,7 +1647,7 @@ fn copies_are_found_and_trashed_only_on_request() {
     pump_until(|| page.survivors().len() == 2);
     page.handle_key(gdk4::Key::bracketright, gdk4::ModifierType::empty());
     page.close();
-    pump_until(|| window.visible_dialog().is_some());
+    pump_until(|| window.has_modal_sheet());
     assert_eq!(ticked(), 1);
     assert!(!checks[0].is_active(), "the survivor is not ticked");
     assert!(
@@ -1655,7 +1659,7 @@ fn copies_are_found_and_trashed_only_on_request() {
         root.join("keep copy.png").exists(),
         "nothing moves before confirming"
     );
-    window.visible_dialog().unwrap().close();
+    close_active_sheets(&window);
 
     let stamp = |name: &str| {
         let path = root.join(name);
@@ -1704,7 +1708,6 @@ fn compare_narrows_five_images_to_one() {
     }
     let originals: Vec<Vec<u8>> = paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -1712,7 +1715,7 @@ fn compare_narrows_five_images_to_one() {
         .add_library("Test", root.clone(), FolderMode::TopLevel)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -1753,15 +1756,19 @@ fn compare_narrows_five_images_to_one() {
     );
     filmstrip.imp().list_view.grab_focus();
     super::gtk_tests::settle(150);
-    let dialog = libadwaita::Dialog::new();
-    dialog.present(Some(&window));
-    pump_until(|| window.visible_dialog().is_some());
+    let blocker = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    window.present_sheet(crate::ui::sheet_host::Sheet::new(
+        "test-modal",
+        "Test",
+        &blocker,
+    ));
+    pump_until(|| window.has_modal_sheet());
     assert!(
         !window_shortcut(&window, "<Control><Shift>c"),
         "a modal sheet blocks Compare"
     );
-    dialog.close();
-    pump_until(|| window.visible_dialog().is_none());
+    window.close_sheet();
+    pump_until(|| !window.has_modal_sheet());
     filmstrip.imp().list_view.grab_focus();
     super::gtk_tests::settle(250);
     window.imp().crop_preparing.set(true);
@@ -1864,10 +1871,12 @@ fn compare_narrows_five_images_to_one() {
             == 5
     });
     for (theme, scheme) in [
-        ("light-desktop", libadwaita::ColorScheme::Default),
-        ("dark", libadwaita::ColorScheme::ForceDark),
+        ("light-desktop", gtk4::InterfaceColorScheme::Default),
+        ("dark", gtk4::InterfaceColorScheme::Dark),
     ] {
-        libadwaita::StyleManager::default().set_color_scheme(scheme);
+        gtk4::Settings::default()
+            .unwrap()
+            .set_gtk_interface_color_scheme(scheme);
         assert_dark();
         for (width, height) in [(1024, 600), (1600, 900)] {
             window.set_default_size(width, height);
@@ -2049,7 +2058,6 @@ fn compare_shows_captions_and_errors_in_the_image() {
     let paths = vec![big.clone(), small.clone(), broken.clone()];
     let originals: Vec<_> = paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let page = crate::ui::compare_page::ComparePage::new();
     let host = gtk4::Window::new();
@@ -2148,7 +2156,6 @@ fn compare_bounds_decodes_and_previews_at_fit() {
         .save(&big)
         .unwrap();
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
 
     let page = crate::ui::compare_page::ComparePage::new();
@@ -2205,7 +2212,6 @@ fn enter_turns_a_final_minus_word_into_a_chip() {
         .save(root.join("tower.png"))
         .unwrap();
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -2213,7 +2219,7 @@ fn enter_turns_a_final_minus_word_into_a_chip() {
         .add_library("Test", root.clone(), FolderMode::TopLevel)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -2257,7 +2263,6 @@ fn filmstrip_trash_can_be_undone() {
     let (a, b) = (root.join("a.png"), root.join("b.png"));
     let (a_bytes, b_bytes) = (std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -2265,7 +2270,7 @@ fn filmstrip_trash_can_be_undone() {
         .add_library("Test", root.clone(), FolderMode::TopLevel)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -2383,7 +2388,6 @@ fn guide_toggles_and_tracks_the_displayed_image() {
     }
     let originals: Vec<Vec<u8>> = paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -2391,7 +2395,7 @@ fn guide_toggles_and_tracks_the_displayed_image() {
         .add_library("Test", root.clone(), FolderMode::TopLevel)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -2471,7 +2475,6 @@ fn guide_moves_resizes_and_crops_to_its_frame() {
     }
     let originals: Vec<Vec<u8>> = paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -2479,7 +2482,7 @@ fn guide_moves_resizes_and_crops_to_its_frame() {
         .add_library("Test", root.clone(), FolderMode::TopLevel)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -2581,7 +2584,6 @@ fn crop_zooms_with_the_selection_attached() {
         .map(|p| std::fs::read(p).unwrap())
         .collect();
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -2589,7 +2591,7 @@ fn crop_zooms_with_the_selection_attached() {
         .add_library("Test", root.clone(), FolderMode::TopLevel)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -2753,7 +2755,6 @@ fn mode_headers_keep_choices_and_restore_search() {
     }
     let originals: Vec<_> = paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -2764,7 +2765,7 @@ fn mode_headers_keep_choices_and_restore_search() {
     let mut export = settings.webp_export.clone();
     export.dir = Some(output.clone());
     settings.set_webp_export(export);
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -2786,10 +2787,12 @@ fn mode_headers_keep_choices_and_restore_search() {
     let page = window.imp().compare_page.borrow().clone().unwrap();
     let none = gdk4::ModifierType::empty();
     for (scheme, theme) in [
-        (libadwaita::ColorScheme::Default, "light-desktop"),
-        (libadwaita::ColorScheme::ForceDark, "dark"),
+        (gtk4::InterfaceColorScheme::Default, "light-desktop"),
+        (gtk4::InterfaceColorScheme::Dark, "dark"),
     ] {
-        libadwaita::StyleManager::default().set_color_scheme(scheme);
+        gtk4::Settings::default()
+            .unwrap()
+            .set_gtk_interface_color_scheme(scheme);
         assert_dark();
         for (width, height) in [(1024, 600), (1600, 900)] {
             window.set_default_size(width, height);
@@ -3016,7 +3019,6 @@ fn bundled_fonts_work_without_system_fonts() {
     // Nextest starts this test in its own process, before GTK/Pango starts.
     std::env::set_var("FONTCONFIG_FILE", config);
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let window = gtk4::Window::new();
     let context = window.pango_context();
@@ -3075,7 +3077,6 @@ fn preferences_and_shortcuts_share_the_main_window() {
         .save(root.join("sample.png"))
         .unwrap();
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -3083,7 +3084,7 @@ fn preferences_and_shortcuts_share_the_main_window() {
         .add_library("Test", root.clone(), FolderMode::TopLevel)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -3099,22 +3100,20 @@ fn preferences_and_shortcuts_share_the_main_window() {
     let out = root.join("screenshots");
     std::fs::create_dir_all(&out).unwrap();
     for (scheme, theme) in [
-        (libadwaita::ColorScheme::Default, "light-desktop"),
-        (libadwaita::ColorScheme::ForceDark, "dark"),
+        (gtk4::InterfaceColorScheme::Default, "light-desktop"),
+        (gtk4::InterfaceColorScheme::Dark, "dark"),
     ] {
-        libadwaita::StyleManager::default().set_color_scheme(scheme);
+        gtk4::Settings::default()
+            .unwrap()
+            .set_gtk_interface_color_scheme(scheme);
         assert_dark();
         for (width, height) in [(1024, 600), (1600, 900)] {
             window.set_default_size(width, height);
             settle(300);
             gtk4::prelude::WidgetExt::activate_action(&window, "win.show-preferences", None)
                 .unwrap();
-            pump_until(|| window.visible_dialog().is_some());
-            let prefs = window
-                .visible_dialog()
-                .unwrap()
-                .downcast::<libadwaita::PreferencesDialog>()
-                .unwrap();
+            pump_until(|| window.has_modal_sheet());
+            let prefs = active_sheet(&window).unwrap();
             pump_until(|| prefs.is_mapped());
             assert_eq!(prefs.root(), Some(window.clone().upcast()));
             assert_eq!(app.windows().len(), 1, "no separate Preferences window");
@@ -3132,10 +3131,11 @@ fn preferences_and_shortcuts_share_the_main_window() {
                 &window,
                 &out.join(format!("{theme}-{width}-preferences-library.png")),
             );
-            let gpu = find_widgets::<libadwaita::SwitchRow>(prefs.upcast_ref())
+            let gpu_row = find_sharpr_rows(prefs.upcast_ref())
                 .into_iter()
-                .find(|row| row.title() == "Use Graphics Card")
+                .find(|row| row_title_text(row).as_deref() == Some("Use Graphics Card"))
                 .unwrap();
+            let gpu = find_widgets::<gtk4::Switch>(gpu_row.upcast_ref()).remove(0);
             let original = gpu.is_active();
             gpu.set_active(!original);
             assert_eq!(
@@ -3144,10 +3144,10 @@ fn preferences_and_shortcuts_share_the_main_window() {
             );
             gpu.set_active(original);
             // Read the effective font from a rendered label, rather than just
-            // checking a class that might not reach the dialog's contents.
+            // checking a class that might not reach the sheet's contents.
             let label = find_widgets::<gtk4::Label>(prefs.upcast_ref())
                 .into_iter()
-                .find(|l| l.text() == "Library Roots")
+                .find(|l| l.text().eq_ignore_ascii_case("Library Roots"))
                 .unwrap();
             assert!(label
                 .pango_context()
@@ -3160,8 +3160,8 @@ fn preferences_and_shortcuts_share_the_main_window() {
                 &window,
                 &out.join(format!("{theme}-{width}-preferences-settings.png")),
             );
-            prefs.close();
-            pump_until(|| window.visible_dialog().is_none());
+            window.close_sheet();
+            pump_until(|| !window.has_modal_sheet());
             gtk4::prelude::WidgetExt::activate_action(&window, "win.show-help-overlay", None)
                 .unwrap();
             let host = window.sheet_host().unwrap();
@@ -3169,7 +3169,6 @@ fn preferences_and_shortcuts_share_the_main_window() {
             let keys = host.card().unwrap();
             assert_eq!(keys.root(), Some(window.clone().upcast()));
             assert_eq!(app.windows().len(), 1, "no separate Keys window");
-            assert!(window.visible_dialog().is_none(), "an in-window sheet");
             pump_until(|| keys.is_mapped());
             settle(250);
             screenshot(&window, &out.join(format!("{theme}-{width}-shortcuts.png")));
@@ -3235,18 +3234,17 @@ fn interface_tour_screenshots() {
     .unwrap();
 
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
-    let style = libadwaita::StyleManager::default();
+    let settings_gtk = gtk4::Settings::default().unwrap();
     // A light desktop: the window still opens dark.
-    style.set_color_scheme(libadwaita::ColorScheme::Default);
+    settings_gtk.set_gtk_interface_color_scheme(gtk4::InterfaceColorScheme::Default);
     let mut settings = AppSettings::load();
     settings.libraries.clear();
     settings
         .add_library("Pictures", root.clone(), FolderMode::DrillDown)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -3281,10 +3279,8 @@ fn interface_tour_screenshots() {
         screenshot_widget(&window, widget, &out.join(format!("{name}.png")));
     };
     let close_dialog = || {
-        if let Some(dialog) = window.visible_dialog() {
-            dialog.force_close();
-        }
-        pump_until(|| window.visible_dialog().is_none());
+        close_active_sheets(&window);
+        pump_until(|| !window.has_modal_sheet());
     };
     // Look prototype: quick pickers are popovers.
     let picker = || {
@@ -3349,14 +3345,14 @@ fn interface_tour_screenshots() {
     // 01: the main window, full screen and small, both themes.
     viewer.reveal_chip();
     shot("01-main-full-light-desktop");
-    style.set_color_scheme(libadwaita::ColorScheme::ForceDark);
+    settings_gtk.set_gtk_interface_color_scheme(gtk4::InterfaceColorScheme::Dark);
     shot("01-main-full-dark");
     window.unmaximize();
     window.set_default_size(1024, 600);
     let small = std::time::Instant::now() + std::time::Duration::from_secs(3);
     pump_until(|| window.width() == 1024 || std::time::Instant::now() > small);
     shot("01-main-1024-dark");
-    style.set_color_scheme(libadwaita::ColorScheme::Default);
+    settings_gtk.set_gtk_interface_color_scheme(gtk4::InterfaceColorScheme::Default);
     assert_dark();
     shot("01-main-1024-light-desktop");
     window.maximize();
@@ -3426,10 +3422,10 @@ fn interface_tour_screenshots() {
     shot("04-compare-split");
     page.imp().mode_buttons.borrow()[2].set_active(true);
     shot("04-compare-flip");
-    style.set_color_scheme(libadwaita::ColorScheme::ForceDark);
+    settings_gtk.set_gtk_interface_color_scheme(gtk4::InterfaceColorScheme::Dark);
     page.imp().mode_buttons.borrow()[0].set_active(true);
     shot("04-compare-side-by-side-dark");
-    style.set_color_scheme(libadwaita::ColorScheme::Default);
+    settings_gtk.set_gtk_interface_color_scheme(gtk4::InterfaceColorScheme::Default);
     assert_dark();
     page.close();
     pump_until(|| {
@@ -3486,7 +3482,7 @@ fn interface_tour_screenshots() {
         &window,
         vec![path_at("alpine-dawn.png"), path_at("city-dusk.jpg")],
     );
-    pump_until(|| window.visible_dialog().is_some());
+    pump_until(|| window.has_modal_sheet());
     shot("07-export");
     close_dialog();
     let new_bucket = find_widgets::<gtk4::Button>(sidebar.upcast_ref())
@@ -3494,7 +3490,7 @@ fn interface_tour_screenshots() {
         .find(|b| b.tooltip_text().as_deref() == Some("New Bucket"))
         .unwrap();
     new_bucket.emit_clicked();
-    pump_until(|| window.visible_dialog().is_some());
+    pump_until(|| window.has_modal_sheet());
     shot("07-new-bucket");
     close_dialog();
     sidebar.select_folder(&root);
@@ -3502,18 +3498,18 @@ fn interface_tour_screenshots() {
 
     // 08: library tools.
     crate::ui::copies_dialog::present(&window);
-    pump_until(|| window.visible_dialog().is_some());
-    let copies: gtk4::Widget = window.visible_dialog().unwrap().upcast();
+    pump_until(|| window.has_modal_sheet());
+    let copies: gtk4::Widget = active_sheet(&window).unwrap().upcast();
     pump_until(|| row_subtitle(&copies, "alpine-dawn (1).png").is_some());
     shot("08-find-copies");
     close_dialog();
     crate::ui::library_overview::present(&window);
-    pump_until(|| window.visible_dialog().is_some());
+    pump_until(|| window.has_modal_sheet());
     settle(800);
     shot("08-library-overview");
     close_dialog();
     crate::ui::help_window::show_help_window(&window);
-    pump_until(|| window.visible_dialog().is_some());
+    pump_until(|| window.has_modal_sheet());
     shot("08-manual");
     close_dialog();
     gtk4::prelude::WidgetExt::activate_action(&window, "win.show-help-overlay", None).unwrap();
@@ -3522,20 +3518,8 @@ fn interface_tour_screenshots() {
     shot("08-shortcuts");
     window.close_sheet();
     gtk4::prelude::WidgetExt::activate_action(&window, "win.show-preferences", None).unwrap();
-    pump_until(|| window.visible_dialog().is_some());
-    let prefs = window
-        .visible_dialog()
-        .unwrap()
-        .downcast::<libadwaita::PreferencesDialog>()
-        .unwrap();
+    pump_until(|| window.has_modal_sheet());
     shot("08-preferences-library");
-    if let Some(page) = find_widgets::<libadwaita::PreferencesPage>(prefs.upcast_ref())
-        .into_iter()
-        .find(|p| p.title() == "Appearance")
-    {
-        prefs.set_visible_page(&page);
-        shot("08-preferences-appearance");
-    }
     close_dialog();
 
     // 10: the readout face everywhere (the look prototype's variant).
@@ -3582,7 +3566,6 @@ fn repeat_bucket_and_expanding_info_preserve_originals() {
         .collect();
     let originals: Vec<_> = paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -3590,7 +3573,7 @@ fn repeat_bucket_and_expanding_info_preserve_originals() {
         .add_library("Test", root.clone(), FolderMode::DrillDown)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -3658,10 +3641,12 @@ fn repeat_bucket_and_expanding_info_preserve_originals() {
     settle(250);
     assert!(chip.is_info_open(), "keyboard/click info stays pinned");
     for (theme, scheme) in [
-        ("light-desktop", libadwaita::ColorScheme::Default),
-        ("dark", libadwaita::ColorScheme::ForceDark),
+        ("light-desktop", gtk4::InterfaceColorScheme::Default),
+        ("dark", gtk4::InterfaceColorScheme::Dark),
     ] {
-        libadwaita::StyleManager::default().set_color_scheme(scheme);
+        gtk4::Settings::default()
+            .unwrap()
+            .set_gtk_interface_color_scheme(scheme);
         assert_dark();
         for (width, height) in [(1024, 600), (1600, 900)] {
             window.set_default_size(width, height);
@@ -3720,7 +3705,6 @@ fn one_root_preserves_library_identity_members_fingerprints_and_vectors() {
         .map(|path| std::fs::read(path).unwrap())
         .collect();
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -3735,7 +3719,7 @@ fn one_root_preserves_library_identity_members_fingerprints_and_vectors() {
     inactive.root = deep.clone();
     settings.libraries.push(inactive.clone());
     settings.save();
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -3869,8 +3853,9 @@ fn one_root_preserves_library_identity_members_fingerprints_and_vectors() {
         assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
     gio::prelude::ActionGroupExt::activate_action(&window, "show-preferences", None);
-    pump_until(|| window.visible_dialog().is_some());
-    let rows = find_widgets::<libadwaita::ActionRow>(window.visible_dialog().unwrap().upcast_ref());
+    pump_until(|| window.has_modal_sheet());
+    let prefs_card = active_sheet(&window).unwrap();
+    let rows = find_sharpr_rows(prefs_card.upcast_ref());
     // The root is listed on its own row, with its switch on.
     assert!(rows.iter().any(|row| {
         find_widgets::<gtk4::Switch>(row.upcast_ref())
@@ -3878,20 +3863,16 @@ fn one_root_preserves_library_identity_members_fingerprints_and_vectors() {
             .is_some_and(|switch| switch.is_active())
     }));
     assert!(!rows.iter().any(|row| matches!(
-        row.title().as_str(),
-        "Add Library" | "Export Buckets" | "Import Buckets"
+        row_title_text(row).as_deref(),
+        Some("Add Library" | "Export Buckets" | "Import Buckets")
     )));
-    pump_until(|| {
-        window
-            .visible_dialog()
-            .is_some_and(|dialog| dialog.is_mapped())
-    });
+    pump_until(|| active_sheet(&window).is_some_and(|sheet| sheet.is_mapped()));
     settle(200);
     screenshot(
         &window,
         &root.parent().unwrap().join("one-root-preferences.png"),
     );
-    window.visible_dialog().unwrap().close();
+    window.close_sheet();
     window.close();
 }
 
@@ -3929,7 +3910,6 @@ fn phase_nine_help_viewer_menu_and_theme_layouts() {
         .unwrap();
     }
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -3938,7 +3918,7 @@ fn phase_nine_help_viewer_menu_and_theme_layouts() {
         .unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
     settings.set_metadata_visible(false); // Retired switch must not hide the contextual readout.
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -4036,16 +4016,16 @@ fn phase_nine_help_viewer_menu_and_theme_layouts() {
     window.exit_presentation_mode();
     pump_until(|| !window.is_fullscreen());
     settle(350);
-    let style = libadwaita::StyleManager::default();
-    if std::env::var("ADW_DEBUG_HIGH_CONTRAST").as_deref() == Ok("1") {
-        assert!(style.is_high_contrast());
+    let settings_gtk = gtk4::Settings::default().unwrap();
+    if std::env::var("SHARPR_HIGH_CONTRAST").as_deref() == Ok("1") {
+        assert!(crate::ui::look::is_high_contrast());
         assert!(window.has_css_class("sharpr-high-contrast"));
     }
     for (theme, scheme) in [
-        ("light-desktop", libadwaita::ColorScheme::Default),
-        ("dark", libadwaita::ColorScheme::ForceDark),
+        ("light-desktop", gtk4::InterfaceColorScheme::Default),
+        ("dark", gtk4::InterfaceColorScheme::Dark),
     ] {
-        style.set_color_scheme(scheme);
+        settings_gtk.set_gtk_interface_color_scheme(scheme);
         assert_dark();
         for (width, height) in [(1024, 600), (1600, 900)] {
             window.set_default_size(width, height);
@@ -4077,14 +4057,10 @@ fn phase_nine_help_viewer_menu_and_theme_layouts() {
             window.close_browse_search();
             settle(350);
             gtk4::prelude::WidgetExt::activate_action(&window, "win.show-help", None).unwrap();
-            pump_until(|| {
-                window
-                    .visible_dialog()
-                    .is_some_and(|dialog| dialog.is_mapped())
-            });
+            pump_until(|| active_sheet(&window).is_some_and(|sheet| sheet.is_mapped()));
             settle(150);
-            let help = window.visible_dialog().unwrap();
-            let rows = find_widgets::<libadwaita::ActionRow>(help.upcast_ref());
+            let help = active_sheet(&window).unwrap();
+            let rows = find_widgets::<gtk4::ListBoxRow>(help.upcast_ref());
             assert_eq!(rows.len(), 5);
             screenshot(
                 &window,
@@ -4094,14 +4070,15 @@ fn phase_nine_help_viewer_menu_and_theme_layouts() {
                     .join(format!("help-{theme}-{width}.png")),
             );
             rows.into_iter()
-                .find(|row| row.title() == "Keyboard Shortcuts")
+                .find(|row| {
+                    find_widgets::<gtk4::Label>(row.upcast_ref())
+                        .iter()
+                        .any(|l| l.text() == "Keyboard Shortcuts")
+                })
                 .unwrap()
-                .emit_by_name::<()>("activated", &[]);
+                .emit_by_name::<()>("activate", &[]);
             // Help closes first, then the Keys Sheet opens in front.
-            pump_until(|| {
-                window.visible_dialog().is_none()
-                    && window.sheet_host().unwrap().name() == Some(crate::ui::keys_sheet::NAME)
-            });
+            pump_until(|| window.sheet_host().unwrap().name() == Some(crate::ui::keys_sheet::NAME));
             assert_eq!(app.windows().len(), 1);
             window.close_sheet();
             assert!(!window.has_modal_sheet());
@@ -4122,7 +4099,6 @@ fn small_image_keeps_fitting_when_the_viewer_grows() {
         .save(root.join("small.png"))
         .unwrap();
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -4130,7 +4106,7 @@ fn small_image_keeps_fitting_when_the_viewer_grows() {
         .add_library("Fit", root.clone(), FolderMode::TopLevel)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -4176,7 +4152,6 @@ fn edits_collect_originals_and_copies_in_buckets() {
     }
     let originals = [std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap()];
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     let mut export = settings.webp_export.clone();
@@ -4188,7 +4163,7 @@ fn edits_collect_originals_and_copies_in_buckets() {
         .unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
     assert!(settings.edit_buckets, "on by default");
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -4325,7 +4300,6 @@ fn rename_from_the_menu_types_over_the_name_and_keeps_the_extension() {
     }
     let bytes = std::fs::read(&original).unwrap();
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -4333,7 +4307,7 @@ fn rename_from_the_menu_types_over_the_name_and_keeps_the_extension() {
         .add_library("Rename sheet", root.clone(), FolderMode::DrillDown)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -4363,8 +4337,8 @@ fn rename_from_the_menu_types_over_the_name_and_keeps_the_extension() {
     };
     pump_until(|| rename_item().is_some());
     rename_item().unwrap().emit_by_name::<()>("clicked", &[]);
-    pump_until(|| window.visible_dialog().is_some());
-    let dialog = window.visible_dialog().unwrap();
+    pump_until(|| window.has_modal_sheet());
+    let dialog = active_sheet(&window).unwrap();
     assert!(dialog.has_css_class("sharpr-sheet"));
     let entry = find_widgets::<gtk4::Entry>(dialog.upcast_ref())
         .into_iter()
@@ -4395,11 +4369,11 @@ fn rename_from_the_menu_types_over_the_name_and_keeps_the_extension() {
     screenshot(&window, &shots.join("rename-sheet.png"));
     entry.set_text("taken");
     assert!(!rename.is_sensitive());
-    let style = libadwaita::StyleManager::default();
-    style.set_color_scheme(libadwaita::ColorScheme::ForceDark);
+    let settings_gtk = gtk4::Settings::default().unwrap();
+    settings_gtk.set_gtk_interface_color_scheme(gtk4::InterfaceColorScheme::Dark);
     settle(200);
     screenshot(&window, &shots.join("rename-sheet-taken-dark.png"));
-    style.set_color_scheme(libadwaita::ColorScheme::Default);
+    settings_gtk.set_gtk_interface_color_scheme(gtk4::InterfaceColorScheme::Default);
     assert_dark();
     entry.set_text("");
     assert!(!rename.is_sensitive());
@@ -4416,7 +4390,7 @@ fn rename_from_the_menu_types_over_the_name_and_keeps_the_extension() {
     pump_until(|| renamed.exists());
     assert!(!original.exists());
     assert_eq!(std::fs::read(&renamed).unwrap(), bytes);
-    assert!(window.visible_dialog().is_none());
+    assert!(!window.has_modal_sheet());
     window.close();
 }
 
@@ -4432,7 +4406,6 @@ fn internal_rename_keeps_buckets_when_the_old_filename_is_reused() {
         .unwrap();
     let bytes = std::fs::read(&original).unwrap();
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -4440,7 +4413,7 @@ fn internal_rename_keeps_buckets_when_the_old_filename_is_reused() {
         .add_library("Audit rename", root.clone(), FolderMode::DrillDown)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -4464,8 +4437,8 @@ fn internal_rename_keeps_buckets_when_the_old_filename_is_reused() {
         .as_ref()
         .unwrap()
         .emit_rename_requested(original.clone());
-    pump_until(|| window.visible_dialog().is_some());
-    let dialog = window.visible_dialog().unwrap();
+    pump_until(|| window.has_modal_sheet());
+    let dialog = active_sheet(&window).unwrap();
     let entries = find_widgets::<gtk4::Entry>(dialog.upcast_ref());
     assert_eq!(entries.len(), 1);
     // The extension is a chip beside the name, so only the name is typed.
@@ -4508,7 +4481,6 @@ fn clipboard_decode_failure_is_reported_without_changing_the_source() {
     let broken = root.join("broken.png");
     std::fs::write(&broken, b"invalid image bytes").unwrap();
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -4516,7 +4488,7 @@ fn clipboard_decode_failure_is_reported_without_changing_the_source() {
         .add_library("Clipboard", root.clone(), FolderMode::DrillDown)
         .unwrap();
     settings.set_active_library_last_folder(Some(root));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -4603,7 +4575,6 @@ fn check_bucket_upgrade(fail_backup: bool) {
         .unwrap();
     let bytes = std::fs::read(&photo).unwrap();
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -4624,7 +4595,7 @@ fn check_bucket_upgrade(fail_backup: bool) {
         std::fs::create_dir_all(backups.parent().unwrap()).unwrap();
         std::fs::write(&backups, b"block backup creation").unwrap();
     }
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -4717,7 +4688,6 @@ fn late_bucket_write_preserves_newer_search_and_navigation() {
             .unwrap();
     }
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -4725,7 +4695,7 @@ fn late_bucket_write_preserves_newer_search_and_navigation() {
         .add_library("Late write", root.clone(), FolderMode::DrillDown)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -4797,7 +4767,6 @@ fn fullscreen_shortcuts_share_presentation_and_preserve_mode_controls() {
             .unwrap();
     }
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -4805,7 +4774,7 @@ fn fullscreen_shortcuts_share_presentation_and_preserve_mode_controls() {
         .add_library("Fullscreen", root.clone(), FolderMode::DrillDown)
         .unwrap();
     settings.set_active_library_last_folder(Some(root));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -4938,7 +4907,6 @@ fn file_actions_add_their_results_to_the_open_folder() {
         .collect();
 
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -4946,7 +4914,7 @@ fn file_actions_add_their_results_to_the_open_folder() {
         .add_library("File action rows", root.clone(), FolderMode::DrillDown)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -5097,7 +5065,6 @@ fn file_action_results_wait_for_a_cleared_search() {
             .unwrap();
     }
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -5105,7 +5072,7 @@ fn file_action_results_wait_for_a_cleared_search() {
         .add_library("File action search", root.clone(), FolderMode::TopLevel)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -5164,14 +5131,13 @@ fn a_broad_root_lists_image_folders_without_hidden_ones() {
     std::fs::write(root.join("Documents/readme.txt"), b"").unwrap();
 
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
     settings
         .add_library("Broad root", root.clone(), FolderMode::DrillDown)
         .unwrap();
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -5230,7 +5196,6 @@ fn a_second_root_is_listed_below_the_first_and_removing_it_only_forgets_it() {
     picture(&downloads.join("c.png"));
 
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -5238,7 +5203,7 @@ fn a_second_root_is_listed_below_the_first_and_removing_it_only_forgets_it() {
         .add_library("Pictures", pictures.clone(), FolderMode::DrillDown)
         .unwrap();
     let library_id = settings.active_library_id.clone();
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -5311,12 +5276,12 @@ fn a_second_root_is_listed_below_the_first_and_removing_it_only_forgets_it() {
     // Preferences lists each root; its switch turns it off and on as
     // "Disable Folder" does, and Remove forgets it (user, October 19).
     gtk4::prelude::ActionGroupExt::activate_action(&window, "show-preferences", None);
-    pump_until(|| window.visible_dialog().is_some());
-    let dialog: gtk4::Widget = window.visible_dialog().unwrap().upcast();
+    pump_until(|| window.has_modal_sheet());
+    let dialog: gtk4::Widget = active_sheet(&window).unwrap().upcast();
     let root_row = |title: &str| {
-        find_widgets::<libadwaita::ActionRow>(&dialog)
+        find_sharpr_rows(&dialog)
             .into_iter()
-            .find(|row| row.title() == title)
+            .find(|row| row_title_text(row).as_deref() == Some(title))
     };
     pump_until(|| root_row("Pictures").is_some() && root_row("Downloads").is_some());
     assert!(
@@ -5394,9 +5359,7 @@ fn a_second_root_is_listed_below_the_first_and_removing_it_only_forgets_it() {
             .any(|b| b.label().as_deref() == Some("Remove")),
         "the last root has no Remove"
     );
-    if let Some(dialog) = window.visible_dialog() {
-        dialog.force_close();
-    }
+    close_active_sheets(&window);
     assert!(downloads.join("c.png").is_file(), "files are untouched");
     assert_eq!(AppSettings::load().library_roots(), vec![pictures.clone()]);
     assert_eq!(
@@ -5424,7 +5387,6 @@ fn root_scope_changes_wait_for_cleanup_without_blocking_gtk() {
             .unwrap();
     }
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -5433,7 +5395,7 @@ fn root_scope_changes_wait_for_cleanup_without_blocking_gtk() {
         .unwrap();
     settings.add_library_root(downloads.clone()).unwrap();
     settings.set_active_library_last_folder(Some(pictures.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -5529,7 +5491,6 @@ fn folders_and_images_made_outside_sharpr_are_noticed() {
     picture(&root.join("a.png"));
 
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -5537,7 +5498,7 @@ fn folders_and_images_made_outside_sharpr_are_noticed() {
         .add_library("Outside changes", root.clone(), FolderMode::DrillDown)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -5631,7 +5592,6 @@ fn a_folder_made_in_the_move_chooser_is_listed_and_indexed() {
     let (a, b) = (make("a.png", 160), make("b.png", 168));
 
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -5639,7 +5599,7 @@ fn a_folder_made_in_the_move_chooser_is_listed_and_indexed() {
         .add_library("Move chooser", root.clone(), FolderMode::DrillDown)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -5729,7 +5689,6 @@ fn a_member_moved_outside_sharpr_shows_in_the_open_bucket() {
     picture(&root.join("B/resident.png"), [120, 120, 120]);
 
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -5737,7 +5696,7 @@ fn a_member_moved_outside_sharpr_shows_in_the_open_bucket() {
         .add_library("Moved outside", root.clone(), FolderMode::DrillDown)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.join("A")));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -5832,7 +5791,6 @@ fn moving_an_image_out_of_an_open_bucket_keeps_the_bucket() {
     picture(&dest.join("resident.png"), [120, 120, 120]);
 
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -5840,7 +5798,7 @@ fn moving_an_image_out_of_an_open_bucket_keeps_the_bucket() {
         .add_library("Move out of bucket", root.clone(), FolderMode::DrillDown)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.join("A")));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -5853,7 +5811,7 @@ fn moving_an_image_out_of_an_open_bucket_keeps_the_bucket() {
     pump_until(|| window.is_mapped() && state.borrow().library.image_count() == 3);
     // Both side panels shown, as on the desktop, so the folder list can take
     // the focus.
-    for split in find_widgets::<libadwaita::OverlaySplitView>(window.upcast_ref()) {
+    for split in find_widgets::<crate::ui::split_view::SplitView>(window.upcast_ref()) {
         split.set_collapsed(false);
         split.set_show_sidebar(true);
     }
@@ -6040,7 +5998,6 @@ fn show_similar_lists_close_images_through_search() {
         std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -6048,7 +6005,7 @@ fn show_similar_lists_close_images_through_search() {
         .add_library("Similar", root.clone(), FolderMode::DrillDown)
         .unwrap();
     settings.set_active_library_last_folder(Some(here.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -6199,7 +6156,7 @@ fn show_similar_lists_close_images_through_search() {
     // collapsing under it: GTK used to move the focus on into the sidebar's
     // folder list, which opened its folder in place of the results (user,
     // October 19). Both side panels shown, as on the desktop.
-    for split in find_widgets::<libadwaita::OverlaySplitView>(window.upcast_ref()) {
+    for split in find_widgets::<crate::ui::split_view::SplitView>(window.upcast_ref()) {
         split.set_collapsed(false);
         split.set_show_sidebar(true);
     }
@@ -6254,7 +6211,6 @@ fn crop_and_export_choices_cover_menus_guide_fullscreen_and_keyboard() {
         .into_iter()
         .collect();
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -6267,7 +6223,7 @@ fn crop_and_export_choices_cover_menus_guide_fullscreen_and_keyboard() {
     export.format = OutputFormat::Png;
     settings.set_webp_export(export);
     settings.set_crop_output_format(OutputFormat::Png);
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -6381,8 +6337,8 @@ fn crop_and_export_choices_cover_menus_guide_fullscreen_and_keyboard() {
             assert!(strip.open_context_menu_for_current());
             strip.activate_action("filmstrip.export", None).unwrap();
         }
-        pump_until(|| window.visible_dialog().is_some());
-        let dialog = window.visible_dialog().unwrap();
+        pump_until(|| window.has_modal_sheet());
+        let dialog = active_sheet(&window).unwrap();
         pump_until(|| dialog.is_mapped());
         settle(150);
         let format = find_widgets::<gtk4::DropDown>(dialog.upcast_ref())
@@ -6404,7 +6360,7 @@ fn crop_and_export_choices_cover_menus_guide_fullscreen_and_keyboard() {
         } else {
             button.emit_clicked();
         }
-        pump_until(|| outputs().len() == before + 1 && window.visible_dialog().is_none());
+        pump_until(|| outputs().len() == before + 1 && !window.has_modal_sheet());
     }
     let reopened = AppSettings::load();
     assert_eq!(reopened.webp_export.format, OutputFormat::Original);
@@ -6450,7 +6406,6 @@ fn replace_with_upgrade_full_flow() {
         .unwrap();
     let original_bytes = std::fs::read(&original).unwrap();
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -6458,7 +6413,7 @@ fn replace_with_upgrade_full_flow() {
         .add_library("Test", root.clone(), FolderMode::TopLevel)
         .unwrap();
     settings.set_active_library_last_folder(Some(walls.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -6512,20 +6467,23 @@ fn replace_with_upgrade_full_flow() {
         "replace-originals-in-bucket",
         Some(&batch.to_variant()),
     );
-    pump_until(|| window.visible_dialog().is_some());
-    let alert = window
-        .visible_dialog()
-        .unwrap()
-        .downcast::<libadwaita::AlertDialog>()
-        .unwrap();
+    pump_until(|| window.has_modal_sheet());
+    let alert = active_sheet(&window).unwrap();
+    let body_text: String = find_widgets::<gtk4::Label>(alert.upcast_ref())
+        .into_iter()
+        .map(|l| l.text().to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
-        alert.body().contains("aren't indexed for visual search"),
-        "{}",
-        alert.body()
+        body_text.contains("aren't indexed for visual search"),
+        "{body_text}"
     );
-    assert!(!alert.is_response_enabled("review"), "nothing to review");
-    alert.close();
-    pump_until(|| window.visible_dialog().is_none());
+    assert!(
+        !sheet_button(alert.upcast_ref(), "Review Pairs").is_sensitive(),
+        "nothing to review"
+    );
+    window.close_sheet();
+    pump_until(|| !window.has_modal_sheet());
 
     // The review, as matching would hand it over.
     window.review_upgrades(vec![
@@ -6559,18 +6517,16 @@ fn replace_with_upgrade_full_flow() {
     page.handle_key(gdk4::Key::s, gdk4::ModifierType::empty());
 
     // One confirmation for everything chosen.
-    pump_until(|| window.visible_dialog().is_some());
-    let confirm = window
-        .visible_dialog()
-        .unwrap()
-        .downcast::<libadwaita::AlertDialog>()
-        .unwrap();
-    assert_eq!(confirm.heading().as_deref(), Some("Replace 1 Original?"));
+    pump_until(|| window.has_modal_sheet());
+    let confirm = active_sheet(&window).unwrap();
+    assert!(find_widgets::<gtk4::Label>(confirm.upcast_ref())
+        .iter()
+        .any(|l| l.text().eq_ignore_ascii_case("Replace 1 Original?")));
     assert!(
         original.exists() && new.exists(),
         "nothing changes before confirming"
     );
-    confirm.emit_by_name::<()>("response", &[&"replace"]);
+    sheet_button(confirm.upcast_ref(), "Replace").emit_clicked();
     let placed = walls.join("sunset.png");
     pump_until(|| placed.exists() && !original.exists());
     assert!(!new.exists());
@@ -6604,8 +6560,8 @@ fn replace_with_upgrade_full_flow() {
     };
     let before = sorted(members_before);
     pump_until(|| sorted(index.all_bucket_members().unwrap()) == before);
-    confirm.close();
-    pump_until(|| window.visible_dialog().is_none());
+    close_active_sheets(&window);
+    pump_until(|| !window.has_modal_sheet());
     // A broken upgrade never enables Replace, even when the original decoded.
     let broken = new.with_file_name("broken.png");
     std::fs::write(&broken, b"invalid PNG").unwrap();
@@ -6638,11 +6594,9 @@ fn replace_with_upgrade_full_flow() {
     assert!(page.imp().captions[1].name.text().starts_with("UPGRADE · "));
     std::fs::write(&new, b"modified externally after preview").unwrap();
     page.handle_key(gdk4::Key::r, gdk4::ModifierType::empty());
-    pump_until(|| window.visible_dialog().is_some());
-    window
-        .visible_dialog()
-        .unwrap()
-        .emit_by_name::<()>("response", &[&"replace"]);
+    pump_until(|| window.has_modal_sheet());
+    let confirm2 = active_sheet(&window).unwrap();
+    sheet_button(confirm2.upcast_ref(), "Replace").emit_clicked();
     assert!(!window.imp().file_jobs_pending.borrow().is_empty());
     pump_until(|| window.imp().file_jobs_pending.borrow().is_empty());
     assert_eq!(std::fs::read(&original).unwrap(), original_bytes);
@@ -6680,7 +6634,6 @@ fn replace_review_focus_keys_and_bucket_view_refresh() {
             .unwrap();
     }
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -6688,7 +6641,7 @@ fn replace_review_focus_keys_and_bucket_view_refresh() {
         .add_library("Test", root.clone(), FolderMode::TopLevel)
         .unwrap();
     settings.set_active_library_last_folder(Some(walls.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -6802,7 +6755,6 @@ fn real_detail_filter_sort_and_info() {
             .unwrap();
     }
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -6810,7 +6762,7 @@ fn real_detail_filter_sort_and_info() {
         .add_library("Test", root.clone(), FolderMode::TopLevel)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -6973,7 +6925,6 @@ fn filmstrip_stays_responsive_while_measuring_detail() {
         .unwrap();
     }
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -6981,7 +6932,7 @@ fn filmstrip_stays_responsive_while_measuring_detail() {
         .add_library("Responsive test", root.clone(), FolderMode::TopLevel)
         .unwrap();
     settings.set_active_library_last_folder(Some(small.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -7100,8 +7051,9 @@ fn table_mode_keyboard_round_trip_and_session_layout() {
         })
         .collect();
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
-    libadwaita::StyleManager::default().set_color_scheme(libadwaita::ColorScheme::ForceDark);
+    gtk4::Settings::default()
+        .unwrap()
+        .set_gtk_interface_color_scheme(gtk4::InterfaceColorScheme::Dark);
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -7109,7 +7061,7 @@ fn table_mode_keyboard_round_trip_and_session_layout() {
         .add_library("Test", root.clone(), FolderMode::TopLevel)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.TableTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -7270,8 +7222,8 @@ fn table_mode_keyboard_round_trip_and_session_layout() {
     let (pile, rect, _) = placement(&original).unwrap();
     assert!(pile.is_some());
     key(gdk4::Key::F2, none);
-    pump_until(|| window.visible_dialog().is_some());
-    let dialog = window.visible_dialog().unwrap();
+    pump_until(|| window.has_modal_sheet());
+    let dialog = active_sheet(&window).unwrap();
     let entry = find_widgets::<gtk4::Entry>(dialog.upcast_ref())
         .into_iter()
         .next()
@@ -7320,16 +7272,17 @@ fn workbench_send_browse_subfolder_compare_and_undo() {
         .unwrap();
     let nested_bytes = std::fs::read(&nested).unwrap();
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
-    libadwaita::StyleManager::default().set_color_scheme(libadwaita::ColorScheme::ForceDark);
+    gtk4::Settings::default()
+        .unwrap()
+        .set_gtk_interface_color_scheme(gtk4::InterfaceColorScheme::Dark);
     let mut settings = AppSettings::load();
     settings.libraries.clear();
     settings
         .add_library("Work test", root.clone(), FolderMode::DrillDown)
         .unwrap();
     settings.set_active_library_last_folder(Some(origin.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -7552,9 +7505,10 @@ fn send_home_readout_link_reopen_and_undo() {
         .unwrap();
     let orig_bytes = std::fs::read(&orig).unwrap();
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
-    libadwaita::StyleManager::default().set_color_scheme(libadwaita::ColorScheme::ForceDark);
+    gtk4::Settings::default()
+        .unwrap()
+        .set_gtk_interface_color_scheme(gtk4::InterfaceColorScheme::Dark);
     let mut settings = AppSettings::load();
     settings.libraries.clear();
     settings
@@ -7562,7 +7516,7 @@ fn send_home_readout_link_reopen_and_undo() {
         .unwrap();
     settings.set_workbench_root(&work).unwrap();
     settings.set_active_library_last_folder(Some(origin.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.SendHomeTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -7747,9 +7701,10 @@ fn work_follows_the_disk_and_search_knows_it() {
     let original_bytes = std::fs::read(&original).unwrap();
 
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
-    libadwaita::StyleManager::default().set_color_scheme(libadwaita::ColorScheme::ForceDark);
+    gtk4::Settings::default()
+        .unwrap()
+        .set_gtk_interface_color_scheme(gtk4::InterfaceColorScheme::Dark);
     let mut settings = AppSettings::load();
     settings.libraries.clear();
     settings
@@ -7757,7 +7712,7 @@ fn work_follows_the_disk_and_search_knows_it() {
         .unwrap();
     settings.set_workbench_root(&work).unwrap();
     settings.set_active_library_last_folder(Some(walls.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.LiveWorkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -7955,9 +7910,10 @@ fn workbench_table_groups_persists_saves_bucket_and_sends_home() {
         std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
-    libadwaita::StyleManager::default().set_color_scheme(libadwaita::ColorScheme::ForceDark);
+    gtk4::Settings::default()
+        .unwrap()
+        .set_gtk_interface_color_scheme(gtk4::InterfaceColorScheme::Dark);
     let mut settings = AppSettings::load();
     settings.libraries.clear();
     settings
@@ -7965,7 +7921,7 @@ fn workbench_table_groups_persists_saves_bucket_and_sends_home() {
         .unwrap();
     settings.set_workbench_root(&work).unwrap();
     settings.set_active_library_last_folder(Some(origin.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.WorkTableTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -8341,7 +8297,6 @@ fn d58_scope_targeting_and_filtered_boards() {
             .unwrap();
     }
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -8350,7 +8305,7 @@ fn d58_scope_targeting_and_filtered_boards() {
         .unwrap();
     settings.set_workbench_root(&work).unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.D58Test")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -8382,12 +8337,12 @@ fn d58_scope_targeting_and_filtered_boards() {
         state.selection_explicit = true;
     }
     assert!(window_shortcut(&window, "F2"));
-    pump_until(|| window.visible_dialog().is_some());
-    let rename = window.visible_dialog().unwrap();
+    pump_until(|| window.has_modal_sheet());
+    let rename = active_sheet(&window).unwrap();
     let entry = find_widgets::<gtk4::Entry>(rename.upcast_ref()).remove(0);
     assert_eq!(entry.text(), "selected");
-    rename.close();
-    pump_until(|| window.visible_dialog().is_none());
+    window.close_sheet();
+    pump_until(|| !window.has_modal_sheet());
     viewer.grab_focus();
     assert!(window_shortcut(&window, "<Control>d"));
     pump_until(|| root.join("selected (copy).png").is_file());
@@ -8473,7 +8428,7 @@ fn d58_scope_targeting_and_filtered_boards() {
     for action in ["find-duplicates", "choose-library-root", "add-library-root"] {
         gio::prelude::ActionGroupExt::activate_action(&window, action, None);
     }
-    assert!(window.visible_dialog().is_none() && window.table_active());
+    assert!(!window.has_modal_sheet() && window.table_active());
     window.exit_table();
 
     let index = state.borrow().library_index.clone().unwrap();
@@ -8598,7 +8553,7 @@ fn button_text(button: &gtk4::Button) -> String {
 /// The parts of the top bar a mode uses, and the window's own controls,
 /// sit inside the window without overlapping (D58, 1024 × 600).
 #[track_caller]
-fn assert_bar_fits(window: &SharprWindow, header: &libadwaita::HeaderBar, parts: &[gtk4::Widget]) {
+fn assert_bar_fits(window: &SharprWindow, header: &gtk4::HeaderBar, parts: &[gtk4::Widget]) {
     let width = window.width() as f32;
     let mut boxes: Vec<(String, gtk4::graphene::Rect)> = Vec::new();
     let mut chrome: Vec<gtk4::Widget> = parts.to_vec();
@@ -8679,8 +8634,9 @@ fn d58_table_entry_selection_strip_and_mode_bars() {
         })
         .collect();
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
-    libadwaita::StyleManager::default().set_color_scheme(libadwaita::ColorScheme::ForceDark);
+    gtk4::Settings::default()
+        .unwrap()
+        .set_gtk_interface_color_scheme(gtk4::InterfaceColorScheme::Dark);
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -8688,7 +8644,7 @@ fn d58_table_entry_selection_strip_and_mode_bars() {
         .add_library("Test", root.clone(), FolderMode::TopLevel)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.D58BarsTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -8730,9 +8686,7 @@ fn d58_table_entry_selection_strip_and_mode_bars() {
         tooltip(&entry),
         "Sort these 6 images on a table · session only · Alt+T"
     );
-    let strip_header = entry
-        .ancestor(libadwaita::HeaderBar::static_type())
-        .unwrap();
+    let strip_header = entry.ancestor(gtk4::HeaderBar::static_type()).unwrap();
     assert!(entry.is_ancestor(&filmstrip));
     let bounds = entry.compute_bounds(&strip_header).unwrap();
     assert!(bounds.x() >= 0.0 && bounds.x() + bounds.width() <= strip_header.width() as f32);
@@ -9008,7 +8962,6 @@ fn d58_workbench_table_entry_and_truthful_badge() {
         .save(root.join("home.png"))
         .unwrap();
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -9017,7 +8970,7 @@ fn d58_workbench_table_entry_and_truthful_badge() {
         .unwrap();
     settings.set_workbench_root(&work).unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.D58BenchTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -9149,7 +9102,6 @@ fn d58_table_arrivals_peek_menus_and_keyboard_targets() {
     let a = file("a.png", 0);
     let b = file("b.png", 1);
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -9157,7 +9109,7 @@ fn d58_table_arrivals_peek_menus_and_keyboard_targets() {
         .add_library("Table", root.clone(), FolderMode::TopLevel)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.D58TableCraftTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -9577,16 +9529,17 @@ fn phase4_window_with(
     }
     let count = count + prepare(&root);
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
-    libadwaita::StyleManager::default().set_color_scheme(libadwaita::ColorScheme::ForceDark);
+    gtk4::Settings::default()
+        .unwrap()
+        .set_gtk_interface_color_scheme(gtk4::InterfaceColorScheme::Dark);
     let mut settings = AppSettings::load();
     settings.libraries.clear();
     settings
         .add_library("Keys", root.clone(), FolderMode::TopLevel)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -9604,10 +9557,10 @@ fn phase4_window_with(
 /// scheme, or any other, still leaves it dark.
 #[track_caller]
 fn assert_dark() {
-    let style = libadwaita::StyleManager::default();
-    assert_eq!(style.color_scheme(), libadwaita::ColorScheme::ForceDark);
-    assert!(
-        style.is_dark(),
+    let settings = gtk4::Settings::default().unwrap();
+    assert_eq!(
+        settings.gtk_interface_color_scheme(),
+        gtk4::InterfaceColorScheme::Dark,
         "Sharpr stays dark under a light preference"
     );
 }
@@ -9663,7 +9616,6 @@ fn keys_sheet_follows_the_mode_filters_and_gives_focus_back() {
     let card = open_keys();
     assert_eq!(host.name(), Some(crate::ui::keys_sheet::NAME));
     assert!(window.has_modal_sheet() && !window.browse_live());
-    assert!(window.visible_dialog().is_none(), "no Libadwaita dialog");
     assert_eq!(app.windows().len(), 1);
     let groups = crate::ui::keys_sheet::shown_groups(card.upcast_ref());
     assert_eq!(&groups[..3], ["MODES", "BROWSE", "WORK"]);
@@ -9923,9 +9875,9 @@ fn keys_rs_covers_every_registered_shortcut() {
 fn user_guide_tables_wrap_at_minimum_size() {
     let (root, window) = phase4_window("guide", 1);
     crate::ui::help_window::show_help_window(&window);
-    pump_until(|| window.visible_dialog().is_some_and(|d| d.is_mapped()));
+    pump_until(|| active_sheet(&window).is_some_and(|d| d.is_mapped()));
     settle(300);
-    let dialog = window.visible_dialog().unwrap();
+    let dialog = active_sheet(&window).unwrap();
     let scroll = find_widgets::<gtk4::ScrolledWindow>(dialog.upcast_ref())
         .into_iter()
         .find(|s| s.is_mapped())
@@ -9961,7 +9913,7 @@ fn user_guide_tables_wrap_at_minimum_size() {
         assert!(text.lines().any(|line| line == heading), "{heading}");
     }
     screenshot(&window, &root.parent().unwrap().join("guide-1024.png"));
-    dialog.force_close();
+    close_active_sheets(&window);
     window.close();
 }
 
@@ -9983,9 +9935,10 @@ fn receipt_line_open_undo_and_browse_ctrl_z() {
             .unwrap();
     }
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
-    libadwaita::StyleManager::default().set_color_scheme(libadwaita::ColorScheme::ForceDark);
+    gtk4::Settings::default()
+        .unwrap()
+        .set_gtk_interface_color_scheme(gtk4::InterfaceColorScheme::Dark);
     let mut settings = AppSettings::load();
     settings.libraries.clear();
     settings
@@ -9993,7 +9946,7 @@ fn receipt_line_open_undo_and_browse_ctrl_z() {
         .unwrap();
     settings.set_workbench_root(&work).unwrap();
     settings.set_active_library_last_folder(Some(origin.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -10304,11 +10257,10 @@ fn d58_phase5_states_hint_escape_strip_and_dark() {
         })
         .collect();
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     // A light desktop preference before the window exists.
-    let style = libadwaita::StyleManager::default();
-    style.set_color_scheme(libadwaita::ColorScheme::Default);
+    let settings_gtk = gtk4::Settings::default().unwrap();
+    settings_gtk.set_gtk_interface_color_scheme(gtk4::InterfaceColorScheme::Default);
     let mut settings = AppSettings::load();
     settings.libraries.clear();
     settings
@@ -10316,7 +10268,7 @@ fn d58_phase5_states_hint_escape_strip_and_dark() {
         .unwrap();
     settings.set_workbench_root(&work).unwrap();
     settings.set_active_library_last_folder(Some(mountains.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.D58PhaseFiveTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -10341,7 +10293,7 @@ fn d58_phase5_states_hint_escape_strip_and_dark() {
     // Dark only: the light desktop and a later light request both leave
     // Sharpr dark, and the top bar renders dark.
     assert_dark();
-    style.set_color_scheme(libadwaita::ColorScheme::ForceLight);
+    settings_gtk.set_gtk_interface_color_scheme(gtk4::InterfaceColorScheme::Light);
     assert_dark();
     settle(200);
     let header = window.imp().presentation_header.borrow().clone().unwrap();
@@ -10597,7 +10549,7 @@ fn d58_phase5_states_hint_escape_strip_and_dark() {
 /// D58 hand-off pictures: Browse in a Workbench with the Selection Strip,
 /// Table with Arrived and Map, Peek, the Keys Sheet from Table, and the
 /// in-window Send Home sheet, at 1024 × 600 and 1920 × 1080. Run it again
-/// with `ADW_DEBUG_HIGH_CONTRAST=1` for the high-contrast set (`-hc`).
+/// with `SHARPR_HIGH_CONTRAST=1` for the high-contrast set (`-hc`).
 /// Pictures go to `SHARPR_SHOT_DIR`, else beside the fixtures.
 #[test]
 #[ignore = "requires isolated GSettings/data directories and an off-screen GTK session"]
@@ -10633,7 +10585,6 @@ fn d58_final_screenshots() {
         make(&origin.join(name), i + 1);
     }
     gtk4::init().unwrap();
-    libadwaita::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
     settings.libraries.clear();
@@ -10642,7 +10593,7 @@ fn d58_final_screenshots() {
         .unwrap();
     settings.set_workbench_root(&work).unwrap();
     settings.set_active_library_last_folder(Some(origin.clone()));
-    let app = libadwaita::Application::builder()
+    let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.D58FinalShots")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
@@ -10655,7 +10606,7 @@ fn d58_final_screenshots() {
         let state = state.borrow();
         window.is_mapped() && state.library.image_count() == 4 && !state.bucket_migration_pending
     });
-    let high = libadwaita::StyleManager::default().is_high_contrast();
+    let high = crate::ui::look::is_high_contrast();
     let out = std::env::var("SHARPR_SHOT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| root.with_extension("final-shots"));
@@ -10918,5 +10869,135 @@ fn mask_mode_keys_and_cancel_leave_the_original_alone() {
     assert_eq!(window.keys_mode(), Mode::Browse);
     assert_eq!(std::fs::read(&source).unwrap(), original);
     assert!(!root.join("Work").exists());
+    window.close();
+}
+
+#[test]
+#[ignore = "needs an isolated GTK session"]
+fn all_sheets_keyboard_operable_esc_and_focus_restore() {
+    let fixtures = isolated_fixture("sheet-kbd");
+    let root = fixtures.join("sheet-kbd");
+    let sub = root.join("Photos");
+    std::fs::create_dir_all(&sub).unwrap();
+    let pal: Palette = [[38, 65, 96], [190, 104, 68], [255, 198, 115], [22, 31, 46]];
+    scene(64, 64, pal, 0.0).save(sub.join("one.png")).unwrap();
+    scene(64, 64, pal, 0.5).save(sub.join("two.png")).unwrap();
+
+    gtk4::init().unwrap();
+    crate::register_resources();
+    let mut settings = AppSettings::load();
+    settings.libraries.clear();
+    settings
+        .add_library("SheetKbd", root.clone(), FolderMode::DrillDown)
+        .unwrap();
+    settings.set_active_library_last_folder(Some(sub.clone()));
+    let app = gtk4::Application::builder()
+        .application_id("io.github.hebbihebb.Sharpr.SheetKbd")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = SharprWindow::new(&app);
+    window.set_default_size(1024, 600);
+    window.present();
+
+    let state = window.app_state();
+    pump_until(|| {
+        let st = state.borrow();
+        window.is_mapped()
+            && st.library.image_count() == 2
+            && !st.bucket_migration_pending
+            && st.scope == ViewScope::Folder(sub.clone())
+    });
+
+    // Use a mapped, focusable trigger button in the window header (sidebar toggle).
+    let trigger = find_widgets::<gtk4::ToggleButton>(window.upcast_ref())
+        .into_iter()
+        .find(|b| b.is_mapped() && b.is_sensitive())
+        .expect("trigger button");
+
+    let verify_sheet = |label: &str, open: &dyn Fn()| {
+        assert!(trigger.grab_focus(), "{label}: trigger should accept focus");
+        pump_until(|| {
+            gtk4::prelude::GtkWindowExt::focus(&window)
+                .is_some_and(|w| w == *trigger.upcast_ref::<gtk4::Widget>())
+        });
+        open();
+        pump_until(|| window.has_modal_sheet());
+        let host = window.sheet_host().expect("sheet host");
+        let card = host.card().expect("open sheet card");
+
+        // 1. Focus must land inside the sheet card.
+        pump_until(|| {
+            gtk4::prelude::GtkWindowExt::focus(&window)
+                .is_some_and(|f| f == *card.upcast_ref::<gtk4::Widget>() || f.is_ancestor(&card))
+        });
+
+        // 2. Repeated Tab movement must stay inside the sheet card.
+        for _ in 0..8 {
+            let _ = card.child_focus(gtk4::DirectionType::TabForward);
+            settle(20);
+            let focus = gtk4::prelude::GtkWindowExt::focus(&window)
+                .expect("focus must remain active inside sheet");
+            assert!(
+                focus == *card.upcast_ref::<gtk4::Widget>() || focus.is_ancestor(&card),
+                "{label}: Tab escaped sheet card to {:?}",
+                focus.type_()
+            );
+        }
+
+        // 3. Escape closes the sheet.
+        assert_eq!(
+            host.handle_key(gdk4::Key::Escape, gdk4::ModifierType::empty()),
+            glib::Propagation::Stop,
+            "{label}: Escape must be handled by SheetHost"
+        );
+        pump_until(|| !window.has_modal_sheet());
+
+        // 4. Focus restores back to the triggering control.
+        pump_until(|| {
+            gtk4::prelude::GtkWindowExt::focus(&window)
+                .is_some_and(|w| w == *trigger.upcast_ref::<gtk4::Widget>())
+        });
+    };
+
+    verify_sheet("preferences", &|| {
+        crate::ui::preferences::present(&window);
+    });
+    verify_sheet("library-overview", &|| {
+        crate::ui::library_overview::present(&window);
+    });
+    verify_sheet("export", &|| {
+        crate::ui::export_dialog::present(&window, vec![sub.join("one.png")]);
+    });
+    verify_sheet("rename", &|| {
+        window.present_rename_sheet(sub.join("one.png"));
+    });
+    verify_sheet("copies", &|| {
+        crate::ui::copies_dialog::present(&window);
+    });
+    verify_sheet("help", &|| {
+        crate::ui::help_window::show_help(&window);
+    });
+    verify_sheet("manual", &|| {
+        crate::ui::help_window::show_help_window(&window);
+    });
+    verify_sheet("about", &|| {
+        crate::ui::help_window::show_about(&window);
+    });
+    verify_sheet("keys", &|| {
+        window.toggle_keys_sheet();
+    });
+    verify_sheet("confirm-stacked", &|| {
+        crate::ui::sheets::push_confirm(
+            &window,
+            "test-confirm",
+            "Confirm Action?",
+            "Body text.",
+            "Cancel",
+            Some(("Do It", crate::ui::sheets::Tone::Suggested)),
+            || {},
+        );
+    });
+
     window.close();
 }

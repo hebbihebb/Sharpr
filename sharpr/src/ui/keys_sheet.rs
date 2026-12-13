@@ -1,7 +1,6 @@
 //! The Keys Sheet (D58): every key from `keys.rs`, in three monospace
 //! columns, opening on the active mode's sections, filtered as you type.
-//! Escape clears a filter first, then closes. It replaces Libadwaita's
-//! shortcuts dialog and runs in the window's sheet host.
+//! Escape clears a filter first, then closes. Runs in the window's sheet host.
 use crate::ui::keys::{self, Group, Mode};
 use crate::ui::sheet_host::Sheet;
 use gtk4::{gdk, glib, prelude::*};

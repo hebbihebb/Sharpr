@@ -1,7 +1,9 @@
 //! Rename… as a Sharpr sheet: the name is a text field and the extension a
 //! fixed chip beside it, so typing a new name cannot replace the extension.
-//! Clicking the chip turns it back into text, as search chips do (D16).
+//! Clicking the chip turns it back into text, as search chips do (D16, D40).
 use super::*;
+
+pub const NAME: &str = "rename";
 
 /// "holiday.photo.png" → ("holiday.photo", Some(".png")). A leading dot
 /// (".hidden") or a trailing one ("name.") is part of the name, not an
@@ -59,9 +61,6 @@ impl Verdict {
 }
 
 impl SharprWindow {
-    /// Libadwaita's alert dialog focuses its default button when opened from
-    /// the image menu, so typing missed the field; this sheet focuses the
-    /// field itself.
     pub(super) fn present_rename_sheet(&self, path: PathBuf) {
         if !self.table_active() && file_actions_blocked(self.upcast_ref()) {
             return;
@@ -74,12 +73,8 @@ impl SharprWindow {
         let (stem, extension) = split_extension(&current);
         let extension = Rc::new(RefCell::new(extension.map(str::to_string)));
 
-        let dialog = libadwaita::Dialog::new();
-        dialog.add_css_class("sharpr-sheet");
-        dialog.add_css_class("sharpr-rename");
-        dialog.set_title("Rename");
-        dialog.set_content_width(420);
-        dialog.set_presentation_mode(libadwaita::DialogPresentationMode::Floating);
+        let (root, content) = crate::ui::sheets::card(self, "Rename", 420);
+        root.add_css_class("sharpr-rename");
 
         let entry = gtk4::Entry::new();
         entry.set_text(stem);
@@ -103,34 +98,17 @@ impl SharprWindow {
         problem.set_xalign(0.0);
         problem.set_visible(false);
 
-        let cancel = gtk4::Button::with_label("Cancel");
-        let rename = gtk4::Button::with_label("Rename");
-        rename.add_css_class("suggested-action");
-        rename.set_sensitive(false);
-        let buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        buttons.set_homogeneous(true);
-        buttons.append(&cancel);
-        buttons.append(&rename);
-
-        let content = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
         content.append(&field);
         content.append(&problem);
-        content.append(&buttons);
-        content.set_margin_top(12);
-        content.set_margin_bottom(12);
-        content.set_margin_start(12);
-        content.set_margin_end(12);
-        let heading = gtk4::Label::new(Some("Rename"));
-        heading.add_css_class("heading");
-        let header = libadwaita::HeaderBar::new();
-        header.set_title_widget(Some(&heading));
-        let view = libadwaita::ToolbarView::new();
-        view.add_top_bar(&header);
-        view.set_content(Some(&content));
-        dialog.set_child(Some(&view));
-        dialog.set_default_widget(Some(&rename));
-        // Focusing the field selects all of it: the name, not the extension.
-        dialog.set_focus(Some(&entry));
+
+        let (footer, _, rename) = crate::ui::sheets::footer(
+            self,
+            "Cancel",
+            Some(("Rename", crate::ui::sheets::Tone::Suggested)),
+        );
+        let rename = rename.unwrap();
+        rename.set_sensitive(false);
+        root.append(&footer);
 
         // The name the sheet would rename to, with the chip's extension.
         let proposed = {
@@ -192,28 +170,22 @@ impl SharprWindow {
         }
 
         {
-            let dialog = dialog.downgrade();
-            cancel.connect_clicked(move |_| {
-                if let Some(dialog) = dialog.upgrade() {
-                    dialog.close();
-                }
-            });
-        }
-        {
             let window = self.downgrade();
-            let dialog = dialog.downgrade();
             rename.connect_clicked(move |_| {
                 let name = proposed();
-                if let Some(dialog) = dialog.upgrade() {
-                    dialog.close();
-                }
                 if let Some(window) = window.upgrade() {
+                    window.close_sheet();
                     window.rename_file(path.clone(), name);
                 }
             });
         }
         check();
-        dialog.present(Some(self));
+
+        let mut sheet = crate::ui::sheet_host::Sheet::new(NAME, "Rename", &root);
+        sheet.initial_focus = Some(entry.clone().upcast());
+        sheet.default_button = Some(rename);
+        self.present_sheet(sheet);
+        entry.select_region(0, -1);
     }
 }
 

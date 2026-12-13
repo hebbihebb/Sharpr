@@ -7,8 +7,6 @@ use std::time::Instant;
 use gtk4::gio;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
-use libadwaita::prelude::*;
-use libadwaita::subclass::prelude::*;
 use std::path::{Path, PathBuf};
 
 #[cfg(test)]
@@ -24,8 +22,8 @@ use crate::ui::collection_dialogs::{
 };
 use crate::ui::filmstrip::FilmstripPane;
 use crate::ui::ops_indicator::OpsIndicator;
-use crate::ui::preferences::build_preferences_dialog;
 use crate::ui::sidebar::SidebarPane;
+use crate::ui::split_view::SplitView;
 use crate::ui::state::{AppState, CompareReturnTarget, ViewScope};
 use crate::ui::viewer::{ViewerPane, ZoomMode};
 
@@ -533,7 +531,7 @@ mod imp {
         pub(super) browse_options: RefCell<search_controller::BrowseOptions>,
         pub presentation_mode: Cell<bool>,
         pub(super) presentation_panels: RefCell<Option<SidePanels>>,
-        pub presentation_header: RefCell<Option<libadwaita::HeaderBar>>,
+        pub presentation_header: RefCell<Option<gtk4::HeaderBar>>,
         pub(super) mode_header: RefCell<Option<mode_header::ModeHeader>>,
         /// `Table Alt+T` on the filmstrip's bar (D58), and whether its
         /// state is due for a refresh.
@@ -541,8 +539,8 @@ mod imp {
         pub(super) browse_entries_pending: Cell<bool>,
         /// Look prototype: the last pointer position, where pickers open.
         pub last_pointer: Cell<Option<(f64, f64)>>,
-        pub presentation_outer_split: RefCell<Option<libadwaita::OverlaySplitView>>,
-        pub presentation_inner_split: RefCell<Option<libadwaita::OverlaySplitView>>,
+        pub presentation_outer_split: RefCell<Option<SplitView>>,
+        pub presentation_inner_split: RefCell<Option<SplitView>>,
         pub(super) table: RefCell<Option<Rc<table_controller::TableController>>>,
         pub compare_page: RefCell<Option<crate::ui::compare_page::ComparePage>>,
         pub content_stack: RefCell<Option<gtk4::Stack>>,
@@ -671,7 +669,7 @@ mod imp {
     impl ObjectSubclass for SharprWindow {
         const NAME: &'static str = "SharprWindow";
         type Type = super::SharprWindow;
-        type ParentType = libadwaita::ApplicationWindow;
+        type ParentType = gtk4::ApplicationWindow;
     }
 
     impl ObjectImpl for SharprWindow {
@@ -684,20 +682,18 @@ mod imp {
     impl WidgetImpl for SharprWindow {}
     impl WindowImpl for SharprWindow {}
     impl ApplicationWindowImpl for SharprWindow {}
-    impl AdwApplicationWindowImpl for SharprWindow {}
 }
 
 glib::wrapper! {
     pub struct SharprWindow(ObjectSubclass<imp::SharprWindow>)
-        @extends libadwaita::ApplicationWindow,
-                 gtk4::ApplicationWindow,
+        @extends gtk4::ApplicationWindow,
                  gtk4::Window,
                  gtk4::Widget,
         @implements gio::ActionGroup, gio::ActionMap, gtk4::Accessible, gtk4::Buildable, gtk4::ConstraintTarget, gtk4::Native, gtk4::Root, gtk4::ShortcutManager;
 }
 
 impl SharprWindow {
-    pub fn new(app: &libadwaita::Application) -> Self {
+    pub fn new(app: &gtk4::Application) -> Self {
         app.set_accels_for_action("win.show-help-overlay", &["<Control>question"]);
         glib::Object::builder().property("application", app).build()
     }
@@ -793,7 +789,7 @@ impl SharprWindow {
     /// or in the middle of the window when the pointer hasn't moved. It
     /// closes on a click away and is discarded when closed.
     pub(crate) fn popover_at_pointer(&self, child: &impl IsA<gtk4::Widget>) -> gtk4::Popover {
-        let host = self.content().expect("window content");
+        let host = self.child().expect("window content");
         let (x, y) = self
             .imp()
             .last_pointer
@@ -816,6 +812,7 @@ impl SharprWindow {
         rect: &gdk4::Rectangle,
     ) -> gtk4::Popover {
         let popover = gtk4::Popover::new();
+        popover.set_has_arrow(false);
         popover.add_css_class("sharpr-picker");
         popover.set_child(Some(child));
         popover.set_parent(host);
@@ -998,12 +995,15 @@ impl SharprWindow {
                     } else {
                         body
                     };
-                    let alert = libadwaita::AlertDialog::new(
-                        Some("Images That Couldn't Be Exported"),
-                        Some(&body),
+                    crate::ui::sheets::push_confirm(
+                        &win,
+                        "export-failures",
+                        "Images That Couldn't Be Exported",
+                        &body,
+                        "Close",
+                        None,
+                        || {},
                     );
-                    alert.add_response("close", "Close");
-                    alert.present(Some(&win));
                 });
             }
             win.add_receipt(summary);
@@ -1278,10 +1278,17 @@ impl SharprWindow {
         self.imp().sheet_host.borrow().clone()
     }
 
-    /// Opens `sheet` in the window's sheet host.
+    /// Opens `sheet` in the window's sheet host, replacing any open sheet.
     pub(crate) fn present_sheet(&self, sheet: crate::ui::sheet_host::Sheet) {
         if let Some(host) = self.sheet_host() {
             host.present(sheet);
+        }
+    }
+
+    /// Pushes `sheet` above any currently open sheet in the sheet host.
+    pub(crate) fn push_sheet(&self, sheet: crate::ui::sheet_host::Sheet) {
+        if let Some(host) = self.sheet_host() {
+            host.push(sheet);
         }
     }
 
@@ -1354,7 +1361,7 @@ impl SharprWindow {
             host.close();
             return;
         }
-        if self.visible_dialog().is_some() {
+        if host.is_open() {
             return;
         }
         self.present_sheet(crate::ui::keys_sheet::build(self.keys_mode()));
@@ -1482,11 +1489,11 @@ impl SharprWindow {
         content_stack.set_transition_type(gtk4::StackTransitionType::SlideLeft);
         content_stack.set_transition_duration(200);
 
-        let welcome_page = libadwaita::StatusPage::builder()
-            .icon_name("folder-open-symbolic")
-            .title("No folder open")
-            .description("Open a folder from the sidebar to start browsing")
-            .build();
+        let (welcome_page, _, _) = crate::ui::sheets::status_panel(
+            "No folder open",
+            Some("Open a folder from the sidebar to start browsing"),
+            None::<&gtk4::Widget>,
+        );
         content_stack.add_named(&welcome_page, Some("welcome"));
 
         let receipt_line = crate::ui::receipt::ReceiptLine::new();
@@ -1498,7 +1505,7 @@ impl SharprWindow {
             receipt.set_timeout(0);
             receipt_line.add_receipt(receipt);
         }
-        let outer_split = libadwaita::OverlaySplitView::new();
+        let outer_split = SplitView::new();
         *self.imp().presentation_outer_split.borrow_mut() = Some(outer_split.clone());
         outer_split.set_max_sidebar_width(280.0);
         outer_split.set_min_sidebar_width(200.0);
@@ -2270,23 +2277,22 @@ impl SharprWindow {
         self.start_sharpness_poll(state.clone(), viewer.clone());
 
         // -----------------------------------------------------------------------
-        // Layout: AdwOverlaySplitView (outer) → AdwOverlaySplitView (inner)
+        // Layout: SplitView (outer) → SplitView (inner), pure GTK4
         // -----------------------------------------------------------------------
+
+        // Hidden empty titlebar puts GtkApplicationWindow in CSD mode so our
+        // three column header bars sit flush at the top with no extra bar.
+        let hidden_titlebar = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        hidden_titlebar.set_visible(false);
+        self.set_titlebar(Some(&hidden_titlebar));
 
         let menu = Self::build_primary_menu();
         let viewer_menu_btn = Self::make_menu_button(&menu);
         viewer_menu_btn.set_visible(true);
 
         // Inner split: filmstrip sidebar | viewer content.
-        let inner_split = libadwaita::OverlaySplitView::new();
-        inner_split.set_sidebar_position(gtk4::PackType::Start);
-
-        let filmstrip_page = libadwaita::NavigationPage::builder()
-            .title("Photos")
-            .tag("filmstrip")
-            .child(&filmstrip)
-            .build();
-        inner_split.set_sidebar(Some(&filmstrip_page));
+        let inner_split = SplitView::new();
+        inner_split.set_sidebar(Some(&filmstrip));
 
         let (
             viewer_header,
@@ -2305,17 +2311,18 @@ impl SharprWindow {
         self.setup_actions(&viewer);
         filmstrip.attach_viewer_menu(&viewer);
 
-        let viewer_toolbar = libadwaita::ToolbarView::new();
-        viewer_toolbar.add_top_bar(&viewer_header);
+        let viewer_toolbar = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        viewer_toolbar.append(&viewer_header);
         // Look prototype, pass 2: the top row follows the columns below it.
         // The filmstrip's header holds the sidebar toggle and one Sort and
         // Filter control; search sits centred over the viewer (D26 notes).
         viewer_header.remove(&sidebar_toggle);
-        viewer_header.set_show_start_title_buttons(false);
+        viewer_header.set_show_title_buttons(true);
+        viewer_header.set_decoration_layout(Some(&crate::ui::look::end_only_decoration_layout()));
         if let Some((strip_header, sort_menu, actions)) = filmstrip.take_header_buttons() {
             self.insert_action_group("filmstrip-sort", Some(&actions));
             strip_header.add_css_class("sharpr-top");
-            strip_header.set_show_start_title_buttons(false);
+            strip_header.set_show_title_buttons(false);
             // Table replaces the filmstrip, so its entry sits on the
             // filmstrip's bar, visible at every window size (D58).
             let table_entry = build_table_entry();
@@ -2329,6 +2336,9 @@ impl SharprWindow {
             combined.set_tooltip_text(Some("Sort and filter"));
             combined.add_css_class("flat");
             combined.set_menu_model(Some(&sort_and_filter_menu(&sort_menu)));
+            if let Some(popover) = combined.popover() {
+                popover.set_has_arrow(false);
+            }
             strip_header.pack_end(&combined);
         }
         sidebar.quiet_header();
@@ -2457,38 +2467,16 @@ impl SharprWindow {
         // The receipt line floats at the viewer's foot, over every page of
         // the content stack (D58).
         let viewer_overlay = gtk4::Overlay::new();
+        viewer_overlay.set_vexpand(true);
         viewer_overlay.set_child(Some(&content_stack));
         viewer_overlay.add_overlay(receipt_line.widget());
-        viewer_toolbar.set_content(Some(&viewer_overlay));
-        viewer_toolbar.set_top_bar_style(libadwaita::ToolbarStyle::Flat);
-
-        let viewer_page = libadwaita::NavigationPage::builder()
-            .title("View")
-            .tag("viewer")
-            .child(&viewer_toolbar)
-            .build();
-        inner_split.set_content(Some(&viewer_page));
+        viewer_toolbar.append(&viewer_overlay);
+        inner_split.set_content(Some(&viewer_toolbar));
 
         // Outer split: explorer sidebar | inner_split.
-        let sidebar_overlay = gtk4::Overlay::new();
-        sidebar_overlay.set_child(Some(&sidebar));
-
-        let sidebar_page = libadwaita::NavigationPage::builder()
-            .title("Library")
-            .tag("sidebar")
-            .child(&sidebar_overlay)
-            .build();
-        outer_split.set_sidebar(Some(&sidebar_page));
-
-        let content_col = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        outer_split.set_sidebar(Some(&sidebar));
         inner_split.set_vexpand(true);
-        content_col.append(&inner_split);
-        let content_page = libadwaita::NavigationPage::builder()
-            .title("Image Library")
-            .tag("content")
-            .child(&content_col)
-            .build();
-        outer_split.set_content(Some(&content_page));
+        outer_split.set_content(Some(&inner_split));
 
         sidebar_toggle.set_active(true);
         sidebar_toggle
@@ -2505,23 +2493,10 @@ impl SharprWindow {
             }
         });
 
-        // -----------------------------------------------------------------------
-        // Adaptive breakpoints
-        // -----------------------------------------------------------------------
-
-        // < 1500px: collapse explorer sidebar.
-        let bp_sidebar = libadwaita::Breakpoint::new(
-            libadwaita::BreakpointCondition::parse("max-width: 1500px").unwrap(),
-        );
-        bp_sidebar.add_setter(&outer_split, "collapsed", Some(&true.to_value()));
-        self.add_breakpoint(bp_sidebar);
-
-        // < 800px: collapse filmstrip into overlay.
-        let bp_filmstrip = libadwaita::Breakpoint::new(
-            libadwaita::BreakpointCondition::parse("max-width: 800px").unwrap(),
-        );
-        bp_filmstrip.add_setter(&inner_split, "collapsed", Some(&true.to_value()));
-        self.add_breakpoint(bp_filmstrip);
+        // Adaptive collapse thresholds:
+        // <= 1500 px collapses the Library sidebar; <= 800 px collapses the filmstrip.
+        outer_split.set_collapse_threshold(1500);
+        inner_split.set_collapse_threshold(800);
 
         // Look prototype: a narrower sidebar leaves more room for the
         // filmstrip and the viewer.
@@ -2568,7 +2543,7 @@ impl SharprWindow {
             });
         }
 
-        self.set_content(Some(&root_overlay));
+        self.set_child(Some(&root_overlay));
 
         // Drive the indicator from the ops event channel.
         {
@@ -3600,6 +3575,7 @@ impl SharprWindow {
 
     fn make_menu_button(menu: &gio::Menu) -> gtk4::MenuButton {
         let popover = gtk4::PopoverMenu::from_model(Some(menu));
+        popover.set_has_arrow(false);
         let btn = gtk4::MenuButton::new();
         btn.set_icon_name("open-menu-symbolic");
         btn.set_tooltip_text(Some("Main Menu"));
@@ -3704,8 +3680,7 @@ impl SharprWindow {
                 let Some(window) = window_weak.upgrade() else {
                     return;
                 };
-                let prefs = build_preferences_dialog(&window);
-                prefs.present(Some(&window));
+                crate::ui::preferences::present(&window);
             });
         }
         self.add_action(&pref_action);
@@ -3717,13 +3692,13 @@ impl SharprWindow {
         &self,
         menu_btn: &gtk4::MenuButton,
     ) -> (
-        libadwaita::HeaderBar,
+        gtk4::HeaderBar,
         gtk4::ToggleButton,
         OpsIndicator,
         gtk4::Revealer,    // preview_search_revealer
         gtk4::SearchEntry, // preview_search_entry
     ) {
-        let header = libadwaita::HeaderBar::new();
+        let header = gtk4::HeaderBar::new();
 
         let sidebar_toggle = gtk4::ToggleButton::new();
         sidebar_toggle.set_icon_name("sidebar-show-symbolic");

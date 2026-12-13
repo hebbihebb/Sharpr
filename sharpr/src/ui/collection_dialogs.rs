@@ -2,9 +2,12 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
-use libadwaita::prelude::*;
 
+use crate::palette::BUCKETS as SWATCH_PALETTE;
+use crate::ui::sheet_host::Sheet;
+use crate::ui::sheets::{self, Tone};
 use crate::ui::state::{AppState, ViewScope};
+use crate::ui::window::SharprWindow;
 
 pub(super) fn run_collection_write<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
@@ -21,67 +24,6 @@ pub(super) fn run_collection_write<T: Send + 'static>(
     });
 }
 
-use crate::palette::BUCKETS as SWATCH_PALETTE;
-
-fn parse_hex_color(color: &str) -> Option<(f64, f64, f64)> {
-    let hex = color.strip_prefix('#')?;
-    if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-    Some((
-        f64::from(r) / 255.0,
-        f64::from(g) / 255.0,
-        f64::from(b) / 255.0,
-    ))
-}
-
-fn append_rounded_rect(
-    cr: &gtk4::cairo::Context,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-    radius: f64,
-) {
-    let right = x + width;
-    let bottom = y + height;
-    let degrees = std::f64::consts::PI / 180.0;
-
-    cr.new_sub_path();
-    cr.arc(
-        right - radius,
-        y + radius,
-        radius,
-        -90.0 * degrees,
-        0.0 * degrees,
-    );
-    cr.arc(
-        right - radius,
-        bottom - radius,
-        radius,
-        0.0 * degrees,
-        90.0 * degrees,
-    );
-    cr.arc(
-        x + radius,
-        bottom - radius,
-        radius,
-        90.0 * degrees,
-        180.0 * degrees,
-    );
-    cr.arc(
-        x + radius,
-        y + radius,
-        radius,
-        180.0 * degrees,
-        270.0 * degrees,
-    );
-    cr.close_path();
-}
-
 pub(super) fn build_color_swatch_row(
     selected: Option<&str>,
 ) -> (gtk4::Widget, Rc<RefCell<Option<String>>>) {
@@ -92,46 +34,37 @@ pub(super) fn build_color_swatch_row(
     flowbox.set_column_spacing(4);
     flowbox.set_selection_mode(gtk4::SelectionMode::None);
     flowbox.set_halign(gtk4::Align::Start);
-    let swatches: Rc<RefCell<Vec<gtk4::DrawingArea>>> = Rc::new(RefCell::new(Vec::new()));
+    let buttons: Rc<RefCell<Vec<(String, gtk4::Button)>>> = Rc::default();
 
-    for color in SWATCH_PALETTE {
+    for &color in SWATCH_PALETTE {
+        let dot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        dot.add_css_class("sharpr-swatch-dot");
+        dot.add_css_class(&super::look::color_class(color, true));
         let button = gtk4::Button::new();
-        button.add_css_class("flat");
-        let swatch = gtk4::DrawingArea::new();
-        swatch.set_content_width(20);
-        swatch.set_content_height(20);
-
-        let color_string = (*color).to_string();
-        let selected_for_draw = selected_color.clone();
-        swatch.set_draw_func(move |_, cr, _, _| {
-            let (r, g, b) = parse_hex_color(&color_string)
-                .unwrap_or_else(|| parse_hex_color(SWATCH_PALETTE[0]).unwrap());
-            cr.set_source_rgb(r, g, b);
-            append_rounded_rect(cr, 1.0, 1.0, 18.0, 18.0, 4.0);
-            let _ = cr.fill();
-
-            if selected_for_draw.borrow().as_deref() == Some(color_string.as_str()) {
-                super::look::cairo_color(cr, crate::palette::WHITE);
-                cr.set_line_width(2.0);
-                append_rounded_rect(cr, 3.0, 3.0, 14.0, 14.0, 3.0);
-                let _ = cr.stroke();
-            }
-        });
-
-        button.set_child(Some(&swatch));
+        button.add_css_class("sharpr-swatch");
+        button.set_child(Some(&dot));
+        button.update_property(&[gtk4::accessible::Property::Label(&format!("Color {color}"))]);
+        if selected == Some(color) {
+            button.add_css_class("selected");
+        }
         let selected_for_click = selected_color.clone();
-        let swatches_for_click = swatches.clone();
-        let color_for_click = (*color).to_string();
+        let all = buttons.clone();
+        let c = color.to_string();
         button.connect_clicked(move |_| {
-            *selected_for_click.borrow_mut() = Some(color_for_click.clone());
-            for swatch in swatches_for_click.borrow().iter() {
-                swatch.queue_draw();
+            *selected_for_click.borrow_mut() = Some(c.clone());
+            for (item_color, btn) in all.borrow().iter() {
+                if item_color == &c {
+                    btn.add_css_class("selected");
+                } else {
+                    btn.remove_css_class("selected");
+                }
             }
         });
-        swatches.borrow_mut().push(swatch);
+        buttons
+            .borrow_mut()
+            .push((color.to_string(), button.clone()));
         flowbox.insert(&button, -1);
     }
-
     (flowbox.upcast(), selected_color)
 }
 
@@ -144,74 +77,70 @@ pub(super) fn show_new_collection_dialog<F>(
 ) where
     F: Fn() + Clone + 'static,
 {
-    let dialog = libadwaita::AlertDialog::new(Some("New Bucket"), None);
-    dialog.add_css_class("sharpr-sheet");
-    dialog.add_response("create", "Create");
-    dialog.set_default_response(Some("create"));
-    dialog.set_close_response("cancel");
-    dialog.set_response_appearance("create", libadwaita::ResponseAppearance::Suggested);
-    let name_entry = gtk4::Entry::new();
-    name_entry.set_placeholder_text(Some("Bucket name"));
-    name_entry.set_text(&initial_name);
-    let (color_swatch_row, selected_color) = build_color_swatch_row(None);
-    let entry_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    entry_box.set_margin_top(6);
-    entry_box.append(&name_entry);
-    entry_box.append(&color_swatch_row);
-    dialog.set_extra_child(Some(&entry_box));
-    let state_d = state.clone();
-    let receipts_d = receipt_line.clone();
-    let refresh_d = refresh.clone();
+    let Ok(win) = window.downcast::<SharprWindow>() else {
+        return;
+    };
+    let (root, body) = sheets::card(&win, "New Bucket", 380);
+    let name_entry = gtk4::Entry::builder()
+        .placeholder_text("Bucket name")
+        .text(&initial_name)
+        .activates_default(true)
+        .build();
+    let (swatches, selected_color) = build_color_swatch_row(None);
+    body.append(&name_entry);
+    body.append(&swatches);
+
+    let (foot, _, create) = sheets::footer(&win, "Cancel", Some(("Create", Tone::Suggested)));
+    let create = create.unwrap();
+    root.append(&foot);
+
+    let weak = win.downgrade();
     let name_clone = name_entry.clone();
-    let selected_color_clone = selected_color.clone();
-    dialog.connect_response(None, move |_, response| {
-        if response != "create" {
-            return;
+    create.connect_clicked(move |_| {
+        if let Some(w) = weak.upgrade() {
+            w.close_sheet();
         }
         let name = name_clone.text().to_string();
-        let selected_color = selected_color_clone.borrow().clone();
-        let idx = state_d.borrow().library_index.clone();
-        if let Some(idx) = idx {
-            let library_id = state_d
-                .borrow()
-                .settings
-                .active_library_id
-                .clone()
-                .unwrap_or_default();
-            let refresh = refresh_d.clone();
-            let receipt = receipts_d.clone();
-            run_collection_write(
-                move || {
-                    idx.create_collection(
-                        &library_id,
-                        None,
-                        &name,
-                        &[],
-                        selected_color.as_deref(),
-                        None,
-                    )
+        let color = selected_color.borrow().clone();
+        let Some(idx) = state.borrow().library_index.clone() else {
+            return;
+        };
+        let library_id = state
+            .borrow()
+            .settings
+            .active_library_id
+            .clone()
+            .unwrap_or_default();
+        let refresh = refresh.clone();
+        let receipt = receipt_line.clone();
+        run_collection_write(
+            move || {
+                idx.create_collection(&library_id, None, &name, &[], color.as_deref(), None)
                     .map_err(|e| e.to_string())
-                },
-                move |result| match result {
-                    Ok(collection) => {
-                        crate::bench_event!(
-                            "collection.create",
-                            serde_json::json!({"id":collection.id})
-                        );
-                        refresh();
-                        receipt.add_receipt(crate::ui::receipt::Receipt::new(&format!(
-                            "Created bucket {}",
-                            collection.name
-                        )));
-                    }
-                    Err(error) => receipt.add_receipt(crate::ui::receipt::Receipt::new(&format!(
-                        "Could not create bucket: {error}"
-                    ))),
-                },
-            );
-        }
+            },
+            move |result| match result {
+                Ok(collection) => {
+                    crate::bench_event!(
+                        "collection.create",
+                        serde_json::json!({"id":collection.id})
+                    );
+                    refresh();
+                    receipt.add_receipt(crate::ui::receipt::Receipt::new(&format!(
+                        "Created bucket {}",
+                        collection.name
+                    )));
+                }
+                Err(error) => receipt.add_receipt(crate::ui::receipt::Receipt::new(&format!(
+                    "Could not create bucket: {error}"
+                ))),
+            },
+        );
     });
-    dialog.present(Some(&window));
+
+    let mut sheet = Sheet::new("new-bucket", "New Bucket", &root);
+    sheet.initial_focus = Some(name_entry.upcast());
+    sheet.default_button = Some(create);
+    win.present_sheet(sheet);
 }
 
 pub(super) fn show_rename_collection_dialog<F>(
@@ -223,6 +152,9 @@ pub(super) fn show_rename_collection_dialog<F>(
 ) where
     F: Fn() + Clone + 'static,
 {
+    let Ok(win) = window.downcast::<SharprWindow>() else {
+        return;
+    };
     let Some(idx) = state.borrow().library_index.clone() else {
         return;
     };
@@ -230,82 +162,68 @@ pub(super) fn show_rename_collection_dialog<F>(
         return;
     };
 
-    let dialog = libadwaita::AlertDialog::new(Some("Rename Bucket"), None);
-    dialog.add_css_class("sharpr-sheet");
-    dialog.add_response("save", "Save");
-    dialog.set_default_response(Some("save"));
-    dialog.set_close_response("cancel");
-    dialog.set_response_appearance("save", libadwaita::ResponseAppearance::Suggested);
+    let (root, body) = sheets::card(&win, "Rename Bucket", 380);
+    let name_entry = gtk4::Entry::builder()
+        .text(&collection.name)
+        .activates_default(true)
+        .build();
+    body.append(&name_entry);
 
-    let name_entry = gtk4::Entry::new();
-    name_entry.set_text(&collection.name);
-    name_entry.select_region(0, -1);
-    name_entry.set_activates_default(true);
-    let box_ = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    box_.set_margin_top(6);
-    box_.append(&name_entry);
-    dialog.set_extra_child(Some(&box_));
+    let (foot, _, save) = sheets::footer(&win, "Cancel", Some(("Save", Tone::Suggested)));
+    let save = save.unwrap();
+    root.append(&foot);
 
-    let state_d = state.clone();
-    let receipts_d = receipt_line.clone();
-    let refresh_d = refresh.clone();
+    let weak = win.downgrade();
     let name_clone = name_entry.clone();
-    let window_weak = window.downgrade();
-    dialog.connect_response(None, move |_, response| {
-        if response != "save" {
-            return;
+    save.connect_clicked(move |_| {
+        if let Some(w) = weak.upgrade() {
+            w.close_sheet();
         }
         let (index, library_id) = {
-            let st = state_d.borrow();
+            let st = state.borrow();
             (
                 st.library_index.clone(),
                 st.settings.active_library_id.clone(),
             )
         };
-        let Some(index) = index else {
-            return;
-        };
+        let Some(index) = index else { return };
         let new_name = name_clone.text().to_string();
-        let (tx, rx) = async_channel::bounded(1);
-        std::thread::spawn(move || {
-            let result = (|| -> Result<(), String> {
+        let state_c = state.clone();
+        let receipt = receipt_line.clone();
+        let refresh = refresh.clone();
+        let weak_win = weak.clone();
+        run_collection_write(
+            move || {
                 crate::buckets::rename_bucket(&index, id, &new_name)?;
                 crate::bench_event!("collection.rename.finish", serde_json::json!({"id":id}));
                 Ok(())
-            })();
-            let _ = tx.send_blocking(result);
-        });
-        let state = state_d.clone();
-        let receipt = receipts_d.clone();
-        let refresh = refresh_d.clone();
-        let weak = window_weak.clone();
-        glib::MainContext::default().spawn_local(async move {
-            let Ok(result) = rx.recv().await else { return };
-            match result {
+            },
+            move |result| match result {
                 Ok(()) => {
                     refresh();
                     let active = {
-                        let st = state.borrow();
+                        let st = state_c.borrow();
                         st.scope == ViewScope::Collection(id)
                             && st.settings.active_library_id == library_id
                     };
                     if active {
-                        if let Some(window) = weak
-                            .upgrade()
-                            .and_then(|w| w.downcast::<super::window::SharprWindow>().ok())
-                        {
-                            window.refresh_current_bucket(id);
+                        if let Some(w) = weak_win.upgrade() {
+                            w.refresh_current_bucket(id);
                         }
                     }
                 }
                 Err(error) => receipt.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                     "Could not rename bucket: {error}"
                 ))),
-            }
-        });
+            },
+        );
     });
-    dialog.present(Some(&window));
-    name_entry.grab_focus();
+
+    let mut sheet = Sheet::new("rename-bucket", "Rename Bucket", &root);
+    sheet.initial_focus = Some(name_entry.clone().upcast());
+    sheet.default_button = Some(save);
+    win.present_sheet(sheet);
+    name_entry.select_region(0, -1);
 }
 
 pub(super) fn show_change_color_dialog<F>(
@@ -317,6 +235,9 @@ pub(super) fn show_change_color_dialog<F>(
 ) where
     F: Fn() + Clone + 'static,
 {
+    let Ok(win) = window.downcast::<SharprWindow>() else {
+        return;
+    };
     let Some(idx) = state.borrow().library_index.clone() else {
         return;
     };
@@ -324,33 +245,25 @@ pub(super) fn show_change_color_dialog<F>(
         return;
     };
 
-    let dialog = libadwaita::AlertDialog::new(Some("Change Bucket Color"), None);
-    dialog.add_css_class("sharpr-sheet");
-    dialog.add_response("save", "Save");
-    dialog.set_default_response(Some("save"));
-    dialog.set_close_response("cancel");
-    dialog.set_response_appearance("save", libadwaita::ResponseAppearance::Suggested);
+    let (root, body) = sheets::card(&win, "Change Bucket Color", 360);
+    let (swatches, selected_color) = build_color_swatch_row(collection.color.as_deref());
+    body.append(&swatches);
 
-    let (color_swatch_row, selected_color) = build_color_swatch_row(collection.color.as_deref());
-    let box_ = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    box_.set_margin_top(6);
-    box_.append(&color_swatch_row);
-    dialog.set_extra_child(Some(&box_));
+    let (foot, _, save) = sheets::footer(&win, "Cancel", Some(("Save", Tone::Suggested)));
+    let save = save.unwrap();
+    root.append(&foot);
 
-    let state_d = state.clone();
-    let receipts_d = receipt_line.clone();
-    let refresh_d = refresh.clone();
-    let selected_color_clone = selected_color.clone();
-    dialog.connect_response(None, move |_, response| {
-        if response != "save" {
-            return;
+    let weak = win.downgrade();
+    save.connect_clicked(move |_| {
+        if let Some(w) = weak.upgrade() {
+            w.close_sheet();
         }
-        let Some(idx) = state_d.borrow().library_index.clone() else {
+        let Some(idx) = state.borrow().library_index.clone() else {
             return;
         };
-        let color = selected_color_clone.borrow().clone();
-        let refresh = refresh_d.clone();
-        let receipt = receipts_d.clone();
+        let color = selected_color.borrow().clone();
+        let refresh = refresh.clone();
+        let receipt = receipt_line.clone();
         run_collection_write(
             move || {
                 let before = idx
@@ -377,5 +290,9 @@ pub(super) fn show_change_color_dialog<F>(
             },
         );
     });
-    dialog.present(Some(&window));
+
+    let mut sheet = Sheet::new("bucket-color", "Change Bucket Color", &root);
+    sheet.initial_focus = Some(save.clone().upcast());
+    sheet.default_button = Some(save);
+    win.present_sheet(sheet);
 }

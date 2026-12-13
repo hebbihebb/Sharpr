@@ -1,18 +1,23 @@
 //! "Find Copies…" (`ROADMAP.md` Phase 7, decision D14): groups of exact,
-//! resized, and converted copies, each with the highest resolution first
-//! and the others ticked for the trash. Nothing moves until the user
-//! confirms, and failures are reported.
+//! resized, and converted copies, each with the highest resolution first.
+//! Nothing moves until the user confirms, and failures are reported.
+//! Presented in Sharpr's unified in-window sheet host (D46, D58).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use gtk4::prelude::*;
-use libadwaita::prelude::*;
 
 use crate::copies::{CopyGroup, CopyReport};
 use crate::ui::library_overview::count;
+use crate::ui::sheet_host::Sheet;
+use crate::ui::sheets::{self, bytes, Row, Section, Tone};
 use crate::ui::window::SharprWindow;
+
+pub const NAME: &str = "copies";
 
 /// One reviewed file and its "move to the trash" check.
 struct Choice {
@@ -23,17 +28,6 @@ struct Choice {
 }
 
 type Checks = Rc<RefCell<Vec<Choice>>>;
-
-fn bytes(n: u64) -> String {
-    let n = n as f64;
-    if n >= 1e9 {
-        format!("{:.1} GB", n / 1e9)
-    } else if n >= 1e6 {
-        format!("{:.1} MB", n / 1e6)
-    } else {
-        format!("{:.0} KB", n / 1e3)
-    }
-}
 
 fn format_of(path: &std::path::Path) -> String {
     match path
@@ -60,7 +54,7 @@ fn folder_of(path: &std::path::Path) -> String {
     }
 }
 
-/// What is in view, for the window's wording: "in “Wallpapers”".
+/// What is in view, for the sheet's wording: "in “Wallpapers”".
 fn scope_label(state: &crate::ui::state::AppState) -> String {
     use crate::ui::state::ViewScope;
     match &state.scope {
@@ -82,8 +76,8 @@ fn scope_label(state: &crate::ui::state::AppState) -> String {
     }
 }
 
-/// Opens the window and looks for copies among the images in view (the
-/// folder, bucket, or search results shown) on a worker.
+/// Opens the Find Copies sheet and looks for copies among the images in view
+/// on a worker.
 pub fn present(window: &SharprWindow) {
     let (paths, scope, index) = {
         let state = window.app_state();
@@ -93,52 +87,69 @@ pub fn present(window: &SharprWindow) {
             .collect();
         (paths, scope_label(&st), st.library_index.clone())
     };
-    let dialog = libadwaita::Dialog::new();
-    dialog.set_title("Copies");
-    dialog.set_content_width(760);
-    dialog.set_content_height(680);
-    let toolbar = libadwaita::ToolbarView::new();
-    toolbar.add_top_bar(&libadwaita::HeaderBar::new());
+
+    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    root.set_width_request(720);
+    root.set_height_request(460);
+    {
+        let weak = window.downgrade();
+        root.append(&sheets::sheet_bar("Copies", move || {
+            if let Some(w) = weak.upgrade() {
+                w.close_sheet();
+            }
+        }));
+    }
+
     let stack = gtk4::Stack::new();
-    let searching = libadwaita::StatusPage::new();
-    searching.set_title(&format!("Looking for Copies {scope}…"));
-    searching.set_description(Some(
-        "Exact copies, and resized or converted copies of the same picture",
-    ));
+    stack.set_vexpand(true);
     let spinner = gtk4::Spinner::new();
-    spinner.set_size_request(32, 32);
+    spinner.set_size_request(28, 28);
     spinner.start();
-    searching.set_child(Some(&spinner));
+    let (searching, search_title, search_desc) = sheets::status_panel(
+        &format!("Looking for Copies {scope}…"),
+        Some("Exact copies, and resized or converted copies of the same picture"),
+        Some(&spinner),
+    );
     stack.add_named(&searching, Some("searching"));
-    toolbar.set_content(Some(&stack));
-    dialog.set_child(Some(&toolbar));
-    dialog.present(Some(window));
+    root.append(&stack);
+
+    let canceled = Arc::new(AtomicBool::new(false));
+    let paused_for_compare = Rc::new(Cell::new(false));
+    {
+        let canceled = canceled.clone();
+        let paused = paused_for_compare.clone();
+        let mut sheet = Sheet::new(NAME, "Copies", &root);
+        sheet.on_closed = Some(Box::new(move || {
+            if !paused.get() {
+                canceled.store(true, Ordering::Relaxed);
+            }
+        }));
+        window.present_sheet(sheet);
+    }
 
     let Some(index) = index else {
-        searching.set_title("No Library");
+        search_title.set_text("No Library");
         spinner.stop();
         return;
     };
     if paths.len() < 2 {
-        searching.set_title("Nothing to Compare");
-        searching.set_description(Some("Open a folder with at least two images first."));
+        search_title.set_text("Nothing to Compare");
+        search_desc.set_text("Open a folder with at least two images first.");
+        search_desc.set_visible(true);
         spinner.stop();
         return;
     }
-    // Closing the window stops the search; the count shows it's moving.
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::Arc;
-    let canceled = Arc::new(AtomicBool::new(false));
-    {
-        let canceled = canceled.clone();
-        dialog.connect_closed(move |_| canceled.store(true, Ordering::Relaxed));
-    }
+
     let progress = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
     {
         let progress = progress.clone();
-        let searching = searching.downgrade();
+        let search_desc = search_desc.downgrade();
+        let canceled = canceled.clone();
         glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
-            let Some(searching) = searching.upgrade() else {
+            if canceled.load(Ordering::Relaxed) {
+                return glib::ControlFlow::Break;
+            }
+            let Some(desc) = search_desc.upgrade() else {
                 return glib::ControlFlow::Break;
             };
             let (done, total) = (
@@ -146,17 +157,16 @@ pub fn present(window: &SharprWindow) {
                 progress.1.load(Ordering::Relaxed),
             );
             if total > 0 {
-                searching.set_description(Some(&format!(
-                    "Comparing similar pictures: {done} of {total}"
-                )));
+                desc.set_text(&format!("Comparing similar pictures: {done} of {total}"));
+                desc.set_visible(true);
             }
             glib::ControlFlow::Continue
         });
     }
+
     let (tx, rx) = async_channel::bounded(1);
+    let canceled_worker = canceled.clone();
     std::thread::spawn(move || {
-        // Visual-search vectors find resized and converted copies; without
-        // them, only exact copies are found.
         let vectors = crate::visual_search::files::locate()
             .ok()
             .and_then(|files| {
@@ -172,7 +182,7 @@ pub fn present(window: &SharprWindow) {
             &index,
             &paths,
             &vectors,
-            &|| canceled.load(Ordering::Relaxed),
+            &|| canceled_worker.load(Ordering::Relaxed),
             &|done, total| {
                 progress.0.store(done, Ordering::Relaxed);
                 progress.1.store(total, Ordering::Relaxed);
@@ -180,34 +190,40 @@ pub fn present(window: &SharprWindow) {
         );
         let _ = tx.send_blocking(result);
     });
+
     let window = window.downgrade();
-    let dialog_weak = dialog.downgrade();
+    let root_weak = root.downgrade();
     glib::MainContext::default().spawn_local(async move {
         let result = rx
             .recv()
             .await
             .unwrap_or_else(|_| Err("The search stopped unexpectedly.".into()));
-        let (Some(window), Some(dialog)) = (window.upgrade(), dialog_weak.upgrade()) else {
+        let (Some(window), Some(root)) = (window.upgrade(), root_weak.upgrade()) else {
             return;
         };
+        if canceled.load(Ordering::Relaxed) {
+            return;
+        }
         spinner.stop();
         match result {
             Ok(report) if report.groups.is_empty() => {
-                let empty = libadwaita::StatusPage::new();
-                empty.set_icon_name(Some("emblem-ok-symbolic"));
-                empty.set_title(&format!("No Copies Found {scope}"));
-                empty.set_description(Some(&checked_note(&report)));
+                let (empty, _, _) = sheets::status_panel(
+                    &format!("No Copies Found {scope}"),
+                    Some(&checked_note(&report)),
+                    None::<&gtk4::Widget>,
+                );
                 stack.add_named(&empty, Some("empty"));
                 stack.set_visible_child_name("empty");
             }
             Ok(report) => {
-                let results = results_page(&window, &dialog, &report, &scope);
+                let results = results_page(&window, &root, &paused_for_compare, &report, &scope);
                 stack.add_named(&results, Some("results"));
                 stack.set_visible_child_name("results");
             }
             Err(error) => {
-                searching.set_title("Couldn't Look for Copies");
-                searching.set_description(Some(&error));
+                search_title.set_text("Couldn't Look for Copies");
+                search_desc.set_text(&error);
+                search_desc.set_visible(true);
             }
         }
     });
@@ -228,22 +244,22 @@ pub(crate) fn images_text(n: usize) -> String {
     format!("{} {}", count(n), if n == 1 { "image" } else { "images" })
 }
 
-/// The groups, each file with a "move to the trash" check; the extras are
-/// ticked. The bottom button asks before anything moves.
+/// The groups, each file with a "move to the trash" check.
 fn results_page(
     window: &SharprWindow,
-    dialog: &libadwaita::Dialog,
+    sheet_root: &gtk4::Box,
+    paused_for_compare: &Rc<Cell<bool>>,
     report: &CopyReport,
     scope: &str,
 ) -> gtk4::Widget {
     let page = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-    let scroller = gtk4::ScrolledWindow::new();
-    scroller.set_vexpand(true);
-    scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
-    let list = libadwaita::PreferencesPage::new();
+    page.set_vexpand(true);
+
+    let list_col = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
+    sheets::pad(&list_col, 14);
+
     let extras: usize = report.groups.iter().map(|g| g.files.len() - 1).sum();
-    let summary = libadwaita::PreferencesGroup::new();
-    summary.set_title(&format!(
+    let summary_head = gtk4::Label::new(Some(&format!(
         "{} {} of copies {scope}",
         count(report.groups.len()),
         if report.groups.len() == 1 {
@@ -251,37 +267,49 @@ fn results_page(
         } else {
             "groups"
         }
-    ));
-    summary.set_description(Some(&format!(
-        "{} beyond the first of each group. The highest resolution comes first, marked Keep. \
-         Nothing is ticked: tick what should go, or use Select All Extras. {}",
-        images_text(extras),
-        checked_note(report)
     )));
-    list.add(&summary);
+    summary_head.add_css_class("heading");
+    summary_head.set_xalign(0.0);
+    let summary_desc = sheets::wrap_label(
+        Some(&format!(
+            "{} beyond the first of each group. The highest resolution comes first, marked Keep. \
+             Nothing is ticked: tick what should go, or use Select All Extras. {}",
+            images_text(extras),
+            checked_note(report)
+        )),
+        Some("sharpr-group-desc"),
+    );
+    let summary_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    summary_box.append(&summary_head);
+    summary_box.append(&summary_desc);
+    list_col.append(&summary_box);
 
     let checks: Checks = Rc::default();
     let mut thumbnails = Vec::new();
     for (group_index, group) in report.groups.iter().enumerate() {
-        let rows = group_rows(group, group_index, &checks, &mut thumbnails);
-        rows.set_header_suffix(Some(&compare_button(
+        let compare = compare_button(
             window,
-            dialog,
+            sheet_root,
+            paused_for_compare,
             group,
             group_index,
             &checks,
-        )));
-        list.add(&rows);
+        );
+        let section = group_section(group, group_index, &checks, &mut thumbnails, &compare);
+        list_col.append(&section.root);
     }
     load_thumbnails(thumbnails);
-    scroller.set_child(Some(&list));
+
+    let scroller = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .vexpand(true)
+        .child(&list_col)
+        .build();
     page.append(&scroller);
 
     let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    bar.set_margin_top(8);
-    bar.set_margin_bottom(12);
-    bar.set_margin_start(12);
-    bar.set_margin_end(12);
+    bar.add_css_class("sharpr-sheet-footer");
     let select_extras = gtk4::Button::with_label("Select All Extras");
     select_extras.set_tooltip_text(Some("Tick every file except the one marked Keep"));
     let select_none = gtk4::Button::with_label("Select None");
@@ -290,7 +318,6 @@ fn results_page(
         select_extras.connect_clicked(move |_| {
             let checks = all.borrow();
             for (i, choice) in checks.iter().enumerate() {
-                // The first of each group is the one to keep.
                 let first = i == 0 || checks[i - 1].group != choice.group;
                 choice.check.set_active(!first);
             }
@@ -339,11 +366,10 @@ fn results_page(
 
     {
         let window = window.downgrade();
-        let dialog = dialog.downgrade();
         let checks = checks.clone();
         let groups = report.groups.len();
         trash.connect_clicked(move |_| {
-            let (Some(window), Some(dialog)) = (window.upgrade(), dialog.upgrade()) else {
+            let Some(window) = window.upgrade() else {
                 return;
             };
             let checks = checks.borrow();
@@ -357,39 +383,43 @@ fn results_page(
                 }
             }
             plan.retain(|group| !group.extras.is_empty());
-            confirm_trash(&window, &dialog, plan);
+            confirm_trash(&window, plan);
         });
     }
     page.upcast()
 }
 
-/// "Compare": opens the group in Compare, the copy to keep on the left;
-/// back here, the images dismissed there are ticked and the rest are not.
-/// Compare itself never changes files.
+/// "Compare": closes the Copies sheet temporarily, opens Compare on the group,
+/// and re-presents the same Copies sheet with dismissed items ticked on return.
 fn compare_button(
     window: &SharprWindow,
-    dialog: &libadwaita::Dialog,
+    sheet_root: &gtk4::Box,
+    paused_for_compare: &Rc<Cell<bool>>,
     group: &CopyGroup,
     group_index: usize,
     checks: &Checks,
 ) -> gtk4::Button {
-    let button = gtk4::Button::with_label("Compare");
-    button.add_css_class("flat");
-    button.set_valign(gtk4::Align::Center);
-    button.set_tooltip_text(Some(
-        "Look at these side by side; the ones you dismiss come back ticked",
-    ));
+    let button = sheets::flat_btn(
+        "Compare",
+        Some("Look at these side by side; the ones you dismiss come back ticked"),
+    );
     let paths: Vec<PathBuf> = group.files.iter().map(|f| f.path.clone()).collect();
     let window = window.downgrade();
-    let dialog = dialog.clone();
+    let sheet_root = sheet_root.clone();
+    let paused = paused_for_compare.clone();
     let checks = checks.clone();
     button.connect_clicked(move |_| {
         let Some(window) = window.upgrade() else {
             return;
         };
-        // The window waits, closed but kept, for Compare to finish.
-        dialog.close();
-        let dialog = dialog.clone();
+        paused.set(true);
+        window.close_sheet();
+        // Detach from the old card so we can re-present the exact same widget.
+        if let Some(old_parent) = sheet_root.parent().and_downcast::<gtk4::Box>() {
+            old_parent.remove(&sheet_root);
+        }
+        let sheet_root = sheet_root.clone();
+        let paused = paused.clone();
         let checks = checks.clone();
         let parent = window.downgrade();
         window.compare_then(paths.clone(), move |survivors| {
@@ -398,52 +428,52 @@ fn compare_button(
                     choice.check.set_active(!survivors.contains(&choice.path));
                 }
             }
+            paused.set(false);
             if let Some(parent) = parent.upgrade() {
-                dialog.present(Some(&parent));
+                parent.present_sheet(Sheet::new(NAME, "Copies", &sheet_root));
             }
         });
     });
     button
 }
 
-fn group_rows(
+fn group_section(
     group: &CopyGroup,
     group_index: usize,
     checks: &Checks,
     thumbnails: &mut Vec<(PathBuf, gtk4::Picture)>,
-) -> libadwaita::PreferencesGroup {
-    let rows = libadwaita::PreferencesGroup::new();
-    rows.set_title(if group.identical {
-        "Identical Files"
-    } else {
-        "Same Picture"
-    });
-    rows.set_description(Some(&format!(
-        "{} · the extras take {}",
-        images_text(group.files.len()),
-        bytes(group.extra_bytes())
-    )));
+    compare: &gtk4::Button,
+) -> Section {
+    let section = Section::new(
+        Some(if group.identical {
+            "Identical Files"
+        } else {
+            "Same Picture"
+        }),
+        Some(&format!(
+            "{} · the extras take {}",
+            images_text(group.files.len()),
+            bytes(group.extra_bytes())
+        )),
+        Some(compare),
+    );
     for (i, file) in group.files.iter().enumerate() {
-        let row = libadwaita::ActionRow::new();
-        row.set_title(
-            &file
-                .path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-        );
-        row.set_title_lines(1);
+        let title = file
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let size = file
             .size
             .map(|(w, h)| format!("{w} × {h}"))
             .unwrap_or_else(|| "size unknown".into());
-        row.set_subtitle(&format!(
+        let subtitle = format!(
             "{size} · {} · {} · {}",
             format_of(&file.path),
             bytes(file.bytes),
             folder_of(&file.path)
-        ));
-        row.set_subtitle_lines(2);
+        );
+        let row = Row::new(&title, Some(&subtitle));
         let picture = gtk4::Picture::new();
         picture.set_size_request(64, 48);
         picture.set_content_fit(gtk4::ContentFit::Cover);
@@ -460,11 +490,19 @@ fn group_rows(
         let check = gtk4::CheckButton::new();
         check.set_valign(gtk4::Align::Center);
         check.set_tooltip_text(Some("Move to the trash"));
-        // Nothing is ticked until the user chooses.
+        check.update_property(&[gtk4::accessible::Property::Label(&format!(
+            "Move {title} to the trash"
+        ))]);
         check.set_active(false);
         row.add_suffix(&check);
-        row.set_activatable_widget(Some(&check));
-        rows.add(&row);
+        // Clicking anywhere on the row toggles the check button.
+        let click = gtk4::GestureClick::new();
+        let check_c = check.clone();
+        click.connect_released(move |_, _, _, _| {
+            check_c.set_active(!check_c.is_active());
+        });
+        row.root.add_controller(click);
+        section.add(&row.root);
         checks.borrow_mut().push(Choice {
             path: file.path.clone(),
             stamp: file.stamp,
@@ -472,13 +510,9 @@ fn group_rows(
             check,
         });
     }
-    rows
+    section
 }
 
-/// Each row's thumbnail, from Sharpr's or the system's cache, or else a
-/// small preview decoded here. One worker takes them in list order, so a
-/// long list never starts thousands of decodes at once; it stops when the
-/// window closes.
 fn load_thumbnails(rows: Vec<(PathBuf, gtk4::Picture)>) {
     let paths: Vec<PathBuf> = rows.iter().map(|(path, _)| path.clone()).collect();
     let pictures: Vec<glib::WeakRef<gtk4::Picture>> = rows
@@ -488,7 +522,6 @@ fn load_thumbnails(rows: Vec<(PathBuf, gtk4::Picture)>) {
     let (tx, rx) = async_channel::bounded(4);
     std::thread::spawn(move || {
         for (i, path) in paths.into_iter().enumerate() {
-            // Small, so every row's picture is the same modest size.
             let image = crate::thumbnails::worker::load_cached_rgba(&path)
                 .and_then(|(rgba, w, h)| {
                     image::RgbaImage::from_raw(w, h, rgba).map(image::DynamicImage::ImageRgba8)
@@ -509,7 +542,6 @@ fn load_thumbnails(rows: Vec<(PathBuf, gtk4::Picture)>) {
     });
     glib::MainContext::default().spawn_local(async move {
         while let Ok((i, thumbnail)) = rx.recv().await {
-            // Closed: dropping the receiver stops the worker.
             let Some(picture) = pictures[i].upgrade() else {
                 return;
             };
@@ -528,11 +560,7 @@ fn load_thumbnails(rows: Vec<(PathBuf, gtk4::Picture)>) {
     });
 }
 
-fn confirm_trash(
-    window: &SharprWindow,
-    dialog: &libadwaita::Dialog,
-    plan: Vec<crate::copies::TrashGroup>,
-) {
+fn confirm_trash(window: &SharprWindow, plan: Vec<crate::copies::TrashGroup>) {
     let files: Vec<_> = plan.iter().flat_map(|g| &g.extras).collect();
     let size: u64 = files.iter().map(|(_, stamp)| stamp.0).sum();
     let emptied_groups = plan.iter().filter(|g| g.kept.is_empty()).count();
@@ -557,23 +585,22 @@ fn confirm_trash(
             }
         ));
     }
-    let alert = libadwaita::AlertDialog::new(Some("Move Copies to the Trash?"), Some(&body));
-    alert.add_response("cancel", "Cancel");
-    alert.add_response("trash", "Move to Trash");
-    alert.set_response_appearance("trash", libadwaita::ResponseAppearance::Destructive);
-    alert.set_default_response(Some("cancel"));
-    alert.set_close_response("cancel");
-    let window = window.downgrade();
-    let dialog_weak = dialog.downgrade();
-    alert.connect_response(None, move |_, response| {
-        if response != "trash" {
-            return;
-        }
-        let (Some(window), Some(dialog)) = (window.upgrade(), dialog_weak.upgrade()) else {
-            return;
-        };
-        dialog.close();
-        window.trash_copies(plan.clone());
-    });
-    alert.present(Some(dialog));
+    let weak = window.downgrade();
+    sheets::push_confirm(
+        window,
+        "confirm-trash-copies",
+        "Move Copies to the Trash?",
+        &body,
+        "Cancel",
+        Some(("Move to Trash", Tone::Destructive)),
+        move || {
+            if let Some(window) = weak.upgrade() {
+                // Close the underlying Copies sheet too before running the trash job.
+                if let Some(host) = window.sheet_host() {
+                    host.close_all();
+                }
+                window.trash_copies(plan);
+            }
+        },
+    );
 }

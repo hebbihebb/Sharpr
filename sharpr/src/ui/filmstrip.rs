@@ -260,7 +260,7 @@ mod imp {
     use async_channel::Sender;
 
     pub struct FilmstripPane {
-        pub toolbar_view: libadwaita::ToolbarView,
+        pub toolbar_view: gtk4::Box,
         pub root_box: gtk4::Box,
         pub scroll: gtk4::ScrolledWindow,
         pub list_view: gtk4::ListView,
@@ -294,7 +294,7 @@ mod imp {
         pub sort_order_changed_cb: RefCell<Option<SortOrderChangedCallback>>,
         pub current_sort_order: Cell<SortOrder>,
         pub sort_btn: RefCell<Option<gtk4::MenuButton>>,
-        pub header_bar: RefCell<Option<libadwaita::HeaderBar>>,
+        pub header_bar: RefCell<Option<gtk4::HeaderBar>>,
         pub state: RefCell<Option<Rc<RefCell<AppState>>>>,
         pub visible_thumbnail_tx: RefCell<Option<Sender<WorkerRequest>>>,
         pub preload_thumbnail_tx: RefCell<Option<Sender<WorkerRequest>>>,
@@ -337,7 +337,7 @@ mod imp {
             list_view.action_set_enabled("list.select-all", false);
 
             Self {
-                toolbar_view: libadwaita::ToolbarView::new(),
+                toolbar_view: gtk4::Box::new(gtk4::Orientation::Vertical, 0),
                 root_box: gtk4::Box::new(gtk4::Orientation::Vertical, 0),
                 scroll: gtk4::ScrolledWindow::new(),
                 list_view,
@@ -488,8 +488,8 @@ impl FilmstripPane {
     fn build_ui(&self) {
         let imp = self.imp();
 
-        let header = libadwaita::HeaderBar::new();
-        header.set_show_end_title_buttons(false);
+        let header = gtk4::HeaderBar::new();
+        header.set_show_title_buttons(false);
 
         let sort_btn = gtk4::MenuButton::new();
         sort_btn.set_icon_name("pan-down-symbolic");
@@ -497,11 +497,10 @@ impl FilmstripPane {
         header.pack_end(&sort_btn);
         *imp.sort_btn.borrow_mut() = Some(sort_btn.clone());
         *imp.header_bar.borrow_mut() = Some(header.clone());
-        imp.toolbar_view.add_top_bar(&header);
+        imp.toolbar_view.append(&header);
         // Under the filmstrip, never under the viewer, so the canvas keeps
         // its size when a selection starts (D58).
         let strip = SelectionStrip::new(self);
-        imp.toolbar_view.add_bottom_bar(&strip.root);
         *imp.selection_strip.borrow_mut() = Some(strip);
 
         let group = gio::SimpleActionGroup::new();
@@ -638,6 +637,9 @@ impl FilmstripPane {
         menu.append_section(None, &direction_section);
 
         sort_btn.set_menu_model(Some(&menu));
+        if let Some(popover) = sort_btn.popover() {
+            popover.set_has_arrow(false);
+        }
 
         let factory = gtk4::SignalListItemFactory::new();
 
@@ -712,7 +714,7 @@ impl FilmstripPane {
             // (registered on FilmstripPane in setup_context_menu_actions, which walks
             // the widget hierarchy and finds it from the popover's parent chain).
             let popover = gtk4::PopoverMenu::from_model(None::<&gio::Menu>);
-            popover.set_has_arrow(true);
+            popover.set_has_arrow(false);
             popover.set_autohide(true);
             popover.set_position(gtk4::PositionType::Bottom);
             popover.set_parent(&item_box);
@@ -1008,8 +1010,12 @@ impl FilmstripPane {
             .add_named(&imp.empty_view.root, Some("empty"));
         imp.empty_view.show(&imp.empty_state.borrow());
 
+        imp.root_box.set_vexpand(true);
         imp.root_box.append(&imp.content_stack);
-        imp.toolbar_view.set_content(Some(&imp.root_box));
+        imp.toolbar_view.append(&imp.root_box);
+        if let Some(strip) = imp.selection_strip.borrow().as_ref() {
+            imp.toolbar_view.append(&strip.root);
+        }
         imp.toolbar_view.set_parent(self);
 
         // Leading- + trailing-edge throttle for scroll-driven scheduling:
@@ -2191,11 +2197,7 @@ impl FilmstripPane {
     /// combined Sort and Filter control, whose filters add search chips.
     pub fn take_header_buttons(
         &self,
-    ) -> Option<(
-        libadwaita::HeaderBar,
-        gio::MenuModel,
-        gio::SimpleActionGroup,
-    )> {
+    ) -> Option<(gtk4::HeaderBar, gio::MenuModel, gio::SimpleActionGroup)> {
         let imp = self.imp();
         let header = imp.header_bar.borrow().clone()?;
         let sort = imp.sort_btn.borrow().clone()?;
@@ -2513,7 +2515,7 @@ impl EmptyState {
 }
 
 /// The empty state's widgets: one calm monospace line and a dim caption,
-/// near the top of the column (plain GTK4; replaces `AdwStatusPage`).
+/// near the top of the column (plain GTK4).
 pub struct EmptyView {
     pub root: gtk4::Box,
     title: gtk4::Label,

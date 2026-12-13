@@ -151,43 +151,38 @@ impl SharprWindow {
                 if let Some(popover) = popover_weak.upgrade() {
                     popover.popdown();
                 }
-                let new_dialog = libadwaita::AlertDialog::new(Some("New Bucket"), None);
-                new_dialog.add_css_class("sharpr-sheet");
-                new_dialog.add_response("cancel", "Cancel");
-                new_dialog.add_response("create", "Create");
-                new_dialog.set_default_response(Some("create"));
-                new_dialog.set_close_response("cancel");
-                new_dialog
-                    .set_response_appearance("create", libadwaita::ResponseAppearance::Suggested);
+                let (root, eb) = crate::ui::sheets::card(&win2, "New Bucket", 380);
                 let entry = gtk4::Entry::new();
                 entry.set_placeholder_text(Some("Bucket name"));
-                let eb = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-                eb.set_margin_top(6);
+                entry.set_activates_default(true);
                 eb.append(&entry);
-                new_dialog.set_extra_child(Some(&eb));
+
+                let (footer, _, create_btn) = crate::ui::sheets::footer(
+                    &win2,
+                    "Cancel",
+                    Some(("Create", crate::ui::sheets::Tone::Suggested)),
+                );
+                let create_btn = create_btn.expect("primary button");
+                root.append(&footer);
+
                 let paths_cc = paths_c.clone();
                 let window_weak = win2.downgrade();
-                let create_collection = Rc::new(move |name: String| {
-                    if let Some(window) = window_weak.upgrade() {
-                        window.create_collection_with_paths(name, Vec::new(), paths_cc.clone());
-                    }
-                });
                 let entry_c = entry.clone();
-                let create_c = create_collection.clone();
-                new_dialog.connect_response(None, move |_, response| {
-                    if response == "create" {
-                        create_c(entry_c.text().to_string());
+                create_btn.connect_clicked(move |_| {
+                    if let Some(window) = window_weak.upgrade() {
+                        window.close_sheet();
+                        window.create_collection_with_paths(
+                            entry_c.text().to_string(),
+                            Vec::new(),
+                            paths_cc.clone(),
+                        );
                     }
                 });
-                let new_dialog_weak = new_dialog.downgrade();
-                entry.connect_activate(move |entry| {
-                    create_collection(entry.text().to_string());
-                    if let Some(dialog) = new_dialog_weak.upgrade() {
-                        dialog.close();
-                    }
-                });
-                new_dialog.present(Some(&win2));
-                entry.grab_focus();
+                let mut sheet =
+                    crate::ui::sheet_host::Sheet::new("new-bucket-with-paths", "New Bucket", &root);
+                sheet.initial_focus = Some(entry.clone().upcast());
+                sheet.default_button = Some(create_btn);
+                win2.present_sheet(sheet);
                 return;
             }
             // A bucket row only toggles its tick.
@@ -494,67 +489,65 @@ impl SharprWindow {
             rows.len(),
             backups.display()
         );
-        let dialog = libadwaita::AlertDialog::new(Some("Remove Old Automatic Tags?"), Some(&body));
-        dialog.add_response("cancel", "Cancel");
-        dialog.add_response("remove", "Remove");
-        dialog.set_response_appearance("remove", libadwaita::ResponseAppearance::Destructive);
-        dialog.set_default_response(Some("cancel"));
-        dialog.set_close_response("cancel");
         let weak = self.downgrade();
-        dialog.connect_response(None, move |_, response| {
-            if response != "remove" {
-                return;
-            }
-            let (tx, rx) = async_channel::bounded(1);
-            let rows = rows.clone();
-            let tags = tags.clone();
-            let backups = backups.clone();
-            std::thread::spawn(move || {
-                let result = (|| -> Result<(usize, PathBuf), String> {
-                    std::fs::create_dir_all(&backups).map_err(|e| e.to_string())?;
-                    let stamp = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or_default();
-                    let backup =
-                        backups.join(format!("tags-before-automatic-cleanup-{stamp}.sqlite3"));
-                    tags.backup_to(&backup)?;
-                    let removed = tags.delete_rows(&rows)?;
-                    Ok((removed, backup))
-                })();
-                let _ = tx.send_blocking(result);
-            });
-            let weak = weak.clone();
-            glib::MainContext::default().spawn_local(async move {
-                let Ok(result) = rx.recv().await else { return };
-                let Some(win) = weak.upgrade() else { return };
-                match result {
-                    Ok((removed, backup)) => {
-                        crate::bench_event!(
-                            "tags.automatic_cleanup",
-                            serde_json::json!({
-                                "removed": removed,
-                                "backup": backup.display().to_string(),
-                            })
-                        );
-                        win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
-                            "Removed {removed} automatic tags; a backup was saved first"
-                        )));
-                        win.tags_changed();
+        crate::ui::sheets::push_confirm(
+            self,
+            "confirm-remove-auto-tags",
+            "Remove Old Automatic Tags?",
+            &body,
+            "Cancel",
+            Some(("Remove", crate::ui::sheets::Tone::Destructive)),
+            move || {
+                let (tx, rx) = async_channel::bounded(1);
+                let rows = rows.clone();
+                let tags = tags.clone();
+                let backups = backups.clone();
+                std::thread::spawn(move || {
+                    let result = (|| -> Result<(usize, PathBuf), String> {
+                        std::fs::create_dir_all(&backups).map_err(|e| e.to_string())?;
+                        let stamp = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or_default();
+                        let backup =
+                            backups.join(format!("tags-before-automatic-cleanup-{stamp}.sqlite3"));
+                        tags.backup_to(&backup)?;
+                        let removed = tags.delete_rows(&rows)?;
+                        Ok((removed, backup))
+                    })();
+                    let _ = tx.send_blocking(result);
+                });
+                let weak = weak.clone();
+                glib::MainContext::default().spawn_local(async move {
+                    let Ok(result) = rx.recv().await else { return };
+                    let Some(win) = weak.upgrade() else { return };
+                    match result {
+                        Ok((removed, backup)) => {
+                            crate::bench_event!(
+                                "tags.automatic_cleanup",
+                                serde_json::json!({
+                                    "removed": removed,
+                                    "backup": backup.display().to_string(),
+                                })
+                            );
+                            win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
+                                "Removed {removed} automatic tags; a backup was saved first"
+                            )));
+                            win.tags_changed();
+                        }
+                        Err(error) => {
+                            crate::bench_error!(
+                                "tags.automatic_cleanup.fail",
+                                serde_json::json!({"error": error})
+                            );
+                            win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
+                                "Nothing was removed: {error}"
+                            )));
+                        }
                     }
-                    Err(error) => {
-                        crate::bench_error!(
-                            "tags.automatic_cleanup.fail",
-                            serde_json::json!({"error": error})
-                        );
-                        win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
-                            "Nothing was removed: {error}"
-                        )));
-                    }
-                }
-            });
-        });
-        dialog.present(Some(self));
+                });
+            },
+        );
     }
 
     /// Looks for manual tags no bucket uses and offers them as buckets
@@ -633,75 +626,89 @@ impl SharprWindow {
     }
 
     fn present_tag_offers(&self, offers: Vec<crate::buckets::TagOffer>) {
-        let dialog = libadwaita::AlertDialog::new(
-            Some("Turn Tags into Buckets"),
-            Some(
-                "Tags are retired. Pick the tags to keep as buckets: each becomes a bucket \
-                 with the same images. The tags themselves are kept, unused.",
-            ),
-        );
-        dialog.add_response("cancel", "Not Now");
-        dialog.add_response("create", "Create Buckets");
-        dialog.set_response_appearance("create", libadwaita::ResponseAppearance::Suggested);
-        dialog.set_response_enabled("create", false);
-        dialog.set_default_response(Some("create"));
-        dialog.set_close_response("cancel");
+        let (root, content) = crate::ui::sheets::card(self, "Turn Tags into Buckets", 460);
+        let desc = gtk4::Label::new(Some(
+            "Tags are retired. Pick the tags to keep as buckets: each becomes a bucket \
+             with the same images. The tags themselves are kept, unused.",
+        ));
+        desc.add_css_class("sharpr-group-desc");
+        desc.set_xalign(0.0);
+        desc.set_wrap(true);
+        desc.set_wrap_mode(pango::WrapMode::WordChar);
+        content.append(&desc);
 
-        let list = gtk4::ListBox::new();
-        list.set_selection_mode(gtk4::SelectionMode::None);
-        list.add_css_class("boxed-list");
+        let list = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        list.add_css_class("sharpr-group-box");
         let checks: Rc<Vec<(String, gtk4::CheckButton)>> = Rc::new(
             offers
                 .iter()
                 .map(|offer| {
-                    let row = libadwaita::ActionRow::new();
-                    row.set_title(&offer.tag);
-                    row.set_subtitle(&format!(
+                    let sub = format!(
                         "{} {}",
                         offer.images,
                         if offer.images == 1 { "image" } else { "images" }
-                    ));
+                    );
+                    let row = crate::ui::sheets::Row::new(&offer.tag, Some(&sub));
                     let check = gtk4::CheckButton::new();
                     check.set_valign(gtk4::Align::Center);
                     row.add_prefix(&check);
-                    row.set_activatable_widget(Some(&check));
-                    list.append(&row);
+                    let click = gtk4::GestureClick::new();
+                    let check_c = check.clone();
+                    click.connect_released(move |_, _, _, _| {
+                        check_c.set_active(!check_c.is_active());
+                    });
+                    row.root.add_controller(click);
+                    list.append(&row.root);
                     (offer.tag.clone(), check)
                 })
                 .collect(),
         );
-        for (_, check) in checks.iter() {
-            let dialog = dialog.downgrade();
-            let all = Rc::downgrade(&checks);
-            check.connect_toggled(move |_| {
-                let (Some(dialog), Some(all)) = (dialog.upgrade(), all.upgrade()) else {
-                    return;
-                };
-                dialog.set_response_enabled("create", all.iter().any(|(_, c)| c.is_active()));
-            });
-        }
+
         let scroller = gtk4::ScrolledWindow::new();
         scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
         scroller.set_propagate_natural_height(true);
-        scroller.set_max_content_height(360);
+        scroller.set_max_content_height(320);
         scroller.set_child(Some(&list));
-        dialog.set_extra_child(Some(&scroller));
+        content.append(&scroller);
 
-        let weak = self.downgrade();
-        dialog.connect_response(None, move |_, response| {
-            if response != "create" {
-                return;
-            }
-            let chosen: Vec<String> = checks
-                .iter()
-                .filter(|(_, check)| check.is_active())
-                .map(|(tag, _)| tag.clone())
-                .collect();
-            if let Some(win) = weak.upgrade() {
-                win.create_buckets_from_tags(chosen);
-            }
-        });
-        dialog.present(Some(self));
+        let (footer, _, create) = crate::ui::sheets::footer(
+            self,
+            "Not Now",
+            Some(("Create Buckets", crate::ui::sheets::Tone::Suggested)),
+        );
+        let create = create.expect("primary button");
+        create.set_sensitive(false);
+        root.append(&footer);
+
+        for (_, check) in checks.iter() {
+            let create = create.downgrade();
+            let all = Rc::downgrade(&checks);
+            check.connect_toggled(move |_| {
+                let (Some(create), Some(all)) = (create.upgrade(), all.upgrade()) else {
+                    return;
+                };
+                create.set_sensitive(all.iter().any(|(_, c)| c.is_active()));
+            });
+        }
+        {
+            let weak = self.downgrade();
+            create.connect_clicked(move |_| {
+                let chosen: Vec<String> = checks
+                    .iter()
+                    .filter(|(_, check)| check.is_active())
+                    .map(|(tag, _)| tag.clone())
+                    .collect();
+                if let Some(win) = weak.upgrade() {
+                    win.close_sheet();
+                    win.create_buckets_from_tags(chosen);
+                }
+            });
+        }
+
+        let mut sheet =
+            crate::ui::sheet_host::Sheet::new("tag-offers", "Turn Tags into Buckets", &root);
+        sheet.default_button = Some(create);
+        self.present_sheet(sheet);
     }
 
     fn create_buckets_from_tags(&self, chosen: Vec<String>) {

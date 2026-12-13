@@ -46,8 +46,8 @@ impl SharprWindow {
         self.browse_live()
             || (!file_actions_blocked(self.upcast_ref())
                 && self
-                    .visible_dialog()
-                    .is_some_and(|dialog| dialog.is::<libadwaita::PreferencesDialog>()))
+                    .sheet_host()
+                    .is_some_and(|host| host.name() == Some(crate::ui::preferences::NAME)))
     }
 
     /// A folder chooser action whose choice is checked on a worker and then

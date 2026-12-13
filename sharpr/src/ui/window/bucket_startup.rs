@@ -24,14 +24,14 @@ impl SharprWindow {
             .borrow()
             .clone()
             .expect("startup runs after the content stack is built");
-        let status = libadwaita::StatusPage::builder()
-            .title("Preparing library…")
-            .description("Checking buckets and Workbenches. Your images stay unchanged.")
-            .build();
         let spinner = gtk4::Spinner::new();
         spinner.start();
-        spinner.set_halign(gtk4::Align::Center);
-        status.set_child(Some(&spinner));
+        spinner.set_size_request(24, 24);
+        let (status, _, _) = crate::ui::sheets::status_panel(
+            "Preparing library…",
+            Some("Checking buckets and Workbenches. Your images stay unchanged."),
+            Some(&spinner),
+        );
         stack.add_named(&status, Some("initializing"));
         stack.set_visible_child_name("initializing");
         if let Some(sidebar) = self.imp().sidebar.borrow().as_ref() {

@@ -2,14 +2,11 @@ use gdk4::prelude::*;
 use gtk4::gio;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
-use libadwaita as adw;
-use libadwaita::prelude::*;
-use libadwaita::subclass::prelude::*;
 
 use crate::ui::window::SharprWindow;
 
 /// `Cargo.toml` is the one version source; the metainfo test checks it.
-const APP_DISPLAY_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const APP_DISPLAY_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // ---------------------------------------------------------------------------
 // GObject subclass boilerplate
@@ -27,7 +24,7 @@ mod imp {
     impl ObjectSubclass for SharprApplication {
         const NAME: &'static str = "SharprApplication";
         type Type = super::SharprApplication;
-        type ParentType = libadwaita::Application;
+        type ParentType = gtk4::Application;
     }
 
     impl ObjectImpl for SharprApplication {}
@@ -72,7 +69,7 @@ mod imp {
                     }
                 }
             }
-            let window = SharprWindow::new(app.upcast_ref::<libadwaita::Application>());
+            let window = SharprWindow::new(app.upcast_ref::<gtk4::Application>());
             window.present();
             #[cfg(feature = "bench-script")]
             crate::ui::window::bench_script::start(&window);
@@ -96,46 +93,15 @@ mod imp {
                     let Some(app) = app_weak.upgrade() else {
                         return;
                     };
-                    // Re-ensure icon theme has the resource path registered on
-                    // the active display before the dialog resolves the icon.
                     if let Some(display) = gdk4::Display::default() {
                         gtk4::IconTheme::for_display(&display)
                             .add_resource_path("/io/github/hebbihebb/Sharpr");
                     }
-                    let dialog = adw::AboutDialog::new();
-                    dialog.set_application_name("Sharpr");
-                    dialog.set_application_icon("io.github.hebbihebb.Sharpr");
-                    dialog.set_developer_name("Sharpr Contributors");
-                    dialog.set_version(APP_DISPLAY_VERSION);
-                    dialog.set_license_type(gtk4::License::Gpl30Only);
-                    dialog.set_copyright("© 2026 Sharpr Contributors");
-                    dialog.add_legal_section(
-                        "JetBrains Mono",
-                        Some("Copyright 2020 The JetBrains Mono Project Authors"),
-                        gtk4::License::Custom,
-                        Some(&glib::markup_escape_text(include_str!(
-                            "../data/fonts/OFL.txt"
-                        ))),
-                    );
-                    dialog.set_website("https://github.com/hebbihebb/Sharpr");
-                    dialog.set_issue_url("https://github.com/hebbihebb/Sharpr/issues");
-                    dialog.add_credit_section(
-                        Some("Built with"),
-                        &[
-                            "GTK4 — https://gtk.org",
-                            "Libadwaita — https://gnome.pages.gitlab.gnome.org/libadwaita",
-                            "Rust — https://rust-lang.org",
-                        ],
-                    );
-                    dialog.add_credit_section(
-                        Some("Libraries"),
-                        &[
-                            "image-rs — Image decoding",
-                            "SQLite + rusqlite — Tag storage",
-                        ],
-                    );
-                    if let Some(win) = app.active_window() {
-                        dialog.present(Some(&win));
+                    if let Some(win) = app
+                        .active_window()
+                        .and_then(|w| w.downcast::<SharprWindow>().ok())
+                    {
+                        crate::ui::help_window::show_about(&win);
                     }
                 });
             }
@@ -144,7 +110,6 @@ mod imp {
     }
 
     impl GtkApplicationImpl for SharprApplication {}
-    impl AdwApplicationImpl for SharprApplication {}
 }
 
 // ---------------------------------------------------------------------------
@@ -153,7 +118,7 @@ mod imp {
 
 glib::wrapper! {
     pub struct SharprApplication(ObjectSubclass<imp::SharprApplication>)
-        @extends libadwaita::Application, gtk4::Application, gio::Application,
+        @extends gtk4::Application, gio::Application,
         @implements gio::ActionGroup, gio::ActionMap;
 }
 

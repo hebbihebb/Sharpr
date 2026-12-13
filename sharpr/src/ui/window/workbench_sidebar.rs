@@ -556,6 +556,7 @@ impl SharprWindow {
                 &workbench.folder.path.to_string_lossy().to_variant(),
             );
             let popover = gtk4::PopoverMenu::from_model(Some(&menu));
+            popover.set_has_arrow(false);
             popover.set_parent(&row);
             popover.set_position(gtk4::PositionType::Right);
             unsafe {
@@ -1318,37 +1319,8 @@ impl WorkSheet {
         };
         let mut sheet = crate::ui::sheet_host::Sheet::new(self.name, &self.title, &self.body);
         sheet.initial_focus = focus.cloned();
-        let pressed = default.downgrade();
-        sheet.on_key = Some(Rc::new(move |key, modifiers| {
-            let enter = matches!(
-                key,
-                gdk4::Key::Return | gdk4::Key::KP_Enter | gdk4::Key::ISO_Enter
-            );
-            let plain = !modifiers.intersects(
-                gdk4::ModifierType::CONTROL_MASK
-                    | gdk4::ModifierType::ALT_MASK
-                    | gdk4::ModifierType::SHIFT_MASK,
-            );
-            match pressed.upgrade() {
-                Some(button) if enter && plain => {
-                    if button.is_sensitive() {
-                        button.emit_clicked();
-                    }
-                    glib::Propagation::Stop
-                }
-                _ => glib::Propagation::Proceed,
-            }
-        }));
-        // An entry's Enter activates the window's default widget.
-        let previous = window.default_widget().map(|widget| widget.downgrade());
-        let weak = window.downgrade();
-        sheet.on_closed = Some(Box::new(move || {
-            if let Some(window) = weak.upgrade() {
-                window.set_default_widget(previous.and_then(|w| w.upgrade()).as_ref());
-            }
-        }));
+        sheet.default_button = Some(default.clone());
         window.present_sheet(sheet);
-        window.set_default_widget(Some(default));
     }
 }
 
@@ -1359,44 +1331,16 @@ pub(super) fn sheet(
     name: &'static str,
     title: &str,
 ) -> (WorkSheet, gtk4::Box, gtk4::Box) {
-    let body = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    let (body, content) = crate::ui::sheets::card(parent, title, 420);
     body.add_css_class("sharpr-work-sheet");
-    body.set_width_request(420);
-    // The Keys Sheet's bar: a dim word naming the form, Close Esc last.
-    let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    bar.add_css_class("sharpr-sheet-bar");
-    let heading = crate::ui::look::mode_word(&title.to_uppercase());
-    heading.set_xalign(0.0);
-    heading.set_hexpand(true);
-    bar.append(&heading);
-    let close = crate::ui::look::key_button("Close", &crate::ui::keys::cap("Escape"));
-    close.set_valign(gtk4::Align::Center);
-    close.set_tooltip_text(Some("Cancel (Esc)"));
-    bar.append(&close);
-    body.append(&bar);
-    let column = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    column.set_margin_top(12);
-    column.set_margin_bottom(12);
-    column.set_margin_start(12);
-    column.set_margin_end(12);
-    let content = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    let buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    buttons.set_halign(gtk4::Align::End);
-    let cancel = gtk4::Button::with_label("Cancel");
-    buttons.append(&cancel);
-    column.append(&content);
-    column.append(&buttons);
-    body.append(&column);
+    let (buttons, _, _) = crate::ui::sheets::footer(parent, "Cancel", None);
+    body.append(&buttons);
     let sheet = WorkSheet {
         window: parent.downgrade(),
         body,
         name,
         title: title.to_string(),
     };
-    for button in [&cancel, &close] {
-        let sheet = sheet.clone();
-        button.connect_clicked(move |_| sheet.close());
-    }
     (sheet, content, buttons)
 }
 

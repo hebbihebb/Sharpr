@@ -1,11 +1,11 @@
-//! The in-window modal sheet (D58): a dim backdrop over the whole window and
-//! one centred `.sharpr-sheet` card. While a sheet is open the window's
-//! content takes no pointer or focus, Tab stays inside the card, keys meant
-//! for the window behind it stop at the card, Escape closes it, and closing
-//! gives the focus back to whatever had it before (or a fallback).
+//! The in-window modal sheet host (D46, D58): a dim backdrop over the whole
+//! window and one centred `.sharpr-sheet` card (with stacking for confirmation
+//! prompts over an open sheet such as Find Copies or Library Overview).
 //!
-//! Users: the Keys Sheet and the Work sheets (Send to Work, its subfolder
-//! form, Send Home, Which Workbench?). Plain GTK4, no Libadwaita (D46).
+//! While any sheet is open the window's content takes no pointer or focus,
+//! Tab stays inside the top card, keys meant for the window behind stop at
+//! the card, Escape closes the top sheet, and closing restores focus to the
+//! control that opened it (or a fallback).
 use gtk4::{gdk, glib, prelude::*};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -27,6 +27,8 @@ pub struct Sheet {
     pub on_key: Option<KeyHandler>,
     /// Runs once the sheet has closed and the focus is back.
     pub on_closed: Option<Box<dyn FnOnce()>>,
+    /// Activated by plain Enter and registered as the window default widget.
+    pub default_button: Option<gtk4::Button>,
     /// A click on the backdrop closes the sheet.
     pub close_on_backdrop: bool,
 }
@@ -40,6 +42,7 @@ impl Sheet {
             initial_focus: None,
             on_key: None,
             on_closed: None,
+            default_button: None,
             close_on_backdrop: false,
         }
     }
@@ -50,6 +53,7 @@ struct Open {
     card: gtk4::Box,
     restore: Option<glib::WeakRef<gtk4::Widget>>,
     initial: Option<glib::WeakRef<gtk4::Widget>>,
+    default_button: Option<glib::WeakRef<gtk4::Button>>,
     on_key: Option<KeyHandler>,
     on_closed: Option<Box<dyn FnOnce()>>,
     close_on_backdrop: bool,
@@ -60,15 +64,15 @@ pub struct SheetHost {
     backdrop: gtk4::Box,
     content: gtk4::Widget,
     window: glib::WeakRef<gtk4::Window>,
-    open: RefCell<Option<Open>>,
-    /// Pulls a stray focus back into the card on idle, once.
+    stack: RefCell<Vec<Open>>,
+    /// Pulls a stray focus back into the top card on idle, once.
     reclaim_queued: Cell<bool>,
     fallback_focus: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 impl SheetHost {
     /// A host for `window` that fences off `content` (the window's main
-    /// content) while a sheet is open. Add `widget()` as an overlay above
+    /// content) while any sheet is open. Add `widget()` as an overlay above
     /// `content`.
     pub fn new(window: &impl IsA<gtk4::Window>, content: &impl IsA<gtk4::Widget>) -> Rc<Self> {
         let backdrop = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
@@ -81,7 +85,7 @@ impl SheetHost {
             backdrop,
             content: content.clone().upcast(),
             window: window.upcast_ref::<gtk4::Window>().downgrade(),
-            open: RefCell::new(None),
+            stack: RefCell::new(Vec::new()),
             reclaim_queued: Cell::new(false),
             fallback_focus: RefCell::new(None),
         });
@@ -107,9 +111,9 @@ impl SheetHost {
                 if on_backdrop {
                     gesture.set_state(gtk4::EventSequenceState::Claimed);
                     let close = host
-                        .open
+                        .stack
                         .borrow()
-                        .as_ref()
+                        .last()
                         .is_some_and(|open| open.close_on_backdrop);
                     if close {
                         host.close();
@@ -141,32 +145,20 @@ impl SheetHost {
     }
 
     pub fn is_open(&self) -> bool {
-        self.open.borrow().is_some()
+        !self.stack.borrow().is_empty()
     }
 
-    /// The open sheet's name.
+    /// The top open sheet's name.
     pub fn name(&self) -> Option<&'static str> {
-        self.open.borrow().as_ref().map(|open| open.name)
+        self.stack.borrow().last().map(|open| open.name)
     }
 
-    /// The open sheet's card.
+    /// The top open sheet's card.
     pub fn card(&self) -> Option<gtk4::Box> {
-        self.open.borrow().as_ref().map(|open| open.card.clone())
+        self.stack.borrow().last().map(|open| open.card.clone())
     }
 
-    /// Shows `sheet`, replacing any open one (whose focus target is kept,
-    /// so closing still returns to where the user started).
-    pub fn present(&self, sheet: Sheet) {
-        let window = self.window.upgrade();
-        let mut restore = window
-            .as_ref()
-            .and_then(gtk4::prelude::GtkWindowExt::focus)
-            .filter(|focus| !focus.is_ancestor(&self.backdrop))
-            .map(|focus| focus.downgrade());
-        if let Some(previous) = self.open.take() {
-            self.backdrop.remove(&previous.card);
-            restore = restore.or(previous.restore);
-        }
+    fn build_card(&self, sheet: &Sheet) -> gtk4::Box {
         let card: gtk4::Box = glib::Object::builder()
             .property("orientation", gtk4::Orientation::Vertical)
             .property("accessible-role", gtk4::AccessibleRole::Dialog)
@@ -176,17 +168,15 @@ impl SheetHost {
         card.set_halign(gtk4::Align::Center);
         card.set_valign(gtk4::Align::Center);
         card.set_vexpand(true);
-        card.set_margin_top(24);
-        card.set_margin_bottom(24);
-        card.set_margin_start(24);
-        card.set_margin_end(24);
+        card.set_margin_top(20);
+        card.set_margin_bottom(20);
+        card.set_margin_start(20);
+        card.set_margin_end(20);
         card.update_property(&[
             gtk4::accessible::Property::Label(&sheet.title),
             gtk4::accessible::Property::Modal(true),
         ]);
         card.append(&sheet.child);
-        // A resize across a breakpoint briefly unmaps the window content and
-        // GTK drops the focus; take it back into the card once it shows again.
         let weak = self.me.clone();
         card.connect_map(move |card| {
             let Some(host) = weak.upgrade() else { return };
@@ -200,38 +190,117 @@ impl SheetHost {
                 host.focus_card();
             }
         });
+        card
+    }
+
+    fn attach_sheet(&self, sheet: Sheet, restore: Option<glib::WeakRef<gtk4::Widget>>) {
+        let card = self.build_card(&sheet);
         self.backdrop.append(&card);
-        *self.open.borrow_mut() = Some(Open {
+        let default_button = sheet.default_button.as_ref().map(|b| b.downgrade());
+        self.stack.borrow_mut().push(Open {
             name: sheet.name,
-            card: card.clone(),
+            card,
             restore,
             initial: sheet.initial_focus.as_ref().map(|w| w.downgrade()),
+            default_button,
             on_key: sheet.on_key,
             on_closed: sheet.on_closed,
             close_on_backdrop: sheet.close_on_backdrop,
         });
+        if let (Some(window), Some(btn)) = (self.window.upgrade(), sheet.default_button) {
+            window.set_default_widget(Some(&btn));
+        }
         self.backdrop.set_visible(true);
         self.focus_card();
-        // Fence off the content only once the focus is inside the card.
+    }
+
+    /// Shows `sheet`, replacing any open sheets (preserving the original
+    /// opener focus target so closing returns where the user started).
+    pub fn present(&self, sheet: Sheet) {
+        let window = self.window.upgrade();
+        let mut restore = window
+            .as_ref()
+            .and_then(gtk4::prelude::GtkWindowExt::focus)
+            .filter(|focus| !focus.is_ancestor(&self.backdrop))
+            .map(|focus| focus.downgrade());
+        let replaced: Vec<Open> = self.stack.borrow_mut().drain(..).collect();
+        if let Some(window) = window.as_ref() {
+            window.set_default_widget(None::<&gtk4::Widget>);
+        }
+        for previous in replaced {
+            self.backdrop.remove(&previous.card);
+            restore = restore.or(previous.restore);
+            if let Some(closed) = previous.on_closed {
+                closed();
+            }
+        }
+        self.attach_sheet(sheet, restore);
         self.content.set_can_target(false);
         self.content.set_can_focus(false);
     }
 
-    /// Closes the open sheet and gives the focus back.
+    /// Pushes `sheet` above any currently open sheet (for confirmation alerts
+    /// over Find Copies or Library Overview). Closing returns to the previous
+    /// sheet with its focus restored.
+    pub fn push(&self, sheet: Sheet) {
+        if !self.is_open() {
+            self.present(sheet);
+            return;
+        }
+        let window = self.window.upgrade();
+        let restore = window
+            .as_ref()
+            .and_then(gtk4::prelude::GtkWindowExt::focus)
+            .map(|focus| focus.downgrade());
+        if let Some(window) = window.as_ref() {
+            window.set_default_widget(None::<&gtk4::Widget>);
+        }
+        if let Some(prev) = self.stack.borrow().last() {
+            prev.card.set_visible(false);
+        }
+        self.attach_sheet(sheet, restore);
+    }
+
+    /// Closes the top sheet and restores focus to the previous sheet or opener.
     pub fn close(&self) {
-        let Some(open) = self.open.take() else { return };
+        let Some(open) = self.stack.borrow_mut().pop() else {
+            return;
+        };
+        if let Some(window) = self.window.upgrade() {
+            window.set_default_widget(None::<&gtk4::Widget>);
+        }
         self.backdrop.remove(&open.card);
-        self.backdrop.set_visible(false);
-        self.content.set_can_target(true);
-        self.content.set_can_focus(true);
-        let restored = open
-            .restore
-            .and_then(|weak| weak.upgrade())
-            .filter(|widget| widget.is_mapped() && widget.is_sensitive())
-            .is_some_and(|widget| widget.grab_focus());
-        if !restored {
-            if let Some(fallback) = self.fallback_focus.borrow().as_ref() {
-                fallback();
+        if let Some(prev) = self.stack.borrow().last() {
+            prev.card.set_visible(true);
+            if let (Some(window), Some(btn)) = (
+                self.window.upgrade(),
+                prev.default_button.as_ref().and_then(|w| w.upgrade()),
+            ) {
+                window.set_default_widget(Some(&btn));
+            }
+            let restored = open
+                .restore
+                .and_then(|weak| weak.upgrade())
+                .filter(|widget| {
+                    widget.is_mapped() && widget.is_sensitive() && widget.is_ancestor(&prev.card)
+                })
+                .is_some_and(|widget| widget.grab_focus());
+            if !restored {
+                self.focus_card();
+            }
+        } else {
+            self.backdrop.set_visible(false);
+            self.content.set_can_target(true);
+            self.content.set_can_focus(true);
+            let restored = open
+                .restore
+                .and_then(|weak| weak.upgrade())
+                .filter(|widget| widget.is_mapped() && widget.is_sensitive())
+                .is_some_and(|widget| widget.grab_focus());
+            if !restored {
+                if let Some(fallback) = self.fallback_focus.borrow().as_ref() {
+                    fallback();
+                }
             }
         }
         if let Some(closed) = open.on_closed {
@@ -239,15 +308,52 @@ impl SheetHost {
         }
     }
 
-    /// The card's key handling: the sheet's own handler first, then Escape
+    /// Closes the top sheet only when its name matches `name`.
+    pub fn close_named(&self, name: &str) {
+        if self.name() == Some(name) {
+            self.close();
+        }
+    }
+
+    /// Closes every stacked sheet and restores focus to the original opener.
+    pub fn close_all(&self) {
+        while self.is_open() {
+            self.close();
+        }
+    }
+
+    /// The card's key handling: the top sheet's own handler first, then Escape
     /// closes. Keys that move the focus go on to the window; every other key
     /// stops here so the window's shortcuts never act behind the sheet.
     pub fn handle_key(&self, key: gdk::Key, modifiers: gdk::ModifierType) -> glib::Propagation {
-        let Some(on_key) = self.open.borrow().as_ref().map(|open| open.on_key.clone()) else {
+        let Some((on_key, default_button)) = self
+            .stack
+            .borrow()
+            .last()
+            .map(|open| (open.on_key.clone(), open.default_button.clone()))
+        else {
             return glib::Propagation::Proceed;
         };
         if let Some(on_key) = on_key {
             if on_key(key, modifiers) == glib::Propagation::Stop {
+                return glib::Propagation::Stop;
+            }
+        }
+        let plain = !modifiers.intersects(
+            gdk::ModifierType::CONTROL_MASK
+                | gdk::ModifierType::ALT_MASK
+                | gdk::ModifierType::SHIFT_MASK,
+        );
+        if plain
+            && matches!(
+                key,
+                gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter
+            )
+        {
+            if let Some(btn) = default_button.and_then(|w| w.upgrade()) {
+                if btn.is_sensitive() {
+                    btn.emit_clicked();
+                }
                 return glib::Propagation::Stop;
             }
         }
@@ -278,9 +384,9 @@ impl SheetHost {
 
     fn focus_card(&self) {
         let Some((card, initial)) = self
-            .open
+            .stack
             .borrow()
-            .as_ref()
+            .last()
             .map(|open| (open.card.clone(), open.initial.clone()))
         else {
             return;
@@ -294,8 +400,8 @@ impl SheetHost {
         }
     }
 
-    /// Focus moved outside the card (a pane refocusing itself on idle, say):
-    /// bring it back.
+    /// Focus moved outside the top card (a pane refocusing itself on idle,
+    /// say): bring it back.
     fn keep_focus_inside(&self) {
         let Some(card) = self.card() else { return };
         let Some(window) = self.window.upgrade() else {

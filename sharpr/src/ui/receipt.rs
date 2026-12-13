@@ -4,7 +4,7 @@
 //!
 //! `Sent 3 files to Work/Vestrahorn   Open Ctrl+⇧O   Undo Ctrl+Z   ·12s`
 //!
-//! It replaces Libadwaita's toasts. Only the newest live receipt shows; an
+//! Plain GTK4 receipt notice. Only the newest live receipt shows; an
 //! older one still live (a running export, say) comes back when it goes.
 //! Expired or dismissed receipts are gone: there is no job history, so
 //! Ctrl+Z in Browse only ever undoes what is on screen. Progress receipts

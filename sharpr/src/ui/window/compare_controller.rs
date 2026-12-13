@@ -37,8 +37,7 @@ impl SharprWindow {
     /// A dialog, an in-window sheet (D58) or a modal window is in front;
     /// every mode and shortcut gate checks this.
     pub(crate) fn has_modal_sheet(&self) -> bool {
-        self.visible_dialog().is_some()
-            || self.sheet_host().is_some_and(|host| host.is_open())
+        self.sheet_host().is_some_and(|host| host.is_open())
             || gtk4::Window::list_toplevels()
                 .into_iter()
                 .filter_map(|widget| widget.downcast::<gtk4::Window>().ok())

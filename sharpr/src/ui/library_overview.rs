@@ -1,18 +1,21 @@
 //! The Library Overview: how big the library is and what its indexes hold
 //! (`ROADMAP.md` Phase 5). Statistics are gathered on a worker when the
-//! window opens and every 30 seconds while it is open; the visual-search
-//! figures update every second.
+//! sheet opens and every 30 seconds while it stays open; the visual-search
+//! and real-detail figures update every second.
 
 use std::cell::Cell;
 use std::rc::Rc;
 
 use gtk4::glib;
 use gtk4::prelude::*;
-use libadwaita::prelude::*;
 
 use crate::library_overview::LibraryStats;
+use crate::ui::sheet_host::Sheet;
+use crate::ui::sheets::{self, bytes, Section, Tone};
 use crate::ui::window::SharprWindow;
 use crate::visual_search::index::{Coverage, Status};
+
+pub const NAME: &str = "library-overview";
 
 /// How often the open Overview counts again. Tests don't wait that long.
 const RECOUNT_SECONDS: u32 = if cfg!(test) { 1 } else { 30 };
@@ -28,17 +31,6 @@ pub fn count(n: usize) -> String {
         out.push(digit);
     }
     out
-}
-
-fn bytes(n: u64) -> String {
-    let n = n as f64;
-    if n >= 1e9 {
-        format!("{:.1} GB", n / 1e9)
-    } else if n >= 1e6 {
-        format!("{:.1} MB", n / 1e6)
-    } else {
-        format!("{:.0} KB", n / 1e3)
-    }
 }
 
 /// `754 s` → `about 13 minutes`.
@@ -57,21 +49,8 @@ fn images(n: usize) -> String {
     format!("{} {}", count(n), if n == 1 { "image" } else { "images" })
 }
 
-fn row(title: &str) -> libadwaita::ActionRow {
-    let row = libadwaita::ActionRow::new();
-    row.set_title(title);
-    row.set_subtitle("…");
-    row.set_subtitle_selectable(true);
-    row.add_css_class("property");
-    row
-}
-
 pub fn present(window: &SharprWindow) {
-    let dialog = libadwaita::PreferencesDialog::new();
-    dialog.set_title("Library Overview");
-    dialog.set_search_enabled(false);
-    let page = libadwaita::PreferencesPage::new();
-    dialog.add(&page);
+    let (root, body, _) = sheets::scrollable_sheet(window, "Library Overview", 580, 480);
 
     let (roots, disabled, library_id) = {
         let state = window.app_state();
@@ -83,79 +62,80 @@ pub fn present(window: &SharprWindow) {
         )
     };
 
-    let library = libadwaita::PreferencesGroup::new();
-    library.set_title("Library");
-    let roots_shown: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
-    let roots_shown = roots_shown.join("\n");
-    if !roots.is_empty() {
-        library.set_description(Some(&roots_shown));
-    }
-    let size_row = row("Images");
-    let formats_row = row("Formats");
-    let below_row = row("Below 4K");
-    let disabled_row = row("Disabled Folders");
-    for r in [&size_row, &formats_row, &below_row, &disabled_row] {
+    let roots_shown = roots
+        .iter()
+        .map(|r| r.display().to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let library = Section::new(
+        Some("Library"),
+        (!roots_shown.is_empty()).then_some(roots_shown.as_str()),
+        None::<&gtk4::Widget>,
+    );
+    let (size_box, size_val) = sheets::property_row("Images", None::<&gtk4::Widget>);
+    let (formats_box, formats_val) = sheets::property_row("Formats", None::<&gtk4::Widget>);
+    let (below_box, below_val) = sheets::property_row("Below 4K", None::<&gtk4::Widget>);
+    let (disabled_box, disabled_val) =
+        sheets::property_row("Disabled Folders", None::<&gtk4::Widget>);
+    for r in [&size_box, &formats_box, &below_box, &disabled_box] {
         library.add(r);
     }
-    page.add(&library);
+    body.append(&library.root);
 
-    let identity = libadwaita::PreferencesGroup::new();
-    identity.set_title("File Identity");
-    identity.set_description(Some(
-        "Fingerprints let buckets follow images that are moved or renamed outside Sharpr.",
-    ));
-    let fingerprint_row = row("Fingerprinted");
-    let copies_row = row("Exact Copies");
-    identity.add(&fingerprint_row);
-    identity.add(&copies_row);
-    page.add(&identity);
+    let identity = Section::new(
+        Some("File Identity"),
+        Some("Fingerprints let buckets follow images that are moved or renamed outside Sharpr."),
+        None::<&gtk4::Widget>,
+    );
+    let (fp_box, fp_val) = sheets::property_row("Fingerprinted", None::<&gtk4::Widget>);
+    let (copies_box, copies_val) = sheets::property_row("Exact Copies", None::<&gtk4::Widget>);
+    identity.add(&fp_box);
+    identity.add(&copies_box);
+    body.append(&identity.root);
 
-    let visual = libadwaita::PreferencesGroup::new();
-    visual.set_title("Visual Search");
-    let coverage_row = row("Indexed");
-    let activity_row = row("Indexing");
-    let model_row = row("Model");
-    model_row.set_subtitle(&format!(
-        "EmbeddingGemma 2 · {}",
-        crate::visual_search::files::model_dir().display()
-    ));
-    let open_button = gtk4::Button::with_label("Open Folder");
-    open_button.set_valign(gtk4::Align::Center);
+    let visual = Section::new(Some("Visual Search"), None, None::<&gtk4::Widget>);
+    let (cov_box, cov_val) = sheets::property_row("Indexed", None::<&gtk4::Widget>);
+    let (act_box, act_val) = sheets::property_row("Indexing", None::<&gtk4::Widget>);
+    let open_button = sheets::flat_btn("Open Folder", None);
     open_button.connect_clicked(|_| {
         let dir = crate::visual_search::files::model_dir();
-        // An empty folder is harmless and gives the user a place to put files.
         let _ = std::fs::create_dir_all(&dir);
         let uri = gio::File::for_path(&dir).uri();
         let _ = gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE);
     });
-    model_row.add_suffix(&open_button);
-    let file_row = row("Index File");
+    let (model_box, model_val) = sheets::property_row("Model", Some(&open_button));
+    model_val.set_text(&format!(
+        "EmbeddingGemma 2 · {}",
+        crate::visual_search::files::model_dir().display()
+    ));
+
     let rebuild_button = gtk4::Button::with_label("Rebuild…");
     rebuild_button.set_valign(gtk4::Align::Center);
     rebuild_button.add_css_class("destructive-action");
     {
         let window = window.downgrade();
-        let dialog = dialog.downgrade();
         rebuild_button.connect_clicked(move |_| {
-            if let (Some(window), Some(dialog)) = (window.upgrade(), dialog.upgrade()) {
-                confirm_rebuild(&window, &dialog);
+            if let Some(window) = window.upgrade() {
+                confirm_rebuild(&window);
             }
         });
     }
-    file_row.add_suffix(&rebuild_button);
-    for r in [&coverage_row, &activity_row, &model_row, &file_row] {
+    let (file_box, file_val) = sheets::property_row("Index File", Some(&rebuild_button));
+    for r in [&cov_box, &act_box, &model_box, &file_box] {
         visual.add(r);
     }
-    page.add(&visual);
+    body.append(&visual.root);
 
-    // Real detail (D48): how much of the library is measured, live.
-    let detail = libadwaita::PreferencesGroup::new();
-    detail.set_title("Real Detail");
-    let detail_row = row("Measured");
-    detail.add(&detail_row);
-    page.add(&detail);
+    let detail = Section::new(Some("Real Detail"), None, None::<&gtk4::Widget>);
+    let (detail_box, detail_val) = sheets::property_row("Measured", None::<&gtk4::Widget>);
+    detail.add(&detail_box);
+    body.append(&detail.root);
+
+    let alive = Rc::new(Cell::new(true));
+
     let refresh_detail = {
         let window = window.downgrade();
+        let detail_val = detail_val.clone();
         move || {
             let Some(window) = window.upgrade() else {
                 return;
@@ -175,14 +155,14 @@ pub fn present(window: &SharprWindow) {
                     text
                 }
             };
-            detail_row.set_subtitle(&text);
+            detail_val.set_text(&text);
         }
     };
     refresh_detail();
     {
-        let dialog = dialog.downgrade();
+        let alive = alive.clone();
         glib::timeout_add_seconds_local(1, move || {
-            if dialog.upgrade().is_none() {
+            if !alive.get() {
                 return glib::ControlFlow::Break;
             }
             refresh_detail();
@@ -190,28 +170,26 @@ pub fn present(window: &SharprWindow) {
         });
     }
 
-    let buckets = libadwaita::PreferencesGroup::new();
-    buckets.set_title("Buckets");
-    let buckets_row = row("Buckets");
-    let missing_row = row("Can't Be Found");
-    buckets.add(&buckets_row);
-    buckets.add(&missing_row);
-    page.add(&buckets);
+    let buckets = Section::new(Some("Buckets"), None, None::<&gtk4::Widget>);
+    let (buckets_box, buckets_val) = sheets::property_row("Buckets", None::<&gtk4::Widget>);
+    let (missing_box, missing_val) = sheets::property_row("Can't Be Found", None::<&gtk4::Widget>);
+    buckets.add(&buckets_box);
+    buckets.add(&missing_box);
+    body.append(&buckets.root);
 
-    // The rows a gathering fills, so an error can be shown in each.
-    let stats_rows = [
-        size_row.clone(),
-        formats_row.clone(),
-        below_row.clone(),
-        disabled_row.clone(),
-        fingerprint_row.clone(),
-        copies_row.clone(),
-        file_row.clone(),
-        buckets_row.clone(),
-        missing_row.clone(),
+    let stats_vals = [
+        size_val.clone(),
+        formats_val.clone(),
+        below_val.clone(),
+        disabled_val.clone(),
+        fp_val.clone(),
+        copies_val.clone(),
+        file_val.clone(),
+        buckets_val.clone(),
+        missing_val.clone(),
     ];
     let fill_stats = move |stats: &LibraryStats| {
-        size_row.set_subtitle(&format!(
+        size_val.set_text(&format!(
             "{} · {}",
             images(stats.images),
             bytes(stats.bytes)
@@ -221,7 +199,7 @@ pub fn present(window: &SharprWindow) {
             .iter()
             .map(|(format, n)| format!("{format} {}", count(*n)))
             .collect();
-        formats_row.set_subtitle(&if formats.is_empty() {
+        formats_val.set_text(&if formats.is_empty() {
             "None".into()
         } else {
             formats.join(" · ")
@@ -233,8 +211,8 @@ pub fn present(window: &SharprWindow) {
                 count(stats.size_unknown)
             ));
         }
-        below_row.set_subtitle(&below);
-        disabled_row.set_subtitle(&if stats.disabled.is_empty() {
+        below_val.set_text(&below);
+        disabled_val.set_text(&if stats.disabled.is_empty() {
             "None".into()
         } else {
             stats
@@ -250,12 +228,12 @@ pub fn present(window: &SharprWindow) {
                 .collect::<Vec<_>>()
                 .join(" · ")
         });
-        fingerprint_row.set_subtitle(&format!(
+        fp_val.set_text(&format!(
             "{} of {}",
             count(stats.fingerprinted),
             images(stats.images)
         ));
-        copies_row.set_subtitle(&if stats.copy_groups == 0 {
+        copies_val.set_text(&if stats.copy_groups == 0 {
             "None".into()
         } else {
             format!(
@@ -269,11 +247,11 @@ pub fn present(window: &SharprWindow) {
                 count(stats.extra_copies)
             )
         });
-        file_row.set_subtitle(&match stats.vector_file_bytes {
+        file_val.set_text(&match stats.vector_file_bytes {
             Some(n) => format!("{} · safe to delete; it rebuilds", bytes(n)),
             None => "Not created yet".into(),
         });
-        buckets_row.set_subtitle(&format!(
+        buckets_val.set_text(&format!(
             "{} {} · {} in them",
             count(stats.buckets),
             if stats.buckets == 1 {
@@ -283,7 +261,7 @@ pub fn present(window: &SharprWindow) {
             },
             images(stats.bucket_images)
         ));
-        missing_row.set_subtitle(&if stats.bucket_missing == 0 {
+        missing_val.set_text(&if stats.bucket_missing == 0 {
             "None".into()
         } else {
             format!(
@@ -293,14 +271,12 @@ pub fn present(window: &SharprWindow) {
         });
     };
 
-    // The figures are counted on a worker when the dialog opens and again
-    // every 30 seconds while it stays open, one count at a time; the
-    // library group says when they were taken.
+    let library = Rc::new(library);
     let index = window.app_state().borrow().library_index.clone();
     if let (false, Some(index)) = (roots.is_empty(), index) {
         let counting = Rc::new(Cell::new(false));
         let gather = {
-            let dialog = dialog.downgrade();
+            let alive = alive.clone();
             let library = library.clone();
             let fill_stats = Rc::new(fill_stats);
             move || {
@@ -324,11 +300,11 @@ pub fn present(window: &SharprWindow) {
                         &vector_file,
                     ));
                 });
-                let (dialog, library, fill_stats, stats_rows, roots_shown, counting) = (
-                    dialog.clone(),
+                let (alive, library, fill_stats, stats_vals, roots_shown, counting) = (
+                    alive.clone(),
                     library.clone(),
                     fill_stats.clone(),
-                    stats_rows.clone(),
+                    stats_vals.clone(),
                     roots_shown.clone(),
                     counting.clone(),
                 );
@@ -336,7 +312,7 @@ pub fn present(window: &SharprWindow) {
                     let result = rx.recv().await;
                     counting.set(false);
                     let Ok(result) = result else { return };
-                    if dialog.upgrade().is_none() {
+                    if !alive.get() {
                         return;
                     }
                     match result {
@@ -346,17 +322,17 @@ pub fn present(window: &SharprWindow) {
                                 .and_then(|now| now.format("%H:%M"))
                                 .map(|t| t.to_string())
                                 .unwrap_or_default();
-                            library.set_description(Some(&format!(
+                            library.set_description(&format!(
                                 "{roots_shown}\nCounted at {time}; counted again every 30 seconds"
-                            )));
+                            ));
                         }
                         Err(error) => {
                             crate::bench_warn!(
                                 "library_overview.fail",
                                 serde_json::json!({"error": error})
                             );
-                            for row in &stats_rows {
-                                row.set_subtitle(&format!("Couldn't be counted: {error}"));
+                            for val in &stats_vals {
+                                val.set_text(&format!("Couldn't be counted: {error}"));
                             }
                         }
                     }
@@ -364,9 +340,9 @@ pub fn present(window: &SharprWindow) {
             }
         };
         gather();
-        let dialog = dialog.downgrade();
+        let alive = alive.clone();
         glib::timeout_add_seconds_local(RECOUNT_SECONDS, move || {
-            if dialog.upgrade().is_none() {
+            if !alive.get() {
                 return glib::ControlFlow::Break;
             }
             gather();
@@ -376,6 +352,8 @@ pub fn present(window: &SharprWindow) {
 
     let refresh_visual = {
         let window = window.downgrade();
+        let cov_val = cov_val.clone();
+        let act_val = act_val.clone();
         move || {
             let Some(window) = window.upgrade() else {
                 return;
@@ -442,47 +420,44 @@ pub fn present(window: &SharprWindow) {
                     )
                 }
             };
-            coverage_row.set_subtitle(&coverage);
-            activity_row.set_subtitle(&activity);
+            cov_val.set_text(&coverage);
+            act_val.set_text(&activity);
         }
     };
     refresh_visual();
     {
-        let dialog = dialog.downgrade();
+        let alive = alive.clone();
         glib::timeout_add_seconds_local(1, move || {
-            if dialog.upgrade().is_none() {
+            if !alive.get() {
                 return glib::ControlFlow::Break;
             }
             refresh_visual();
             glib::ControlFlow::Continue
         });
     }
-    dialog.present(Some(window));
+
+    let mut sheet = Sheet::new(NAME, "Library Overview", &root);
+    sheet.on_closed = Some(Box::new(move || alive.set(false)));
+    window.present_sheet(sheet);
 }
 
-fn confirm_rebuild(window: &SharprWindow, parent: &libadwaita::PreferencesDialog) {
-    let alert = libadwaita::AlertDialog::new(
-        Some("Rebuild the Visual Search Index?"),
-        Some(
-            "Every image's search data is deleted and indexed again: about 20 minutes on a \
-             graphics card, or several hours on the processor. Searches match file names until \
-             indexing catches up. Buckets, fingerprints, and images are not touched.",
-        ),
-    );
-    alert.add_response("cancel", "Cancel");
-    alert.add_response("rebuild", "Rebuild");
-    alert.set_response_appearance("rebuild", libadwaita::ResponseAppearance::Destructive);
-    alert.set_default_response(Some("cancel"));
-    alert.set_close_response("cancel");
-    let window = window.downgrade();
-    alert.connect_response(None, move |_, response| {
-        if response == "rebuild" {
-            if let Some(window) = window.upgrade() {
+fn confirm_rebuild(window: &SharprWindow) {
+    let weak = window.downgrade();
+    sheets::push_confirm(
+        window,
+        "confirm-rebuild-index",
+        "Rebuild the Visual Search Index?",
+        "Every image's search data is deleted and indexed again: about 20 minutes on a \
+         graphics card, or several hours on the processor. Searches match file names until \
+         indexing catches up. Buckets, fingerprints, and images are not touched.",
+        "Cancel",
+        Some(("Rebuild", Tone::Destructive)),
+        move || {
+            if let Some(window) = weak.upgrade() {
                 window.rebuild_visual_index();
             }
-        }
-    });
-    alert.present(Some(parent));
+        },
+    );
 }
 
 #[cfg(test)]

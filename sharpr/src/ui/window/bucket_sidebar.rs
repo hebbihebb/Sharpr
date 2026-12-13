@@ -286,12 +286,9 @@ impl SharprWindow {
                     return;
                 }
 
-                let dialog = libadwaita::AlertDialog::new(Some("Move Bucket Into"), None);
-                dialog.add_css_class("sharpr-sheet");
-                dialog.add_response("cancel", "Cancel");
-                dialog.set_close_response("cancel");
+                let (root, body) = crate::ui::sheets::card(&win, "Move Bucket Into", 380);
                 let list_box = gtk4::ListBox::new();
-                list_box.add_css_class("boxed-list");
+                list_box.add_css_class("sharpr-group-box");
                 list_box.set_selection_mode(gtk4::SelectionMode::Single);
                 for (id, label) in options {
                     let row = gtk4::ListBoxRow::new();
@@ -300,36 +297,42 @@ impl SharprWindow {
                     }
                     let lbl = gtk4::Label::new(Some(&label));
                     lbl.set_halign(gtk4::Align::Start);
-                    lbl.set_margin_top(8);
-                    lbl.set_margin_bottom(8);
-                    lbl.set_margin_start(12);
-                    lbl.set_margin_end(12);
+                    lbl.set_margin_top(6);
+                    lbl.set_margin_bottom(6);
+                    lbl.set_margin_start(10);
+                    lbl.set_margin_end(10);
                     row.set_child(Some(&lbl));
                     list_box.append(&row);
                 }
-                let scroll = gtk4::ScrolledWindow::new();
-                scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
-                scroll.set_max_content_height(300);
-                scroll.set_propagate_natural_height(true);
-                scroll.set_child(Some(&list_box));
-                let extra = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-                extra.set_margin_top(6);
-                extra.append(&scroll);
-                dialog.set_extra_child(Some(&extra));
+                let scroll = gtk4::ScrolledWindow::builder()
+                    .hscrollbar_policy(gtk4::PolicyType::Never)
+                    .vscrollbar_policy(gtk4::PolicyType::Automatic)
+                    .max_content_height(300)
+                    .propagate_natural_height(true)
+                    .child(&list_box)
+                    .build();
+                body.append(&scroll);
+                let (footer, _, _) = crate::ui::sheets::footer(&win, "Cancel", None);
+                root.append(&footer);
+
                 let reparent = reparent_from_dialog.clone();
-                let weak_dialog = dialog.downgrade();
+                let weak_win = win.downgrade();
                 list_box.connect_row_activated(move |_, row| {
                     let Some(target_id) =
                         (unsafe { row.data("collection-id").map(|p| *p.as_ref()) })
                     else {
                         return;
                     };
-                    if let Some(dialog) = weak_dialog.upgrade() {
-                        dialog.close();
+                    if let Some(w) = weak_win.upgrade() {
+                        w.close_sheet();
                     }
                     reparent(source_id, Some(target_id));
                 });
-                dialog.present(Some(&win));
+                win.present_sheet(crate::ui::sheet_host::Sheet::new(
+                    "move-bucket",
+                    "Move Bucket Into",
+                    &root,
+                ));
             });
 
             let reparent_from_drop = reparent_collection.clone();

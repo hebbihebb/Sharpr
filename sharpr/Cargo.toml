@@ -16,12 +16,9 @@ path = "src/main.rs"
 bench-script = []
 
 [dependencies]
-# GTK4 + Libadwaita UI stack
+# Pure GTK4 UI stack (D46, D58)
 glycin = { version = "3", features = ["gdk4"] }
-gtk4 = { version = "0.11", features = ["v4_12"] }
-# Transitional widgets (D46) use Libadwaita 1.8 APIs.
-# Fedora and the GNOME 50 Flatpak runtime both provide it.
-libadwaita = { version = "0.9", features = ["v1_8"] }
+gtk4 = { version = "0.11", features = ["v4_20"] }
 glib = "0.22"
 gio = "0.22"
 gdk4 = { version = "0.11", features = ["v4_16"] }

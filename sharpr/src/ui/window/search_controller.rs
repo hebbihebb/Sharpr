@@ -2218,8 +2218,8 @@ impl SharprWindow {
     /// the mode header. Called once from `setup`.
     pub(super) fn build_search_chip_bar(
         &self,
-        viewer_toolbar: &libadwaita::ToolbarView,
-        viewer_header: &libadwaita::HeaderBar,
+        viewer_toolbar: &gtk4::Box,
+        viewer_header: &gtk4::HeaderBar,
     ) {
         // Typed filter chips sit in their own bar under the header and wrap,
         // so they never widen the window past its minimum size.
@@ -2303,7 +2303,7 @@ impl SharprWindow {
         let search_chips_revealer = gtk4::Revealer::new();
         search_chips_revealer.set_transition_type(gtk4::RevealerTransitionType::SlideDown);
         search_chips_revealer.set_child(Some(&chip_bar));
-        viewer_toolbar.add_top_bar(&search_chips_revealer);
+        viewer_toolbar.append(&search_chips_revealer);
         *self.imp().search_chips.borrow_mut() = Some(search_chips);
         *self.imp().search_suggestions.borrow_mut() = Some(search_suggestions);
         *self.imp().mode_header.borrow_mut() = Some(mode_header::ModeHeader::new(

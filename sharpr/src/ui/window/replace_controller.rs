@@ -204,7 +204,13 @@ impl SharprWindow {
         body.push_str(
             "\n\nYou review each pair next. Nothing changes until you confirm at the end.",
         );
-        let alert = libadwaita::AlertDialog::new(Some("Replace Originals"), Some(&body));
+        let (root, content) = crate::ui::sheets::card(self, "Replace Originals", 480);
+        let body_lbl = gtk4::Label::new(Some(&body));
+        body_lbl.set_xalign(0.0);
+        body_lbl.set_wrap(true);
+        body_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+        content.append(&body_lbl);
+
         // Unmatched images, each with its reason; those with weak
         // candidates can be reviewed against them on request (never by
         // default).
@@ -242,23 +248,26 @@ impl SharprWindow {
                 scroller.set_max_content_height(220);
                 scroller.set_propagate_natural_height(true);
                 scroller.set_child(Some(&list));
-                alert.set_extra_child(Some(&scroller));
+                content.append(&scroller);
             }
             std::rc::Rc::new(picks)
         };
-        alert.add_response("cancel", "Cancel");
+        let (footer, cancel, review) = crate::ui::sheets::footer(
+            self,
+            "Cancel",
+            Some(("Review Pairs", crate::ui::sheets::Tone::Suggested)),
+        );
+        let review = review.expect("primary button");
         let ready = paired + choose > 0;
-        alert.add_response("review", "Review Pairs");
-        alert.set_response_appearance("review", libadwaita::ResponseAppearance::Suggested);
-        alert.set_default_response(Some("review"));
-        alert.set_response_enabled("review", ready);
+        review.set_sensitive(ready);
+        root.append(&footer);
+
         for (_, check) in picks.iter() {
             let buttons: Vec<_> = picks.iter().map(|(_, check)| check.downgrade()).collect();
-            let dialog = alert.downgrade();
+            let review = review.downgrade();
             check.connect_toggled(move |_| {
-                if let Some(dialog) = dialog.upgrade() {
-                    dialog.set_response_enabled(
-                        "review",
+                if let Some(review) = review.upgrade() {
+                    review.set_sensitive(
                         ready
                             || buttons
                                 .iter()
@@ -268,14 +277,11 @@ impl SharprWindow {
                 }
             });
         }
-        alert.set_close_response("cancel");
         let weak = self.downgrade();
         let found = std::rc::Rc::new(found);
-        alert.connect_response(None, move |_, response| {
-            if response != "review" {
-                return;
-            }
+        review.connect_clicked(move |_| {
             let Some(window) = weak.upgrade() else { return };
+            window.close_sheet();
             let picked: Vec<PathBuf> = picks
                 .iter()
                 .filter(|(_, check)| check.is_active())
@@ -307,7 +313,15 @@ impl SharprWindow {
             }
             window.review_upgrades(items);
         });
-        alert.present(Some(self));
+        let mut sheet =
+            crate::ui::sheet_host::Sheet::new("replace-summary", "Replace Originals", &root);
+        sheet.initial_focus = Some(if ready {
+            review.clone().upcast()
+        } else {
+            cancel.upcast()
+        });
+        sheet.default_button = Some(review);
+        self.present_sheet(sheet);
     }
 
     /// Opens Compare's replace mode on `items`; the choices come back for
@@ -377,21 +391,20 @@ impl SharprWindow {
             body.push_str(&format!("\n\n{} skipped, {} kept both.", skipped, both));
         }
         let title = format!("Replace {}?", plural(pairs.len(), "Original", "Originals"));
-        let alert = libadwaita::AlertDialog::new(Some(&title), Some(&body));
-        alert.add_response("cancel", "Cancel");
-        alert.add_response("replace", "Replace");
-        alert.set_response_appearance("replace", libadwaita::ResponseAppearance::Destructive);
-        alert.set_default_response(Some("cancel"));
-        alert.set_close_response("cancel");
         let weak = self.downgrade();
-        alert.connect_response(None, move |_, response| {
-            if response == "replace" {
+        crate::ui::sheets::push_confirm(
+            self,
+            "confirm-replace-originals",
+            &title,
+            &body,
+            "Cancel",
+            Some(("Replace", crate::ui::sheets::Tone::Destructive)),
+            move || {
                 if let Some(window) = weak.upgrade() {
-                    window.run_replacements(pairs.clone());
+                    window.run_replacements(pairs);
                 }
-            }
-        });
-        alert.present(Some(self));
+            },
+        );
     }
 
     pub(crate) fn run_replacements(&self, pairs: Vec<crate::upgrade::Pair>) {
