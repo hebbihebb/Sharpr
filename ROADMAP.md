@@ -1,6 +1,6 @@
 # Sharpr Roadmap
 
-This is the only roadmap. `CURRENT_TASKS.md` tracks the active work. When a milestone finishes, summarize it in `docs/archive/history.md` and delete it from this file. Phases 0–10 and Work Order items 1–50 are finished or set aside (items 21 and 24 are under Considered, Not Planned), except open item 37. Item 51 (the D58 performance check) was dropped on December 13: later work replaced the code it would have measured. Their summaries are in `docs/archive/history.md` and their full text is in git history.
+This is the only roadmap. `CURRENT_TASKS.md` tracks the active work. When a milestone finishes, summarize it in `docs/archive/history.md` and delete it from this file. Phases 0–10 and Work Order items 1–50 (including item 37, Libadwaita removal) are finished or set aside (items 21 and 24 are under Considered, Not Planned). Item 51 (the D58 performance check) was dropped on December 13: later work replaced the code it would have measured. Their summaries are in `docs/archive/history.md` and their full text is in git history.
 
 ## Direction
 
@@ -11,13 +11,13 @@ The product vision, firm requirements, workflows, UX principles, non-goals, and 
 - **Prepare:** crop and batch export, PNG by default with WebP and Original choices (D47); real detail (D48) and Replace with upgrade (D49).
 - **Curate & iterate:** Workbenches (`Work/`), Send to Work / Send Home, live reconciliation, and the GTK4 Table Mode sorting canvas (D50–D57, accepted December 8, 2026; reference in `docs/reference/workbenches.md`).
 - **Hand off:** heavy image work stays in external tools.
-- **Next:** remove Libadwaita (item 37). Optional ideas are in the Backlog.
+- **Next:** no open Work Order items. Optional ideas are in the Backlog.
 
 ## Architecture Decision: Continue, Refactor Where Touched, No V2
 
 **Decided:** October 2026 (evidence and options in `docs/archive/history.md`). Sharpr is refactored where work touches it: areas move out of `window.rs` into `ui/window/` controllers, no new feature logic goes into `setup()`, and there is no separate refactor phase, feature freeze or rewrite.
 
-**Revisit triggers:** a fix requires replacing the thumbnail scheduler or `LibraryManager` wholesale, or GTK/Libadwaita changes force a broad UI rewrite anyway.
+**Revisit triggers:** a fix requires replacing the thumbnail scheduler or `LibraryManager` wholesale, or GTK4 changes force a broad UI rewrite anyway.
 
 ## Work Order
 
@@ -29,16 +29,11 @@ A brief states **Goal** (what must work), **Done when** (the evidence that ends 
 
 | # | Task |
 | --- | --- |
-| 37 | Remove Libadwaita from Sharpr, keeping GTK4 (D46, D58). Implemented and verified on `feature/remove-libadwaita` (awaiting acceptance) |
+| — | All Work Order items complete (optional ideas live in Backlog below) |
 
 ## Item Briefs
 
-Open items only.
-
-**37. Remove Libadwaita.** Dark-only, toasts, the shortcuts dialog, the filmstrip's empty states and the Work sheets already left it. Still on it: Preferences, the Export, Rename and collection dialogs, Find Copies, Library Overview, Help, About, confirmation alerts, two `StatusPage`s, the collapsing side panels (`OverlaySplitView` and breakpoints), the high-contrast hook, and the application class itself.
-- **Goal:** Sharpr runs on GTK4 and its own components alone.
-- **Done when:** nothing in `sharpr/src` or `Cargo.toml` uses Libadwaita, and the GTK suite passes without it.
-- **Guardrails:** every ability in `docs/reference/parity-checklist.md` stays, and performance stays within limits (D56).
+None currently open.
 
 ## Backlog
 

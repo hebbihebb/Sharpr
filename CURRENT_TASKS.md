@@ -1,16 +1,14 @@
 # Current Tasks
 
-## Active: Item 37 — Remove Libadwaita (`feature/remove-libadwaita`)
-
-Implemented and verified on `feature/remove-libadwaita` (pending review and user acceptance; not merged): zero Libadwaita dependencies or links, pure GTK4 4.20+ with Sharpr's own darkroom stylesheet, `SplitView`, unified `SheetHost`/`sheets.rs`, and arrow-free popovers.
+## Active: None
 
 ## Next
 
-Review and accept `feature/remove-libadwaita`. Optional ideas are in `ROADMAP.md` → Backlog.
+No open Work Order items. Optional ideas are in `ROADMAP.md` → Backlog.
 
 ## Performance
 
-Compare paired builds on gigabyte with `tools/gigabyte-baseline.sh` (`docs/reference/development.md`, Performance Baselines). The last accepted run was December 13, 2026: the review fixes against `main`, five warm runs, every metric within its limit. The study behind performance PRs 1–4 is on `perf/neon-exploration` (`PERF_BASELINE.md`, `PERF_RESULTS.md`).
+Compare paired builds on gigabyte with `tools/gigabyte-baseline.sh` (`docs/reference/development.md`, Performance Baselines). The last accepted run was December 13, 2026: pure-GTK4 Libadwaita removal (`feature/remove-libadwaita`) against `main`, 5 warm-idle + 5 cold-idle runs — startup improved 16–21% (`startup_exec_to_folder_ms` 347 → 275 ms warm, 349 → 293 ms cold), idle startup RSS dropped 132.7 → 121.7 MiB (-11.0 MiB), and cold-idle `peak_rss_mb` dropped 1446 → 1415 MB. The study behind performance PRs 1–4 is on `perf/neon-exploration` (`PERF_BASELINE.md`, `PERF_RESULTS.md`).
 
 Not measured: the desktop's graphics-card renderer, input handling before the shortcut, a cold operating-system file cache, HEIC browsing, and graphics memory.
 
@@ -18,6 +16,7 @@ Not measured: the desktop's graphics-card renderer, input handling before the sh
 
 Details in `docs/archive/history.md`.
 
+- **December 13:** Work Order item 37 — Libadwaita completely removed; pure GTK4 4.20+ with darkroom stylesheet, `SplitView`, unified stacked `SheetHost`, and arrow-free popovers.
 - **December 13:** clean-up: canvas spike removed, Keys Sheet and manual completed, test gaps closed, roadmap tidied.
 - **December 13:** fixes from the review of performance PRs 1–4; benchmarks run on gigabyte.
 - **December 11:** performance PRs 1–4; local curation features and the ComfyUI Workbench bridge (D59–D63).
