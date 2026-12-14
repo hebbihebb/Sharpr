@@ -16,7 +16,7 @@ Project-specific instructions for Sharpr (shared workflow, Single-Pick Validatio
 
 ## Product & Scope
 
-Sharpr is a fast, offline Linux app for finding, curating, and preparing wallpaper-grade images (Rust, GTK4, SQLite; moving off Libadwaita, dark-only per D46, with its own darkroom-instrument standard per D58). Preserve the viewer, filmstrip navigation, folders, and fingerprint-keyed buckets.
+Sharpr is a fast, offline Linux app for finding, curating, and preparing wallpaper-grade images (Rust, GTK4, SQLite, pure GTK4, dark-only per D46, with its own darkroom-instrument standard per D58). Preserve the viewer, filmstrip navigation, folders, and fingerprint-keyed buckets.
 
 - **Established:** viewer, filmstrip, folders, multi-root libraries, fingerprint buckets, visual search (`src/visual_search/`), Show Similar, typed filters, Compare, duplicates, Crop Copy & batch export (PNG default, explicit WebP/Original, D47), JPEG XL/AVIF/HEIC decoding, explicit trash with Undo.
 - **Retired:** manual tags (D1; UI removed in Phase 5; `tags.sqlite3` rows stay intact and follow renames/moves; Main menu → Help → Library Maintenance → "Turn Tags into Buckets…"), quality views (replaced by resolution filters), Resize Copy, Survey (D43). Add no tag UI.

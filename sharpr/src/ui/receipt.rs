@@ -199,7 +199,6 @@ impl ReceiptLine {
         bar.set_margin_end(16);
         bar.set_visible(false);
         let message = gtk4::Label::new(None);
-        message.add_css_class("sharpr-receipt-message");
         message.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
         message.set_max_width_chars(56);
         message.set_xalign(0.0);
@@ -384,7 +383,6 @@ impl ReceiptLine {
                         button
                     }
                 };
-                button.add_css_class("sharpr-receipt-action");
                 let receipt = Rc::downgrade(&shown.0);
                 let run = action.run.clone();
                 let navigates = action.key == Some(ReceiptKey::Open);

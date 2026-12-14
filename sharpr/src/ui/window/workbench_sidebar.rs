@@ -1364,7 +1364,6 @@ pub(super) fn sheet(
     title: &str,
 ) -> (WorkSheet, gtk4::Box, gtk4::Box) {
     let (body, content) = crate::ui::sheets::card(parent, title, 420);
-    body.add_css_class("sharpr-work-sheet");
     let (buttons, _, _) = crate::ui::sheets::footer(parent, "Cancel", None);
     body.append(&buttons);
     let sheet = WorkSheet {

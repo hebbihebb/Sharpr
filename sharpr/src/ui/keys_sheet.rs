@@ -118,13 +118,11 @@ fn section(group: Group) -> Section {
 /// Builds the sheet for `mode`.
 pub fn build(mode: Mode) -> Sheet {
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-    root.add_css_class("sharpr-keys-sheet");
 
     let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     bar.add_css_class("sharpr-sheet-bar");
     bar.append(&crate::ui::look::mode_word("KEYS"));
     let filter = gtk4::Entry::new();
-    filter.add_css_class("sharpr-keys-filter");
     filter.set_hexpand(true);
     filter.set_placeholder_text(Some("Filter: a word, a key, or a mode"));
     filter.set_primary_icon_name(Some("system-search-symbolic"));

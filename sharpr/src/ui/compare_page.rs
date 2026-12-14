@@ -656,7 +656,6 @@ impl Default for Caption {
         let root = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
         root.add_css_class("sharpr-compare-caption");
         let name = gtk4::Label::new(None);
-        name.add_css_class("sharpr-compare-caption-name");
         name.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
         name.set_max_width_chars(36);
         let resolution = gtk4::Label::new(None);
@@ -958,7 +957,6 @@ fn build(page: &ComparePage) {
     let close = &imp.done;
     close.set_child(Some(&crate::ui::look::key_label("Done", "Esc")));
     close.update_property(&[gtk4::accessible::Property::Label("Done")]);
-    close.add_css_class("sharpr-mode-done");
     page.apply_exit_hints();
     {
         let weak = page.downgrade();

@@ -10,6 +10,8 @@ A library is one or more root folders. Main Menu → Library → **Open Library 
 
 Choose a sidebar folder to load its images, including those in its subfolders. Right-click a folder → **Disable Folder** to leave it out of every scan, search, index and file action; **Enable Folder** brings it back. Thumbnails decode in the background, with visible images first.
 
+**F9** shows or hides the Library. When space is tight it opens over the image. Drag the divider or Tab to it and use the arrow keys. Shift makes larger steps, Home and End go to the limits, and Enter or a double-click restores the default width.
+
 The **breadcrumb** above the viewer says where you are, from the library root or the top bucket down. Click a step to go there; when the window is narrow, the steps that do not fit are in the **…** menu. Click the last step, or press **Ctrl+L**, to go anywhere by name: type part of a folder, bucket or Workbench name, choose with ↑ and ↓, and press Enter. Each result shows the path it sits in, so two folders of the same name can be told apart. Before you type, the list starts with the places you were in last.
 
 **Back** and **Forward**, beside the breadcrumb, go through the places you opened. The mouse's back and forward buttons do the same. A place comes back as you left it: the image you were viewing, the selection, the scroll position, the sort order, and the search if one was running. Sharpr forgets them when it closes.

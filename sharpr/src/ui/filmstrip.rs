@@ -681,7 +681,6 @@ impl FilmstripPane {
             crate::ui::look::thumbnail_feedback(&picture);
             picture.set_content_fit(gtk4::ContentFit::Cover);
             picture.set_size_request(-1, 160);
-            picture.add_css_class("thumbnail-frame");
 
             let index_label = gtk4::Label::new(None);
             index_label.set_halign(gtk4::Align::Start);
