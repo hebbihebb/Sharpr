@@ -11624,6 +11624,38 @@ fn places_window(case: &str) -> (PathBuf, SharprWindow, i64, i64) {
     (root, window, mountains, prints)
 }
 
+#[test]
+#[ignore = "requires isolated data directories and a graphical session"]
+fn pasting_files_into_another_bucket_preserves_both_memberships() {
+    let (root, window, mountains, prints) = places_window("paste-bucket");
+    let folder = root.join("Trips/2024/Scandinavia/Mountains");
+    let path = folder.join("peak-03.png");
+    let bytes = std::fs::read(&path).unwrap();
+    let sidebar = window.imp().sidebar.borrow().clone().unwrap();
+    let loaded = |id, count| {
+        let st = window.imp().state.borrow();
+        st.scope == ViewScope::Collection(id) && st.library.image_count() == count
+    };
+    sidebar.emit_collection_selected(mountains);
+    pump_until(|| loaded(mountains, 24));
+    assert!(window.copy_files(vec![path.clone()], false));
+    pump_until(|| {
+        window
+            .clipboard()
+            .formats()
+            .contains_type(gdk4::FileList::static_type())
+    });
+    sidebar.emit_collection_selected(prints);
+    pump_until(|| loaded(prints, 2));
+    assert!(window_shortcut(&window, "<Control>v"));
+    pump_until(|| loaded(prints, 3));
+    sidebar.emit_collection_selected(mountains);
+    pump_until(|| loaded(mountains, 24));
+    assert_eq!(std::fs::read_dir(folder).unwrap().count(), 24);
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+    window.close();
+}
+
 /// The breadcrumb as it is drawn: the labels of the variant on screen.
 fn shown_trail(window: &SharprWindow) -> Vec<String> {
     let trail = find_widgets::<gtk4::Box>(window.upcast_ref())

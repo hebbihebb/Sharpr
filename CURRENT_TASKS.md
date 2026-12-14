@@ -4,7 +4,7 @@
 
 ## Next
 
-D64 / Work Order 52. Managed transfers implemented in `740f622`. The gigabyte check passed (480 tests), along with isolated GTK and a byte-checked Wayland round trip through Nautilus by clipboard and pointer drag. The file name contained a newline, # and a space. Recheck the integrated selection, bucket, shell and navigation changes before review. The release baseline binary is `.tmp/desktop-before` from `d5d4b87`. Use the prepared `.tmp/perf-neon` fixture for paired runs on gigabyte.
+D64 / Work Order 52. Managed transfers, bucket row reuse, responsive shell and navigation are integrated. The transfer build passed 480 tests and byte-checked Wayland clipboard and pointer transfers with Nautilus. The combined branch passed the offscreen shell and navigation checks, repeat Nautilus drag, typed bucket drag and cross-bucket paste. Bucket measurements are in `docs/reference/development.md`. Integrate selection next, then check the full build and compare the release baseline `.tmp/desktop-before` from `d5d4b87` against the candidate using the prepared `.tmp/perf-neon` fixture on gigabyte.
 
 ## Performance
 
