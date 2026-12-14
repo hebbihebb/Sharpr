@@ -257,6 +257,7 @@ impl SharprWindow {
         bar.append(&crate::ui::look::mode_word("GO TO"));
         let entry = gtk4::SearchEntry::new();
         entry.set_hexpand(true);
+        entry.set_valign(gtk4::Align::Center);
         entry.set_search_delay(0);
         entry.set_placeholder_text(Some("Folder, bucket or Workbench"));
         entry.update_property(&[gtk4::accessible::Property::Label(

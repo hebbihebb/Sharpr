@@ -292,12 +292,35 @@ window.sharpr windowcontrols > button:hover > image {
   box-shadow: inset 0 0 0 1px var(--sharpr-hairline-strong);
 }
 
-window.sharpr *:focus-visible,
-window.sharpr entry:focus-within {
+window.sharpr box:not(.multi-selected):focus-visible,
+window.sharpr scrolledwindow:focus-visible,
+window.sharpr listview:focus-visible,
+window.sharpr list:focus-visible,
+window.sharpr viewport:focus-visible,
+window.sharpr overlay:focus-visible,
+window.sharpr text:focus-visible { outline: none; }
+window.sharpr button:focus-visible,
+window.sharpr switch:focus-visible,
+window.sharpr checkbutton:focus-visible,
+window.sharpr scale:focus-visible,
+window.sharpr expander > title:focus-visible,
+window.sharpr entry:focus-within,
+window.sharpr spinbutton:focus-within,
+window.sharpr popover.menu modelbutton:focus-visible,
+window.sharpr .navigation-sidebar > row:focus-visible,
+window.sharpr popover.sharpr-picker row:focus-visible,
+window.sharpr .sharpr-group-box > row:focus-visible,
+window.sharpr .sharpr-go-to row:focus-visible,
+window.sharpr .compare-candidates row:focus-visible {
   outline-color: var(--sharpr-focus);
   outline-style: solid;
   outline-width: 1px;
   outline-offset: -1px;
+}
+window.sharpr .sharpr-filmstrip listview > row:focus-visible {
+  outline: 1px solid var(--sharpr-hairline-strong);
+  outline-offset: -1px;
+  border-radius: var(--sharpr-radius);
 }
 
 /* Typography */
@@ -611,8 +634,24 @@ window.sharpr.sharpr-high-contrast {
   --sharpr-action-hover: #a6deff;
   --sharpr-action-fg: var(--sharpr-hc-bg);
 }
-window.sharpr.sharpr-high-contrast *:focus-visible,
-window.sharpr.sharpr-high-contrast entry:focus-within { outline-color: var(--sharpr-hc-accent); outline-width: 2px; outline-offset: -2px; }
+window.sharpr.sharpr-high-contrast button:focus-visible,
+window.sharpr.sharpr-high-contrast switch:focus-visible,
+window.sharpr.sharpr-high-contrast checkbutton:focus-visible,
+window.sharpr.sharpr-high-contrast scale:focus-visible,
+window.sharpr.sharpr-high-contrast expander > title:focus-visible,
+window.sharpr.sharpr-high-contrast entry:focus-within,
+window.sharpr.sharpr-high-contrast spinbutton:focus-within,
+window.sharpr.sharpr-high-contrast popover.menu modelbutton:focus-visible,
+window.sharpr.sharpr-high-contrast .navigation-sidebar > row:focus-visible,
+window.sharpr.sharpr-high-contrast popover.sharpr-picker row:focus-visible,
+window.sharpr.sharpr-high-contrast .sharpr-group-box > row:focus-visible,
+window.sharpr.sharpr-high-contrast .sharpr-go-to row:focus-visible,
+window.sharpr.sharpr-high-contrast .compare-candidates row:focus-visible,
+window.sharpr.sharpr-high-contrast .sharpr-filmstrip listview > row:focus-visible {
+  outline-color: var(--sharpr-hc-accent);
+  outline-width: 2px;
+  outline-offset: -2px;
+}
 window.sharpr.sharpr-high-contrast windowcontrols > button > image,
 window.sharpr.sharpr-high-contrast .filmstrip-index-label,
 window.sharpr.sharpr-high-contrast switch { box-shadow: inset 0 0 0 1px var(--sharpr-hc-fg); }

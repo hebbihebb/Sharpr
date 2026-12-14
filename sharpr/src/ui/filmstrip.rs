@@ -1104,6 +1104,12 @@ impl FilmstripPane {
         // Stock rubberband starts in the leading/trailing gutter or empty area
         // below rows; DragSource on item_box claims drags started on a row.
         imp.list_view.set_enable_rubberband(true);
+        let rubberband_drag: Option<gtk4::GestureDrag> = {
+            let controllers = imp.list_view.observe_controllers();
+            (0..controllers.n_items())
+                .filter_map(|i| controllers.item(i))
+                .find_map(|obj| obj.downcast::<gtk4::GestureDrag>().ok())
+        };
 
         // Single button-1 click owner on the list view (Capture phase, never
         // claiming on press so child DragSource and stock rubberband can win
@@ -1112,18 +1118,33 @@ impl FilmstripPane {
         click_owner.set_button(1);
         click_owner.set_propagation_phase(gtk4::PropagationPhase::Capture);
         let weak_press = self.downgrade();
+        let rb_press = rubberband_drag.clone();
         click_owner.connect_pressed(move |_, _, x, y| {
             let Some(widget) = weak_press.upgrade() else {
                 return;
             };
-            let hit = widget.row_at_point(x, y).map(|(idx, path, _)| (idx, path));
-            *widget.imp().press_row.borrow_mut() = hit;
+            let hit = widget.row_at_point(x, y);
+            let hit_item = hit.as_ref().is_some_and(|(_, _, on_item)| *on_item);
+            // Gate stock rubberband off for presses starting on a thumbnail
+            // card so DragSource transfers never draw a competing marquee box.
+            if let Some(rb) = &rb_press {
+                rb.set_propagation_phase(if hit_item {
+                    gtk4::PropagationPhase::None
+                } else {
+                    gtk4::PropagationPhase::Bubble
+                });
+            }
+            *widget.imp().press_row.borrow_mut() = hit.map(|(idx, path, _)| (idx, path));
         });
         let weak_release = self.downgrade();
+        let rb_release = rubberband_drag.clone();
         click_owner.connect_released(move |gesture, n_press, x, y| {
             let Some(widget) = weak_release.upgrade() else {
                 return;
             };
+            if let Some(rb) = &rb_release {
+                rb.set_propagation_phase(gtk4::PropagationPhase::Bubble);
+            }
             let pressed = widget.imp().press_row.borrow_mut().take();
             let modifiers = gesture.current_event_state();
             let ctrl = modifiers.contains(gdk4::ModifierType::CONTROL_MASK);
@@ -1153,7 +1174,11 @@ impl FilmstripPane {
             }
         });
         let weak_cancel = self.downgrade();
+        let rb_cancel = rubberband_drag;
         click_owner.connect_cancel(move |_, _| {
+            if let Some(rb) = &rb_cancel {
+                rb.set_propagation_phase(gtk4::PropagationPhase::Bubble);
+            }
             if let Some(widget) = weak_cancel.upgrade() {
                 *widget.imp().press_row.borrow_mut() = None;
             }

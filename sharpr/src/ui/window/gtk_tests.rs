@@ -12774,3 +12774,84 @@ fn pixel_copy_after_cut_immediately_cancels_move_even_on_decode_failure() {
     );
     window.close();
 }
+
+#[test]
+#[ignore = "requires isolated GSettings/data directories and an off-screen GTK session"]
+fn focus_outlines_stay_scoped_to_controls_not_containers() {
+    let root = isolated_fixture("focus-outlines-scoped");
+    std::fs::create_dir_all(&root).unwrap();
+    for i in 0..5u8 {
+        let p = root.join(format!("img-{i:02}.png"));
+        image::RgbImage::from_pixel(64, 36, image::Rgb([40 + i * 25, 70, 110]))
+            .save(&p)
+            .unwrap();
+    }
+
+    gtk4::init().unwrap();
+    crate::register_resources();
+    let mut settings = AppSettings::load();
+    settings.libraries.clear();
+    settings
+        .add_library("Test", root.clone(), FolderMode::TopLevel)
+        .unwrap();
+    settings.set_active_library_last_folder(Some(root.clone()));
+    let app = gtk4::Application::builder()
+        .application_id("io.github.hebbihebb.Sharpr.FocusOutlinesScopedTest")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = SharprWindow::new(&app);
+    window.set_default_size(1280, 760);
+    window.present();
+
+    let state = window.imp().state.clone();
+    pump_until(|| window.is_mapped() && state.borrow().library.image_count() == 5);
+    let filmstrip = window.imp().filmstrip.borrow().clone().unwrap();
+    filmstrip.take_focus();
+    window.set_focus_visible(true);
+    let shift = gdk4::ModifierType::SHIFT_MASK;
+    assert_eq!(
+        filmstrip.handle_selection_key(gdk4::Key::Down, shift),
+        glib::Propagation::Stop
+    );
+    assert_eq!(
+        filmstrip.handle_selection_key(gdk4::Key::Down, shift),
+        glib::Propagation::Stop
+    );
+    settle(250);
+
+    let out_dir = std::env::var("SHARPR_SHOT_DIR").ok().map(PathBuf::from);
+    if let Some(dir) = &out_dir {
+        std::fs::create_dir_all(dir).unwrap();
+        screenshot(&window, &dir.join("filmstrip-focus.png"));
+    }
+
+    // Open Go To (Ctrl+L) with keyboard focus visible.
+    assert!(window_shortcut(&window, "<Control>l"));
+    let card = work_sheet(&window, "go-to").expect("Ctrl+L opens Go To sheet");
+    window.set_focus_visible(true);
+    settle(250);
+
+    if let Some(dir) = &out_dir {
+        screenshot(&window, &dir.join("goto-focus.png"));
+    }
+
+    // Verify Go To sheet card's outer border pixels are not blue accent (#62a0ea).
+    let tmp_png = root.join("goto-check.png");
+    screenshot(&window, &tmp_png);
+    let img = image::open(&tmp_png).unwrap().to_rgb8();
+    let bounds = card.compute_bounds(&window).unwrap();
+    let top_x = (bounds.x() + bounds.width() * 0.5).round() as u32;
+    let top_y = bounds.y().round() as u32;
+    let px = img.get_pixel(top_x.min(img.width() - 1), top_y.min(img.height() - 1));
+    assert!(
+        !(px[2] > 180 && px[0] < 130),
+        "Go To sheet card edge must not have blue focus outline, got rgb({},{},{})",
+        px[0],
+        px[1],
+        px[2]
+    );
+
+    window.close_sheet();
+    window.close();
+}
