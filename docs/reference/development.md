@@ -240,6 +240,23 @@ env CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
   -E 'test(bucket_refresh_benchmark_report)'
 ```
 
+On December 14, 2026 the desktop refinement branch was measured on gigabyte
+with Cairo, once per build, using 1,000 buckets in 50 mixed-depth families.
+Values are milliseconds from the bucket benchmark, before and after row reuse.
+The first fill has one sample. Later rows show medians within each run.
+
+| Change | Main loop before | Main loop after | Painted before | Painted after |
+| --- | ---: | ---: | ---: | ---: |
+| First fill | 1717 | 171 | 1863 | 303 |
+| Unchanged | 1692 | 0.65 | 1819 | 2.3 |
+| Counts | 1893 | 0.72 | 2022 | 5.3 |
+| One new colour | 1972 | 3.0 | 2114 | 53 |
+| Fold or unfold one family | 1923 | 6.7 | 2069 | 67 |
+
+Resident memory added by the list fell from 265 to 102 MiB. Initial construction
+still exceeds the 50 ms stall threshold. This measures the sidebar in isolation
+and does not establish whole-application startup or GPU performance.
+
 `mainloop.stall` is logged whenever the GTK main loop was blocked for 50 ms or more. A 100 ms probe timer ticked late; `late_ms` is the delay. `mainloop.probe` marks that the probe was running.
 
 To summarize a log, run `python3 tools/bench-summary.py [LOG.jsonl]`; without an argument it reads the newest log. The summary covers:

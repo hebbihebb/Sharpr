@@ -185,6 +185,34 @@ fn bucket_refresh_keeps_unchanged_rows_and_loads_colours_once() {
         }
     );
     assert!(before == rows(), "every row keeps its widget");
+    // A refreshed leaf can move into a family. File drops stay separate.
+    let controllers = |id| {
+        let model = row(id).unwrap().observe_controllers();
+        (0..model.n_items()).filter_map(move |i| model.item(i))
+    };
+    let source = |id| {
+        controllers(id)
+            .find_map(|c| c.downcast::<gtk4::DragSource>().ok())
+            .unwrap()
+    };
+    assert_eq!(
+        source(501).propagation_phase(),
+        gtk4::PropagationPhase::None
+    );
+    let leaf_drag = source(510);
+    assert_eq!(
+        leaf_drag.propagation_phase(),
+        gtk4::PropagationPhase::Bubble
+    );
+    let offer = leaf_drag
+        .emit_by_name::<Option<gdk4::ContentProvider>>("prepare", &[&0.0f64, &0.0f64])
+        .unwrap();
+    let target = controllers(501)
+        .find_map(|c| c.downcast::<gtk4::DropTarget>().ok())
+        .unwrap();
+    assert!(offer.formats().contains_type(target.types()[0]));
+    assert!(!offer.formats().contain_mime_type("text/uri-list"));
+    assert!(controllers(501).any(|c| c.is::<gtk4::DropTargetAsync>()));
     settle(100);
     assert_eq!(scroll.vadjustment().value(), offset);
     assert_eq!(selected(), Some(510));
