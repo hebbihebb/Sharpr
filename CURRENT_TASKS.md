@@ -1,14 +1,14 @@
 # Current Tasks
 
-## Active: Desktop interactions · `feature/desktop-interactions`
+## Active: None (`main`)
 
 ## Next
 
-D64 / Work Order 52 — **verified & deployed candidate on `feature/desktop-interactions`, awaiting user review (Accept / Improve / Reject)**. All five audit tracks (selection, bucket row reuse, responsive shell & contrast, breadcrumb + Ctrl+L navigation, and managed file transfers) are integrated, reviewed by Opus with all 3 defects + neighbor-fallback fixed, and verified on `gigabyte`: `./check.sh` (494/494 unit tests, fmt, clippy, deny, machete), full off-screen GTK suite (80/80), Wayland clipboard/drag interop with Nautilus, 1,000-bucket benchmark (`docs/reference/development.md`), and paired 5-rep release baseline (`.tmp/perf-neon/runs/20261214-212405/report.md`, all 57 metrics `ok` in both `warm-idle` and `cold-idle`).
+No open Work Order items (`ROADMAP.md`). Optional ideas live in the Backlog.
 
 ## Performance
 
-Compare paired builds on gigabyte with `tools/gigabyte-baseline.sh` (`docs/reference/development.md`, Performance Baselines). Latest paired run (December 14, 2026, `feature/desktop-interactions` vs `d5d4b87`, 5 warm-idle + 5 cold-idle runs, `.tmp/perf-neon/runs/20261214-212405/report.md`): all 57 metrics passed in both variants (`startup_folder_ms` 275 → 273 ms warm, 265 → 270 ms cold; 0 startup stalls; `blank_visible_rows` 0; `fling_stop_to_thumbnails_ms` 16 → 15 ms warm, 15 → 14 ms cold; cold-idle `peak_rss_mb` 1536 → 1423 MiB). Last accepted baseline was December 13, 2026 (`feature/remove-libadwaita` vs `main`).
+Compare paired builds on gigabyte with `tools/gigabyte-baseline.sh` (`docs/reference/development.md`, Performance Baselines). The last accepted run was December 14, 2026: desktop refinement (`D64`, Work Order item 52) against `d5d4b87`, 5 warm-idle + 5 cold-idle runs — all 57 metrics passed in both variants (`startup_folder_ms` 275 → 273 ms warm, 265 → 270 ms cold; 0 startup stalls; `blank_visible_rows` 0; `fling_stop_to_thumbnails_ms` 16 → 15 ms warm, 15 → 14 ms cold; cold-idle `peak_rss_mb` 1536 → 1423 MiB). The 1,000-bucket sidebar benchmark dropped first fill 1717 → 171 ms, unchanged 1692 → 0.65 ms, count updates 1893 → 0.72 ms, and sidebar RSS 265 → 102 MiB. The study behind performance PRs 1–4 is on `perf/neon-exploration` (`PERF_BASELINE.md`, `PERF_RESULTS.md`).
 
 Not measured: the desktop's graphics-card renderer, input handling before the shortcut, a cold operating-system file cache, HEIC browsing, and graphics memory.
 
@@ -16,6 +16,7 @@ Not measured: the desktop's graphics-card renderer, input handling before the sh
 
 Details in `docs/archive/history.md`.
 
+- **December 14:** Desktop refinement (D64, Work Order item 52) — truthful `GtkMultiSelection` with preview cursor, keyboard/marquee selection and drag-preserving arbitration; in-place bucket sidebar reuse; fit-based sidebar docking, scoped focus outlines and contrast fixes; clickable Browse breadcrumbs, `Ctrl+L` finder and place history; managed `Ctrl+Alt+C`/`Ctrl+X`/`Ctrl+V` and Wayland drag-and-drop file transfers.
 - **December 14:** Drag-resizable Library sidebar (180–420 px, persisted in `sidebar-width`), unified vertical sidebar scroll with compact `1 px` tree-guide indentation, and on-demand floating search overlay + headerbar active-filter pill (`filmstrip.rs` untouched).
 - **December 13:** Work Order item 37 — Libadwaita completely removed; pure GTK4 4.20+ with darkroom stylesheet, `SplitView`, unified stacked `SheetHost`, and arrow-free popovers.
 - **December 13:** clean-up: canvas spike removed, Keys Sheet and manual completed, test gaps closed, roadmap tidied.

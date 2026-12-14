@@ -1,6 +1,6 @@
 # Sharpr Roadmap
 
-This is the only roadmap. `CURRENT_TASKS.md` tracks the active work. When a milestone finishes, summarize it in `docs/archive/history.md` and delete it from this file. Phases 0–10 and Work Order items 1–50 (including item 37, Libadwaita removal) are finished or set aside (items 21 and 24 are under Considered, Not Planned). Item 51 (the D58 performance check) was dropped on December 13: later work replaced the code it would have measured. Their summaries are in `docs/archive/history.md` and their full text is in git history.
+This is the only roadmap. `CURRENT_TASKS.md` tracks the active work. When a milestone finishes, summarize it in `docs/archive/history.md` and delete it from this file. Phases 0–10 and Work Order items 1–52 (including item 37, Libadwaita removal, and item 52, Desktop refinement) are finished or set aside (items 21 and 24 are under Considered, Not Planned). Item 51 (the D58 performance check) was dropped on December 13: later work replaced the code it would have measured. Their summaries are in `docs/archive/history.md` and their full text is in git history.
 
 ## Direction
 
@@ -29,11 +29,7 @@ A brief states **Goal** (what must work), **Done when** (the evidence that ends 
 
 | # | Task |
 | --- | --- |
-| 52 | Desktop refinement (D64) · selection, bucket performance, shell, navigation and managed transfers |
-
-## Item Briefs
-
-**52 · Desktop refinement.** Make marks and command targets agree after scrolling, avoid repeated bucket-tree work, preserve panel intent and contrast, expose the current location with keyboard navigation, and support file transfers between enabled library locations. Preserve image copying and Workbench provenance. Verify on gigabyte with isolated GTK, byte checks, the full check script and paired release browsing logs.
+| — | *(No open Work Order items.)* |
 
 ## Backlog
 
