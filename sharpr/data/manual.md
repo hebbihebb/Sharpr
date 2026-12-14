@@ -10,6 +10,10 @@ A library is one or more root folders. Main Menu → Library → **Open Library 
 
 Choose a sidebar folder to load its images, including those in its subfolders. Right-click a folder → **Disable Folder** to leave it out of every scan, search, index and file action; **Enable Folder** brings it back. Thumbnails decode in the background, with visible images first.
 
+The **breadcrumb** above the viewer says where you are, from the library root or the top bucket down. Click a step to go there; when the window is narrow, the steps that do not fit are in the **…** menu. Click the last step, or press **Ctrl+L**, to go anywhere by name: type part of a folder, bucket or Workbench name, choose with ↑ and ↓, and press Enter. Each result shows the path it sits in, so two folders of the same name can be told apart. Before you type, the list starts with the places you were in last.
+
+**Back** and **Forward**, beside the breadcrumb, go through the places you opened. The mouse's back and forward buttons do the same. A place comes back as you left it: the image you were viewing, the selection, the scroll position, the sort order, and the search if one was running. Sharpr forgets them when it closes.
+
 Click an image to view it. Ctrl-click adds or removes images from the selection, Shift-click selects everything from the last clicked image to this one, and Ctrl+A selects all. A selection made this way counts even when it is down to one image: export, Delete and Add to Bucket use it rather than the image you are viewing. With two or more chosen, the **selection strip** at the filmstrip's foot shows the count with **Compare Ctrl+⇧C**, **Table Alt+T** and **Esc** (clears the selection).
 
 The corner readout appears on pointer movement: resolution and format, the below-4K hint, and bucket membership. Hover expands that same card into Info; leaving collapses it. Click or Ctrl+I pins it; Escape closes it. Right-click the large image for the same menu as the filmstrip; Shift+F10 or Menu opens it from the keyboard, also in fullscreen.
@@ -17,6 +21,8 @@ The corner readout appears on pointer movement: resolution and format, the below
 | Key | Action |
 | --- | --- |
 | Alt+← / Alt+→ | Previous / next image |
+| Ctrl+L | Go to a folder, bucket or Workbench by name |
+| Alt+Shift+← / Alt+Shift+→ | Back to the last place / forward again |
 | Scroll | Zoom in / out at the pointer |
 | Ctrl+0 | Fit the image to the viewer |
 | Ctrl+F, or start typing | Search: describe images, or type filters such as 4k, png, 16:9 or upscaled |

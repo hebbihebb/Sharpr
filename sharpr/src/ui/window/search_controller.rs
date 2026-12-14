@@ -688,6 +688,7 @@ impl SharprWindow {
             filmstrip.set_empty_state(state);
         }
         self.update_search_placeholder();
+        self.sync_location_bar();
     }
 
     pub(super) fn present_browse_paths(&self, preferred: Option<&Path>) {
@@ -827,6 +828,9 @@ impl SharprWindow {
         if let Some(label) = self.imp().active_search_label.borrow().as_ref() {
             if label.text().as_str() != summary {
                 label.set_text(&summary);
+                // The breadcrumb beside it gives way first: the query and
+                // its coverage warning stay readable.
+                label.set_width_chars(summary.chars().count().min(28) as i32);
             }
         }
         if let Some(edit) = self.imp().active_search_edit.borrow().as_ref() {
@@ -1721,6 +1725,7 @@ impl SharprWindow {
                             }
                         }
                     }
+                    win.query_applied(generation);
                 }
                 Err(error) => win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                     "Search failed: {error}"

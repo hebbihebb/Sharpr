@@ -165,6 +165,12 @@ pub static KEYS: &[Key] = &[
         "press / or start typing anywhere to open the search overlay"
     ),
     key!(
+        "go.to",
+        "<Control>l",
+        Modes,
+        "Go to a folder, bucket or Workbench by name"
+    ),
+    key!(
         "view.sidebar",
         "F9",
         Modes,
@@ -180,6 +186,20 @@ pub static KEYS: &[Key] = &[
     // Browse.
     key!("browse.previous", "<Alt>Left", Browse, "Previous image"),
     key!("browse.next", "<Alt>Right", Browse, "Next image"),
+    key!(
+        "go.back",
+        "<Alt><Shift>Left",
+        Browse,
+        "Back to the last place, as you left it",
+        "or the mouse's back button"
+    ),
+    key!(
+        "go.forward",
+        "<Alt><Shift>Right",
+        Browse,
+        "Forward again",
+        "or the mouse's forward button"
+    ),
     key!(
         "browse.fit",
         "<Control>0",

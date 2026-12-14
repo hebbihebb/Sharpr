@@ -38,7 +38,9 @@ pub(crate) mod comfy_controller;
 mod compare_controller;
 mod edit_buckets;
 mod file_jobs_controller;
+mod go_to;
 mod library_root;
+mod location;
 pub(crate) mod mode_header;
 mod outside_notice;
 mod rename_sheet;
@@ -83,9 +85,14 @@ pub(super) fn apply_scope_to_sidebar(scope: &ViewScope, sidebar: &SidebarPane) {
             sidebar.clear_collection_selection();
         }
         ViewScope::Folder(path) => {
+            // A folder can open without its row: neither the last bucket's
+            // row nor another folder's may look open, or ignore a click.
+            sidebar.clear_collection_selection();
+            sidebar.clear_folder_selection();
             sidebar.select_folder(path);
         }
         ViewScope::Collection(id) => {
+            sidebar.clear_folder_selection();
             sidebar.set_collection_selected(*id);
         }
         ViewScope::Duplicates | ViewScope::Search | ViewScope::Compare | ViewScope::Table => {
@@ -586,6 +593,8 @@ mod imp {
         /// The file-operations worker, started by the first file action.
         pub(super) file_jobs: RefCell<Option<crate::file_jobs::Worker>>,
         pub(super) workbenches: workbench_sidebar::Controller,
+        /// The open place, the breadcrumb and the way back.
+        pub(super) location: location::Controller,
         pub(super) outside_moves: outside_notice::Controller,
         /// Files in a queued or running file job.
         pub(super) file_jobs_pending: RefCell<std::collections::HashSet<PathBuf>>,
@@ -673,6 +682,7 @@ mod imp {
                 crop_preparing: Cell::new(false),
                 file_jobs: RefCell::new(None),
                 workbenches: Default::default(),
+                location: Default::default(),
                 outside_moves: Default::default(),
                 file_jobs_pending: RefCell::new(Default::default()),
                 review_panels: Cell::new(None),
@@ -1126,6 +1136,7 @@ impl SharprWindow {
     /// over the old scope stop, and new ones cover the new scope.
     pub fn library_scope_changed(&self) {
         self.invalidate_changed_transfer_scope();
+        self.sync_location_bar();
         if self.app_state().borrow().bucket_migration_pending {
             return;
         }
@@ -1608,6 +1619,7 @@ impl SharprWindow {
                 );
                 if let Some(win) = window_weak.upgrade() {
                     win.retire_other_table_source(&ViewScope::Folder(path.clone()));
+                    win.leaving(&ViewScope::Folder(path.clone()));
                     let _ = win.bump_thumbnail_generation("folder.open");
                     win.complete_thumbnail_ops();
                     win.clear_inline_search(true);
@@ -1924,7 +1936,10 @@ impl SharprWindow {
                             if selected.is_some() { win.imp().pending_created_copy.borrow_mut().take(); }
                             selected
                         });
-                        created.or_else(|| st.library
+                        created.or_else(|| created_window.upgrade()
+                            .and_then(|win| win.returning_preview())
+                            .and_then(|path| st.library.index_of_path(&path)))
+                            .or_else(|| st.library
                             .restore_index_for(&path_rx))
                             .filter(|&idx| st.library.entry_at(idx).is_some())
                             .or_else(|| st.library.entry_at(0).map(|_| 0))
@@ -1940,6 +1955,9 @@ impl SharprWindow {
                         if let Some(path) = state_rx.borrow().library.entry_at(index).map(|e| e.path()) {
                             viewer_rx.load_image(path);
                         }
+                    }
+                    if let Some(win) = created_window.upgrade() {
+                        win.place_opened(&scope);
                     }
 
                     // If we showed cached rows, wait for the reconciled result and apply
@@ -2054,6 +2072,9 @@ impl SharprWindow {
                                             viewer_rx.load_image(path);
                                         }
                                     }
+                                    if let Some(win) = created_window.upgrade() {
+                                        win.place_reloaded();
+                                    }
                                 }
                             }
                         }
@@ -2075,14 +2096,12 @@ impl SharprWindow {
                         }
                         if is_active_folder_load(&state_rx.borrow(), &path_rx, load_token) {
                             win.finish_table_source(&scope);
-                            let active_field = state_rx.borrow().sort_order.field();
-                            if matches!(
-                                active_field,
-                                crate::model::library::SortField::Distinct
-                                    | crate::model::library::SortField::LeastAlike
-                            ) {
+                            let sorting =
+                                location::sorts_after_open(state_rx.borrow().sort_order);
+                            if sorting {
                                 win.run_browse_query(String::new(), true);
                             }
+                            win.place_settled(&scope, sorting);
                         }
                     }
 
@@ -2112,6 +2131,7 @@ impl SharprWindow {
             let viewer_c = viewer.clone();
             let state_c = state.clone();
             let generation = Rc::new(Cell::new(0u64));
+            let window_weak = self.downgrade();
             move || {
                 if state_c.borrow().bucket_migration_pending {
                     return;
@@ -2133,6 +2153,7 @@ impl SharprWindow {
                 let filmstrip = filmstrip_c.clone();
                 let viewer = viewer_c.clone();
                 let current_generation = generation.clone();
+                let window_weak = window_weak.clone();
                 let expected_library = library.clone();
                 crate::ui::collection_dialogs::run_collection_write(
                     move || {
@@ -2160,6 +2181,9 @@ impl SharprWindow {
                                 sidebar.refresh_collections(&collections);
                                 viewer.refresh_membership();
                                 apply_scope_to_sidebar(&state.borrow().scope, &sidebar);
+                                if let Some(win) = window_weak.upgrade() {
+                                    win.sync_location_bar();
+                                }
                             }
                             Err(error) => crate::bench_warn!(
                                 "collections.refresh.fail",
@@ -2659,7 +2683,9 @@ impl SharprWindow {
             preview_search_entry.set_search_delay(150);
             preview_search_entry.connect_search_changed(move |entry| {
                 let Some(win) = weak.upgrade() else { return };
-                if win.imp().inline_search_suppressed.get() {
+                if win.imp().inline_search_suppressed.get()
+                    || win.is_restored_text(entry.text().as_str())
+                {
                     return;
                 }
                 win.take_completed_search_chips(entry, false);
@@ -3722,12 +3748,15 @@ impl SharprWindow {
         library_section.append(Some("Library Overview…"), Some("win.library-overview"));
         menu.append_section(Some("Library"), &library_section);
 
-        // D21, D58: how to reach Table, the sidebar and fullscreen.
+        // D21, D58: how to reach Table, the sidebar, fullscreen and places.
         let view_section = gio::Menu::new();
         for (label, action, accel) in [
             ("Table", "win.table", "<Alt>t"),
             ("Sidebar", "win.toggle-sidebar", "F9"),
             ("Fullscreen", "win.toggle-presentation", "F11"),
+            ("Go To…", "win.go-to", "<Control>l"),
+            ("Back", "win.go-back", "<Alt><Shift>Left"),
+            ("Forward", "win.go-forward", "<Alt><Shift>Right"),
         ] {
             let item = gio::MenuItem::new(Some(label), Some(action));
             item.set_attribute_value("accel", Some(&accel.to_variant()));
@@ -3878,8 +3907,8 @@ impl SharprWindow {
         header.pack_start(&sidebar_toggle);
         header.add_css_class("sharpr-top");
 
-        // Headerbar center stays uncluttered when unfiltered; while a filter is
-        // active and the floating search overlay is hidden, a compact pill shows
+        // The center says where Browse is. While a filter is active and the
+        // floating search overlay is hidden, a compact pill beside it shows
         // the active query and offers 1-click reopen or clear.
         let center_slot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         center_slot.set_halign(gtk4::Align::Center);
@@ -3959,6 +3988,7 @@ impl SharprWindow {
         let ops_indicator = OpsIndicator::new();
         header.pack_end(&ops_indicator);
         header.pack_end(&search_button);
+        self.setup_location_bar(&header, &center_slot, &search_button);
 
         // On-demand floating search overlay (hidden until Ctrl+F, /, button,
         // or type-anywhere).

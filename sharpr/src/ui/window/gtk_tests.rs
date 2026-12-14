@@ -11536,3 +11536,509 @@ fn managed_file_clipboard_copy_cut_paste_and_escape() {
     assert!(strip.imp().cut_paths.borrow().is_empty());
     window.close();
 }
+
+/// A library for the breadcrumb, the finder and history: two folders and a
+/// nested bucket all named Mountains, another bucket and a Workbench.
+/// (Two buckets cannot share a name: the database keeps them unique.)
+/// Returns the window (1024 × 600, on Posters/Mountains) and the IDs of
+/// Nature › Europe › Mountains and Wall Art › Prints.
+fn places_window(case: &str) -> (PathBuf, SharprWindow, i64, i64) {
+    let root = isolated_fixture(case).join("Pictures");
+    let picture = |path: PathBuf, i: u8| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        image::RgbImage::from_pixel(160, 90, image::Rgb([i * 6, 90, 200 - i * 4]))
+            .save(path)
+            .unwrap();
+    };
+    let deep = root.join("Trips/2024/Scandinavia/Mountains");
+    for i in 0..24 {
+        picture(deep.join(format!("peak-{i:02}.png")), i);
+    }
+    for i in 0..3 {
+        picture(
+            root.join(format!("Posters/Mountains/print-{i}.png")),
+            30 + i,
+        );
+    }
+    picture(root.join("Work/Vestrahorn/horn.png"), 40);
+
+    gtk4::init().unwrap();
+    crate::register_resources();
+    gtk4::Settings::default()
+        .unwrap()
+        .set_gtk_interface_color_scheme(gtk4::InterfaceColorScheme::Dark);
+    let mut settings = AppSettings::load();
+    settings.libraries.clear();
+    settings
+        .add_library("Places", root.clone(), FolderMode::DrillDown)
+        .unwrap();
+    settings.set_workbench_root(&root.join("Work")).unwrap();
+    settings.set_active_library_last_folder(Some(root.join("Posters/Mountains")));
+    let app = gtk4::Application::builder()
+        .application_id("io.github.hebbihebb.Sharpr.GtkTest")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = SharprWindow::new(&app);
+    window.set_default_size(1024, 600);
+    window.present();
+    let state = window.app_state();
+    pump_until(|| {
+        let state = state.borrow();
+        window.is_mapped() && state.library.image_count() == 3 && !state.bucket_migration_pending
+    });
+    let index = state.borrow().library_index.clone().unwrap();
+    let library = state.borrow().settings.active_library_id.clone().unwrap();
+    let bucket = |parent: Option<i64>, name: &str| {
+        index
+            .create_collection(&library, parent, name, &[], None, None)
+            .unwrap()
+            .id
+    };
+    let nature = bucket(None, "Nature");
+    let europe = bucket(Some(nature), "Europe");
+    let art = bucket(None, "Wall Art");
+    let mountains = bucket(Some(europe), "Mountains");
+    let prints = bucket(Some(art), "Prints");
+    let peaks: Vec<PathBuf> = (0..24)
+        .map(|i| deep.join(format!("peak-{i:02}.png")))
+        .collect();
+    crate::buckets::add_to_bucket(&index, mountains, &peaks).unwrap();
+    crate::buckets::add_to_bucket(&index, prints, &peaks[..2]).unwrap();
+    window
+        .imp()
+        .refresh_sidebar_collections_cb
+        .borrow()
+        .as_ref()
+        .unwrap()();
+    window.refresh_workbenches();
+    let sidebar = window.imp().sidebar.borrow().clone().unwrap();
+    pump_until(|| {
+        state.borrow().collections.len() == 5
+            && !window.listed_workbenches().is_empty()
+            && sidebar.listed_folders().contains(&deep)
+    });
+    (root, window, mountains, prints)
+}
+
+/// The breadcrumb as it is drawn: the labels of the variant on screen.
+fn shown_trail(window: &SharprWindow) -> Vec<String> {
+    let trail = find_widgets::<gtk4::Box>(window.upcast_ref())
+        .into_iter()
+        .find(|widget| widget.widget_name() == "location-trail")
+        .unwrap();
+    let root = trail
+        .first_child()
+        .and_downcast::<crate::ui::adaptive::AdaptiveBin>()
+        .and_then(|bin| bin.shown_child())
+        .or_else(|| trail.first_child())
+        .unwrap();
+    find_widgets::<gtk4::Label>(&root)
+        .into_iter()
+        .filter(|label| label.is_mapped())
+        .map(|label| label.text().to_string())
+        .collect()
+}
+
+/// Presses Ctrl+L, types and presses Enter in the finder.
+fn go_to_by_keyboard(window: &SharprWindow, typed: &str) {
+    assert!(window_shortcut(window, "<Control>l"));
+    let card = work_sheet(window, "go-to").expect("Ctrl+L opens the finder");
+    let entry = find_widgets::<gtk4::SearchEntry>(card.upcast_ref()).remove(0);
+    pump_until(|| focus_of(window).is_some_and(|focus| focus.is_ancestor(&entry)));
+    entry.set_text(typed);
+    entry.emit_activate();
+    assert!(!window.sheet_host().unwrap().is_open());
+}
+
+/// What the filmstrip shows: the image, the marks and the scroll position.
+fn strip_view(window: &SharprWindow) -> (PathBuf, HashSet<PathBuf>, bool, f64) {
+    let state = window.app_state();
+    let state = state.borrow();
+    let strip = window.imp().filmstrip.borrow().clone().unwrap();
+    (
+        state.library.selected_entry().unwrap().path(),
+        state.selected_paths.clone(),
+        state.selection_explicit && !state.selected_paths.is_empty(),
+        strip.scroll_position(),
+    )
+}
+
+#[track_caller]
+fn assert_view_returns(window: &SharprWindow, left: &(PathBuf, HashSet<PathBuf>, bool, f64)) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        settle(50);
+        let count = window.app_state().borrow().library.image_count();
+        let now = (count > 0).then(|| strip_view(window));
+        let same = now.as_ref().is_some_and(|now| {
+            (&now.0, &now.1, now.2) == (&left.0, &left.1, left.2) && (now.3 - left.3).abs() < 2.0
+        });
+        if same {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "left {left:?}, came back to {now:?}"
+        );
+    }
+    // And it stays: nothing scrolls or selects after the return.
+    settle(400);
+    let now = strip_view(window);
+    assert!((now.3 - left.3).abs() < 2.0, "{} then {}", left.3, now.3);
+    assert_eq!((&now.0, &now.1, now.2), (&left.0, &left.1, left.2));
+}
+
+/// The audit's gate for navigation: at 1024 × 600, with three deep places of
+/// one name, the right one opens from the keyboard; filtering it, clearing
+/// and coming back keep its ID, image, marks and scroll position.
+#[test]
+#[ignore = "requires isolated GSettings/data directories and a graphical session"]
+fn a_place_found_by_keyboard_comes_back_as_it_was_left() {
+    let (root, window, mountains, prints) = places_window("place-return");
+    let state = window.app_state();
+    let scope = || state.borrow().scope.clone();
+    let count = || state.borrow().library.image_count();
+    let strip = window.imp().filmstrip.borrow().clone().unwrap();
+    let header = window.imp().presentation_header.borrow().clone().unwrap();
+    let folder = root.join("Posters/Mountains");
+    let shots = root.parent().unwrap().to_path_buf();
+    assert_eq!(shown_trail(&window).last().unwrap(), "Mountains");
+    assert!(!window_shortcut(&window, "<Alt><Shift>Left"), "nowhere yet");
+
+    // The finder: focus goes to it and comes back, twins are told apart.
+    strip.take_focus();
+    let before = focus_of(&window);
+    assert!(window_shortcut(&window, "<Control>l"));
+    let card = work_sheet(&window, "go-to").unwrap();
+    let entry = find_widgets::<gtk4::SearchEntry>(card.upcast_ref()).remove(0);
+    entry.set_text("mountains");
+    settle(100);
+    let rows: Vec<String> = find_widgets::<gtk4::ListBoxRow>(card.upcast_ref())
+        .iter()
+        .filter_map(|row| row.tooltip_text().map(|text| text.to_string()))
+        .collect();
+    for expected in [
+        "Bucket: Nature › Europe › Mountains",
+        "Folder: Pictures › Posters › Mountains",
+        "Folder: Pictures › Trips › 2024 › Scandinavia › Mountains",
+    ] {
+        assert!(rows.iter().any(|row| row == expected), "{rows:?}");
+    }
+    let bounds = card.compute_bounds(&window).unwrap();
+    assert!(bounds.y() >= 0.0 && bounds.y() + bounds.height() <= window.height() as f32);
+    screenshot(&window, &shots.join("go-to-1024.png"));
+    window
+        .sheet_host()
+        .unwrap()
+        .handle_key(gdk4::Key::Escape, gdk4::ModifierType::empty());
+    assert_eq!(focus_of(&window), before, "Escape gives the focus back");
+    assert_eq!(scope(), ViewScope::Folder(folder.clone()));
+
+    go_to_by_keyboard(&window, "nature mount");
+    pump_until(|| scope() == ViewScope::Collection(mountains) && count() == 24);
+    settle(200);
+    let trail = shown_trail(&window);
+    assert_eq!(trail.last().unwrap(), "Mountains");
+    assert!(trail.iter().any(|label| label == "Europe" || label == "…"));
+    // The bucket's row is the one that looks open.
+    let sidebar = window.imp().sidebar.borrow().clone().unwrap();
+    assert!(sidebar.imp().list_box.selected_row().is_none());
+    assert_eq!(
+        sidebar
+            .imp()
+            .collection_list
+            .selected_row()
+            .and_downcast::<crate::ui::sidebar::CollectionRow>()
+            .map(|row| row.collection_id()),
+        Some(mountains)
+    );
+
+    // Leave a view worth coming back to.
+    let deep = root.join("Trips/2024/Scandinavia/Mountains");
+    let at = |i: usize| deep.join(format!("peak-{i:02}.png"));
+    let preview = state.borrow().library.index_of_path(&at(9)).unwrap();
+    strip.navigate_to(preview);
+    pump_until(|| strip_view(&window).0 == at(9));
+    {
+        let mut state = state.borrow_mut();
+        state.selected_paths = [at(8), at(11)].into();
+        state.selection_explicit = true;
+    }
+    strip.refresh_multi_selection_visuals();
+    settle(200);
+    // Mid-row, with the image shown partly above the edge.
+    let row = strip.effective_row_height(24);
+    strip
+        .imp()
+        .scroll
+        .vadjustment()
+        .set_value(row * f64::from(preview) + 37.0);
+    settle(300);
+    let left = strip_view(&window);
+    assert!(left.3 > row, "scrolled: {}", left.3);
+
+    // Filter it and clear.
+    let search = window.imp().inline_search_entry.borrow().clone().unwrap();
+    window.show_inline_search();
+    search.set_text("peak-1");
+    pump_until(|| count() == 10);
+    search.emit_activate();
+    let pill = window.imp().active_search_pill.borrow().clone().unwrap();
+    pump_until(|| pill.is_visible() && pill.width() > 0);
+    window.show_search_status(Some(&search_controller::VisualSummary::Unavailable(
+        "Model missing".into(),
+    )));
+    settle(200);
+    // Trail, pill with its warning and the window's controls share the bar.
+    assert!(pill.has_css_class("warning"));
+    let trail = find_widgets::<gtk4::Box>(header.upcast_ref())
+        .into_iter()
+        .find(|widget| widget.widget_name() == "location-trail")
+        .unwrap();
+    assert!(trail.is_mapped(), "the place shows while a search is on");
+    assert_bar_fits(
+        &window,
+        &header,
+        &[
+            trail.upcast(),
+            pill.clone().upcast(),
+            window
+                .imp()
+                .search_button
+                .borrow()
+                .clone()
+                .unwrap()
+                .upcast(),
+        ],
+    );
+    let label = window.imp().active_search_label.borrow().clone().unwrap();
+    assert!(!label.layout().is_ellipsized(), "{:?}", label.text());
+    screenshot(&window, &shots.join("trail-and-pill-1024.png"));
+    window.close_browse_search();
+    assert_view_returns(&window, &left);
+    assert_eq!(scope(), ViewScope::Collection(mountains));
+
+    // Another bucket, its twin among the folders, and back through both.
+    go_to_by_keyboard(&window, "prints");
+    pump_until(|| scope() == ViewScope::Collection(prints) && count() == 2);
+    settle(200);
+    assert!(shown_trail(&window).contains(&"Wall Art".to_owned()));
+    go_to_by_keyboard(&window, "scandinavia mountains");
+    pump_until(|| scope() == ViewScope::Folder(deep.clone()) && count() == 24);
+    settle(200);
+    assert!(window_shortcut(&window, "<Alt><Shift>Left"));
+    pump_until(|| scope() == ViewScope::Collection(prints) && count() == 2);
+    settle(200);
+    assert!(window_shortcut(&window, "<Alt><Shift>Left"));
+    pump_until(|| scope() == ViewScope::Collection(mountains) && count() == 24);
+    assert_view_returns(&window, &left);
+
+    // Left with the filter on, it comes back filtered, and clearing the
+    // filter still finds the place as it was.
+    window.show_inline_search();
+    search.set_text("peak-1");
+    pump_until(|| count() == 10);
+    search.emit_activate();
+    settle(300);
+    strip.navigate_to(6);
+    pump_until(|| strip_view(&window).0 == at(16));
+    settle(200);
+    let filtered = strip_view(&window);
+    assert!(window_shortcut(&window, "<Alt><Shift>Right"));
+    pump_until(|| scope() == ViewScope::Collection(prints) && count() == 2);
+    assert!(!window.browse_has_search());
+    settle(200);
+    assert!(window_shortcut(&window, "<Alt><Shift>Left"));
+    pump_until(|| scope() == ViewScope::Collection(mountains) && count() == 10);
+    assert_view_returns(&window, &filtered);
+    assert_eq!(search.text(), "peak-1");
+    assert!(pill.is_visible() && !window.search_overlay_visible());
+    window.close_browse_search();
+    assert_view_returns(&window, &left);
+
+    // A folder comes back the same way, through its own loader.
+    assert!(window_shortcut(&window, "<Alt><Shift>Right"));
+    pump_until(|| scope() == ViewScope::Collection(prints) && count() == 2);
+    settle(200);
+    assert!(window_shortcut(&window, "<Alt><Shift>Right"));
+    pump_until(|| scope() == ViewScope::Folder(deep.clone()) && count() == 24);
+    settle(400);
+    strip.navigate_to(14);
+    settle(200);
+    {
+        let mut state = state.borrow_mut();
+        state.selected_paths = [at(13)].into();
+        state.selection_explicit = true;
+    }
+    strip.refresh_multi_selection_visuals();
+    strip
+        .imp()
+        .scroll
+        .vadjustment()
+        .set_value(row * 12.0 + 21.0);
+    settle(300);
+    let left = strip_view(&window);
+    assert!(window.go_in_history(true));
+    pump_until(|| scope() == ViewScope::Collection(prints) && count() == 2);
+    settle(200);
+    assert!(window.go_in_history(false));
+    pump_until(|| scope() == ViewScope::Folder(deep.clone()) && count() == 24);
+    assert_view_returns(&window, &left);
+    window.close();
+}
+
+/// The breadcrumb's parts open what they name, through the same openers as
+/// the sidebar; history drops what never opened, what is gone and what is
+/// disabled, and survives a root that is taken out.
+#[test]
+#[ignore = "requires isolated GSettings/data directories and a graphical session"]
+fn the_breadcrumb_and_history_follow_every_kind_of_place() {
+    use super::location::Place;
+    let (root, window, mountains, prints) = places_window("breadcrumb");
+    let state = window.app_state();
+    let scope = || state.borrow().scope.clone();
+    let count = || state.borrow().library.image_count();
+    let index = state.borrow().library_index.clone().unwrap();
+    let deep = root.join("Trips/2024/Scandinavia/Mountains");
+    let crumb = |text: &str| {
+        find_widgets::<gtk4::Button>(window.upcast_ref())
+            .into_iter()
+            .find(|button| {
+                button.has_css_class("sharpr-crumb")
+                    && button.is_mapped()
+                    && button
+                        .child()
+                        .and_downcast::<gtk4::Label>()
+                        .is_some_and(|label| label.text() == text)
+            })
+            .unwrap_or_else(|| panic!("{text} is on the bar: {:?}", shown_trail(&window)))
+    };
+
+    // A deep folder: its sidebar row is opened up, its ancestors are named
+    // or under `…`, and each one opens.
+    window.go_to(&Place::Folder(deep.clone()));
+    pump_until(|| scope() == ViewScope::Folder(deep.clone()) && count() == 24);
+    settle(300);
+    let sidebar = window.imp().sidebar.borrow().clone().unwrap();
+    assert_eq!(
+        sidebar
+            .imp()
+            .list_box
+            .selected_row()
+            .and_downcast::<crate::ui::sidebar::FolderRow>()
+            .map(|row| row.path()),
+        Some(deep.clone())
+    );
+    let trail = shown_trail(&window);
+    assert_eq!(trail.last().unwrap(), "Mountains", "{trail:?}");
+    let more = find_widgets::<gtk4::MenuButton>(window.upcast_ref())
+        .into_iter()
+        .find(|button| button.has_css_class("sharpr-crumb") && button.is_mapped())
+        .expect("the middle of a deep trail is under …");
+    more.popup();
+    let popover = more.popover().unwrap();
+    pump_until(|| popover.is_mapped());
+    let hidden = find_widgets::<gtk4::Button>(popover.upcast_ref());
+    let trips = hidden
+        .iter()
+        .find(|button| button.tooltip_text().as_deref() == Some("Go to Trips"))
+        .expect("Trips is listed")
+        .clone();
+    trips.emit_clicked();
+    let trips = root.join("Trips");
+    pump_until(|| scope() == ViewScope::Folder(trips.clone()));
+    pump_until(|| window.imp().folder_open_pending.get().is_none());
+    settle(200);
+    assert_eq!(shown_trail(&window).last().unwrap(), "Trips");
+    crumb("Pictures").emit_clicked();
+    pump_until(|| scope() == ViewScope::Folder(root.clone()));
+    pump_until(|| window.imp().folder_open_pending.get().is_none());
+    settle(100);
+
+    // The open place's own name is the way to the finder.
+    crumb("Pictures").emit_clicked();
+    pump_until(|| window.sheet_host().unwrap().name() == Some("go-to"));
+    window.close_sheet();
+
+    // A Workbench opens as itself, also from its folder.
+    let bench = window.listed_workbenches()[0].clone();
+    window.go_to(&Place::Folder(bench.folder.path.clone()));
+    pump_until(|| scope() == ViewScope::Workbench(bench.id) && count() == 1);
+    settle(200);
+    let trail = shown_trail(&window);
+    assert!(trail.contains(&"Work".into()) && trail.contains(&"Vestrahorn".into()));
+
+    // A mode's bar has none of it; coming back does.
+    let back = window
+        .lookup_action("go-back")
+        .and_downcast::<gio::SimpleAction>()
+        .unwrap();
+    let back_button = find_widgets::<gtk4::Button>(window.upcast_ref())
+        .into_iter()
+        .find(|button| button.action_name().as_deref() == Some("win.go-back"))
+        .unwrap();
+    assert!(back.is_enabled() && back_button.is_mapped());
+    window.enter_table(Some(Default::default()));
+    pump_until(|| window.table_active());
+    assert!(!back_button.is_mapped());
+    assert!(!window.go_in_history(true), "Table keeps its place");
+    assert!(!window_shortcut(&window, "<Control>l"));
+    assert!(!window.sheet_host().unwrap().is_open());
+    gtk4::prelude::WidgetExt::activate_action(&window, "win.table", None).unwrap();
+    pump_until(|| !window.table_active());
+    settle(200);
+    assert!(back_button.is_mapped());
+    assert!(shown_trail(&window).contains(&"Vestrahorn".into()));
+
+    // An open overtaken by another never enters the history.
+    window.go_to(&Place::Bucket(mountains));
+    window.go_to(&Place::Bucket(prints));
+    pump_until(|| scope() == ViewScope::Collection(prints) && count() == 2);
+    settle(200);
+    assert!(window.go_in_history(true));
+    pump_until(|| scope() == ViewScope::Workbench(bench.id) && count() == 1);
+    // Back before an open has finished: where it started.
+    window.go_to(&Place::Bucket(mountains));
+    assert!(window.go_in_history(true));
+    pump_until(|| scope() == ViewScope::Workbench(bench.id) && count() == 1);
+    settle(300);
+    assert_eq!(scope(), ViewScope::Workbench(bench.id));
+    assert!(window.go_in_history(false), "what was ahead is still ahead");
+    pump_until(|| scope() == ViewScope::Collection(prints) && count() == 2);
+    settle(200);
+
+    // A deleted bucket is passed over.
+    window.go_to(&Place::Bucket(mountains));
+    pump_until(|| scope() == ViewScope::Collection(mountains) && count() == 24);
+    settle(200);
+    index.delete_collection(prints).unwrap();
+    let refresh = window
+        .imp()
+        .refresh_sidebar_collections_cb
+        .borrow()
+        .clone()
+        .unwrap();
+    refresh();
+    pump_until(|| state.borrow().collections.len() == 4);
+    assert!(window.go_in_history(true));
+    pump_until(|| scope() == ViewScope::Workbench(bench.id) && count() == 1);
+    settle(200);
+
+    // A disabled folder is neither offered nor returned to.
+    window.go_to(&Place::Folder(deep.clone()));
+    pump_until(|| scope() == ViewScope::Folder(deep.clone()) && count() == 24);
+    pump_until(|| window.imp().folder_open_pending.get().is_none());
+    settle(200);
+    sidebar.change_folder_ignored(deep.clone(), true);
+    pump_until(|| state.borrow().disabled_folders.contains(&deep));
+    pump_until(|| scope() == ViewScope::Search);
+    settle(200);
+    assert!(!window
+        .recent_places()
+        .contains(&Place::Folder(deep.clone())));
+    assert_eq!(shown_trail(&window), ["Go to…"], "nothing is open");
+    assert!(window.go_in_history(true), "the place before it is");
+    pump_until(|| scope() == ViewScope::Workbench(bench.id) && count() == 1);
+    window.close();
+}

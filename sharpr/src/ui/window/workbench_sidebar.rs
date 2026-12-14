@@ -111,15 +111,26 @@ impl SharprWindow {
             .map(|row| row.workbench.clone())
     }
 
-    pub(super) fn workbench_folder_for_id(&self, id: i64) -> Option<PathBuf> {
+    /// The listed or open Workbench `id`.
+    pub(super) fn known_workbench(&self, id: i64) -> Option<Workbench> {
         let work = &self.imp().workbenches;
-        work.rows
-            .borrow()
-            .iter()
+        let rows = work.rows.borrow();
+        let opened = work.opened.borrow();
+        rows.iter()
             .map(|row| &row.workbench)
-            .chain(work.opened.borrow().iter())
+            .chain(opened.iter())
             .find(|wb| wb.id == id)
-            .map(|wb| wb.folder.path.clone())
+            .cloned()
+    }
+
+    /// The Work section's Workbenches, in its order.
+    pub(super) fn listed_workbenches(&self) -> Vec<Workbench> {
+        let rows = self.imp().workbenches.rows.borrow();
+        rows.iter().map(|row| row.workbench.clone()).collect()
+    }
+
+    pub(super) fn workbench_folder_for_id(&self, id: i64) -> Option<PathBuf> {
+        self.known_workbench(id).map(|wb| wb.folder.path)
     }
 
     pub(super) fn workbench_scope(&self) -> workbench::Scope {
@@ -591,6 +602,7 @@ impl SharprWindow {
             }
         }
         self.imp().workbenches.rows.replace(listings);
+        self.sync_location_bar();
         select_scope(list, &scope);
         if had_focus {
             if let Some(row) = list.selected_row() {
@@ -613,6 +625,7 @@ impl SharprWindow {
         let bench_id = workbench.id;
         let scope = ViewScope::Workbench(workbench.id);
         self.retire_other_table_source(&scope);
+        self.leaving(&scope);
         let preferred = preserve_selection
             .then(|| {
                 self.app_state()
@@ -661,6 +674,7 @@ impl SharprWindow {
                 }
                 // A failed read shows in the filmstrip as a failure, not as
                 // an empty Workbench.
+                let read = result.is_ok();
                 let paths = result.unwrap_or_else(|error| {
                     win.imp()
                         .workbenches
@@ -672,7 +686,14 @@ impl SharprWindow {
                     Vec::new()
                 });
                 load_virtual_async(&win.app_state(), &paths);
-                win.present_browse_paths(preferred.as_deref());
+                let returning = win.returning_preview();
+                win.present_browse_paths(returning.or(preferred).as_deref());
+                if read {
+                    win.place_opened(&scope);
+                    win.place_settled(&scope, false);
+                } else {
+                    win.place_failed(&scope);
+                }
                 // Watch its folders, even with no images in it yet.
                 win.schedule_view_look(root_watch::VIEW_AFTER_ROWS, true);
                 after(&win);

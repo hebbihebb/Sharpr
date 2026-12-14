@@ -705,6 +705,43 @@ impl SidebarPane {
         );
     }
 
+    /// Opens the folders above `path`, so its row can be seen and selected.
+    pub(crate) fn reveal_folder(&self, path: &Path) {
+        let hidden = {
+            let mut collapsed = self.imp().collapsed_folder_paths.borrow_mut();
+            let before = collapsed.len();
+            for above in path.ancestors().skip(1) {
+                collapsed.remove(above);
+            }
+            collapsed.len() < before
+        };
+        if hidden {
+            let tree = self.imp().folder_tree.borrow().clone();
+            let ignored = self.imp().ignored_folders.borrow().clone();
+            self.show_folder_tree(&tree, &ignored, false);
+        }
+    }
+
+    /// Every enabled folder found under the library roots, in tree order,
+    /// whether or not its row shows.
+    pub(crate) fn listed_folders(&self) -> Vec<PathBuf> {
+        fn collect(nodes: &[FolderNode], ignored: &[PathBuf], out: &mut Vec<PathBuf>) {
+            for node in nodes {
+                if !row_is_ignored(&node.path, ignored) {
+                    out.push(node.path.clone());
+                    collect(&node.children, ignored, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        collect(
+            &self.imp().folder_tree.borrow(),
+            &self.imp().ignored_folders.borrow(),
+            &mut out,
+        );
+        out
+    }
+
     pub(crate) fn clear_folder_selection(&self) {
         self.imp().suppress_folder_signal.set(true);
         self.imp().list_box.unselect_all();

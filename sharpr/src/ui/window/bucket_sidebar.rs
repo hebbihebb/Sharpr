@@ -51,6 +51,7 @@ impl SharprWindow {
                     return;
                 }
                 win.retire_other_table_source(&ViewScope::Collection(id));
+                win.leaving(&ViewScope::Collection(id));
                 let _ = win.bump_thumbnail_generation("collection.load");
                 win.complete_thumbnail_ops();
                 win.clear_inline_search(true);
@@ -105,6 +106,7 @@ impl SharprWindow {
                     {
                         return;
                     }
+                    let read = result.is_ok();
                     let paths = match result {
                         // Missing members are told about once, when a
                         // fingerprint pass drops them (D42), not on every open.
@@ -136,11 +138,20 @@ impl SharprWindow {
                     filmstrip_c.refresh_virtual();
                     let has_first = state_c.borrow().library.entry_at(0).is_some();
                     if has_first {
-                        state_c.borrow_mut().library.selected_index = Some(0);
-                        filmstrip_c.navigate_to(0);
+                        let first = win
+                            .returning_preview()
+                            .and_then(|path| state_c.borrow().library.index_of_path(&path))
+                            .unwrap_or(0);
+                        state_c.borrow_mut().library.selected_index = Some(first);
+                        filmstrip_c.navigate_to(first);
                     } else {
                         // The filmstrip says the bucket is empty, in place.
                         viewer_c.clear();
+                    }
+                    if read {
+                        win.place_opened(&ViewScope::Collection(id));
+                    } else {
+                        win.place_failed(&ViewScope::Collection(id));
                     }
                     win.finish_table_source(&ViewScope::Collection(id));
                     if !win.browse_live() {
@@ -157,6 +168,7 @@ impl SharprWindow {
                     if !query.trim().is_empty() || win.imp().browse_options.borrow().has_filters() {
                         win.run_scoped_search(query);
                     }
+                    win.place_settled(&ViewScope::Collection(id), false);
                 });
             });
         }

@@ -1723,7 +1723,7 @@ impl FilmstripPane {
 
     /// Exact filmstrip row height derived from the scrolled adjustment's actual
     /// content height when laid out, falling back to `DEFAULT_ROW_HEIGHT` (190 px).
-    fn effective_row_height(&self, image_count: u32) -> f64 {
+    pub(crate) fn effective_row_height(&self, image_count: u32) -> f64 {
         let upper = self.imp().scroll.vadjustment().upper();
         if image_count > 0 && upper > 0.0 {
             let h = upper / f64::from(image_count);
@@ -2040,6 +2040,35 @@ impl FilmstripPane {
 
     pub fn connect_trash_requested<F: Fn(Vec<PathBuf>) + 'static>(&self, f: F) {
         *self.imp().trash_requested_cb.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// Shows `order` in the sort menu without sorting anything.
+    pub(crate) fn show_sort_order(&self, order: SortOrder) {
+        self.imp().current_sort_order.set(order);
+        let field = match order.field() {
+            SortField::Name => "name",
+            SortField::DateModified => "date",
+            SortField::FileType => "type",
+            SortField::Aspect => "aspect",
+            SortField::WideScreen => "widescreen",
+            SortField::RealDetail => "detail",
+            SortField::Distinct => "distinct",
+            SortField::LeastAlike => "least-alike",
+            SortField::Brightness => "brightness",
+        };
+        if let Some(group) = self.imp().action_group.borrow().as_ref() {
+            for (name, state) in [
+                ("sort-field", field.to_variant()),
+                ("sort-direction", order.descending().to_variant()),
+            ] {
+                if let Some(action) = group
+                    .lookup_action(name)
+                    .and_downcast::<gio::SimpleAction>()
+                {
+                    action.set_state(&state);
+                }
+            }
+        }
     }
 
     pub fn set_sort_order_changed_cb<F: Fn(SortOrder) + 'static>(&self, cb: F) {

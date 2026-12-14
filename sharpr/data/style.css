@@ -464,6 +464,15 @@ window.sharpr headerbar.sharpr-top .sharpr-active-search-pill > button:last-chil
   padding: 0 4px;
   -gtk-icon-size: 12px;
 }
+/* Breadcrumb */
+window.sharpr .sharpr-trail-kind { margin-right: 4px; color: var(--sharpr-text-3); }
+window.sharpr .sharpr-trail-separator { color: var(--sharpr-text-3); }
+window.sharpr headerbar.sharpr-top button.sharpr-crumb,
+window.sharpr headerbar.sharpr-top menubutton.sharpr-crumb > button { min-width: 0; min-height: 24px; padding: 0 5px; font-weight: 400; color: var(--sharpr-text-2); }
+window.sharpr headerbar.sharpr-top button.sharpr-crumb.current { font-weight: 600; color: var(--sharpr-text); }
+window.sharpr .sharpr-go-to row { min-height: 26px; padding: 2px 10px; }
+window.sharpr .sharpr-go-to row:hover { background-color: var(--sharpr-hover); }
+window.sharpr .sharpr-go-to row:selected { background-color: var(--sharpr-press); }
 window.sharpr .sharpr-filter-chip > button {
   min-height: 22px;
   padding: 0 5px;
