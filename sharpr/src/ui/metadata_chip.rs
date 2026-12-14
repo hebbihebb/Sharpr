@@ -172,7 +172,6 @@ mod imp {
             close_button.add_css_class("flat");
             close_button.set_halign(gtk4::Align::Start);
             close_button.set_tooltip_text(Some("Show them, from the whole library"));
-            close_button.set_action_name(Some("win.show-close-images"));
             // The card collapses under it; a focused button would hand the
             // focus on to the sidebar's folder list, which opens a folder.
             close_button.set_focus_on_click(false);
@@ -202,7 +201,6 @@ mod imp {
             details.set_margin_end(0);
             details.set_margin_bottom(0);
             details.set_visible(false);
-            details.add_css_class("metadata-details");
             card.append(&details);
             // The link's key shows while Info is open (D58).
             let key = work_link_key.clone();
@@ -512,6 +510,7 @@ impl MetadataChip {
                 let images = if count == 1 { "image" } else { "images" };
                 button.set_label(&format!("{count} close {images}"));
                 button.set_action_target_value(Some(&path.to_string_lossy().to_variant()));
+                button.set_action_name(Some("win.show-close-images"));
                 button.set_visible(true);
             }
             _ => self.clear_close_count(),
