@@ -822,27 +822,21 @@ impl SidebarPane {
     }
 
     pub fn set_collection_selected(&self, id: i64) {
-        let ancestors = {
+        let opened = {
             let collections = self.imp().collections.borrow();
-            let by_id: HashMap<i64, Option<i64>> =
+            let parents: HashMap<i64, Option<i64>> =
                 collections.iter().map(|c| (c.id, c.parent_id)).collect();
-            let mut ancestors = Vec::new();
-            let mut current = by_id.get(&id).copied().flatten();
+            let mut collapsed = self.imp().collapsed_collection_ids.borrow_mut();
+            let mut opened = false;
+            let mut current = parents.get(&id).copied().flatten();
             while let Some(parent_id) = current {
-                ancestors.push(parent_id);
-                current = by_id.get(&parent_id).copied().flatten();
+                opened |= collapsed.remove(&parent_id);
+                current = parents.get(&parent_id).copied().flatten();
             }
-            ancestors
+            opened
         };
-        if !ancestors.is_empty() {
-            {
-                let mut collapsed = self.imp().collapsed_collection_ids.borrow_mut();
-                for ancestor in ancestors {
-                    collapsed.remove(&ancestor);
-                }
-            }
-            let collections = self.imp().collections.borrow().clone();
-            self.refresh_collections(&collections);
+        if opened {
+            self.show_collections();
         }
         self.imp().suppress_collection_signal.set(true);
         let mut child = self.imp().collection_list.first_child();
@@ -859,102 +853,185 @@ impl SidebarPane {
         self.imp().suppress_collection_signal.set(false);
     }
 
-    /// Rebuild the collection list from the given slice. Safe to call at any time.
-    pub fn refresh_collections(&self, collections: &[Collection]) {
+    /// Shows `collections`. Rows that stay keep their widget, so the scroll
+    /// position, focus and selection hold while counts and names change.
+    pub fn refresh_collections(&self, collections: &[Collection]) -> BucketRefresh {
+        *self.imp().collections.borrow_mut() = collections.to_vec();
+        self.show_collections()
+    }
+
+    fn show_collections(&self) -> BucketRefresh {
+        let started = Instant::now();
         let imp = self.imp();
-        *imp.collections.borrow_mut() = collections.to_vec();
-        let root_colors = collection_root_colors(collections);
-        let selected_id = imp
-            .collection_list
+        let tree = BucketTree::new(&imp.collections.borrow());
+        let (buckets, visited) = tree.visible(
+            &imp.collections.borrow(),
+            &imp.collapsed_collection_ids.borrow(),
+        );
+        let styles = super::look::style_loads();
+        let mut refresh = super::look::batch_colors(|| self.sync_collection_rows(&buckets));
+        let loaded = super::look::style_loads();
+        refresh.visited = visited;
+        refresh.style_loads = super::look::StyleLoads {
+            base: loaded.base - styles.base,
+            colors: loaded.colors - styles.colors,
+        };
+        crate::bench_event!(
+            "sidebar.buckets_refresh",
+            serde_json::json!({
+                "buckets": imp.collections.borrow().len(),
+                "visited": refresh.visited,
+                "shown": buckets.len(),
+                "created": refresh.created,
+                "removed": refresh.removed,
+                "moved": refresh.moved,
+                "updated": refresh.updated,
+                "base_css_loads": refresh.style_loads.base,
+                "color_css_loads": refresh.style_loads.colors,
+                "duration_us": started.elapsed().as_micros() as u64,
+            }),
+        );
+        refresh
+    }
+
+    /// Makes the list's rows match `buckets`, touching only those that differ.
+    fn sync_collection_rows(&self, buckets: &[BucketRow]) -> BucketRefresh {
+        let imp = self.imp();
+        let list = &imp.collection_list;
+        let mut refresh = BucketRefresh::default();
+        let selected_id = list
             .selected_row()
-            .and_then(|row| row.downcast::<CollectionRow>().ok())
+            .and_downcast::<CollectionRow>()
             .map(|row| row.collection_id());
-        // A focused row that is removed makes GTK move the focus on as Tab
-        // does, which can select a row elsewhere and open it. Let go of the
-        // focus first and give it to the reselected row afterwards.
+
+        let place: HashMap<i64, usize> = buckets
+            .iter()
+            .enumerate()
+            .map(|(index, bucket)| (bucket.id, index))
+            .collect();
+        let (mut rows, mut gone) = (Vec::new(), Vec::new());
+        let mut child = list.first_child();
+        while let Some(widget) = child {
+            child = widget.next_sibling();
+            if let Ok(row) = widget.downcast::<CollectionRow>() {
+                match place.get(&row.collection_id()) {
+                    Some(&index) => rows.push((index, row)),
+                    None => gone.push(row),
+                }
+            }
+        }
+        let order: Vec<usize> = rows.iter().map(|(index, _)| *index).collect();
+        let in_order = longest_increasing(&order);
+        let mut kept: HashMap<usize, (CollectionRow, bool)> = rows
+            .into_iter()
+            .zip(in_order)
+            .map(|((index, row), stays)| (index, (row, stays)))
+            .collect();
+
+        // Removing or hiding the focused widget makes GTK move the focus on as
+        // Tab does, which can select a row elsewhere and open it. Let go of
+        // the focus first and give it back afterwards.
         let root = self.root();
-        let had_focus = root
+        let focused_row = root
             .as_ref()
             .and_then(|root| root.focus())
-            .is_some_and(|focus| focus.is_ancestor(&imp.collection_list));
-        if had_focus {
+            .and_then(|focus| {
+                if focus.is::<CollectionRow>() {
+                    focus.downcast::<CollectionRow>().ok()
+                } else {
+                    focus
+                        .ancestor(CollectionRow::static_type())
+                        .and_downcast::<CollectionRow>()
+                }
+            });
+        let focus_lost = focused_row.as_ref().is_some_and(|row| {
+            match place
+                .get(&row.collection_id())
+                .and_then(|index| Some((kept.get(index)?, buckets.get(*index)?)))
+            {
+                Some(((_, stays), bucket)) => {
+                    !stays || (row.has_children() && !bucket.has_children)
+                }
+                None => true,
+            }
+        });
+        if focus_lost {
             if let Some(root) = &root {
                 root.set_focus(None::<&gtk4::Widget>);
             }
         }
-        imp.suppress_collection_signal.set(true);
-        imp.collection_list.unselect_all();
-        while let Some(child) = imp.collection_list.first_child() {
-            detach_row_menu(&child);
-            imp.collection_list.remove(&child);
+
+        let suppressed = imp.suppress_collection_signal.replace(true);
+        for row in gone {
+            detach_row_menu(row.upcast_ref());
+            list.remove(&row);
+            refresh.removed += 1;
         }
-        for coll in visible_collections(collections, &imp.collapsed_collection_ids.borrow()) {
-            let has_children = collections.iter().any(|c| c.parent_id == Some(coll.id));
-            let is_collapsed = imp.collapsed_collection_ids.borrow().contains(&coll.id);
-            let effective_color = coll
-                .color
-                .as_deref()
-                .or_else(|| {
-                    root_colors
-                        .get(&root_collection_id(coll.id, collections))
-                        .map(String::as_str)
-                })
-                .unwrap_or_else(|| fallback_collection_color(coll.id));
-            let row = CollectionRow::new(
-                &coll,
-                effective_color,
-                collection_depth(coll.id, collections),
-                has_children,
-                is_collapsed,
-            );
-            self.attach_collection_row_menu(&row);
-            imp.collection_list.append(&row);
-        }
-        if let Some(selected_id) = selected_id {
-            let mut child = imp.collection_list.first_child();
-            while let Some(widget) = child {
-                let next = widget.next_sibling();
-                if let Ok(row) = widget.downcast::<CollectionRow>() {
-                    if row.collection_id() == selected_id {
-                        imp.collection_list.select_row(Some(&row));
-                        if had_focus {
-                            row.grab_focus();
-                        }
-                        break;
-                    }
-                }
-                child = next;
+        for (row, stays) in kept.values() {
+            if !stays {
+                list.remove(row);
             }
         }
-        imp.suppress_collection_signal.set(false);
+        for (index, bucket) in buckets.iter().enumerate() {
+            match kept.remove(&index) {
+                Some((row, stays)) => {
+                    refresh.updated += usize::from(row.fill(bucket));
+                    if !stays {
+                        list.insert(&row, index as i32);
+                        refresh.moved += 1;
+                    }
+                }
+                None => {
+                    let row = CollectionRow::new(bucket);
+                    self.attach_collection_row_menu(&row);
+                    list.insert(&row, index as i32);
+                    refresh.created += 1;
+                }
+            }
+        }
+        let row_for = |id: i64| {
+            let index = *place.get(&id)?;
+            list.row_at_index(index as i32)
+        };
+        let selected_row = selected_id.and_then(row_for);
+        if list.selected_row() != selected_row {
+            list.select_row(selected_row.as_ref());
+        }
+        if focus_lost {
+            // As before, the selected row takes over from one that went away.
+            if let Some(row) = focused_row
+                .and_then(|row| row_for(row.collection_id()))
+                .or_else(|| selected_row.clone())
+            {
+                row.grab_focus();
+                if list.selected_row() != selected_row {
+                    list.select_row(selected_row.as_ref());
+                }
+            }
+        }
+        imp.suppress_collection_signal.set(suppressed);
+        refresh
     }
 
     fn attach_collection_row_menu(&self, row: &CollectionRow) {
-        if let Some(disclosure) = row.disclosure_button() {
-            let row_weak = row.downgrade();
-            let widget_weak = self.downgrade();
-            disclosure.connect_clicked(move |_| {
-                let Some(widget) = widget_weak.upgrade() else {
-                    return;
-                };
-                let Some(row) = row_weak.upgrade() else {
-                    return;
-                };
+        let row_weak = row.downgrade();
+        let widget_weak = self.downgrade();
+        row.disclosure_button().connect_clicked(move |_| {
+            if let (Some(widget), Some(row)) = (widget_weak.upgrade(), row_weak.upgrade()) {
                 widget.toggle_collection_collapsed(row.collection_id());
-            });
-        }
+            }
+        });
 
-        if !row.has_children() {
-            let drag_source = gtk4::DragSource::new();
-            drag_source.set_actions(gdk4::DragAction::MOVE);
-            let collection_id = row.collection_id();
-            drag_source.connect_prepare(move |_, _, _| {
-                Some(gdk4::ContentProvider::for_value(
-                    &BucketDrag(collection_id).to_value(),
-                ))
-            });
-            row.add_controller(drag_source);
-        }
+        // Only a bucket without children can be dragged into another.
+        let drag_source = gtk4::DragSource::new();
+        drag_source.set_actions(gdk4::DragAction::MOVE);
+        let collection_id = row.collection_id();
+        drag_source.connect_prepare(move |_, _, _| {
+            Some(gdk4::ContentProvider::for_value(
+                &BucketDrag(collection_id).to_value(),
+            ))
+        });
+        row.set_drag_source(drag_source);
 
         let id = row.collection_id();
         install_drop(row, Target::Bucket(id));
@@ -974,56 +1051,9 @@ impl SidebarPane {
         });
         row.add_controller(drop_target);
 
-        let menu = gio::Menu::new();
-        let collections = self.imp().collections.borrow();
-        let nonempty = collections
-            .iter()
-            .any(|bucket| bucket.id == id && bucket.item_count > 0);
-        if nonempty {
-            let open = gio::Menu::new();
-            append_target(&open, "Open on Table", "win.table-bucket", &id.to_variant());
-            menu.append_section(None, &open);
-        }
-        let edit_section = gio::Menu::new();
-        edit_section.append(Some("Rename\u{2026}"), Some("collection.rename"));
-        edit_section.append(
-            Some("Change Color\u{2026}"),
-            Some("collection.change-color"),
-        );
-        if row.has_parent() {
-            edit_section.append(Some("Promote to Top Level"), Some("collection.promote"));
-        }
-        if row.has_parent()
-            || collections
-                .iter()
-                .any(|bucket| bucket.id != id && bucket.parent_id.is_none())
-        {
-            edit_section.append(Some("Move Bucket Into…"), Some("collection.move-into"));
-        }
-        menu.append_section(None, &edit_section);
-
-        if nonempty {
-            let replace = gio::Menu::new();
-            append_target(
-                &replace,
-                "Find More Like This Bucket…",
-                "win.similar-to-bucket",
-                &id.to_variant(),
-            );
-            append_target(
-                &replace,
-                "Replace Originals From This Bucket…",
-                "win.replace-originals-in-bucket",
-                &id.to_variant(),
-            );
-            menu.append_section(None, &replace);
-        }
-
-        let delete_section = gio::Menu::new();
-        delete_section.append(Some("Delete Bucket"), Some("collection.delete"));
-        menu.append_section(None, &delete_section);
-
-        let popover = gtk4::PopoverMenu::from_model(Some(&menu));
+        // The menu's entries depend on the other buckets, so they are read
+        // when it opens.
+        let popover = gtk4::PopoverMenu::from_model(None::<&gio::Menu>);
         popover.set_has_arrow(false);
         popover.set_position(gtk4::PositionType::Right);
         popover.set_parent(row);
@@ -1135,13 +1165,72 @@ impl SidebarPane {
         let gesture = gtk4::GestureClick::new();
         gesture.set_button(3);
         let popover_clone = popover.clone();
+        let widget_weak = self.downgrade();
+        let row_weak = row.downgrade();
         gesture.connect_released(move |gesture, _, x, y| {
+            let (Some(widget), Some(row)) = (widget_weak.upgrade(), row_weak.upgrade()) else {
+                return;
+            };
             gesture.set_state(gtk4::EventSequenceState::Claimed);
+            popover_clone.set_menu_model(Some(&widget.collection_menu(&row)));
             let rect = gtk4::gdk::Rectangle::new(x as i32, y as i32, 1, 1);
             popover_clone.set_pointing_to(Some(&rect));
             popover_clone.popup();
         });
         row.add_controller(gesture);
+    }
+
+    fn collection_menu(&self, row: &CollectionRow) -> gio::Menu {
+        let id = row.collection_id();
+        let menu = gio::Menu::new();
+        let collections = self.imp().collections.borrow();
+        let nonempty = collections
+            .iter()
+            .any(|bucket| bucket.id == id && bucket.item_count > 0);
+        if nonempty {
+            let open = gio::Menu::new();
+            append_target(&open, "Open on Table", "win.table-bucket", &id.to_variant());
+            menu.append_section(None, &open);
+        }
+        let edit_section = gio::Menu::new();
+        edit_section.append(Some("Rename\u{2026}"), Some("collection.rename"));
+        edit_section.append(
+            Some("Change Color\u{2026}"),
+            Some("collection.change-color"),
+        );
+        if row.has_parent() {
+            edit_section.append(Some("Promote to Top Level"), Some("collection.promote"));
+        }
+        if row.has_parent()
+            || collections
+                .iter()
+                .any(|bucket| bucket.id != id && bucket.parent_id.is_none())
+        {
+            edit_section.append(Some("Move Bucket Into…"), Some("collection.move-into"));
+        }
+        menu.append_section(None, &edit_section);
+
+        if nonempty {
+            let replace = gio::Menu::new();
+            append_target(
+                &replace,
+                "Find More Like This Bucket…",
+                "win.similar-to-bucket",
+                &id.to_variant(),
+            );
+            append_target(
+                &replace,
+                "Replace Originals From This Bucket…",
+                "win.replace-originals-in-bucket",
+                &id.to_variant(),
+            );
+            menu.append_section(None, &replace);
+        }
+
+        let delete_section = gio::Menu::new();
+        delete_section.append(Some("Delete Bucket"), Some("collection.delete"));
+        menu.append_section(None, &delete_section);
+        menu
     }
 
     pub(crate) fn emit_collection_selected(&self, id: i64) {
@@ -1205,8 +1294,7 @@ impl SidebarPane {
                 collapsed.remove(&id);
             }
         }
-        let collections = imp.collections.borrow().clone();
-        self.refresh_collections(&collections);
+        self.show_collections();
     }
 
     fn attach_folder_row_menu(&self, row: &FolderRow) {
@@ -1345,84 +1433,122 @@ pub(crate) fn disclosure_slot() -> gtk4::Button {
     slot
 }
 
-fn visible_collections(
-    collections: &[Collection],
-    collapsed_ids: &HashSet<i64>,
-) -> Vec<Collection> {
-    let by_parent = collection_children(collections);
-    let mut out = Vec::new();
-    append_visible_collections(None, &by_parent, collapsed_ids, &mut out);
-    out
+/// What one refresh of the bucket list did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BucketRefresh {
+    /// Buckets looked at, each at most once.
+    pub visited: usize,
+    pub created: usize,
+    pub removed: usize,
+    pub moved: usize,
+    /// Kept rows that changed what they show.
+    pub updated: usize,
+    pub style_loads: super::look::StyleLoads,
 }
 
-fn append_visible_collections(
-    parent_id: Option<i64>,
-    by_parent: &HashMap<Option<i64>, Vec<Collection>>,
-    collapsed_ids: &HashSet<i64>,
-    out: &mut Vec<Collection>,
-) {
-    if let Some(children) = by_parent.get(&parent_id) {
-        for child in children {
-            out.push(child.clone());
-            if !collapsed_ids.contains(&child.id) {
-                append_visible_collections(Some(child.id), by_parent, collapsed_ids, out);
+/// What a bucket's row shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BucketRow {
+    id: i64,
+    name: String,
+    /// The bucket's own colour, or its top-level bucket's.
+    color: String,
+    item_count: usize,
+    depth: u32,
+    has_children: bool,
+    collapsed: bool,
+}
+
+#[cfg(test)]
+thread_local! { pub(crate) static BUCKET_TREES_BUILT: Cell<u32> = const { Cell::new(0) }; }
+
+/// The buckets under each parent, by name: the one index a refresh needs.
+/// Values are positions in the slice it was built from.
+struct BucketTree(HashMap<Option<i64>, Vec<usize>>);
+
+impl BucketTree {
+    fn new(collections: &[Collection]) -> Self {
+        #[cfg(test)]
+        BUCKET_TREES_BUILT.with(|built| built.set(built.get() + 1));
+        let mut children: HashMap<Option<i64>, Vec<usize>> = HashMap::new();
+        for (index, collection) in collections.iter().enumerate() {
+            children
+                .entry(collection.parent_id)
+                .or_default()
+                .push(index);
+        }
+        for siblings in children.values_mut() {
+            siblings.sort_by_cached_key(|&index| collections[index].name.to_lowercase());
+        }
+        Self(children)
+    }
+
+    /// The rows to show, top to bottom, and how many buckets were visited.
+    fn visible(
+        &self,
+        collections: &[Collection],
+        collapsed_ids: &HashSet<i64>,
+    ) -> (Vec<BucketRow>, usize) {
+        let (mut rows, mut visited) = (Vec::new(), 0);
+        let children = |id| self.0.get(&id).map(Vec::as_slice).unwrap_or_default();
+        // Each entry carries its depth and its top-level bucket's colour.
+        let mut pending: Vec<(usize, u32, Option<&str>)> = children(None)
+            .iter()
+            .rev()
+            .map(|&index| (index, 0, None))
+            .collect();
+        while let Some((index, depth, inherited)) = pending.pop() {
+            visited += 1;
+            let collection = &collections[index];
+            let own = collection.color.as_deref();
+            let root_color = inherited
+                .or(own)
+                .unwrap_or_else(|| fallback_collection_color(collection.id));
+            let below = children(Some(collection.id));
+            let collapsed = collapsed_ids.contains(&collection.id);
+            rows.push(BucketRow {
+                id: collection.id,
+                name: collection.name.clone(),
+                color: own.unwrap_or(root_color).to_string(),
+                item_count: collection.item_count,
+                depth,
+                has_children: !below.is_empty(),
+                collapsed,
+            });
+            if !collapsed {
+                pending.extend(
+                    below
+                        .iter()
+                        .rev()
+                        .map(|&child| (child, depth + 1, Some(root_color))),
+                );
             }
         }
+        (rows, visited)
     }
 }
 
-fn collection_children(collections: &[Collection]) -> HashMap<Option<i64>, Vec<Collection>> {
-    let mut by_parent: HashMap<Option<i64>, Vec<Collection>> = HashMap::new();
-    for collection in collections {
-        by_parent
-            .entry(collection.parent_id)
-            .or_default()
-            .push(collection.clone());
+/// Marks the longest run of `values` (not necessarily adjacent) already in
+/// rising order: the rows that can stay while the others move around them.
+fn longest_increasing(values: &[usize]) -> Vec<bool> {
+    let mut tails: Vec<usize> = Vec::new();
+    let mut previous = vec![None; values.len()];
+    for (index, value) in values.iter().enumerate() {
+        let length = tails.partition_point(|&tail| values[tail] < *value);
+        previous[index] = length.checked_sub(1).map(|before| tails[before]);
+        if length == tails.len() {
+            tails.push(index);
+        } else {
+            tails[length] = index;
+        }
     }
-    for children in by_parent.values_mut() {
-        children.sort_by_cached_key(|c| c.name.to_lowercase());
+    let mut marked = vec![false; values.len()];
+    let mut current = tails.last().copied();
+    while let Some(index) = current {
+        marked[index] = true;
+        current = previous[index];
     }
-    by_parent
-}
-
-fn collection_depth(id: i64, collections: &[Collection]) -> u32 {
-    let by_id: HashMap<i64, Option<i64>> =
-        collections.iter().map(|c| (c.id, c.parent_id)).collect();
-    let mut depth = 0u32;
-    let mut current = by_id.get(&id).copied().flatten();
-    while let Some(parent_id) = current {
-        depth += 1;
-        current = by_id.get(&parent_id).copied().flatten();
-    }
-    depth
-}
-
-fn root_collection_id(id: i64, collections: &[Collection]) -> i64 {
-    let by_id: HashMap<i64, Option<i64>> =
-        collections.iter().map(|c| (c.id, c.parent_id)).collect();
-    let mut root_id = id;
-    let mut current = by_id.get(&id).copied().flatten();
-    while let Some(parent_id) = current {
-        root_id = parent_id;
-        current = by_id.get(&parent_id).copied().flatten();
-    }
-    root_id
-}
-
-fn collection_root_colors(collections: &[Collection]) -> HashMap<i64, String> {
-    collections
-        .iter()
-        .filter(|collection| collection.parent_id.is_none())
-        .map(|collection| {
-            (
-                collection.id,
-                collection
-                    .color
-                    .clone()
-                    .unwrap_or_else(|| fallback_collection_color(collection.id).to_string()),
-            )
-        })
-        .collect()
+    marked
 }
 
 fn fallback_collection_color(collection_id: i64) -> &'static str {
@@ -1430,8 +1556,10 @@ fn fallback_collection_color(collection_id: i64) -> &'static str {
     PALETTE[(collection_id as usize) % PALETTE.len()]
 }
 
-fn apply_icon_color(image: &gtk4::Image, color: &str) {
-    image.add_css_class(&super::look::color_class(color, false));
+fn apply_icon_color(image: &gtk4::Image, color: &str) -> String {
+    let class = super::look::color_class(color, false);
+    image.add_css_class(&class);
+    class
 }
 
 /// Walks the library root and reports each folder the sidebar should list: one
@@ -1850,12 +1978,16 @@ mod collection_row_imp {
 
     #[derive(Default)]
     pub struct CollectionRow {
-        pub collection_id: Cell<i64>,
-        pub collection_name: RefCell<String>,
-        pub item_count: Cell<usize>,
-        pub depth: Cell<u32>,
-        pub has_children: Cell<bool>,
-        pub disclosure_button: RefCell<Option<gtk4::Button>>,
+        /// What the row shows now; `None` until it is first filled.
+        pub(super) shown: RefCell<Option<BucketRow>>,
+        pub content_box: gtk4::Box,
+        pub tree_guide: gtk4::Box,
+        pub disclosure: gtk4::Button,
+        pub badge: gtk4::Image,
+        pub badge_class: RefCell<String>,
+        pub name_label: gtk4::Label,
+        pub count_label: gtk4::Label,
+        pub drag_source: RefCell<Option<gtk4::DragSource>>,
     }
 
     #[glib::object_subclass]
@@ -1877,115 +2009,156 @@ glib::wrapper! {
 }
 
 impl CollectionRow {
-    pub fn new(
-        collection: &Collection,
-        effective_color: &str,
-        depth: u32,
-        has_children: bool,
-        is_collapsed: bool,
-    ) -> Self {
+    fn new(bucket: &BucketRow) -> Self {
         let row: Self = glib::Object::new();
-        row.imp().collection_id.set(collection.id);
-        *row.imp().collection_name.borrow_mut() = collection.name.clone();
-        row.imp().item_count.set(collection.item_count);
-        row.imp().depth.set(depth);
-        row.imp().has_children.set(has_children);
+        let imp = row.imp();
 
-        let disclosure = gtk4::Button::new();
-        disclosure.add_css_class("flat");
-        disclosure.add_css_class("collection-disclosure");
-        disclosure.set_icon_name(if is_collapsed {
-            "pan-end-symbolic"
-        } else {
-            "pan-down-symbolic"
-        });
-        disclosure.set_sensitive(has_children);
-        disclosure.set_opacity(if has_children { 1.0 } else { 0.0 });
-        disclosure.set_visible(depth == 0 || has_children);
-        disclosure.set_tooltip_text(Some("Expand or collapse"));
-        *row.imp().disclosure_button.borrow_mut() = Some(disclosure.clone());
+        imp.disclosure.add_css_class("flat");
+        imp.disclosure.add_css_class("collection-disclosure");
+        imp.disclosure.set_tooltip_text(Some("Expand or collapse"));
 
         // Keep collections on the same symbolic icon coloring path as folders.
         // The previous background-painted badge could regress into a broken icon.
-        let badge = gtk4::Image::from_icon_name("sharpr-bucket-symbolic");
-        badge.set_pixel_size(14);
-        badge.set_halign(gtk4::Align::Center);
-        badge.set_valign(gtk4::Align::Center);
-        apply_icon_color(&badge, effective_color);
-        badge.set_opacity(if depth == 0 { 1.0 } else { 0.78 });
+        imp.badge.set_icon_name(Some("sharpr-bucket-symbolic"));
+        imp.badge.set_pixel_size(14);
+        imp.badge.set_halign(gtk4::Align::Center);
+        imp.badge.set_valign(gtk4::Align::Center);
 
-        let name_label = gtk4::Label::new(Some(&collection.name));
-        name_label.set_halign(gtk4::Align::Start);
-        name_label.set_xalign(0.0);
-        name_label.set_hexpand(true);
-        name_label.set_width_chars(1);
-        name_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        imp.name_label.set_halign(gtk4::Align::Start);
+        imp.name_label.set_xalign(0.0);
+        imp.name_label.set_hexpand(true);
+        imp.name_label.set_width_chars(1);
+        imp.name_label
+            .set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
-        let mut count_buf = itoa::Buffer::new();
-        let count_label = gtk4::Label::new(Some(count_buf.format(collection.item_count)));
-        count_label.add_css_class("dim-label");
-        count_label.add_css_class("caption");
-        count_label.set_margin_start(4);
-        count_label.set_tooltip_text(Some(&format!(
-            "{} image{}",
-            collection.item_count,
-            if collection.item_count == 1 { "" } else { "s" }
-        )));
+        imp.count_label.add_css_class("dim-label");
+        imp.count_label.add_css_class("caption");
+        imp.count_label.set_margin_start(4);
 
-        let hbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
-        hbox.set_margin_end(6);
-        hbox.set_margin_top(2);
-        hbox.set_margin_bottom(2);
-        if depth == 0 {
-            hbox.set_margin_start(2);
-            hbox.append(&disclosure);
-        } else {
-            let guide = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-            guide.add_css_class("sharpr-tree-guide");
-            guide.set_vexpand(true);
-            guide.set_margin_end(14);
-            guide.set_visible(!has_children);
-            let visual_depth = depth.min(8);
-            hbox.set_margin_start(if has_children {
-                10 + ((visual_depth - 1) as i32 * 8)
-            } else {
-                9 + ((visual_depth - 1) as i32 * 8)
-            });
-            hbox.append(&guide);
-            hbox.append(&disclosure);
-        }
-        hbox.append(&badge);
-        hbox.append(&name_label);
-        hbox.append(&count_label);
-        if depth > 0 {
-            row.add_css_class("collection-child-row");
-        } else {
-            row.add_css_class("collection-root-row");
-        }
+        imp.tree_guide.set_orientation(gtk4::Orientation::Vertical);
+        imp.tree_guide.add_css_class("sharpr-tree-guide");
+        imp.tree_guide.set_vexpand(true);
+        imp.tree_guide.set_margin_end(14);
 
-        row.set_tooltip_text(Some(&collection.name));
-        row.set_child(Some(&hbox));
+        imp.content_box.set_spacing(5);
+        imp.content_box.set_margin_end(6);
+        imp.content_box.set_margin_top(2);
+        imp.content_box.set_margin_bottom(2);
+        imp.content_box.append(&imp.tree_guide);
+        imp.content_box.append(&imp.disclosure);
+        imp.content_box.append(&imp.badge);
+        imp.content_box.append(&imp.name_label);
+        imp.content_box.append(&imp.count_label);
+
+        row.fill(bucket);
+        row.set_child(Some(&imp.content_box));
         row
     }
 
+    /// Shows `bucket`, setting only what differs. Returns whether anything did.
+    fn fill(&self, bucket: &BucketRow) -> bool {
+        let imp = self.imp();
+        let old = imp.shown.replace(Some(bucket.clone()));
+        let old = old.as_ref();
+        if old == Some(bucket) {
+            return false;
+        }
+        if old.is_none_or(|old| old.name != bucket.name) {
+            imp.name_label.set_text(&bucket.name);
+            self.set_tooltip_text(Some(&bucket.name));
+        }
+        if old.is_none_or(|old| old.item_count != bucket.item_count) {
+            let mut buffer = itoa::Buffer::new();
+            imp.count_label.set_text(buffer.format(bucket.item_count));
+            imp.count_label.set_tooltip_text(Some(&format!(
+                "{} image{}",
+                bucket.item_count,
+                if bucket.item_count == 1 { "" } else { "s" }
+            )));
+        }
+        if old.is_none_or(|old| old.color != bucket.color) {
+            let class = apply_icon_color(&imp.badge, &bucket.color);
+            let before = imp.badge_class.replace(class.clone());
+            if !before.is_empty() && before != class {
+                imp.badge.remove_css_class(&before);
+            }
+        }
+        if old.is_none_or(|old| old.collapsed != bucket.collapsed) {
+            imp.disclosure
+                .set_icon_name(folder_disclosure_icon_name(bucket.collapsed));
+        }
+        if old
+            .is_none_or(|old| old.depth != bucket.depth || old.has_children != bucket.has_children)
+        {
+            let top = bucket.depth == 0;
+            imp.disclosure.set_sensitive(bucket.has_children);
+            imp.disclosure
+                .set_opacity(if bucket.has_children { 1.0 } else { 0.0 });
+            // Root rows keep the disclosure rail so top-level icons align;
+            // leaf children sit beside a tree guide instead.
+            imp.disclosure.set_visible(top || bucket.has_children);
+            imp.tree_guide.set_visible(!top && !bucket.has_children);
+            imp.content_box.set_margin_start(if top {
+                2
+            } else {
+                (if bucket.has_children { 10 } else { 9 }) + (bucket.depth.min(8) as i32 - 1) * 8
+            });
+            imp.badge.set_opacity(if top { 1.0 } else { 0.78 });
+            let (add, remove) = if top {
+                ("collection-root-row", "collection-child-row")
+            } else {
+                ("collection-child-row", "collection-root-row")
+            };
+            self.add_css_class(add);
+            self.remove_css_class(remove);
+            self.sync_drag_source();
+        }
+        true
+    }
+
+    fn set_drag_source(&self, source: gtk4::DragSource) {
+        self.add_controller(source.clone());
+        self.imp().drag_source.replace(Some(source));
+        self.sync_drag_source();
+    }
+
+    fn sync_drag_source(&self) {
+        if let Some(source) = self.imp().drag_source.borrow().as_ref() {
+            source.set_propagation_phase(if self.has_children() {
+                gtk4::PropagationPhase::None
+            } else {
+                gtk4::PropagationPhase::Bubble
+            });
+        }
+    }
+
+    fn with_shown<T: Default>(&self, read: impl FnOnce(&BucketRow) -> T) -> T {
+        self.imp()
+            .shown
+            .borrow()
+            .as_ref()
+            .map(read)
+            .unwrap_or_default()
+    }
+
     pub fn collection_id(&self) -> i64 {
-        self.imp().collection_id.get()
+        self.with_shown(|bucket| bucket.id)
     }
 
     pub fn collection_name(&self) -> String {
-        self.imp().collection_name.borrow().clone()
+        self.with_shown(|bucket| bucket.name.clone())
     }
 
-    pub fn disclosure_button(&self) -> Option<gtk4::Button> {
-        self.imp().disclosure_button.borrow().clone()
+    pub fn disclosure_button(&self) -> gtk4::Button {
+        self.imp().disclosure.clone()
     }
 
     pub fn has_children(&self) -> bool {
-        self.imp().has_children.get()
+        self.with_shown(|bucket| bucket.has_children)
     }
 
     pub fn has_parent(&self) -> bool {
-        self.imp().depth.get() > 0
+        self.with_shown(|bucket| bucket.depth > 0)
     }
 }
 
@@ -2257,6 +2430,70 @@ mod tests {
         assert_eq!(rows_added(&old, &shrunk), None, "a row went away");
         let moved = [row("/r", 0), row("/r/b", 2)];
         assert_eq!(rows_added(&old, &moved), None, "a row changed depth");
+    }
+
+    fn bucket(id: i64, parent_id: Option<i64>, name: &str, color: Option<&str>) -> Collection {
+        Collection {
+            id,
+            parent_id,
+            name: name.into(),
+            primary_tag: String::new(),
+            extra_tags: Vec::new(),
+            color: color.map(str::to_string),
+            icon_name: None,
+            created_at: 0,
+            updated_at: 0,
+            item_count: 0,
+        }
+    }
+
+    #[test]
+    fn bucket_rows_carry_depth_disclosure_and_top_level_colour() {
+        let buckets = [
+            bucket(4, Some(3), "Leaf", None),
+            bucket(3, Some(1), "Middle", Some("#112233")),
+            bucket(1, None, "zebra", Some("#445566")),
+            bucket(2, None, "Apple", None),
+            bucket(9, Some(8), "Orphan", None),
+        ];
+        let tree = BucketTree::new(&buckets);
+        let shown = |collapsed: &[i64]| {
+            let (rows, visited) = tree.visible(&buckets, &collapsed.iter().copied().collect());
+            assert_eq!(visited, rows.len());
+            rows.into_iter()
+                .map(|row| (row.id, row.depth, row.has_children, row.color))
+                .collect::<Vec<_>>()
+        };
+        let plain = fallback_collection_color(2).to_string();
+        assert_eq!(
+            shown(&[]),
+            [
+                (2, 0, false, plain.clone()),
+                (1, 0, true, "#445566".into()),
+                (3, 1, true, "#112233".into()),
+                // The top-level colour, not the nearest parent's.
+                (4, 2, false, "#445566".into()),
+            ]
+        );
+        assert_eq!(
+            shown(&[1]),
+            [(2, 0, false, plain), (1, 0, true, "#445566".into())]
+        );
+    }
+
+    #[test]
+    fn only_rows_out_of_order_need_to_move() {
+        let moving = |order: &[usize]| {
+            longest_increasing(order)
+                .iter()
+                .filter(|stays| !**stays)
+                .count()
+        };
+        assert_eq!(moving(&[]), 0);
+        assert_eq!(moving(&[0, 2, 5, 9]), 0);
+        assert_eq!(moving(&[4, 0, 1, 2, 3]), 1, "first row moves to the end");
+        assert_eq!(moving(&[1, 2, 3, 4, 0]), 1, "last row moves to the front");
+        assert_eq!(moving(&[3, 2, 1, 0]), 3);
     }
 
     #[test]

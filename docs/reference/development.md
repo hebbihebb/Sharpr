@@ -230,6 +230,16 @@ These events are useful for checking responsiveness:
 - `thumbnail.apply` (includes `worker_ms`)
 - `filmstrip.thumbnail_schedule`
 
+`sidebar.buckets_refresh` is logged for each update of the bucket list: buckets visited, rows created, moved, removed and updated, stylesheet loads, and `duration_us`.
+
+To compare two builds at 1,000 buckets, run the `bucket_refresh_benchmark_report` GTK test in release mode on gigabyte, with the isolated setup under "Remote builds on gigabyte" and this command. It prints how long each refresh holds the main loop and how long until it is painted:
+
+```bash
+env CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+  cargo nextest run --release --run-ignored ignored-only --no-capture \
+  -E 'test(bucket_refresh_benchmark_report)'
+```
+
 `mainloop.stall` is logged whenever the GTK main loop was blocked for 50 ms or more. A 100 ms probe timer ticked late; `late_ms` is the delay. `mainloop.probe` marks that the probe was running.
 
 To summarize a log, run `python3 tools/bench-summary.py [LOG.jsonl]`; without an argument it reads the newest log. The summary covers:

@@ -1,36 +1,77 @@
-//! One application stylesheet/provider, pure-GTK4 dark & high-contrast
+//! The application stylesheet with its user-colour rules, pure-GTK4 dark & high-contrast
 //! handling, and validated user-colour rules (D46, D58).
-use gtk4::{gdk, gio, prelude::*};
+use gtk4::{gdk, prelude::*};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 struct Style {
-    provider: gtk4::CssProvider,
+    /// User-colour rules only, so a new colour never reparses the stylesheet.
+    colors: gtk4::CssProvider,
     rules: BTreeMap<String, String>,
+    /// Above zero inside `batch_colors`; new rules then load once at its end.
+    batches: u32,
+    changed: bool,
+    loads: StyleLoads,
 }
+
+/// How often each provider has parsed its CSS.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StyleLoads {
+    pub base: u32,
+    pub colors: u32,
+}
+
+impl Style {
+    fn load_colors(&mut self) {
+        if self.batches > 0 || !std::mem::take(&mut self.changed) {
+            return;
+        }
+        let css: Vec<&str> = self.rules.values().map(String::as_str).collect();
+        self.colors.load_from_string(&css.join("\n"));
+        self.loads.colors += 1;
+    }
+}
+
 thread_local! { static STYLE: RefCell<Option<Style>> = const { RefCell::new(None) }; }
 
-fn with_style(run: impl FnOnce(&mut Style)) {
+fn with_style<T>(run: impl FnOnce(&mut Style) -> T) -> Option<T> {
     STYLE.with(|state| {
         let mut state = state.borrow_mut();
         if state.is_none() {
-            let Some(display) = gdk::Display::default() else {
-                return;
-            };
-            let provider = gtk4::CssProvider::new();
-            provider.load_from_resource("/io/github/hebbihebb/Sharpr/style.css");
-            gtk4::style_context_add_provider_for_display(
-                &display,
-                &provider,
-                gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 10,
-            );
+            let display = gdk::Display::default()?;
+            let base = gtk4::CssProvider::new();
+            base.load_from_resource("/io/github/hebbihebb/Sharpr/style.css");
+            let colors = gtk4::CssProvider::new();
+            let priority = gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 10;
+            // GTK ranks providers before selectors: the stylesheet still wins
+            // wherever it sets a property a user colour also sets.
+            gtk4::style_context_add_provider_for_display(&display, &colors, priority - 1);
+            gtk4::style_context_add_provider_for_display(&display, &base, priority);
             *state = Some(Style {
-                provider,
+                colors,
                 rules: BTreeMap::new(),
+                batches: 0,
+                changed: false,
+                loads: StyleLoads { base: 1, colors: 0 },
             });
         }
-        run(state.as_mut().unwrap());
+        state.as_mut().map(run)
+    })
+}
+
+/// Collects the colours `run` registers into one load of the colour rules.
+pub fn batch_colors<T>(run: impl FnOnce() -> T) -> T {
+    with_style(|style| style.batches += 1);
+    let result = run();
+    with_style(|style| {
+        style.batches = style.batches.saturating_sub(1);
+        style.load_colors();
     });
+    result
+}
+
+pub fn style_loads() -> StyleLoads {
+    with_style(|style| style.loads).unwrap_or_default()
 }
 
 /// Registers a persisted colour without allowing arbitrary CSS into the sheet.
@@ -66,19 +107,8 @@ pub fn color_class(color: &str, pill: bool) -> String {
             format!(".{class} {{ color: {rgba}; }}")
         };
         style.rules.insert(class.clone(), rule);
-        let bytes = gio::resources_lookup_data(
-            "/io/github/hebbihebb/Sharpr/style.css",
-            gio::ResourceLookupFlags::NONE,
-        )
-        .expect("embedded stylesheet");
-        let mut css = std::str::from_utf8(bytes.as_ref())
-            .expect("UTF-8 stylesheet")
-            .to_owned();
-        for rule in style.rules.values() {
-            css.push('\n');
-            css.push_str(rule);
-        }
-        style.provider.load_from_string(&css);
+        style.changed = true;
+        style.load_colors();
     });
     class
 }

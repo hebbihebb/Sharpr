@@ -2,6 +2,8 @@
 use super::*;
 use std::collections::HashSet;
 
+mod bucket_tree;
+
 fn isolated_fixture(case: &str) -> PathBuf {
     assert_eq!(std::env::var("GSETTINGS_BACKEND").unwrap(), "memory");
     let fixtures = PathBuf::from(std::env::var("SHARPR_GTK_FIXTURE").unwrap());
