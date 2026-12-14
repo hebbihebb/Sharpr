@@ -1350,3 +1350,54 @@ fn edit_bench_stage_copy_winner_home_return_original_and_undo_preserve_originals
     assert_eq!(fs::read(&orig_a).unwrap(), b"folder-a-sunset-original");
     assert!(!sent_a.placed.exists());
 }
+
+#[test]
+fn stage_for_edit_moves_from_browse_and_chains_without_moving_again() {
+    let f = Fixture::new();
+    let orig = f.source("Wallpapers/peak.png", b"peak-original");
+
+    // 1. Triggering Crop from Browse moves original into EditBench/originals/
+    //    and creates EditBench/cropped/.
+    let staged_crop =
+        stage_for_edit(&f.index, &f.tags, &f.scope, &orig, "cropped").unwrap();
+    assert!(staged_crop.moved.is_some());
+    assert!(!orig.exists());
+    assert_eq!(fs::read(&staged_crop.staged_source).unwrap(), b"peak-original");
+    assert!(staged_crop.stage_dir.ends_with("cropped"));
+    let crop_out = staged_crop.stage_dir.join("peak-crop.png");
+    fs::write(&crop_out, b"peak-crop").unwrap();
+    f.index
+        .record_edit_lineage(
+            &crop_out,
+            &staged_crop.staged_source,
+            None,
+            staged_crop.workbench.id,
+            "Crop",
+        )
+        .unwrap();
+
+    // 2. Chaining Upscale on the crop does NOT move anything; root stays original.
+    let staged_up =
+        stage_for_edit(&f.index, &f.tags, &f.scope, &crop_out, "upscaled").unwrap();
+    assert!(staged_up.moved.is_none());
+    assert_eq!(staged_up.staged_source, crop_out);
+    assert!(staged_up.stage_dir.ends_with("upscaled"));
+    let up_out = staged_up.stage_dir.join("peak-up.png");
+    fs::write(&up_out, b"peak-up").unwrap();
+    let lin = f
+        .index
+        .record_edit_lineage(
+            &up_out,
+            &staged_up.staged_source,
+            None,
+            staged_up.workbench.id,
+            "Upscale",
+        )
+        .unwrap();
+    assert_eq!(lin.parent_path, crop_out);
+    assert_eq!(lin.root_original_path, staged_crop.staged_source);
+
+    // 3. Undoing the first move returns original byte-for-byte.
+    undo_send_to_work(&f.index, &f.tags, &f.scope, staged_crop.moved.as_ref().unwrap()).unwrap();
+    assert_eq!(fs::read(&orig).unwrap(), b"peak-original");
+}

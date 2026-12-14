@@ -367,6 +367,13 @@ fn open(window: &SharprWindow, opening: Opening) {
     footer.set_can_target(false);
     stage.add_overlay(&footer);
     let bar = &controls.end;
+    let use_edit_bench = Rc::new(Cell::new({
+        let st = window.app_state();
+        let st = st.borrow();
+        st.library_index.is_some()
+            && st.tags.is_some()
+            && window.workbench_scope().validate().is_ok()
+    }));
     let destination = Rc::new(RefCell::new(
         window
             .app_state()
@@ -379,7 +386,6 @@ fn open(window: &SharprWindow, opening: Opening) {
     ));
     let folder = gtk4::Button::new();
     folder.add_css_class("flat");
-    folder.set_tooltip_text(Some("Folder for the cropped copy"));
     let folder_label = |path: &std::path::Path| {
         format!(
             "To {}…",
@@ -388,14 +394,25 @@ fn open(window: &SharprWindow, opening: Opening) {
                 .unwrap_or_else(|| path.display().to_string())
         )
     };
-    let folder_text = gtk4::Label::new(Some(&folder_label(&destination.borrow())));
+    let initial_label = if use_edit_bench.get() {
+        "To Edit Bench…".to_string()
+    } else {
+        folder_label(&destination.borrow())
+    };
+    let folder_text = gtk4::Label::new(Some(&initial_label));
     folder_text.set_ellipsize(pango::EllipsizeMode::Middle);
     folder_text.set_max_width_chars(18);
     folder.set_child(Some(&folder_text));
-    folder.set_tooltip_text(Some(&format!(
-        "Destination: {}",
-        destination.borrow().display()
-    )));
+    if use_edit_bench.get() {
+        folder.set_tooltip_text(Some(
+            "Saves to Edit Bench (cropped/) and stages the original in originals/; click to choose a direct folder instead",
+        ));
+    } else {
+        folder.set_tooltip_text(Some(&format!(
+            "Destination: {}",
+            destination.borrow().display()
+        )));
+    }
     bar.append(&format);
     bar.append(&folder);
     let cancel = gtk4::Button::new();
@@ -657,39 +674,124 @@ fn open(window: &SharprWindow, opening: Opening) {
         let window = window.downgrade();
         let crop = crop.clone();
         let destination = destination.clone();
+        let use_edit_bench = use_edit_bench.clone();
         let close = close.clone();
         let format = format.clone();
         Rc::new(move || {
             let Some(window) = window.upgrade() else {
                 return;
             };
+            let bench_mode = use_edit_bench.get();
             let folder = destination.borrow().clone();
-            if !window.allow_file_paths([crop.source.as_path(), folder.as_path()]) {
+            if bench_mode {
+                if !window.allow_file_paths([crop.source.as_path()]) {
+                    return;
+                }
+            } else if !window.allow_file_paths([crop.source.as_path(), folder.as_path()]) {
                 return;
             }
             let disabled = window.write_exclusions();
             let stamp = crop.stamp;
             let chosen_format = super::output_format::selected(&format);
-            let config = CropConfig {
-                format: chosen_format,
-                source: crop.source.clone(),
-                destination_dir: folder.clone(),
-                rectangle: crop.rect.get(),
-            };
-            {
+            let rect = crop.rect.get();
+            let (index, tags, work_scope) = {
                 let state = window.app_state();
                 let mut st = state.borrow_mut();
-                let mut export = st.settings.webp_export.clone();
-                export.dir =
-                    (folder != crate::config::settings::wallpapers_dir()).then_some(folder);
-                st.settings.set_webp_export(export);
+                if !bench_mode {
+                    let mut export = st.settings.webp_export.clone();
+                    export.dir =
+                        (folder != crate::config::settings::wallpapers_dir()).then_some(folder.clone());
+                    st.settings.set_webp_export(export);
+                }
                 st.settings.set_crop_output_format(chosen_format);
-            }
+                (
+                    st.library_index.clone(),
+                    st.tags.clone(),
+                    window.workbench_scope(),
+                )
+            };
             close();
             let operation = window.app_state().borrow().ops.add("Saving cropped copy…");
-            let source = config.source.clone();
-            let (tx, rx) = async_channel::bounded(1);
+            let source = crop.source.clone();
+            let worker_source = source.clone();
+            type CropOutcome = (
+                crate::export::ResizeResult,
+                Option<(crate::workbench::Workbench, Option<crate::workbench::Sent>)>,
+            );
+            let (tx, rx) = async_channel::bounded::<Result<CropOutcome, crate::export::ResizeError>>(1);
             std::thread::spawn(move || {
+                if bench_mode {
+                    if let (Some(index), Some(tags)) = (index, tags) {
+                        let outcome = (|| -> Result<CropOutcome, crate::export::ResizeError> {
+                            disabled
+                                .check([worker_source.as_path()])
+                                .map_err(crate::export::ResizeError::Io)?;
+                            if std::fs::metadata(&worker_source)
+                                .ok()
+                                .map(|m| crate::fingerprint::file_stamp(&m))
+                                != Some(stamp)
+                            {
+                                return Err(crate::export::ResizeError::Io(
+                                    "The image changed since cropping started".into(),
+                                ));
+                            }
+                            let staged = crate::workbench::stage_for_edit(
+                                &index,
+                                &tags,
+                                &work_scope,
+                                &worker_source,
+                                "cropped",
+                            )
+                            .map_err(crate::export::ResizeError::Io)?;
+                            let config = CropConfig {
+                                format: chosen_format,
+                                source: staged.staged_source.clone(),
+                                destination_dir: staged.stage_dir.clone(),
+                                rectangle: rect,
+                            };
+                            let check = || {
+                                disabled
+                                    .check([
+                                        config.source.as_path(),
+                                        config.destination_dir.as_path(),
+                                    ])
+                                    .map_err(crate::export::ResizeError::Io)?;
+                                Ok(())
+                            };
+                            match crate::export::crop_copy_checked(&config, &check) {
+                                Ok(res) => {
+                                    let _ = index.record_edit_lineage(
+                                        &res.output,
+                                        &staged.staged_source,
+                                        None,
+                                        staged.workbench.id,
+                                        "Crop",
+                                    );
+                                    Ok((res, Some((staged.workbench, staged.moved))))
+                                }
+                                Err(err) => {
+                                    if let Some(sent) = &staged.moved {
+                                        let _ = crate::workbench::undo_send_to_work(
+                                            &index,
+                                            &tags,
+                                            &work_scope,
+                                            sent,
+                                        );
+                                    }
+                                    Err(err)
+                                }
+                            }
+                        })();
+                        let _ = tx.send_blocking(outcome);
+                        return;
+                    }
+                }
+                let config = CropConfig {
+                    format: chosen_format,
+                    source: worker_source,
+                    destination_dir: folder,
+                    rectangle: rect,
+                };
                 let check = || {
                     disabled
                         .check([config.source.as_path(), config.destination_dir.as_path()])
@@ -705,7 +807,9 @@ fn open(window: &SharprWindow, opening: Opening) {
                     }
                     Ok(())
                 };
-                let _ = tx.send_blocking(crate::export::crop_copy_checked(&config, &check));
+                let _ = tx.send_blocking(
+                    crate::export::crop_copy_checked(&config, &check).map(|r| (r, None)),
+                );
             });
             let weak = window.downgrade();
             glib::MainContext::default().spawn_local(async move {
@@ -715,7 +819,7 @@ fn open(window: &SharprWindow, opening: Opening) {
                 };
                 let Some(window) = weak.upgrade() else { return };
                 match result {
-                    Ok(result) => {
+                    Ok((result, staged_info)) => {
                         operation.complete();
                         if from_table {
                             window.table_crop_created(
@@ -724,34 +828,63 @@ fn open(window: &SharprWindow, opening: Opening) {
                                 (result.width, result.height),
                             );
                         }
-                        window.add_edit_copies(
-                            crate::buckets::EditKind::Cropped,
-                            vec![(source.clone(), result.output.clone())],
-                        );
-                        let receipt = crate::ui::receipt::Receipt::new(&format!(
-                            "Saved {}",
-                            result
-                                .output
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                        ));
-                        let weak = window.downgrade();
-                        let (label, key) = if from_table {
-                            ("Undo", Some(crate::ui::receipt::ReceiptKey::Undo))
-                        } else {
-                            ("Show", None)
-                        };
-                        receipt.add_action(label, key, move || {
-                            if let Some(window) = weak.upgrade() {
-                                if from_table {
-                                    window.trash_paths(vec![result.output.clone()]);
-                                } else {
-                                    window.show_created_copy(result.output.clone());
-                                }
+                        if let Some((workbench, moved)) = staged_info {
+                            if moved.is_some() {
+                                window.drop_paths_from_view(std::slice::from_ref(&source));
                             }
-                        });
-                        window.add_receipt(receipt);
+                            if !from_table {
+                                window.open_edit_bench_selecting(workbench, result.output.clone());
+                            } else {
+                                window.refresh_workbenches();
+                            }
+                            let receipt = crate::ui::receipt::Receipt::new(&format!(
+                                "Saved {} in Edit Bench (cropped/)",
+                                result
+                                    .output
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                            ));
+                            receipt.set_timeout(12);
+                            let weak = window.downgrade();
+                            let created = vec![result.output];
+                            let moved_cell = RefCell::new(moved.into_iter().collect::<Vec<_>>());
+                            receipt.add_action(
+                                "Undo",
+                                Some(crate::ui::receipt::ReceiptKey::Undo),
+                                move || {
+                                    if let Some(window) = weak.upgrade() {
+                                        window.undo_bench_edit(created.clone(), moved_cell.take());
+                                    }
+                                },
+                            );
+                            window.add_receipt(receipt);
+                        } else {
+                            let receipt = crate::ui::receipt::Receipt::new(&format!(
+                                "Saved {}",
+                                result
+                                    .output
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                            ));
+                            let weak = window.downgrade();
+                            let (label, key) = if from_table {
+                                ("Undo", Some(crate::ui::receipt::ReceiptKey::Undo))
+                            } else {
+                                ("Show", None)
+                            };
+                            receipt.add_action(label, key, move || {
+                                if let Some(window) = weak.upgrade() {
+                                    if from_table {
+                                        window.trash_paths(vec![result.output.clone()]);
+                                    } else {
+                                        window.show_created_copy(result.output.clone());
+                                    }
+                                }
+                            });
+                            window.add_receipt(receipt);
+                        }
                     }
                     Err(error) => {
                         operation.fail(error.to_string());
@@ -774,6 +907,7 @@ fn open(window: &SharprWindow, opening: Opening) {
     {
         let window = window.downgrade();
         let destination = destination.clone();
+        let use_edit_bench = use_edit_bench.clone();
         folder.connect_clicked(move |button| {
             let Some(window) = window.upgrade() else {
                 return;
@@ -781,10 +915,12 @@ fn open(window: &SharprWindow, opening: Opening) {
             let chooser = gtk4::FileDialog::new();
             chooser.set_initial_folder(Some(&gio::File::for_path(&*destination.borrow())));
             let destination = destination.clone();
+            let use_edit_bench = use_edit_bench.clone();
             let button = button.clone();
             let folder_text = folder_text.clone();
             chooser.select_folder(Some(&window), None::<&gio::Cancellable>, move |result| {
                 if let Some(path) = result.ok().and_then(|file| file.path()) {
+                    use_edit_bench.set(false);
                     folder_text.set_text(&folder_label(&path));
                     button.set_tooltip_text(Some(&format!("Destination: {}", path.display())));
                     *destination.borrow_mut() = path;

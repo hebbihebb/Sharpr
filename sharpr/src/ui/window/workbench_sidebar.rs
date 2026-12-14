@@ -402,7 +402,7 @@ impl SharprWindow {
         self.known_workbench(id).map(|wb| wb.folder.path)
     }
 
-    pub(super) fn workbench_scope(&self) -> workbench::Scope {
+    pub(crate) fn workbench_scope(&self) -> workbench::Scope {
         let state = self.imp().state.borrow();
         workbench::Scope {
             root: state.work_root.clone(),
@@ -662,7 +662,7 @@ impl SharprWindow {
             .map(|hint| (hint.text().to_string(), hint.has_css_class("error")))
     }
 
-    pub(super) fn refresh_workbenches(&self) {
+    pub(crate) fn refresh_workbenches(&self) {
         let index = match self.workbench_index() {
             Ok(index) => index,
             Err(error) => {
@@ -1191,6 +1191,45 @@ impl SharprWindow {
     pub(super) fn refresh_open_workbench(&self) {
         if let Some(workbench) = self.selected_workbench() {
             self.open_workbench(workbench, true, |_| {});
+        }
+    }
+
+    /// Switches into the Edit Bench (clearing any conflicting subfolder filter)
+    /// and selects `select_path` once the Edit Bench rows finish loading (D65).
+    pub(crate) fn open_edit_bench_selecting(&self, workbench: Workbench, select_path: PathBuf) {
+        {
+            let mut active = self.imp().workbenches.active_subfolder.borrow_mut();
+            if let Some(sub) = active.as_deref() {
+                if !select_path.starts_with(workbench.folder.path.join(sub)) {
+                    *active = None;
+                }
+            }
+        }
+        self.refresh_workbenches();
+        self.open_workbench(workbench, false, move |win| {
+            win.select_path(&select_path);
+        });
+    }
+
+    /// Undoes an Edit Bench edit (Crop, ComfyUI preset, Duplicate, Export):
+    /// moves any newly created draft(s) to system trash and, if the original
+    /// was auto-moved into `originals/` for this edit, returns it to its
+    /// source folder.
+    pub(crate) fn undo_bench_edit(
+        &self,
+        created: Vec<PathBuf>,
+        moved: Vec<crate::workbench::Sent>,
+    ) {
+        if !created.is_empty() {
+            if let Some(index) = self.imp().state.borrow().library_index.clone() {
+                for path in &created {
+                    let _ = index.remove_edit_lineage(path);
+                }
+            }
+            self.trash_paths(created);
+        }
+        if !moved.is_empty() {
+            self.undo_send_to_work(moved);
         }
     }
 

@@ -470,6 +470,84 @@ pub fn ensure_stage_dir(
     Ok(out_path)
 }
 
+/// Result of staging one image into the Edit Bench before running an edit or
+/// upscale (D65).
+#[derive(Clone, Debug)]
+pub struct StagedEdit {
+    pub workbench: Workbench,
+    /// Path to read as the edit input (`originals/<file>` if just moved, or
+    /// `source` unchanged if already inside the Edit Bench / Workbench).
+    pub staged_source: PathBuf,
+    /// Target stage subfolder (`<workbench>/<stage>`).
+    pub stage_dir: PathBuf,
+    /// Present only when the original was moved from Browse into `originals/`
+    /// for this edit (used for automatic rollback on failure and `Ctrl+Z` Undo).
+    pub moved: Option<Sent>,
+}
+
+/// Stages `source` onto the Edit Bench for `stage` (`cropped`, `upscaled`,
+/// `cleaned`, `duplicated`, `exported`, …):
+/// - If `source` is already inside `scope.root`, keeps it in place and ensures
+///   `<owning_workbench>/<stage>`.
+/// - If `source` is outside `scope.root`, moves it into `<scope.root>/originals/`
+///   under a collision-safe unique name (preserving tags, buckets, and origin)
+///   and ensures `<scope.root>/<stage>`.
+pub fn stage_for_edit(
+    index: &LibraryIndex,
+    tags: &crate::tags::TagDatabase,
+    scope: &Scope,
+    source: &Path,
+    stage: &str,
+) -> Result<StagedEdit, String> {
+    let stage = folder_name(stage)?;
+    if source.starts_with(&scope.root) {
+        let rel = source
+            .strip_prefix(&scope.root)
+            .map_err(|_| "Image is not inside the Edit Bench".to_string())?;
+        let first = rel
+            .components()
+            .next()
+            .and_then(|c| c.as_os_str().to_str())
+            .unwrap_or_default();
+        let legacy_path = scope.root.join(first);
+        let workbench = if rel.components().count() >= 2
+            && !is_stage_subfolder(first)
+            && (index.workbench_by_path(&legacy_path).map_err(text)?.is_some()
+                || legacy_path.join("originals").is_dir())
+        {
+            let mounts = Mounts::read().map_err(text)?;
+            let dir = scope.directory(&legacy_path, &mounts)?;
+            let folder = dir.folder().map_err(text)?;
+            index.register_workbench(&scope.root, &folder).map_err(text)?
+        } else {
+            ensure_edit_bench(index, scope)?
+        };
+        let stage_dir = ensure_stage_dir(scope, &workbench, stage)?;
+        return Ok(StagedEdit {
+            workbench,
+            staged_source: source.to_path_buf(),
+            stage_dir,
+            moved: None,
+        });
+    }
+
+    let mut batch = SendBatch::new(index, tags, scope, Destination::EditBench)?;
+    let sent = batch.send_to_work(source)?;
+    let stage_dir = match ensure_stage_dir(scope, &sent.workbench, stage) {
+        Ok(dir) => dir,
+        Err(error) => {
+            let _ = undo_send_to_work(index, tags, scope, &sent);
+            return Err(error);
+        }
+    };
+    Ok(StagedEdit {
+        workbench: sent.workbench.clone(),
+        staged_source: sent.placed.clone(),
+        stage_dir,
+        moved: Some(sent),
+    })
+}
+
 pub fn create_subfolder(
     scope: &Scope,
     workbench: &Workbench,

@@ -212,12 +212,13 @@ impl SharprWindow {
         if !self.allow_file_paths([source_path.as_path()]) {
             return;
         }
-        let (server_url, scope, index, disabled) = {
+        let (server_url, scope, index, tags, disabled) = {
             let st = self.imp().state.borrow();
             (
                 st.settings.workbench_bridge_url(),
                 self.workbench_scope(),
                 st.library_index.clone(),
+                st.tags.clone(),
                 st.disabled_folders.clone(),
             )
         };
@@ -239,21 +240,45 @@ impl SharprWindow {
             )
         });
 
-        let (tx, rx) = async_channel::bounded::<Result<(PathBuf, Option<i64>), ComfyError>>(1);
+        type ComfyDone = (
+            PathBuf,
+            Option<crate::workbench::Workbench>,
+            Option<crate::workbench::Sent>,
+        );
+        let (tx, rx) = async_channel::bounded::<Result<ComfyDone, ComfyError>>(1);
         let status_worker = status.clone();
         let label_worker = label.clone();
+        let original_source = source_path.clone();
+        let _ = (workbench_id, outside_workbench);
         std::thread::spawn(move || {
-            let outcome = (|| -> Result<(PathBuf, Option<i64>), ComfyError> {
-                // Validate Workbench root, symlinks, library root, and disabled
-                // folders, and record origin when run outside a Workbench.
-                let (_, ensured_id) = crate::workbench::ensure_bridge_output_dir(
-                    &scope,
-                    index.as_deref(),
-                    &workbench_dir,
-                    &preset.output_subfolder,
-                    outside_workbench.then_some(source_path.as_path()),
-                )
-                .map_err(ComfyError::Io)?;
+            let outcome = (|| -> Result<ComfyDone, ComfyError> {
+                let staged = if let (Some(idx), Some(tag_db)) = (index.as_deref(), tags.as_deref()) {
+                    Some(
+                        crate::workbench::stage_for_edit(
+                            idx,
+                            tag_db,
+                            &scope,
+                            &source_path,
+                            &preset.output_subfolder,
+                        )
+                        .map_err(ComfyError::Io)?,
+                    )
+                } else {
+                    let _ = crate::workbench::ensure_bridge_output_dir(
+                        &scope,
+                        index.as_deref(),
+                        &workbench_dir,
+                        &preset.output_subfolder,
+                        None,
+                    )
+                    .map_err(ComfyError::Io)?;
+                    None
+                };
+
+                let (run_source, run_wb_dir) = match &staged {
+                    Some(s) => (s.staged_source.clone(), s.workbench.folder.path.clone()),
+                    None => (source_path.clone(), workbench_dir.clone()),
+                };
 
                 let (mask_luma, expected_stamp) = if let Some(pm) = pending_mask {
                     let bytes = crate::ui::mask_mode::rasterize_mask(&pm.ops, pm.dims.0, pm.dims.1);
@@ -268,12 +293,12 @@ impl SharprWindow {
                     disabled_folders: disabled,
                     expected_stamp,
                 };
-                let output = comfy::run_preset_guarded(
+                let run_result = comfy::run_preset_guarded(
                     &server_url,
                     &preset,
-                    &source_path,
+                    &run_source,
                     mask_ref,
-                    &workbench_dir,
+                    &run_wb_dir,
                     &guard,
                     &cancel,
                     |ev| {
@@ -306,8 +331,37 @@ impl SharprWindow {
                             *g = msg;
                         }
                     },
-                )?;
-                Ok((output, workbench_id.or(ensured_id)))
+                );
+                match run_result {
+                    Ok(output) => {
+                        if let (Some(idx), Some(s)) = (index.as_deref(), &staged) {
+                            let _ = idx.record_edit_lineage(
+                                &output,
+                                &s.staged_source,
+                                None,
+                                s.workbench.id,
+                                &preset.label,
+                            );
+                        }
+                        let (wb, moved) = match staged {
+                            Some(s) => (Some(s.workbench), s.moved),
+                            None => (None, None),
+                        };
+                        Ok((output, wb, moved))
+                    }
+                    Err(err) => {
+                        if let (Some(idx), Some(tag_db), Some(s)) =
+                            (index.as_deref(), tags.as_deref(), &staged)
+                        {
+                            if let Some(sent) = &s.moved {
+                                let _ = crate::workbench::undo_send_to_work(
+                                    idx, tag_db, &scope, sent,
+                                );
+                            }
+                        }
+                        Err(err)
+                    }
+                }
             })();
             let _ = tx.send_blocking(outcome);
         });
@@ -318,22 +372,35 @@ impl SharprWindow {
             drop(progress_guard);
             let Some(win) = weak.upgrade() else { return };
             match outcome {
-                Ok(Ok((output, resolved_wb_id))) => {
-                    win.refresh_workbenches();
+                Ok(Ok((output, resolved_wb, moved))) => {
+                    if moved.is_some() {
+                        win.drop_paths_from_view(std::slice::from_ref(&original_source));
+                    }
+                    if let Some(wb) = resolved_wb {
+                        if !win.table_active() {
+                            win.open_edit_bench_selecting(wb, output.clone());
+                        } else {
+                            win.refresh_workbenches();
+                        }
+                    } else {
+                        win.refresh_workbenches();
+                    }
                     let name = output
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or("output.png");
-                    let receipt = Receipt::new(&format!("Saved {name} in {subfolder}/"));
-                    receipt.set_timeout(8);
-                    if let Some(id) = resolved_wb_id {
-                        let win_open = win.downgrade();
-                        receipt.add_action("Open", Some(ReceiptKey::Open), move || {
-                            if let Some(w) = win_open.upgrade() {
-                                w.open_workbench_by_id(id);
-                            }
-                        });
-                    }
+                    let receipt = Receipt::new(&format!(
+                        "Saved {name} in Edit Bench ({subfolder}/)"
+                    ));
+                    receipt.set_timeout(12);
+                    let weak_undo = win.downgrade();
+                    let created = vec![output];
+                    let moved_cell = std::cell::RefCell::new(moved.into_iter().collect::<Vec<_>>());
+                    receipt.add_action("Undo", Some(ReceiptKey::Undo), move || {
+                        if let Some(w) = weak_undo.upgrade() {
+                            w.undo_bench_edit(created.clone(), moved_cell.take());
+                        }
+                    });
                     if let Some(line) = win.imp().receipt_line.borrow().as_ref() {
                         line.add_receipt(receipt);
                     }
@@ -365,14 +432,8 @@ impl SharprWindow {
                 return (dir, Some(id), false);
             }
         }
-        let stem = source_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("workbench");
-        let dir = work_root.join(stem);
-        let id = self.workbench_at_folder(&dir).map(|wb| wb.id);
-        (dir, id, true)
+        let id = self.edit_bench_workbench().map(|wb| wb.id);
+        (work_root.to_path_buf(), id, true)
     }
 
     fn show_comfy_notice(&self, message: &str) {

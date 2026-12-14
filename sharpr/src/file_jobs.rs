@@ -39,6 +39,12 @@ pub enum Job {
         guard: Option<Box<crate::transfer::Guard>>,
     },
     Duplicate(PathBuf),
+    /// Edit Bench (D65): stage original into `originals/` (if outside bench),
+    /// duplicate into `duplicated/`, and record `edit_lineage`.
+    DuplicateToEditBench {
+        path: PathBuf,
+        scope: Scope,
+    },
     /// Find Copies' confirmed trash, checked against the review first.
     TrashCopies(Vec<crate::copies::TrashGroup>),
     /// Replace with upgrade (D49): each confirmed pair is checked again,
@@ -130,7 +136,9 @@ impl Job {
                 }
                 paths
             }
-            Job::Rename { path, .. } | Job::Duplicate(path) => vec![path.clone()],
+            Job::Rename { path, .. }
+            | Job::Duplicate(path)
+            | Job::DuplicateToEditBench { path, .. } => vec![path.clone()],
             Job::TrashCopies(groups) => groups
                 .iter()
                 .flat_map(|group| group.extras.iter().map(|(path, _)| path.clone()))
@@ -363,6 +371,48 @@ pub fn run(
                 report.cancelled = true;
             } else {
                 let outcome = crate::file_ops::duplicate_file(&path).map(Some);
+                step(&mut report, &path, outcome);
+            }
+        }
+        Job::DuplicateToEditBench { path, mut scope } => {
+            if cancelled() {
+                report.cancelled = true;
+            } else {
+                scope.disabled.extend(ctx.disabled.paths());
+                let outcome = stores().and_then(|(index, tags)| {
+                    let staged = workbench::stage_for_edit(&index, &tags, &scope, &path, "duplicated")?;
+                    let copy_res = crate::file_ops::copy_to_folder_checked(
+                        &staged.staged_source,
+                        &staged.stage_dir,
+                        &|| {
+                            ctx.disabled.check([
+                                staged.staged_source.as_path(),
+                                staged.stage_dir.as_path(),
+                            ])
+                        },
+                    );
+                    match copy_res {
+                        Ok(dest) => {
+                            let _ = index.record_edit_lineage(
+                                &dest,
+                                &staged.staged_source,
+                                None,
+                                staged.workbench.id,
+                                "Duplicate",
+                            );
+                            if let Some(sent) = staged.moved {
+                                report.sent.push(sent);
+                            }
+                            Ok(Some(dest))
+                        }
+                        Err(error) => {
+                            if let Some(sent) = &staged.moved {
+                                let _ = workbench::undo_send_to_work(&index, &tags, &scope, sent);
+                            }
+                            Err(error)
+                        }
+                    }
+                });
                 step(&mut report, &path, outcome);
             }
         }

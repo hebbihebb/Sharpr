@@ -147,7 +147,7 @@ impl SharprWindow {
 
     /// Drops `removed` from the view. The selection moves on only if the
     /// image in view was one of them.
-    pub(super) fn drop_paths_from_view(&self, removed: &[PathBuf]) {
+    pub(crate) fn drop_paths_from_view(&self, removed: &[PathBuf]) {
         if removed.is_empty() {
             return;
         }
@@ -397,7 +397,7 @@ impl SharprWindow {
     }
 
     /// Selects `path` in the view and shows it in the viewer, if it is a row.
-    fn select_path(&self, path: &Path) {
+    pub(super) fn select_path(&self, path: &Path) {
         let Some(filmstrip) = self.imp().filmstrip.borrow().clone() else {
             return;
         };
@@ -699,7 +699,7 @@ impl SharprWindow {
         );
     }
 
-    fn undo_send_to_work(&self, sent: Vec<crate::workbench::Sent>) {
+    pub(super) fn undo_send_to_work(&self, sent: Vec<crate::workbench::Sent>) {
         if sent.is_empty() {
             return;
         }
@@ -1062,21 +1062,80 @@ impl SharprWindow {
         });
     }
 
-    /// Duplicate: copies `path` beside itself under a free name, and adds the
-    /// pair to the Edits buckets.
+    /// Duplicate (D65): when the Edit Bench is available, auto-stages the
+    /// original into `originals/`, copies into `duplicated/`, records lineage,
+    /// switches into Edit Bench, and offers Undo (`Ctrl+Z`).
     pub(super) fn duplicate_file(&self, path: PathBuf) {
         if self.without_pending(vec![path.clone()]).is_empty() {
             return;
         }
+        let scope = self.workbench_scope();
+        let can_bench = {
+            let st = self.imp().state.borrow();
+            st.library_index.is_some() && st.tags.is_some() && scope.validate().is_ok()
+        };
         let title = format!("Duplicating “{}”…", file_name(&path));
+        if can_bench {
+            let wb_fallback = self.edit_bench_workbench();
+            self.queue_file_job(
+                Job::DuplicateToEditBench {
+                    path: path.clone(),
+                    scope,
+                },
+                title,
+                move |win, mut report| {
+                    match (report.done.first().cloned(), report.failed.first()) {
+                        (Some((source, Some(dest))), _) => {
+                            let moved = std::mem::take(&mut report.sent);
+                            let bench = moved
+                                .first()
+                                .map(|s| s.workbench.clone())
+                                .or_else(|| win.edit_bench_workbench())
+                                .or(wb_fallback);
+                            if !moved.is_empty() {
+                                win.drop_paths_from_view(std::slice::from_ref(&source));
+                            }
+                            if let Some(wb) = bench {
+                                win.open_edit_bench_selecting(wb, dest.clone());
+                            } else {
+                                win.show_new_files(vec![dest.clone()], |_| {});
+                            }
+                            let receipt = crate::ui::receipt::Receipt::new(&format!(
+                                "Duplicated “{}” in Edit Bench (duplicated/)",
+                                file_name(&dest)
+                            ));
+                            receipt.set_timeout(12);
+                            let weak = win.downgrade();
+                            let created = vec![dest];
+                            let moved_cell = RefCell::new(moved);
+                            receipt.add_action(
+                                "Undo",
+                                Some(crate::ui::receipt::ReceiptKey::Undo),
+                                move || {
+                                    if let Some(win) = weak.upgrade() {
+                                        win.undo_bench_edit(created.clone(), moved_cell.take());
+                                    }
+                                },
+                            );
+                            win.add_receipt(receipt);
+                        }
+                        (_, Some((_, error))) => {
+                            win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
+                                "Duplicate failed: {error}"
+                            )));
+                        }
+                        _ => {
+                            win.add_receipt(crate::ui::receipt::Receipt::new("Duplicate stopped"));
+                        }
+                    }
+                },
+            );
+            return;
+        }
         self.queue_file_job(Job::Duplicate(path), title, |win, report| {
             let message = match (report.done.first(), report.failed.first()) {
-                (Some((source, Some(dest))), _) => {
+                (Some((_source, Some(dest))), _) => {
                     win.show_new_files(vec![dest.clone()], |_| {});
-                    win.add_edit_copies(
-                        crate::buckets::EditKind::Duplicated,
-                        vec![(source.clone(), dest.clone())],
-                    );
                     format!("Duplicated as \"{}\"", file_name(dest))
                 }
                 (_, Some((_, error))) => format!("Duplicate failed: {error}"),
