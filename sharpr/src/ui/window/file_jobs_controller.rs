@@ -158,10 +158,20 @@ impl SharprWindow {
             return;
         };
         let state = self.imp().state.clone();
-        let selected = state.borrow().library.selected_entry().map(|e| e.path());
+        let (selected, mut fallback_index) = {
+            let st = state.borrow();
+            let idx = st.selection.preview_index(&st.library);
+            let path = idx.and_then(|i| st.library.entry_at(i)).map(|e| e.path());
+            (path, idx.unwrap_or(0))
+        };
         {
             let mut st = state.borrow_mut();
             for path in removed {
+                if let Some(removed_idx) = st.library.index_of_path(path) {
+                    if removed_idx < fallback_index {
+                        fallback_index -= 1;
+                    }
+                }
                 // `MultiSelection` automatically removes the deleted row's bit
                 // and shifts subsequent positions down when `store.remove` runs.
                 st.library.remove_path(path);
@@ -179,8 +189,7 @@ impl SharprWindow {
             viewer.clear();
             filmstrip.refresh_multi_selection_visuals();
         } else {
-            let index = state.borrow().library.selected_index.unwrap_or(0);
-            let new_index = index.min(new_count - 1);
+            let new_index = fallback_index.min(new_count - 1);
             filmstrip.navigate_to(new_index);
             let next_path = state
                 .borrow()

@@ -16,7 +16,11 @@ The **breadcrumb** above the viewer says where you are, from the library root or
 
 **Back** and **Forward**, beside the breadcrumb, go through the places you opened. The mouse's back and forward buttons do the same. A place comes back as you left it: the image you were viewing, the selection, the scroll position, the sort order, and the search if one was running. Sharpr forgets them when it closes.
 
-Click an image to view it. Ctrl-click toggles images in the selection without moving the viewer, Shift-click selects a range from the anchor (Ctrl+Shift-click adds a range), dragging in the filmstrip gutter or empty area below the rows draws a selection band, and Ctrl+A selects all loaded images. From the keyboard, arrows navigate, Shift+arrows extend or shrink the range, Ctrl+arrows move focus without changing the selection, and Ctrl+Space toggles the focused image. A selection made this way counts even when it is down to one image (export, Delete and Add to Bucket use it rather than the previewed image), and unmarking the last image leaves an explicit empty selection so file actions stay disabled until you navigate or press Esc. While an explicit selection is active, the **selection strip** at the filmstrip's foot shows the count, **Compare Ctrl+⇧C** (when 2 or more are selected), and **Esc** (clears the selection); **Table Alt+T** stays once in the filmstrip header bar.
+Click an image to view it. Ctrl-click toggles a mark without changing the preview. Shift-click selects a range from the last clicked image. Ctrl+Shift-click adds a range. Drag from the edge of the filmstrip or the empty area below the images to draw a selection box. Drag a marked image to take the whole group with you.
+
+Use ↑ and ↓ to browse. Hold Shift to extend or shrink the selection, or Ctrl to move focus without changing the marks. Ctrl+Space toggles the focused image. Ctrl+A selects all loaded images.
+
+The **selection strip** shows how many images you marked. Even with one mark, Export, Delete and Add to Bucket use that image. With zero marks those shortcuts have no target. Press Esc to return to the preview. **Compare** appears from two images. **Table** stays at the top of the filmstrip.
 
 The corner readout appears on pointer movement: resolution and format, the below-4K hint, and bucket membership. Hover expands that same card into Info; leaving collapses it. Click or Ctrl+I pins it; Escape closes it. Right-click the large image for the same menu as the filmstrip; Shift+F10 or Menu opens it from the keyboard, also in fullscreen.
 

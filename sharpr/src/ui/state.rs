@@ -18,6 +18,7 @@ pub struct SelectionSnapshot {
     pub explicit: bool,
     pub anchor: Option<PathBuf>,
     pub preview: Option<PathBuf>,
+    pub focus: Option<PathBuf>,
 }
 
 /// Sole live Browse selection model backed by `gtk4::MultiSelection`.
@@ -41,8 +42,8 @@ pub struct BrowseSelection {
     /// Lossless path of the Shift-range anchor (stable during Shift
     /// extension/shrinking; cleared on folder/scope resets).
     pub anchor_path: Option<PathBuf>,
-    /// Focused row index in the current store for keyboard navigation.
-    pub focus_index: Option<u32>,
+    /// Lossless path of the focused row for keyboard navigation.
+    pub focus_path: Option<PathBuf>,
 }
 
 impl BrowseSelection {
@@ -52,7 +53,7 @@ impl BrowseSelection {
             explicit: false,
             preview_path: None,
             anchor_path: None,
-            focus_index: None,
+            focus_path: None,
         }
     }
 
@@ -109,6 +110,13 @@ impl BrowseSelection {
                     .selected_index
                     .filter(|&index| index < library.image_count())
             })
+    }
+
+    /// Live index of the keyboard-focused row in the current store.
+    pub fn focus_index(&self, library: &LibraryManager) -> Option<u32> {
+        self.focus_path
+            .as_deref()
+            .and_then(|path| library.index_of_path(path))
     }
 
     /// Live selected paths in display order (filtered against disabled folders).
@@ -171,6 +179,7 @@ impl BrowseSelection {
                 .preview_path
                 .clone()
                 .or_else(|| library.selected_entry().map(|e| e.path())),
+            focus: self.focus_path.clone(),
         }
     }
 
@@ -197,14 +206,20 @@ impl BrowseSelection {
             .filter(|p| library.index_of_path(p).is_some())
             .cloned();
         if self.explicit {
+            self.focus_path = snapshot
+                .focus
+                .as_ref()
+                .filter(|p| library.index_of_path(p).is_some())
+                .cloned()
+                .or_else(|| self.preview_path.clone());
             self.model.set_selection(&selected, &mask);
         } else {
             let implicit = gtk4::Bitset::new_empty();
             if let Some(idx) = self.preview_index(library) {
                 implicit.add(idx);
-                self.focus_index = Some(idx);
+                self.focus_path = library.entry_at(idx).map(|e| e.path());
             } else {
-                self.focus_index = None;
+                self.focus_path = None;
             }
             self.model.set_selection(&implicit, &mask);
         }
@@ -226,6 +241,23 @@ impl BrowseSelection {
         }
         self.explicit = true;
         self.model.set_selection(&selected, &mask);
+        let first_selected = gtk4::BitsetIter::init_first(&selected)
+            .and_then(|(_, first)| library.entry_at(first))
+            .map(|e| e.path());
+        if !self.focus_path.as_deref().is_some_and(|p| {
+            library
+                .index_of_path(p)
+                .is_some_and(|i| selected.contains(i))
+        }) {
+            self.focus_path = first_selected.clone().or_else(|| self.preview_path.clone());
+        }
+        if !self.anchor_path.as_deref().is_some_and(|p| {
+            library
+                .index_of_path(p)
+                .is_some_and(|i| selected.contains(i))
+        }) {
+            self.anchor_path = first_selected;
+        }
     }
 
     /// Plain navigation/click: replaces selection implicitly with `index`,
@@ -235,8 +267,8 @@ impl BrowseSelection {
         let path = valid.and_then(|i| library.entry_at(i).map(|e| e.path()));
         self.explicit = false;
         self.preview_path = path.clone();
-        self.anchor_path = path;
-        self.focus_index = valid;
+        self.anchor_path = path.clone();
+        self.focus_path = path;
         library.selected_index = valid;
         let count = library.image_count();
         let mask = gtk4::Bitset::new_range(0, count);
@@ -260,7 +292,7 @@ impl BrowseSelection {
         if let Some(idx) = index {
             let owned = path.to_path_buf();
             self.anchor_path = Some(owned.clone());
-            self.focus_index = Some(idx);
+            self.focus_path = Some(owned.clone());
             if update_preview {
                 self.preview_path = Some(owned);
                 library.selected_index = Some(idx);
@@ -272,21 +304,23 @@ impl BrowseSelection {
             self.model.set_selection(&selected, &mask);
         } else {
             self.anchor_path = None;
+            self.focus_path = None;
             self.model.unselect_all();
         }
     }
 
     /// Step or update preview cursor (e.g. `Alt+Left/Right`, folder load,
     /// Compare/Table return). In explicit mode, preserves explicit marks and
-    /// anchor; in implicit mode, moves implicit selection and anchor with preview.
+    /// anchor while updating focus to the previewed row; in implicit mode,
+    /// moves implicit selection and anchor with preview.
     pub fn set_preview_index(&mut self, library: &mut LibraryManager, index: Option<u32>) {
         let valid = index.filter(|&i| i < library.image_count());
         let path = valid.and_then(|i| library.entry_at(i).map(|e| e.path()));
         self.preview_path = path.clone();
+        self.focus_path = path.clone();
         library.selected_index = valid;
         if !self.explicit {
             self.anchor_path = path;
-            self.focus_index = valid;
             let count = library.image_count();
             let mask = gtk4::Bitset::new_range(0, count);
             let selected = gtk4::Bitset::new_empty();
@@ -310,8 +344,9 @@ impl BrowseSelection {
             }
         }
         self.explicit = true;
-        self.focus_index = Some(index);
-        self.anchor_path = Some(entry.path());
+        let path = entry.path();
+        self.focus_path = Some(path.clone());
+        self.anchor_path = Some(path);
         if self.model.is_selected(index) {
             self.model.unselect_item(index);
         } else {
@@ -338,7 +373,7 @@ impl BrowseSelection {
             .and_then(|p| library.index_of_path(p));
         let start = valid_anchor
             .or_else(|| self.preview_index(library))
-            .or_else(|| self.focus_index.filter(|&i| i < library.image_count()))
+            .or_else(|| self.focus_index(library))
             .unwrap_or(target);
         if valid_anchor.is_none() {
             self.anchor_path = library.entry_at(start).map(|e| e.path());
@@ -349,7 +384,7 @@ impl BrowseSelection {
             }
         }
         self.explicit = true;
-        self.focus_index = Some(target);
+        self.focus_path = library.entry_at(target).map(|e| e.path());
         let lo = start.min(target);
         let len = start.abs_diff(target) + 1;
         self.model.select_range(lo, len, !union);
@@ -373,10 +408,11 @@ impl BrowseSelection {
         }
         self.explicit = false;
         let preview_idx = self.preview_index(library);
-        self.anchor_path = preview_idx
+        let preview_path = preview_idx
             .and_then(|i| library.entry_at(i))
             .map(|e| e.path());
-        self.focus_index = preview_idx;
+        self.anchor_path = preview_path.clone();
+        self.focus_path = preview_path;
         let count = library.image_count();
         let mask = gtk4::Bitset::new_range(0, count);
         let selected = gtk4::Bitset::new_empty();
@@ -392,7 +428,7 @@ impl BrowseSelection {
         self.explicit = false;
         self.preview_path = None;
         self.anchor_path = None;
-        self.focus_index = None;
+        self.focus_path = None;
         self.model.unselect_all();
     }
 }

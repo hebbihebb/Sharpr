@@ -1,7 +1,8 @@
 /* Sharpr: one self-contained darkroom stylesheet, pure GTK4, dark only (D46, D58).
    Raw colour values live in the token block below; everything else names a token. */
 
-window.sharpr, .transfer-label {
+.transfer-label,
+window.sharpr {
   --sharpr-bg: #1e1e20;
   --sharpr-sidebar-bg: #222225;
   --sharpr-surface: #252528;

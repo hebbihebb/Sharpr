@@ -548,8 +548,7 @@ impl FilmstripPane {
                 .and_then(|s| s.try_borrow().ok())
                 .and_then(|s| {
                     s.selection
-                        .focus_index
-                        .filter(|&i| i < s.library.image_count())
+                        .focus_index(&s.library)
                         .or_else(|| s.selection.preview_index(&s.library))
                 });
             let Some(selected) = selected else {
@@ -2652,8 +2651,7 @@ impl FilmstripPane {
                 }
                 let idx = st
                     .selection
-                    .focus_index
-                    .filter(|&i| i < count)
+                    .focus_index(&st.library)
                     .or_else(|| st.selection.preview_index(&st.library))
                     .unwrap_or(0);
                 st.library.entry_at(idx).map(|e| e.path())
@@ -2700,8 +2698,7 @@ impl FilmstripPane {
             let st = state_rc.borrow();
             let current = st
                 .selection
-                .focus_index
-                .filter(|&i| i < count)
+                .focus_index(&st.library)
                 .or_else(|| st.selection.preview_index(&st.library))
                 .unwrap_or(0);
             let target = match mv {
@@ -2734,7 +2731,7 @@ impl FilmstripPane {
             (true, false) => {
                 // Ctrl+arrows move focus without changing selection or preview.
                 if let Some(state_rc) = self.imp().state.borrow().as_ref().cloned() {
-                    state_rc.borrow_mut().selection.focus_index = Some(target);
+                    state_rc.borrow_mut().selection.focus_path = Some(target_path.clone());
                 }
                 self.imp()
                     .list_view
@@ -3433,9 +3430,6 @@ impl FilmstripPane {
     }
 
     pub(crate) fn copy_image_to_clipboard(&self, path: &Path) {
-        if let Some(win) = self.root().and_downcast::<super::window::SharprWindow>() {
-            win.start_pixel_copy();
-        }
         let visible = |path: &Path| {
             self.imp().state.borrow().as_ref().is_some_and(|state| {
                 let state = state.borrow();
@@ -3448,6 +3442,9 @@ impl FilmstripPane {
         };
         if !visible(path) {
             return;
+        }
+        if let Some(win) = self.root().and_downcast::<super::window::SharprWindow>() {
+            win.start_pixel_copy();
         }
         if self.imp().clipboard_decoder.borrow().is_none() {
             let (decoder, results) = crate::image_pipeline::clipboard::Decoder::start();

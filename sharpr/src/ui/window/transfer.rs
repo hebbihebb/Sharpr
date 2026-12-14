@@ -168,6 +168,7 @@ impl SharprWindow {
     }
 
     pub(crate) fn start_pixel_copy(&self) {
+        self.cancel_cut();
         self.imp().transfers.advance();
     }
 

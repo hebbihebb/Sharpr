@@ -12437,7 +12437,13 @@ fn browse_selection_keyboard_reversal_drag_preservation_and_marquee() {
         vec![p[1].clone(), p[2].clone(), p[3].clone()]
     );
     assert_eq!(state.borrow().selection.anchor_path.as_ref(), Some(&p[1]));
-    assert_eq!(state.borrow().selection.focus_index, Some(3));
+    assert_eq!(
+        state
+            .borrow()
+            .selection
+            .focus_index(&state.borrow().library),
+        Some(3)
+    );
 
     // 3. Shift+Up shrinks back to {1, 2}, then reverses across anchor 1 to {0, 1}.
     assert_eq!(
@@ -12471,7 +12477,13 @@ fn browse_selection_keyboard_reversal_drag_preservation_and_marquee() {
             glib::Propagation::Stop
         );
     }
-    assert_eq!(state.borrow().selection.focus_index, Some(4));
+    assert_eq!(
+        state
+            .borrow()
+            .selection
+            .focus_index(&state.borrow().library),
+        Some(4)
+    );
     assert_eq!(state.borrow().selection.preview_path.as_ref(), Some(&p[0]));
     assert_eq!(
         filmstrip.selected_paths_for_action(),
@@ -12637,5 +12649,128 @@ fn browse_selection_keyboard_reversal_drag_preservation_and_marquee() {
         strip.count_text()
     );
 
+    // 12. Focus tracks paths across row removals (no stale index skip or wrong
+    // Ctrl+Space toggle), and removing the viewed row lands on its neighbour.
+    filmstrip.apply_pointer_click(5, &p[5], none);
+    assert_eq!(state.borrow().selection.preview_path.as_ref(), Some(&p[5]));
+    window.drop_paths_from_view(std::slice::from_ref(&p[2]));
+    assert_eq!(
+        state
+            .borrow()
+            .selection
+            .focus_index(&state.borrow().library),
+        Some(4),
+        "focus must follow p[5] down from index 5 to index 4 after removing p[2]"
+    );
+    assert_eq!(
+        filmstrip.handle_selection_key(gdk4::Key::Down, none),
+        glib::Propagation::Stop
+    );
+    assert_eq!(
+        state.borrow().selection.preview_path.as_ref(),
+        Some(&p[6]),
+        "Down after earlier removal must land on p[6] without skipping"
+    );
+
+    // Explicit mode + Ctrl+Up focus to p[4] + removal above focus -> Ctrl+Space
+    // still toggles p[4], not a shifted neighbour.
+    filmstrip.apply_pointer_click(4, &p[5], none);
+    assert_eq!(
+        filmstrip.handle_selection_key(gdk4::Key::Up, ctrl),
+        glib::Propagation::Stop
+    );
+    assert_eq!(state.borrow().selection.focus_path.as_ref(), Some(&p[4]));
+    window.drop_paths_from_view(std::slice::from_ref(&p[0]));
+    assert_eq!(
+        filmstrip.handle_selection_key(gdk4::Key::space, ctrl),
+        glib::Propagation::Stop
+    );
+    assert!(
+        filmstrip.selected_paths_for_action().contains(&p[4]),
+        "Ctrl+Space must toggle focused p[4] after row above is removed"
+    );
+
+    // Removing the currently viewed row (p[5], currently at index 3 among
+    // [p[1], p[3], p[4], p[5], p[6], p[7]]) must advance to its neighbour p[6],
+    // not jump back to index 0 (p[1]).
+    filmstrip.apply_pointer_click(3, &p[5], none);
+    window.drop_paths_from_view(std::slice::from_ref(&p[5]));
+    assert_eq!(
+        state.borrow().selection.preview_path.as_ref(),
+        Some(&p[6]),
+        "removing viewed row must land on its neighbour, not jump to row 0"
+    );
+
+    window.close();
+}
+
+#[test]
+#[ignore = "requires isolated GSettings/data directories and an off-screen GTK session"]
+fn pixel_copy_after_cut_immediately_cancels_move_even_on_decode_failure() {
+    let root = isolated_fixture("pixel-copy-cancels-cut");
+    let folder_a = root.join("Source");
+    let folder_b = root.join("Target");
+    std::fs::create_dir_all(&folder_a).unwrap();
+    std::fs::create_dir_all(&folder_b).unwrap();
+    let src = folder_a.join("keep.png");
+    image::RgbImage::from_pixel(32, 18, image::Rgb([30, 120, 210]))
+        .save(&src)
+        .unwrap();
+    let original_bytes = std::fs::read(&src).unwrap();
+    // Corrupt PNG in Target so pixel copy decode fails asynchronously.
+    let broken = folder_b.join("broken.png");
+    std::fs::write(&broken, b"not-a-valid-png").unwrap();
+
+    gtk4::init().unwrap();
+    crate::register_resources();
+    let mut settings = AppSettings::load();
+    settings.libraries.clear();
+    settings
+        .add_library("Test", root.clone(), FolderMode::TopLevel)
+        .unwrap();
+    settings.set_active_library_last_folder(Some(folder_a.clone()));
+    let app = gtk4::Application::builder()
+        .application_id("io.github.hebbihebb.Sharpr.PixelCopyCancelsCutTest")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = SharprWindow::new(&app);
+    window.set_default_size(1024, 600);
+    window.present();
+
+    let state = window.imp().state.clone();
+    pump_until(|| state.borrow().library.image_count() == 1);
+    let filmstrip = window.imp().filmstrip.borrow().clone().unwrap();
+
+    // 1. Cut `src` from folder A and wait until the Cut offer is live.
+    assert!(window.copy_files(vec![src.clone()], true));
+    pump_until(|| {
+        window
+            .clipboard()
+            .formats()
+            .contains_type(gdk4::FileList::static_type())
+    });
+
+    // 2. Open folder B.
+    window.go_to(&super::location::Place::Folder(folder_b.clone()));
+    pump_until(|| {
+        let st = state.borrow();
+        st.scope == ViewScope::Folder(folder_b.clone()) && st.library.image_count() == 1
+    });
+
+    // 3. Start Ctrl+C pixel copy on a corrupt image and immediately Ctrl+V
+    // before decode completes, then Ctrl+V again after decode fails.
+    filmstrip.copy_image_to_clipboard(&broken);
+    assert!(window.paste_files());
+    settle(400);
+    assert!(window.paste_files());
+    settle(400);
+
+    // Source must never have been moved out of folder A.
+    assert_eq!(std::fs::read(&src).unwrap(), original_bytes);
+    assert!(
+        !folder_b.join("keep.png").exists(),
+        "pixel copy must cancel pending Cut immediately so Paste cannot move files"
+    );
     window.close();
 }
