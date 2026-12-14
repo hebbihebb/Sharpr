@@ -185,8 +185,7 @@ impl BrowseSelection {
                 }
             }
         }
-        self.explicit =
-            snapshot.explicit && (snapshot.paths.is_empty() || !selected.is_empty());
+        self.explicit = snapshot.explicit && (snapshot.paths.is_empty() || !selected.is_empty());
         self.preview_path = snapshot
             .preview
             .as_ref()

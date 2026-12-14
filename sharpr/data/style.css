@@ -429,6 +429,11 @@ window.sharpr scrollbar.sharpr-fast-scroll.vertical slider { min-width: 10px; mi
 .sharpr-thumbnail-loading { background-color: var(--sharpr-loading); box-shadow: inset 0 0 0 1px var(--sharpr-hover); border-radius: var(--sharpr-radius); }
 .sharpr-filmstrip listview > row:hover { background-color: var(--sharpr-hover); }
 .sharpr-filmstrip listview > row:active { background-color: var(--sharpr-press); }
+window.sharpr .sharpr-filmstrip listview rubberband {
+  background-color: color-mix(in srgb, var(--sharpr-accent-bg) 22%, transparent);
+  border: 1px solid var(--sharpr-accent);
+  border-radius: var(--sharpr-radius-sm);
+}
 window.sharpr .sharpr-selection-strip { min-height: 26px; padding: 0 4px; box-shadow: inset 0 1px var(--sharpr-hairline); }
 window.sharpr .sharpr-selection-strip button { min-height: 22px; padding: 0 6px; }
 window.sharpr .sharpr-selection-count { font-size: 12px; padding: 0 4px; }
@@ -612,6 +617,10 @@ window.sharpr.sharpr-high-contrast .filmstrip-index-label,
 window.sharpr.sharpr-high-contrast switch { box-shadow: inset 0 0 0 1px var(--sharpr-hc-fg); }
 window.sharpr.sharpr-high-contrast .multi-selected { outline-width: 3px; }
 window.sharpr.sharpr-high-contrast .sharpr-preview-row .sharpr-preview-cursor { background-color: var(--sharpr-hc-fg); }
+window.sharpr.sharpr-high-contrast .sharpr-filmstrip listview rubberband {
+  background-color: color-mix(in srgb, var(--sharpr-hc-accent) 28%, transparent);
+  border: 2px solid var(--sharpr-hc-accent);
+}
 window.sharpr.sharpr-high-contrast button.toggle:checked {
   background-color: var(--sharpr-hc-fg);
   color: var(--sharpr-hc-bg);

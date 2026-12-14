@@ -293,6 +293,11 @@ mod imp {
         /// Mirrors `AppState::selection.explicit` for synchronous `ListItem`
         /// `notify::selected` callbacks that fire while `AppState` is borrowed.
         pub explicit_visual: Cell<bool>,
+        /// Suppresses treating model attach/detach `selection-changed` signals
+        /// as external user rubberband edits.
+        pub suppress_external_selection: Cell<bool>,
+        /// Row hit when button 1 was pressed (used on below-threshold release).
+        pub press_row: RefCell<Option<(u32, PathBuf)>>,
         pub image_selected_cb: RefCell<Option<ImageSelectedCallback>>,
         /// Above zero while rows are added or removed on purpose, so the
         /// selection moving with them is not announced as a new choice.
@@ -350,10 +355,12 @@ mod imp {
                 gtk4::ListView::new(None::<gtk4::SelectionModel>, None::<gtk4::ListItemFactory>);
             list_view.set_orientation(gtk4::Orientation::Vertical);
             list_view.add_css_class("navigation-sidebar");
-            // Ctrl+A / unselect-all belong to Sharpr's Browse contract so the
-            // list widget does not bypass explicit-intent tracking.
+            // Ctrl+A / unselect-all / select-item belong to Sharpr's single
+            // Browse selection owner so GtkListItemWidget cannot collapse
+            // multi-selection on drag press or bypass explicit-intent tracking.
             list_view.action_set_enabled("list.select-all", false);
             list_view.action_set_enabled("list.unselect-all", false);
+            list_view.action_set_enabled("list.select-item", false);
 
             Self {
                 toolbar_view: gtk4::Box::new(gtk4::Orientation::Vertical, 0),
@@ -368,6 +375,8 @@ mod imp {
                 }),
                 selection_model: RefCell::new(None),
                 explicit_visual: Cell::new(false),
+                suppress_external_selection: Cell::new(false),
+                press_row: RefCell::new(None),
                 image_selected_cb: RefCell::new(None),
                 quiet_selection: Cell::new(0),
                 trash_requested_cb: RefCell::new(None),
@@ -455,9 +464,11 @@ impl FilmstripPane {
                 }
             }
         });
+        widget.imp().suppress_external_selection.set(true);
         state.borrow().selection.attach_store(&store);
         *widget.imp().selection_model.borrow_mut() = Some(selection_model.clone());
         widget.imp().list_view.set_model(Some(&selection_model));
+        widget.imp().suppress_external_selection.set(false);
         *widget.imp().state.borrow_mut() = Some(state);
         widget.build_ui();
         let weak = widget.downgrade();
@@ -465,15 +476,34 @@ impl FilmstripPane {
             let Some(filmstrip) = weak.upgrade() else {
                 return;
             };
+            if filmstrip.imp().suppress_external_selection.get() {
+                return;
+            }
             // When selection changes outside an active AppState mutable borrow
-            // (e.g. native GTK rubberband), keep count/strip callbacks synced.
-            let can_read = filmstrip
+            // (e.g. native GTK rubberband drag in the gutter or empty space),
+            // mark explicit intent and refresh visible marks + strip count.
+            let external = filmstrip
                 .imp()
                 .state
                 .borrow()
                 .as_ref()
-                .is_some_and(|s| s.try_borrow().is_ok());
-            if can_read {
+                .and_then(|s| s.try_borrow_mut().ok())
+                .map(|mut st| {
+                    if st.library.image_count() > 0 {
+                        st.selection.explicit = true;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            if let Some(became_explicit) = external {
+                if became_explicit {
+                    filmstrip.imp().explicit_visual.set(true);
+                    sync_visible_selection_classes(
+                        filmstrip.imp().list_view.upcast_ref::<gtk4::Widget>(),
+                        true,
+                    );
+                }
                 filmstrip.notify_selection_feedback();
             }
         });
@@ -821,59 +851,6 @@ impl FilmstripPane {
             gesture_right.set_button(3);
             item_box.add_controller(gesture_right.clone());
 
-            // Ctrl+Click: toggle item in multi-selection.
-            let gesture_ctrl = gtk4::GestureClick::new();
-            gesture_ctrl.set_button(1);
-            item_box.add_controller(gesture_ctrl.clone());
-
-            let gesture_primary = gtk4::GestureClick::new();
-            gesture_primary.set_button(1);
-            item_box.add_controller(gesture_primary.clone());
-
-            let list_item_weak = list_item.downgrade();
-            let widget_weak_ctrl = widget_weak_setup.clone();
-            gesture_ctrl.connect_released(move |gesture, _, _, _| {
-                let modifiers = gesture.current_event_state();
-                if !modifiers.contains(gdk4::ModifierType::CONTROL_MASK) {
-                    return;
-                }
-                gesture.set_state(gtk4::EventSequenceState::Claimed);
-                let Some(list_item) = list_item_weak.upgrade() else {
-                    return;
-                };
-                let Some(path) = list_item_path(&list_item) else {
-                    return;
-                };
-                let Some(widget) = widget_weak_ctrl.upgrade() else {
-                    return;
-                };
-                widget.toggle_action_selection_path(&path);
-            });
-
-            let list_item_weak = list_item.downgrade();
-            let widget_weak_primary = widget_weak_setup.clone();
-            gesture_primary.connect_released(move |gesture, _, _, _| {
-                let modifiers = gesture.current_event_state();
-                if modifiers.contains(gdk4::ModifierType::CONTROL_MASK) {
-                    return;
-                }
-                let Some(list_item) = list_item_weak.upgrade() else {
-                    return;
-                };
-                let Some(path) = list_item_path(&list_item) else {
-                    return;
-                };
-                let Some(widget) = widget_weak_primary.upgrade() else {
-                    return;
-                };
-                // Shift-click selects everything from the anchor to here.
-                if modifiers.contains(gdk4::ModifierType::SHIFT_MASK) {
-                    widget.select_range_to_path(&path);
-                    return;
-                }
-                widget.set_action_selection_to_path(&path);
-            });
-
             // Always offer COPY to peers. Only a local Cut may move a source.
             let drag_source = gtk4::DragSource::new();
             drag_source.set_actions(gdk4::DragAction::COPY);
@@ -1125,6 +1102,79 @@ impl FilmstripPane {
         imp.list_view.set_factory(Some(&factory));
         // ListView::activate fires on double-click or Enter — use it for open-in-viewer.
         imp.list_view.set_single_click_activate(false);
+        // Stock rubberband starts in the leading/trailing gutter or empty area
+        // below rows; DragSource on item_box claims drags started on a row.
+        imp.list_view.set_enable_rubberband(true);
+
+        // Single button-1 click owner on the list view (Capture phase, never
+        // claiming on press so child DragSource and stock rubberband can win
+        // drags without collapsing multi-selection early).
+        let click_owner = gtk4::GestureClick::new();
+        click_owner.set_button(1);
+        click_owner.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let weak_press = self.downgrade();
+        click_owner.connect_pressed(move |_, _, x, y| {
+            let Some(widget) = weak_press.upgrade() else {
+                return;
+            };
+            let hit = widget.row_at_point(x, y).map(|(idx, path, _)| (idx, path));
+            *widget.imp().press_row.borrow_mut() = hit;
+        });
+        let weak_release = self.downgrade();
+        click_owner.connect_released(move |gesture, n_press, x, y| {
+            let Some(widget) = weak_release.upgrade() else {
+                return;
+            };
+            let pressed = widget.imp().press_row.borrow_mut().take();
+            let modifiers = gesture.current_event_state();
+            let ctrl = modifiers.contains(gdk4::ModifierType::CONTROL_MASK);
+            let shift = modifiers.contains(gdk4::ModifierType::SHIFT_MASK);
+            if n_press > 1 && !ctrl && !shift {
+                return;
+            }
+            let target = widget
+                .row_at_point(x, y)
+                .map(|(idx, path, _)| (idx, path))
+                .or(pressed);
+            if let Some((idx, path)) = target {
+                widget.apply_pointer_click(idx, &path, modifiers);
+                if ctrl || shift {
+                    gesture.set_state(gtk4::EventSequenceState::Claimed);
+                }
+            } else if !ctrl && !shift {
+                let was_explicit = widget
+                    .imp()
+                    .state
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|s| s.borrow().selection.explicit);
+                if was_explicit {
+                    widget.clear_explicit_selection();
+                }
+            }
+        });
+        let weak_cancel = self.downgrade();
+        click_owner.connect_cancel(move |_, _| {
+            if let Some(widget) = weak_cancel.upgrade() {
+                *widget.imp().press_row.borrow_mut() = None;
+            }
+        });
+        imp.list_view.add_controller(click_owner);
+
+        // Single keyboard owner for Browse list navigation and selection
+        // (Plain arrows, Shift+arrows, Ctrl+arrows, Ctrl+Shift+arrows, Ctrl+Space).
+        let key_owner = gtk4::EventControllerKey::new();
+        key_owner.set_name(Some("sharpr-filmstrip-selection"));
+        key_owner.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let weak_key = self.downgrade();
+        key_owner.connect_key_pressed(move |_, key, _, modifiers| {
+            weak_key
+                .upgrade()
+                .map_or(glib::Propagation::Proceed, |widget| {
+                    widget.handle_selection_key(key, modifiers)
+                })
+        });
+        imp.list_view.add_controller(key_owner);
 
         imp.scroll
             .set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
@@ -1608,7 +1658,9 @@ impl FilmstripPane {
             .is_some_and(|m| m.as_ptr() == store.upcast_ref::<gio::ListModel>().as_ptr());
         if !same_model {
             self.let_go_of_focus_for_row_changes();
+            imp.suppress_external_selection.set(true);
             state_rc.borrow().selection.attach_store(&store);
+            imp.suppress_external_selection.set(false);
         }
 
         if store.n_items() == 0 {
@@ -1713,9 +1765,11 @@ impl FilmstripPane {
 
     pub fn clear_model(&self) {
         self.let_go_of_focus_for_row_changes();
+        self.imp().suppress_external_selection.set(true);
         if let Some(model) = self.imp().selection_model.borrow().as_ref() {
             model.set_model(None::<&gio::ListStore>);
         }
+        self.imp().suppress_external_selection.set(false);
     }
 
     pub fn refresh_collection_colors(&self, collections: &[crate::library_index::Collection]) {
@@ -2358,10 +2412,7 @@ impl FilmstripPane {
             .and_then(|state| state.borrow().library.selected_entry())
             .map(|entry| entry.path());
         // Anchor on the first action target if it is on screen, else the preview row.
-        for candidate in [Some(first_target.clone()), preview]
-            .into_iter()
-            .flatten()
-        {
+        for candidate in [Some(first_target.clone()), preview].into_iter().flatten() {
             if let Some((item_box, popover)) =
                 find_visible_item_popover(&self.imp().list_view, &self.imp().scroll, &candidate)
             {
@@ -2494,6 +2545,207 @@ impl FilmstripPane {
         if !paths.is_empty() {
             self.emit_add_to_collection_requested(paths);
         }
+    }
+
+    /// Maps a point in `list_view` coordinates to `(position, path, hit_item_box)`.
+    /// Clicking inside the leading/trailing gutter resolves the row with
+    /// `hit_item_box == false`; clicking below all rows returns `None`.
+    pub(crate) fn row_at_point(&self, x: f64, y: f64) -> Option<(u32, PathBuf, bool)> {
+        let list_widget = self.imp().list_view.upcast_ref::<gtk4::Widget>();
+        let picked = self.imp().list_view.pick(x, y, gtk4::PickFlags::DEFAULT)?;
+        let mut cur = Some(picked);
+        while let Some(w) = cur {
+            if w == *list_widget {
+                break;
+            }
+            if let Some(bx) = w.downcast_ref::<gtk4::Box>() {
+                if let Some(path) = unsafe { bx.data::<PathBuf>("fs-path") } {
+                    let li = unsafe {
+                        bx.data::<glib::WeakRef<gtk4::ListItem>>("fs-list-item")
+                            .and_then(|wr| wr.as_ref().upgrade())
+                    };
+                    if let Some(li) = li {
+                        return Some((li.position(), unsafe { path.as_ref().clone() }, true));
+                    }
+                }
+            }
+            if w.parent().as_ref() == Some(list_widget) {
+                if let Some(row_box) = w.first_child().and_downcast::<gtk4::Box>() {
+                    let mut child = row_box.first_child();
+                    while let Some(c) = child {
+                        if let Some(ib) = c.downcast_ref::<gtk4::Box>() {
+                            if let Some(path) = unsafe { ib.data::<PathBuf>("fs-path") } {
+                                let li = unsafe {
+                                    ib.data::<glib::WeakRef<gtk4::ListItem>>("fs-list-item")
+                                        .and_then(|wr| wr.as_ref().upgrade())
+                                };
+                                if let Some(li) = li {
+                                    return Some((
+                                        li.position(),
+                                        unsafe { path.as_ref().clone() },
+                                        false,
+                                    ));
+                                }
+                            }
+                        }
+                        child = c.next_sibling();
+                    }
+                }
+            }
+            cur = w.parent();
+        }
+        None
+    }
+
+    /// Single owner for below-threshold pointer clicks on a Browse filmstrip row.
+    pub(crate) fn apply_pointer_click(
+        &self,
+        index: u32,
+        path: &Path,
+        modifiers: gdk4::ModifierType,
+    ) {
+        let ctrl = modifiers.contains(gdk4::ModifierType::CONTROL_MASK);
+        let shift = modifiers.contains(gdk4::ModifierType::SHIFT_MASK);
+        match (ctrl, shift) {
+            (true, true) => self.select_range_to_path_with_union(path, true),
+            (true, false) => self.toggle_action_selection_path(path),
+            (false, true) => self.select_range_to_path_with_union(path, false),
+            (false, false) => {
+                self.set_action_selection_to_path(path);
+                self.imp()
+                    .list_view
+                    .scroll_to(index, gtk4::ListScrollFlags::FOCUS, None);
+            }
+        }
+    }
+
+    /// Single keyboard owner for Browse list navigation and selection.
+    /// Entries, popovers, modal sheets, active modes, and presentation mode
+    /// keep first refusal.
+    pub(crate) fn handle_selection_key(
+        &self,
+        key: gdk4::Key,
+        modifiers: gdk4::ModifierType,
+    ) -> glib::Propagation {
+        if modifiers.intersects(
+            gdk4::ModifierType::ALT_MASK
+                | gdk4::ModifierType::SUPER_MASK
+                | gdk4::ModifierType::META_MASK,
+        ) {
+            return glib::Propagation::Proceed;
+        }
+        let Some(win) = self.root().and_downcast::<SharprWindow>() else {
+            return glib::Propagation::Proceed;
+        };
+        if !win.browse_shortcut_allowed() || win.presentation_mode() {
+            return glib::Propagation::Proceed;
+        }
+        let ctrl = modifiers.contains(gdk4::ModifierType::CONTROL_MASK);
+        let shift = modifiers.contains(gdk4::ModifierType::SHIFT_MASK);
+
+        if key == gdk4::Key::space && ctrl && !shift {
+            let target_path = self.imp().state.borrow().as_ref().and_then(|state_rc| {
+                let st = state_rc.borrow();
+                let count = st.library.image_count();
+                if count == 0 {
+                    return None;
+                }
+                let idx = st
+                    .selection
+                    .focus_index
+                    .filter(|&i| i < count)
+                    .or_else(|| st.selection.preview_index(&st.library))
+                    .unwrap_or(0);
+                st.library.entry_at(idx).map(|e| e.path())
+            });
+            if let Some(path) = target_path {
+                self.toggle_action_selection_path(&path);
+                return glib::Propagation::Stop;
+            }
+            return glib::Propagation::Proceed;
+        }
+
+        enum MoveKind {
+            Delta(i32),
+            Home,
+            End,
+        }
+        let count = self
+            .imp()
+            .state
+            .borrow()
+            .as_ref()
+            .map_or(0, |s| s.borrow().library.image_count());
+        if count == 0 {
+            return glib::Propagation::Proceed;
+        }
+        let page_step = ((self.imp().scroll.vadjustment().page_size()
+            / self.effective_row_height(count))
+        .floor() as i32)
+            .max(1);
+        let mv = match key {
+            gdk4::Key::Up | gdk4::Key::KP_Up => MoveKind::Delta(-1),
+            gdk4::Key::Down | gdk4::Key::KP_Down => MoveKind::Delta(1),
+            gdk4::Key::Page_Up | gdk4::Key::KP_Page_Up => MoveKind::Delta(-page_step),
+            gdk4::Key::Page_Down | gdk4::Key::KP_Page_Down => MoveKind::Delta(page_step),
+            gdk4::Key::Home | gdk4::Key::KP_Home => MoveKind::Home,
+            gdk4::Key::End | gdk4::Key::KP_End => MoveKind::End,
+            _ => return glib::Propagation::Proceed,
+        };
+
+        let (target, target_path) = {
+            let Some(state_rc) = self.imp().state.borrow().as_ref().cloned() else {
+                return glib::Propagation::Proceed;
+            };
+            let st = state_rc.borrow();
+            let current = st
+                .selection
+                .focus_index
+                .filter(|&i| i < count)
+                .or_else(|| st.selection.preview_index(&st.library))
+                .unwrap_or(0);
+            let target = match mv {
+                MoveKind::Delta(d) => {
+                    let next = (current as i64 + i64::from(d)).clamp(0, i64::from(count - 1));
+                    next as u32
+                }
+                MoveKind::Home => 0,
+                MoveKind::End => count - 1,
+            };
+            let Some(path) = st.library.entry_at(target).map(|e| e.path()) else {
+                return glib::Propagation::Proceed;
+            };
+            (target, path)
+        };
+
+        match (ctrl, shift) {
+            (false, false) => {
+                // Plain navigation replaces implicit selection, exits explicit
+                // zero, updates preview, anchor, and focus.
+                self.set_action_selection_to_path(&target_path);
+                self.imp()
+                    .list_view
+                    .scroll_to(target, gtk4::ListScrollFlags::FOCUS, None);
+            }
+            (false, true) => {
+                // Shift+arrows extend, shrink, or reverse range from stable anchor.
+                self.select_range_to_path_with_union(&target_path, false);
+            }
+            (true, false) => {
+                // Ctrl+arrows move focus without changing selection or preview.
+                if let Some(state_rc) = self.imp().state.borrow().as_ref().cloned() {
+                    state_rc.borrow_mut().selection.focus_index = Some(target);
+                }
+                self.imp()
+                    .list_view
+                    .scroll_to(target, gtk4::ListScrollFlags::FOCUS, None);
+            }
+            (true, true) => {
+                // Ctrl+Shift+arrows union range from anchor without moving preview.
+                self.select_range_to_path_with_union(&target_path, true);
+            }
+        }
+        glib::Propagation::Stop
     }
 
     /// Clears the range-selection anchor (e.g. when switching folders or scopes)
@@ -2656,21 +2908,16 @@ impl FilmstripPane {
     /// Shows the selection strip whenever an explicit selection is active
     /// (including 1 selected and explicit 0), hiding inapplicable Compare below 2.
     pub fn sync_selection_strip(&self) {
-        let count = self
-            .imp()
-            .state
-            .borrow()
-            .as_ref()
-            .and_then(|state| {
-                state.try_borrow().ok().and_then(|state| {
-                    let browsing = !matches!(state.scope, ViewScope::Table | ViewScope::Compare);
-                    if browsing && state.selection.explicit && state.library.image_count() > 0 {
-                        Some(resolve_targets(&state, None).len())
-                    } else {
-                        None
-                    }
-                })
-            });
+        let count = self.imp().state.borrow().as_ref().and_then(|state| {
+            state.try_borrow().ok().and_then(|state| {
+                let browsing = !matches!(state.scope, ViewScope::Table | ViewScope::Compare);
+                if browsing && state.selection.explicit && state.library.image_count() > 0 {
+                    Some(resolve_targets(&state, None).len())
+                } else {
+                    None
+                }
+            })
+        });
         if let Some(strip) = self.imp().selection_strip.borrow().as_ref() {
             strip.show(count);
         }
@@ -2756,10 +3003,7 @@ impl FilmstripPane {
             })
             .unwrap_or((false, None));
         self.imp().explicit_visual.set(explicit);
-        sync_visible_selection_classes(
-            self.imp().list_view.upcast_ref::<gtk4::Widget>(),
-            explicit,
-        );
+        sync_visible_selection_classes(self.imp().list_view.upcast_ref::<gtk4::Widget>(), explicit);
         sync_visible_preview_classes(
             self.imp().list_view.upcast_ref::<gtk4::Widget>(),
             preview_path.as_deref(),

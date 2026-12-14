@@ -11831,7 +11831,9 @@ fn a_place_found_by_keyboard_comes_back_as_it_was_left() {
     pump_until(|| strip_view(&window).0 == at(9));
     {
         let mut state = state.borrow_mut();
-        let AppState { library, selection, .. } = &mut *state;
+        let AppState {
+            library, selection, ..
+        } = &mut *state;
         selection.set_explicit_paths(library, [at(8), at(11)]);
     }
     strip.refresh_multi_selection_visuals();
@@ -11937,7 +11939,9 @@ fn a_place_found_by_keyboard_comes_back_as_it_was_left() {
     settle(200);
     {
         let mut state = state.borrow_mut();
-        let AppState { library, selection, .. } = &mut *state;
+        let AppState {
+            library, selection, ..
+        } = &mut *state;
         selection.set_explicit_paths(library, [at(13)]);
     }
     strip.refresh_multi_selection_visuals();
@@ -12350,6 +12354,287 @@ fn browse_selection_truthful_recycle_explicit_zero_and_anchor_reset() {
         filmstrip.selected_paths_for_action(),
         vec![beta0, beta1, beta2],
         "Shift-click after folder switch must extend from the new folder's cursor (0..=2)"
+    );
+
+    window.close();
+}
+
+/// AUDIT PR5 selection contract: single-owner keyboard navigation/extension/
+/// shrinking/reversal, Ctrl+arrows + Ctrl+Space, Ctrl+Shift union, text-entry
+/// first refusal, pointer arbitration preserving multi-selection through
+/// DragSource preparation, and gutter marquee vs row drag separation.
+#[test]
+#[ignore = "requires isolated GSettings/data directories and an off-screen GTK session"]
+fn browse_selection_keyboard_reversal_drag_preservation_and_marquee() {
+    let root = isolated_fixture("pr5-selection-contract");
+    std::fs::create_dir_all(&root).unwrap();
+    for i in 0..8u8 {
+        let p = root.join(format!("item-{i:02}.png"));
+        image::RgbImage::from_pixel(64, 36, image::Rgb([30 + i * 25, 90, 160]))
+            .save(&p)
+            .unwrap();
+    }
+
+    gtk4::init().unwrap();
+    crate::register_resources();
+    let mut settings = AppSettings::load();
+    settings.libraries.clear();
+    settings
+        .add_library("Test", root.clone(), FolderMode::TopLevel)
+        .unwrap();
+    settings.set_active_library_last_folder(Some(root.clone()));
+    let app = gtk4::Application::builder()
+        .application_id("io.github.hebbihebb.Sharpr.Pr5SelectionTest")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = SharprWindow::new(&app);
+    window.set_default_size(1024, 600);
+    window.present();
+    let state = window.app_state();
+    pump_until(|| {
+        let st = state.borrow();
+        window.is_mapped()
+            && !st.bucket_migration_pending
+            && !st.library.is_loading_folder()
+            && st.library.image_count() == 8
+    });
+    let filmstrip = window.imp().filmstrip.borrow().clone().unwrap();
+    let strip = filmstrip.selection_strip().unwrap();
+    let p: Vec<PathBuf> = (0..8)
+        .map(|i| state.borrow().library.entry_at(i).unwrap().path())
+        .collect();
+    filmstrip.take_focus();
+    pump_until(|| window.browse_shortcut_allowed());
+
+    let none = gdk4::ModifierType::empty();
+    let shift = gdk4::ModifierType::SHIFT_MASK;
+    let ctrl = gdk4::ModifierType::CONTROL_MASK;
+    let ctrl_shift = ctrl | shift;
+
+    // 1. Plain Down -> implicit row 1, anchor=1, preview=1.
+    assert_eq!(
+        filmstrip.handle_selection_key(gdk4::Key::Down, none),
+        glib::Propagation::Stop
+    );
+    assert!(!state.borrow().selection.explicit);
+    assert_eq!(state.borrow().selection.preview_path.as_ref(), Some(&p[1]));
+    assert_eq!(state.borrow().selection.anchor_path.as_ref(), Some(&p[1]));
+    assert_eq!(filmstrip.selected_paths_for_action(), vec![p[1].clone()]);
+
+    // 2. Shift+Down twice -> explicit {1, 2, 3}, anchor stable at 1.
+    assert_eq!(
+        filmstrip.handle_selection_key(gdk4::Key::Down, shift),
+        glib::Propagation::Stop
+    );
+    assert_eq!(
+        filmstrip.handle_selection_key(gdk4::Key::Down, shift),
+        glib::Propagation::Stop
+    );
+    assert!(state.borrow().selection.explicit);
+    assert_eq!(
+        filmstrip.selected_paths_for_action(),
+        vec![p[1].clone(), p[2].clone(), p[3].clone()]
+    );
+    assert_eq!(state.borrow().selection.anchor_path.as_ref(), Some(&p[1]));
+    assert_eq!(state.borrow().selection.focus_index, Some(3));
+
+    // 3. Shift+Up shrinks back to {1, 2}, then reverses across anchor 1 to {0, 1}.
+    assert_eq!(
+        filmstrip.handle_selection_key(gdk4::Key::Up, shift),
+        glib::Propagation::Stop
+    );
+    assert_eq!(
+        filmstrip.selected_paths_for_action(),
+        vec![p[1].clone(), p[2].clone()]
+    );
+    assert_eq!(
+        filmstrip.handle_selection_key(gdk4::Key::Up, shift),
+        glib::Propagation::Stop
+    );
+    assert_eq!(filmstrip.selected_paths_for_action(), vec![p[1].clone()]);
+    assert_eq!(
+        filmstrip.handle_selection_key(gdk4::Key::Up, shift),
+        glib::Propagation::Stop
+    );
+    assert_eq!(
+        filmstrip.selected_paths_for_action(),
+        vec![p[0].clone(), p[1].clone()]
+    );
+    assert_eq!(state.borrow().selection.anchor_path.as_ref(), Some(&p[1]));
+    assert_eq!(state.borrow().selection.preview_path.as_ref(), Some(&p[0]));
+
+    // 4. Ctrl+Down moves focus ONLY (selection {0, 1} and preview 0 untouched).
+    for _ in 0..4 {
+        assert_eq!(
+            filmstrip.handle_selection_key(gdk4::Key::Down, ctrl),
+            glib::Propagation::Stop
+        );
+    }
+    assert_eq!(state.borrow().selection.focus_index, Some(4));
+    assert_eq!(state.borrow().selection.preview_path.as_ref(), Some(&p[0]));
+    assert_eq!(
+        filmstrip.selected_paths_for_action(),
+        vec![p[0].clone(), p[1].clone()]
+    );
+
+    // 5. Ctrl+Space toggles focused row 4 into selection without moving preview.
+    assert_eq!(
+        filmstrip.handle_selection_key(gdk4::Key::space, ctrl),
+        glib::Propagation::Stop
+    );
+    assert_eq!(
+        filmstrip.selected_paths_for_action(),
+        vec![p[0].clone(), p[1].clone(), p[4].clone()]
+    );
+    assert_eq!(state.borrow().selection.preview_path.as_ref(), Some(&p[0]));
+    assert_eq!(state.borrow().selection.anchor_path.as_ref(), Some(&p[4]));
+
+    // 6. Ctrl+Shift+Down unions range 4..=5 without moving preview.
+    assert_eq!(
+        filmstrip.handle_selection_key(gdk4::Key::Down, ctrl_shift),
+        glib::Propagation::Stop
+    );
+    assert_eq!(
+        filmstrip.selected_paths_for_action(),
+        vec![p[0].clone(), p[1].clone(), p[4].clone(), p[5].clone()]
+    );
+    assert_eq!(state.borrow().selection.preview_path.as_ref(), Some(&p[0]));
+
+    // 7. Search entry gets first refusal on selection keys.
+    window.show_inline_search();
+    pump_until(|| window.search_overlay_has_focus());
+    assert_eq!(
+        filmstrip.handle_selection_key(gdk4::Key::Down, none),
+        glib::Propagation::Proceed,
+        "text entry must get first refusal before filmstrip selection keys"
+    );
+    assert_eq!(
+        filmstrip.selected_paths_for_action(),
+        vec![p[0].clone(), p[1].clone(), p[4].clone(), p[5].clone()]
+    );
+    window.dismiss_search_overlay(true);
+    filmstrip.take_focus();
+    pump_until(|| window.browse_shortcut_allowed());
+
+    // 8. Explicit zero via Ctrl+Space on sole remaining row, exited by plain Down.
+    filmstrip.apply_pointer_click(2, &p[2], none);
+    assert!(!state.borrow().selection.explicit);
+    assert_eq!(
+        filmstrip.handle_selection_key(gdk4::Key::space, ctrl),
+        glib::Propagation::Stop
+    );
+    assert!(state.borrow().selection.explicit);
+    assert!(filmstrip.selected_paths_for_action().is_empty());
+    assert_eq!(
+        filmstrip.handle_selection_key(gdk4::Key::Down, none),
+        glib::Propagation::Stop
+    );
+    assert!(!state.borrow().selection.explicit);
+    assert_eq!(filmstrip.selected_paths_for_action(), vec![p[3].clone()]);
+
+    // 9. Pointer click arbitration: Ctrl+Shift union & Shift replace, plus
+    // DragSource preparation on selected vs unselected rows without early collapse.
+    filmstrip.apply_pointer_click(1, &p[1], none);
+    filmstrip.apply_pointer_click(3, &p[3], shift);
+    assert_eq!(
+        filmstrip.selected_paths_for_action(),
+        vec![p[1].clone(), p[2].clone(), p[3].clone()]
+    );
+    // Dragging inside the explicit set snapshots the entire set in display order;
+    // dragging outside snapshots that row alone.
+    {
+        let st = state.borrow();
+        assert_eq!(
+            crate::ui::state::resolve_targets(&st, Some(&p[2])),
+            vec![p[1].clone(), p[2].clone(), p[3].clone()]
+        );
+        assert_eq!(
+            crate::ui::state::resolve_targets(&st, Some(&p[5])),
+            vec![p[5].clone()]
+        );
+    }
+
+    // 10. Gutter vs item_box hit geometry, stock rubberband enablement, and
+    // disabled `list.select-item` so press-time drag never collapses selection.
+    let lv = &filmstrip.imp().list_view;
+    assert!(lv.enables_rubberband(), "stock ListView rubberband enabled");
+    // Scroll back to top so row 0 is inside the visible viewport for pick().
+    filmstrip.imp().scroll.vadjustment().set_value(0.0);
+    let first_row_widget = || {
+        let mut child = lv.first_child();
+        while let Some(c) = child {
+            if c.css_name() == "row" && c.height() > 20 {
+                if let Some(b) = c.compute_bounds(&filmstrip.imp().scroll) {
+                    if b.y() >= 0.0 && b.y() + b.height() <= filmstrip.imp().scroll.height() as f32
+                    {
+                        return Some(c);
+                    }
+                }
+            }
+            child = c.next_sibling();
+        }
+        None
+    };
+    pump_until(|| first_row_widget().is_some());
+    // Attempting GTK's built-in `list.select-item` action must NOT collapse
+    // `{1, 2, 3}` (proving drag press preserves multi-selection).
+    let _ = lv.activate_action("list.select-item", Some(&(2u32, false, false).to_variant()));
+    assert_eq!(
+        filmstrip.selected_paths_for_action(),
+        vec![p[1].clone(), p[2].clone(), p[3].clone()],
+        "built-in list.select-item must not collapse multi-selection early"
+    );
+    let first_row = first_row_widget().unwrap();
+    let row_bounds = first_row.compute_bounds(lv).unwrap();
+    // Leading 10px gutter is outside item_box (DragSource) so marquee starts there.
+    let gutter_hit = filmstrip.row_at_point(
+        f64::from(row_bounds.x() + 2.0),
+        f64::from(row_bounds.y() + row_bounds.height() * 0.5),
+    );
+    assert!(
+        gutter_hit
+            .as_ref()
+            .is_some_and(|(_, _, hit_item)| !*hit_item),
+        "leading gutter must resolve row outside item_box for marquee start: {gutter_hit:?}"
+    );
+    // Center of thumbnail hits item_box (DragSource) so row drag transfers.
+    let item_hit = filmstrip.row_at_point(
+        f64::from(row_bounds.x() + row_bounds.width() * 0.5),
+        f64::from(row_bounds.y() + row_bounds.height() * 0.5),
+    );
+    assert!(
+        item_hit.as_ref().is_some_and(|(_, _, hit_item)| *hit_item),
+        "thumbnail center must hit item_box for row drag: {item_hit:?}"
+    );
+    assert_eq!(
+        gutter_hit.as_ref().map(|(i, p, _)| (*i, p.clone())),
+        item_hit.as_ref().map(|(i, p, _)| (*i, p.clone())),
+        "gutter and item_box belong to the same row"
+    );
+
+    // 11. External GtkMultiSelection update (as GTK rubberband emits) marks
+    // explicit=true, updates AT-SPI bit, CSS mark, and strip count.
+    filmstrip.apply_pointer_click(0, &p[0], none);
+    assert!(!state.borrow().selection.explicit);
+    assert!(!strip.root.is_visible());
+    let model = state.borrow().selection.model.clone();
+    let mask = gtk4::Bitset::new_range(0, 8);
+    let band = gtk4::Bitset::new_range(2, 3); // rows 2, 3, 4
+    model.set_selection(&band, &mask);
+    assert!(
+        state.borrow().selection.explicit,
+        "external rubberband update must activate explicit selection"
+    );
+    assert_eq!(
+        filmstrip.selected_paths_for_action(),
+        vec![p[2].clone(), p[3].clone(), p[4].clone()]
+    );
+    pump_until(|| strip.root.is_mapped());
+    assert!(
+        strip.count_text() == "3 selected" || strip.count_text() == "3",
+        "strip must show rubberband count, got {:?}",
+        strip.count_text()
     );
 
     window.close();

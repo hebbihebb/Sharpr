@@ -1692,7 +1692,11 @@ impl SharprWindow {
                         let st = win.imp().state.borrow();
                         Some(st.selection.snapshot(&st.library))
                     } else {
-                        win.imp().state.borrow_mut().selection.reset_for_scope_change();
+                        win.imp()
+                            .state
+                            .borrow_mut()
+                            .selection
+                            .reset_for_scope_change();
                         None
                     };
                     load_virtual_async(&win.imp().state, &paths);

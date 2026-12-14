@@ -16,7 +16,7 @@ The **breadcrumb** above the viewer says where you are, from the library root or
 
 **Back** and **Forward**, beside the breadcrumb, go through the places you opened. The mouse's back and forward buttons do the same. A place comes back as you left it: the image you were viewing, the selection, the scroll position, the sort order, and the search if one was running. Sharpr forgets them when it closes.
 
-Click an image to view it. Ctrl-click adds or removes images from the selection, Shift-click selects everything from the last clicked image to this one, and Ctrl+A selects all. A selection made this way counts even when it is down to one image: export, Delete and Add to Bucket use it rather than the image you are viewing. With two or more chosen, the **selection strip** at the filmstrip's foot shows the count with **Compare Ctrl+⇧C**, **Table Alt+T** and **Esc** (clears the selection).
+Click an image to view it. Ctrl-click toggles images in the selection without moving the viewer, Shift-click selects a range from the anchor (Ctrl+Shift-click adds a range), dragging in the filmstrip gutter or empty area below the rows draws a selection band, and Ctrl+A selects all loaded images. From the keyboard, arrows navigate, Shift+arrows extend or shrink the range, Ctrl+arrows move focus without changing the selection, and Ctrl+Space toggles the focused image. A selection made this way counts even when it is down to one image (export, Delete and Add to Bucket use it rather than the previewed image), and unmarking the last image leaves an explicit empty selection so file actions stay disabled until you navigate or press Esc. While an explicit selection is active, the **selection strip** at the filmstrip's foot shows the count, **Compare Ctrl+⇧C** (when 2 or more are selected), and **Esc** (clears the selection); **Table Alt+T** stays once in the filmstrip header bar.
 
 The corner readout appears on pointer movement: resolution and format, the below-4K hint, and bucket membership. Hover expands that same card into Info; leaving collapses it. Click or Ctrl+I pins it; Escape closes it. Right-click the large image for the same menu as the filmstrip; Shift+F10 or Menu opens it from the keyboard, also in fullscreen.
 
@@ -32,6 +32,9 @@ The corner readout appears on pointer movement: resolution and format, the below
 | Ctrl+Shift+C | Compare the selection |
 | Alt+T | Put the folder, bucket, Workbench, search or selection on the Table |
 | Ctrl+A | Select all images shown |
+| Shift+↑ / Shift+↓ | Extend or shrink the selection (Ctrl+Shift adds) |
+| Ctrl+↑ / Ctrl+↓ | Move focus without changing the selection |
+| Ctrl+Space | Toggle the focused image in the selection |
 | Ctrl+E | Export the selection |
 | Ctrl+I | Image info |
 | Ctrl+Z | Undo the action on the receipt line, while it shows |

@@ -2967,6 +2967,10 @@ impl SharprWindow {
         }
     }
 
+    pub(crate) fn presentation_mode(&self) -> bool {
+        self.imp().presentation_mode.get()
+    }
+
     pub fn toggle_presentation_mode(&self) {
         if self.imp().presentation_mode.get() {
             self.exit_presentation_mode();

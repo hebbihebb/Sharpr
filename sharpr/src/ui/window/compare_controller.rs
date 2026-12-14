@@ -64,7 +64,7 @@ impl SharprWindow {
                 })
     }
 
-    pub(super) fn browse_shortcut_allowed(&self) -> bool {
+    pub(crate) fn browse_shortcut_allowed(&self) -> bool {
         if !self.browse_live()
             || text_input_has_focus(self.upcast_ref())
             || self.search_overlay_has_focus()

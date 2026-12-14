@@ -785,9 +785,13 @@ impl SharprWindow {
         let index = {
             let mut state = self.imp().state.borrow_mut();
             let previous = state.library.selected_index;
-            let AppState { library, selection, .. } = &mut *state;
+            let AppState {
+                library, selection, ..
+            } = &mut *state;
             selection.restore_snapshot(library, &view.selection);
-            selection.preview_index(library).filter(|i| Some(*i) != previous)
+            selection
+                .preview_index(library)
+                .filter(|i| Some(*i) != previous)
         };
         if let Some(index) = index {
             strip.navigate_to(index);

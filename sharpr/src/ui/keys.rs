@@ -213,6 +213,25 @@ pub static KEYS: &[Key] = &[
         Browse,
         "Select all images shown"
     ),
+    key!(
+        "browse.extend",
+        "<Shift>Up|<Shift>Down",
+        Browse,
+        "Extend or shrink the selection",
+        "also with Page Up/Down, Home/End, or Ctrl+Shift to add"
+    ),
+    key!(
+        "browse.focus-move",
+        "<Control>Up|<Control>Down",
+        Browse,
+        "Move focus without changing the selection"
+    ),
+    key!(
+        "browse.toggle-focus",
+        "<Control>space",
+        Browse,
+        "Toggle the focused image in the selection"
+    ),
     key!("browse.bucket", "<Control>b", Browse, "Add to a bucket…"),
     key!(
         "browse.bucket-again",
