@@ -16,6 +16,7 @@ Not measured: the desktop's graphics-card renderer, input handling before the sh
 
 Details in `docs/archive/history.md`.
 
+- **December 14:** Drag-resizable Library sidebar (180–420 px, persisted in `sidebar-width`), unified vertical sidebar scroll with compact `1 px` tree-guide indentation, and on-demand floating search overlay + headerbar active-filter pill (`filmstrip.rs` untouched).
 - **December 13:** Work Order item 37 — Libadwaita completely removed; pure GTK4 4.20+ with darkroom stylesheet, `SplitView`, unified stacked `SheetHost`, and arrow-free popovers.
 - **December 13:** clean-up: canvas spike removed, Keys Sheet and manual completed, test gaps closed, roadmap tidied.
 - **December 13:** fixes from the review of performance PRs 1–4; benchmarks run on gigabyte.
