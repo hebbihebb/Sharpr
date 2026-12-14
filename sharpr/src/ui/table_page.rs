@@ -32,7 +32,6 @@ pub struct TablePage {
     pub canvas: TableCanvas,
     pub header: ModeControls,
     minimap: gtk4::ToggleButton,
-    layout_controls: gtk4::Box,
     arrived: Rc<ArrivedTray>,
     /// The bar's start: where the cards came from, how many, and whether
     /// the layout is saved (D57, D58).
@@ -136,7 +135,6 @@ impl TablePage {
                 }
             });
         }
-        let layout_controls = header.center.clone();
         header.center.append(&make_pile);
         header.center.append(&arrange);
         header.center.append(&pile);
@@ -180,7 +178,6 @@ impl TablePage {
         header.end.append(&compare);
         let done = key_button("Done", "Esc");
         done.remove_css_class("flat");
-        done.add_css_class("sharpr-mode-done");
         done.set_action_name(Some("win.table"));
         done.set_tooltip_text(Some("Back to Browse (Esc)"));
         header.end.append(&done);
@@ -241,7 +238,6 @@ impl TablePage {
             canvas,
             header,
             minimap,
-            layout_controls,
             arrived,
             source,
             count,
@@ -372,7 +368,6 @@ impl TablePage {
     }
 
     /// Whether `path` waits in the tray.
-    #[allow(dead_code)] // Fed by item 48 through `table_files_arrived`.
     pub fn is_arrived(&self, path: &Path) -> bool {
         self.arrived.items.borrow().iter().any(|(p, _)| p == path)
     }
@@ -484,11 +479,6 @@ impl TablePage {
 
     pub fn widget(&self) -> &gtk4::Overlay {
         &self.root
-    }
-
-    #[allow(dead_code)] // Room for more layout actions.
-    pub fn layout_controls(&self) -> &gtk4::Box {
-        &self.layout_controls
     }
 
     pub fn toggle_minimap(&self) {

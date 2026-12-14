@@ -38,7 +38,6 @@ impl SharprWindow {
         let ticks: Rc<RefCell<Vec<(i64, gtk4::CheckButton)>>> = Rc::default();
 
         let list_box = gtk4::ListBox::new();
-        list_box.add_css_class("boxed-list");
         list_box.set_selection_mode(gtk4::SelectionMode::None);
 
         // "New Bucket…" entry at top

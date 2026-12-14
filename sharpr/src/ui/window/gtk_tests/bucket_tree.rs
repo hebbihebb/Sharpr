@@ -32,7 +32,7 @@ fn mixed_depth_buckets() -> Vec<Collection> {
         .collect()
 }
 
-fn window_with_one_picture(case: &str) -> SharprWindow {
+pub(super) fn window_with_one_picture(case: &str) -> SharprWindow {
     let root = isolated_fixture(case);
     std::fs::create_dir_all(&root).unwrap();
     image::RgbImage::new(64, 36)

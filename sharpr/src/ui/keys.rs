@@ -174,7 +174,8 @@ pub static KEYS: &[Key] = &[
         "view.sidebar",
         "F9",
         Modes,
-        "Show or hide the Library sidebar"
+        "Show or hide the Library sidebar",
+        "with the focus on its edge, ← and → resize it and Enter resets it"
     ),
     key!("view.fullscreen", "F11", Modes, "Fullscreen presentation"),
     key!(

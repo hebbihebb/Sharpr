@@ -122,8 +122,7 @@ impl SharprWindow {
                             .is_some_and(ModeHeader::active)
                 });
                 if active && !split.is_collapsed() {
-                    split.set_collapsed(true);
-                    split.set_show_sidebar(false);
+                    split.suspend();
                 }
             });
         }

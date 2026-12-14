@@ -199,7 +199,6 @@ impl SidebarPane {
         let imp = self.imp();
 
         let header = gtk4::HeaderBar::new();
-        header.set_show_title_buttons(false);
 
         imp.toolbar_view.append(&header);
         *imp.header_bar.borrow_mut() = Some(header.clone());
@@ -674,6 +673,17 @@ impl SidebarPane {
             header.add_css_class("sharpr-top");
         }
         self.add_css_class("sharpr-sidebar");
+    }
+
+    /// Focuses the row of what is open, or else the first folder, without
+    /// opening anything.
+    pub fn focus_current_row(&self) -> bool {
+        let imp = self.imp();
+        let row = [&imp.list_box, &imp.workbench_list, &imp.collection_list]
+            .into_iter()
+            .find_map(|list| list.selected_row())
+            .or_else(|| imp.list_box.row_at_index(0));
+        row.is_some_and(|row| row.grab_focus())
     }
 
     pub fn first_folder_path(&self) -> Option<PathBuf> {

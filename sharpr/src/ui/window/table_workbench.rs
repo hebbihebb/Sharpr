@@ -880,7 +880,6 @@ impl SharprWindow {
     /// Files that appeared in the open board's source (item 48's live
     /// reconciliation feeds this): they wait in the Arrived tray until the
     /// user places them. Files already on the board are skipped.
-    #[allow(dead_code)] // Item 48 wires `root_watch` to this.
     pub(crate) fn table_files_arrived(&self, paths: Vec<PathBuf>) {
         let Some(table) = self.table() else { return };
         if !table.page.canvas.is_loaded() {

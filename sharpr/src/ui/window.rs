@@ -65,6 +65,9 @@ pub(crate) mod transfer;
 // Shared application state (main thread only, Rc<RefCell<>>)
 // ---------------------------------------------------------------------------
 
+/// The least viewer width a docked Library sidebar leaves.
+const VIEWER_MIN_WIDTH: i32 = 768;
+
 #[derive(Clone, Copy)]
 pub(crate) struct SidePanels {
     outer_shown: bool,
@@ -777,10 +780,8 @@ impl SharprWindow {
             inner_collapsed: inner.is_collapsed(),
             width: self.width(),
         };
-        inner.set_collapsed(true);
-        inner.set_show_sidebar(false);
-        outer.set_collapsed(true);
-        outer.set_show_sidebar(false);
+        inner.suspend();
+        outer.suspend();
         saved
     }
 
@@ -788,20 +789,22 @@ impl SharprWindow {
         // A resize during the mode must restore the current adaptive layout.
         let resized = saved.width != self.width();
         if let Some(inner) = self.imp().presentation_inner_split.borrow().as_ref() {
-            inner.set_collapsed(if resized {
-                self.width() < 800
+            if resized {
+                inner.refit();
             } else {
-                saved.inner_collapsed
-            });
-            inner.set_show_sidebar(saved.inner_shown);
+                inner.set_collapsed(saved.inner_collapsed);
+            }
+            if !resized || inner.is_collapsed() {
+                inner.set_show_sidebar(saved.inner_shown);
+            }
         }
         if let Some(outer) = self.imp().presentation_outer_split.borrow().as_ref() {
-            outer.set_collapsed(if resized {
-                self.width() <= 1500
+            if resized {
+                outer.refit();
             } else {
-                saved.outer_collapsed
-            });
-            outer.set_show_sidebar(saved.outer_shown);
+                outer.set_collapsed(saved.outer_collapsed);
+                outer.set_show_sidebar(saved.outer_shown);
+            }
         }
     }
 
@@ -1579,6 +1582,7 @@ impl SharprWindow {
         outer_split.set_min_sidebar_width(crate::config::settings::SIDEBAR_WIDTH_MIN as f64);
         outer_split.set_max_sidebar_width(crate::config::settings::SIDEBAR_WIDTH_MAX as f64);
         outer_split.set_sidebar_width(state.borrow().settings.sidebar_width);
+        outer_split.set_default_sidebar_width(crate::config::settings::SIDEBAR_WIDTH_DEFAULT);
         outer_split.set_resizable(true);
         {
             let state_resize = state.clone();
@@ -1586,11 +1590,6 @@ impl SharprWindow {
                 state_resize.borrow_mut().settings.set_sidebar_width(width);
             });
         }
-        outer_split.connect_collapsed_notify(|split| {
-            if split.is_collapsed() {
-                split.set_show_sidebar(false);
-            }
-        });
 
         let open_folder: Rc<dyn Fn(PathBuf)> = {
             let filmstrip_c = filmstrip.clone();
@@ -2401,12 +2400,9 @@ impl SharprWindow {
         // The filmstrip's header holds the sidebar toggle and one Sort and
         // Filter control; search sits centred over the viewer (D26 notes).
         viewer_header.remove(&sidebar_toggle);
-        viewer_header.set_show_title_buttons(true);
-        viewer_header.set_decoration_layout(Some(&crate::ui::look::end_only_decoration_layout()));
         if let Some((strip_header, sort_menu, actions)) = filmstrip.take_header_buttons() {
             self.insert_action_group("filmstrip-sort", Some(&actions));
             strip_header.add_css_class("sharpr-top");
-            strip_header.set_show_title_buttons(false);
             // Table replaces the filmstrip, so its entry sits on the
             // filmstrip's bar, visible at every window size (D58).
             let table_entry = build_table_entry();
@@ -2609,16 +2605,34 @@ impl SharprWindow {
         inner_split.connect_collapsed_notify(move |inner| {
             if inner.is_collapsed() {
                 if let Some(outer) = outer_split_weak.upgrade() {
-                    outer.set_collapsed(true);
-                    outer.set_show_sidebar(false);
+                    outer.suspend();
                 }
             }
         });
 
-        // Adaptive collapse thresholds:
-        // <= 1500 px collapses the Library sidebar; <= 800 px collapses the filmstrip.
-        outer_split.set_collapse_threshold(1500);
+        // The Library sidebar docks where it, the filmstrip and a useful
+        // viewer fit side by side; <= 800 px collapses the filmstrip.
+        {
+            let inner = inner_split.downgrade();
+            outer_split.set_content_need(move |width| {
+                let strip = inner.upgrade().map_or(0, |s| s.sidebar_width_in(width));
+                strip + VIEWER_MIN_WIDTH
+            });
+        }
         inner_split.set_collapse_threshold(800);
+        {
+            let sidebar = sidebar.downgrade();
+            outer_split.set_focus_sidebar(move || {
+                sidebar
+                    .upgrade()
+                    .is_some_and(|sidebar| sidebar.focus_current_row())
+            });
+            let list = filmstrip.imp().list_view.clone();
+            outer_split.set_focus_content(move || {
+                list.grab_focus();
+            });
+        }
+        self.setup_window_controls(&sidebar, &filmstrip, &viewer_header);
         // The window's content sits under one overlay: the in-window modal
         // sheet host covers it while a sheet is open (D58).
         let root_overlay = gtk4::Overlay::new();
@@ -3656,6 +3670,68 @@ impl SharprWindow {
                 viewer.apply_sharpness(result.path.as_path(), norm);
             }
         });
+    }
+
+    /// Puts the desktop's window buttons on the window's outer edges: the end
+    /// side over the viewer, the start side over whichever column is first.
+    fn setup_window_controls(
+        &self,
+        sidebar: &SidebarPane,
+        filmstrip: &FilmstripPane,
+        viewer_header: &gtk4::HeaderBar,
+    ) {
+        let sidebar_header = sidebar.imp().header_bar.borrow().clone();
+        let strip_header = filmstrip.imp().header_bar.borrow().clone();
+        let viewer_header = viewer_header.clone();
+        let (Some(outer), Some(inner)) = (
+            self.imp().presentation_outer_split.borrow().clone(),
+            self.imp().presentation_inner_split.borrow().clone(),
+        ) else {
+            return;
+        };
+        for header in [&sidebar_header, &strip_header].into_iter().flatten() {
+            header.set_show_title_buttons(true);
+        }
+        viewer_header.set_show_title_buttons(true);
+        let splits = [outer.downgrade(), inner.downgrade()];
+        let sync: Rc<dyn Fn()> = Rc::new(move || {
+            let [Some(outer), Some(inner)] = splits.each_ref().map(|split| split.upgrade()) else {
+                return;
+            };
+            let docked = |split: &SplitView| split.shows_sidebar() && !split.is_collapsed();
+            let (start, end) = crate::ui::look::window_controls();
+            let at_start = |first: bool| format!("{}:", if first { start.as_str() } else { "" });
+            // An open overlay covers the strip's start, and brings its own.
+            if let Some(header) = &sidebar_header {
+                header.set_decoration_layout(Some(&at_start(true)));
+            }
+            if let Some(header) = &strip_header {
+                header.set_decoration_layout(Some(&at_start(!docked(&outer))));
+            }
+            let alone = !docked(&outer) && !docked(&inner);
+            viewer_header.set_decoration_layout(Some(&format!("{}{end}", at_start(alone))));
+        });
+        sync();
+        for split in [&outer, &inner] {
+            let changed = sync.clone();
+            split.connect_collapsed_notify(move |_| changed());
+            let changed = sync.clone();
+            split.connect_show_sidebar_notify(move |_| changed());
+        }
+        if let Some(settings) = gtk4::Settings::default() {
+            let weak = self.downgrade();
+            let handler = settings.connect_gtk_decoration_layout_notify(move |_| {
+                if weak.upgrade().is_some() {
+                    sync();
+                }
+            });
+            let handler = RefCell::new(Some(handler));
+            self.connect_destroy(move |_| {
+                if let Some(handler) = handler.take() {
+                    settings.disconnect(handler);
+                }
+            });
+        }
     }
 
     /// F9 and View → Sidebar: the Library sidebar, outside the modes.

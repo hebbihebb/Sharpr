@@ -3,6 +3,7 @@ use super::*;
 use std::collections::HashSet;
 
 mod bucket_tree;
+mod shell;
 
 fn isolated_fixture(case: &str) -> PathBuf {
     assert_eq!(std::env::var("GSETTINGS_BACKEND").unwrap(), "memory");
@@ -11305,7 +11306,7 @@ fn floating_search_overlay_keyboard_filter_pill_and_focus_return() {
         .add_library("Main", pics.clone(), FolderMode::DrillDown)
         .unwrap();
     settings.set_active_library_last_folder(Some(pics.clone()));
-    settings.window_width = 1280;
+    settings.window_width = 1100;
     settings.window_height = 720;
     settings.save();
 
@@ -11316,7 +11317,7 @@ fn floating_search_overlay_keyboard_filter_pill_and_focus_return() {
     app.register(None::<&gio::Cancellable>).unwrap();
 
     let window = SharprWindow::new(&app);
-    window.set_default_size(1280, 720);
+    window.set_default_size(1100, 720);
     window.present();
     let state = window.app_state();
     pump_until(|| window.is_mapped() && state.borrow().library.image_count() == 2);

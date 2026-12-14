@@ -31,7 +31,7 @@ Sharpr is built for collections of thousands of downloaded images, generated art
 
 ## Requirements
 
-- Linux with GTK 4.16+, Libadwaita 1.8+, and Pango 1.56+ (GNOME 50 or current Fedora). The Flatpak targets the GNOME 50 runtime.
+- Linux with GTK 4.20+ and Pango 1.56+ (GNOME 50 or current Fedora). The Flatpak targets the GNOME 50 runtime.
 - Rust 1.94+ (`sharpr/rust-toolchain.toml` pins `1.100.1` for native development).
 - Optional, for visual search: the EmbeddingGemma 2 GGUF files (`Q8_0` model + multimodal projector) and a `llama-server` build (Vulkan build enables GPU indexing).
 - Minimum window size: 1024 × 600.
@@ -43,7 +43,7 @@ Sharpr is built for collections of thousands of downloaded images, generated art
 On Fedora, install the build dependencies, then build and run:
 
 ```bash
-sudo dnf install gtk4-devel libadwaita-devel pkg-config gcc
+sudo dnf install gtk4-devel pkg-config gcc
 cd sharpr
 glib-compile-schemas data/
 GSETTINGS_SCHEMA_DIR=data cargo run --release

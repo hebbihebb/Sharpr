@@ -136,20 +136,26 @@ pub fn is_high_contrast() -> bool {
         .is_some_and(|name| name.to_ascii_lowercase().contains("highcontrast"))
 }
 
-/// Window decoration layout keeping only the end-side buttons, so multi-column
-/// headers never place window controls on the viewer's start edge.
-pub fn end_only_decoration_layout() -> String {
-    let layout = gtk4::Settings::default()
-        .and_then(|s| s.gtk_decoration_layout())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| ":minimize,maximize,close".into());
-    if let Some((_, end)) = layout.split_once(':') {
-        let end = end.trim();
-        if !end.is_empty() {
-            return format!(":{end}");
-        }
-    }
-    ":minimize,maximize,close".into()
+/// The desktop's window buttons, start side then end side, each a
+/// comma-separated list. Either side may be empty.
+pub fn window_controls() -> (String, String) {
+    let layout = gtk4::Settings::default().and_then(|s| s.gtk_decoration_layout());
+    split_window_controls(layout.as_deref())
+}
+
+/// Keeps the buttons Sharpr can show. A desktop that says nothing gets all
+/// three at the end; one that asks for none gets none.
+fn split_window_controls(layout: Option<&str>) -> (String, String) {
+    let buttons = |side: &str| {
+        side.split(',')
+            .map(str::trim)
+            .filter(|name| matches!(*name, "minimize" | "maximize" | "close"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let layout = layout.unwrap_or(":minimize,maximize,close");
+    let (start, end) = layout.split_once(':').unwrap_or((layout, ""));
+    (buttons(start), buttons(end))
 }
 
 /// Sharpr is dark only (D46, D58): one theme, designed and tested once.
@@ -251,4 +257,90 @@ pub fn mode_word(text: &str) -> gtk4::Label {
     label.add_css_class("sharpr-mode-word");
     label.set_valign(gtk4::Align::Center);
     label
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_controls_follow_the_desktop_on_both_sides() {
+        let split = |layout| {
+            let (start, end) = split_window_controls(layout);
+            format!("{start}|{end}")
+        };
+        assert_eq!(split(None), "|minimize,maximize,close");
+        assert_eq!(split(Some("appmenu:close")), "|close");
+        assert_eq!(
+            split(Some("close,minimize,maximize:")),
+            "close,minimize,maximize|"
+        );
+        assert_eq!(split(Some("close")), "close|");
+        assert_eq!(
+            split(Some("menu,close : minimize, maximize")),
+            "close|minimize,maximize"
+        );
+        assert_eq!(split(Some(":")), "|");
+    }
+
+    /// The raw value of a token in the block that starts with `selector {`,
+    /// falling back to the normal block and following `var(...)`.
+    fn token(css: &str, selector: &str, name: &str) -> String {
+        let read = |selector: &str| {
+            let block = css.split_once(&format!("\n{selector} {{"))?.1;
+            let block = block.split_once("\n}")?.0;
+            let value = block.split_once(&format!("{name}:"))?.1;
+            Some(value.split_once(';')?.0.trim().to_owned())
+        };
+        let value = read(selector).or_else(|| read("window.sharpr")).unwrap();
+        match value.strip_prefix("var(").and_then(|v| v.strip_suffix(')')) {
+            Some(next) => token(css, selector, next),
+            None => value,
+        }
+    }
+
+    fn contrast(a: &str, b: &str) -> f64 {
+        let luminance = |hex: &str| {
+            let channel = |at: usize| {
+                let value = u8::from_str_radix(&hex[at..at + 2], 16).unwrap() as f64 / 255.0;
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(1) + 0.7152 * channel(3) + 0.0722 * channel(5)
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn filled_actions_are_readable_in_both_contrast_settings() {
+        let css = include_str!("../../data/style.css");
+        for selector in ["window.sharpr", "window.sharpr.sharpr-high-contrast"] {
+            for (text, fill) in [
+                ("--sharpr-action-fg", "--sharpr-action-bg"),
+                ("--sharpr-action-fg", "--sharpr-action-hover"),
+                ("--sharpr-error-fg", "--sharpr-error-bg"),
+                ("--sharpr-error-fg", "--sharpr-error-hover"),
+            ] {
+                let ratio = contrast(&token(css, selector, text), &token(css, selector, fill));
+                assert!(ratio >= 4.5, "{selector} {text} on {fill}: {ratio:.2}");
+            }
+        }
+        for rule in [
+            "window.sharpr selection {",
+            "window.sharpr button.suggested-action {",
+            "window.sharpr .compare-side {",
+            "window.sharpr .compare-half:hover {",
+        ] {
+            let body = css.split_once(rule).unwrap().1.split_once('}').unwrap().0;
+            assert!(
+                body.contains("var(--sharpr-action-bg)")
+                    && body.contains("var(--sharpr-action-fg)"),
+                "{rule} uses the filled-action pair"
+            );
+        }
+    }
 }
