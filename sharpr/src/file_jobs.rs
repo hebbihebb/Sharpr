@@ -27,6 +27,7 @@ pub enum Job {
     Move {
         paths: Vec<PathBuf>,
         dest_dir: PathBuf,
+        guard: Option<Box<crate::transfer::Guard>>,
     },
     Rename {
         path: PathBuf,
@@ -35,6 +36,7 @@ pub enum Job {
     Copy {
         paths: Vec<PathBuf>,
         dest_dir: PathBuf,
+        guard: Option<Box<crate::transfer::Guard>>,
     },
     Duplicate(PathBuf),
     /// Find Copies' confirmed trash, checked against the review first.
@@ -282,14 +284,26 @@ pub fn run(
                 step(&mut report, &path, outcome);
             }
         }
-        Job::Move { paths, dest_dir } => {
+        Job::Move {
+            paths,
+            dest_dir,
+            guard,
+        } => {
             for path in paths {
                 if cancelled() {
                     report.cancelled = true;
                     break;
                 }
                 let outcome = stores().and_then(|(index, tags)| {
-                    move_into(&index, &tags, &path, &dest_dir, &ctx.disabled).map(Some)
+                    move_into(
+                        &index,
+                        &tags,
+                        &path,
+                        &dest_dir,
+                        &ctx.disabled,
+                        guard.as_deref(),
+                    )
+                    .map(Some)
                 });
                 step(&mut report, &path, outcome);
             }
@@ -307,13 +321,20 @@ pub fn run(
                 step(&mut report, &path, outcome);
             }
         }
-        Job::Copy { paths, dest_dir } => {
+        Job::Copy {
+            paths,
+            dest_dir,
+            guard,
+        } => {
             for path in paths {
                 if cancelled() {
                     report.cancelled = true;
                     break;
                 }
                 let outcome = crate::file_ops::copy_to_folder_checked(&path, &dest_dir, &|| {
+                    if let Some(guard) = &guard {
+                        guard.check(&path, &dest_dir)?;
+                    }
                     ctx.disabled.check([path.as_path(), dest_dir.as_path()])
                 })
                 .map(Some);
@@ -553,6 +574,7 @@ fn move_into(
     src: &Path,
     dest_dir: &Path,
     disabled: &DisabledPaths,
+    guard: Option<&crate::transfer::Guard>,
 ) -> Result<PathBuf, String> {
     let taken = |p: &Path| {
         p.symlink_metadata().is_ok()
@@ -578,6 +600,9 @@ fn move_into(
                 |_| Ok(()),
                 || {
                     disabled.check([src, dest.as_path()])?;
+                    if let Some(guard) = guard {
+                        guard.check(src, dest_dir)?;
+                    }
                     crate::file_ops::rename_no_replace(src, &dest)
                         .map_err(|error| error.to_string())
                 },
@@ -732,6 +757,42 @@ mod tests {
     }
 
     #[test]
+    fn queued_transfer_refuses_a_replaced_cut_source() {
+        let f = fixture("transfer-replaced");
+        let src = f.root.join("image.png");
+        let old = f.root.join("preserved.png");
+        let dest = f.root.join("target");
+        std::fs::create_dir(&dest).unwrap();
+        write(&src, b"original");
+        let scope = crate::transfer::Scope {
+            library: Some("library".into()),
+            roots: vec![f.root.clone()],
+            disabled: vec![],
+            work: f.root.join("Work"),
+        };
+        let guard = scope
+            .snapshot(std::slice::from_ref(&src))
+            .unwrap()
+            .destination(&dest, true)
+            .unwrap();
+        std::fs::rename(&src, &old).unwrap();
+        write(&src, b"replacement");
+        let report = run_all(
+            Job::Move {
+                guard: Some(Box::new(guard)),
+                paths: vec![src.clone()],
+                dest_dir: dest.clone(),
+            },
+            &f.ctx,
+        );
+        assert!(report.done.is_empty());
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(std::fs::read(&src).unwrap(), b"replacement");
+        assert_eq!(std::fs::read(&old).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(dest).unwrap().count(), 0);
+    }
+
+    #[test]
     fn queued_writes_refuse_a_disabled_source_or_destination_alias() {
         let f = fixture("disabled-writes");
         let source = f.root.join("enabled.png");
@@ -746,18 +807,22 @@ mod tests {
         f.ctx.disabled.update(std::slice::from_ref(&disabled));
         for job in [
             Job::Copy {
+                guard: None,
                 paths: vec![source.clone()],
                 dest_dir: alias.clone(),
             },
             Job::Move {
+                guard: None,
                 paths: vec![source.clone()],
                 dest_dir: alias,
             },
             Job::Copy {
+                guard: None,
                 paths: vec![blocked_source.clone()],
                 dest_dir: f.root.clone(),
             },
             Job::Move {
+                guard: None,
                 paths: vec![blocked_source.clone()],
                 dest_dir: f.root.clone(),
             },
@@ -797,6 +862,7 @@ mod tests {
 
         let report = run_all(
             Job::Move {
+                guard: None,
                 paths: vec![a.clone(), b.clone(), c.clone()],
                 dest_dir: dest.clone(),
             },
@@ -898,6 +964,7 @@ mod tests {
 
         let report = run_all(
             Job::Copy {
+                guard: None,
                 paths: vec![a.clone()],
                 dest_dir: dest.clone(),
             },

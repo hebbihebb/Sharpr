@@ -525,6 +525,7 @@ impl SharprWindow {
                 .child(&content)
                 .tooltip_text(name)
                 .build();
+            transfer::install_drop(&row, transfer::Target::Work(workbench.id));
             row.set_widget_name(&format!("workbench-{}", workbench.id));
             let menu = gio::Menu::new();
             let item = gio::MenuItem::new(Some("Open on Table"), None);
@@ -700,6 +701,10 @@ impl SharprWindow {
     }
 
     pub(crate) fn request_send_paths(&self, paths: Vec<PathBuf>) {
+        self.request_send_to_bench(paths, None);
+    }
+
+    pub(super) fn request_send_to_bench(&self, paths: Vec<PathBuf>, preferred: Option<i64>) {
         if !self.browse_live() {
             return;
         }
@@ -736,7 +741,7 @@ impl SharprWindow {
                     return;
                 }
                 match result {
-                    Ok(list) => win.present_send_picker(paths, expected, list),
+                    Ok(list) => win.present_send_picker(paths, expected, list, preferred),
                     Err(error) => win.choose_work_folder(paths, error),
                 }
             },
@@ -817,7 +822,7 @@ impl SharprWindow {
                             Ok(list) => {
                                 sheet.close();
                                 win.refresh_workbenches();
-                                win.present_send_picker(paths, expected, list);
+                                win.present_send_picker(paths, expected, list, None);
                             }
                             Err(problem) => error.set_text(&problem),
                         }
@@ -833,6 +838,7 @@ impl SharprWindow {
         paths: Vec<PathBuf>,
         scope: workbench::Scope,
         listings: Vec<Listing>,
+        preferred: Option<i64>,
     ) {
         let (sheet, content, buttons) = sheet(self, SEND_TO_WORK, "Send to Work");
         let count = paths.len();
@@ -875,6 +881,15 @@ impl SharprWindow {
         };
         let update = validate.clone();
         picker.connect_selected_notify(move |_| update());
+        if let Some(id) = preferred {
+            let Some(i) = listings.iter().position(|l| l.workbench.id == id) else {
+                self.add_receipt(crate::ui::receipt::Receipt::new(
+                    "Workbench no longer available",
+                ));
+                return;
+            };
+            picker.set_selected((first_existing + i) as u32);
+        }
         entry.connect_changed(move |_| validate());
         let weak = self.downgrade();
         let form = sheet.clone();

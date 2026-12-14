@@ -100,7 +100,7 @@ fn build_context_menu_model(context: ImageMenu<'_>) -> gio::Menu {
         }
         add(
             &look,
-            "Copy to Clipboard",
+            "Copy Image",
             "filmstrip.copy-to-clipboard",
             Some("<Control>c"),
         );
@@ -228,6 +228,24 @@ fn build_context_menu_model(context: ImageMenu<'_>) -> gio::Menu {
     } else {
         format!("Move {n} to Folder…")
     };
+    add(
+        &file_actions,
+        "Copy Files",
+        "filmstrip.copy-files",
+        Some("<Control><Alt>c"),
+    );
+    add(
+        &file_actions,
+        "Cut Files",
+        "filmstrip.cut-files",
+        Some("<Control>x"),
+    );
+    add(
+        &file_actions,
+        "Paste Here",
+        "filmstrip.paste-files",
+        Some("<Control>v"),
+    );
     add(&file_actions, &copy, "filmstrip.copy-to-folder", None);
     add(&file_actions, &move_to, "filmstrip.move-to-folder", None);
     file.append_submenu(Some("File Actions"), &file_actions);
@@ -279,6 +297,7 @@ mod imp {
         pub copy_requested_cb: RefCell<Option<CopyRequestedCallback>>,
         pub info_requested_cb: RefCell<Option<InfoRequestedCallback>>,
         pub action_selection_changed_cb: RefCell<Option<ActionSelectionChangedCallback>>,
+        pub cut_paths: RefCell<std::collections::HashSet<PathBuf>>,
         /// Where a Shift-click range starts: the last plain or Ctrl-click.
         pub selection_anchor: RefCell<Option<PathBuf>>,
         pub remove_from_collection_requested_cb:
@@ -355,6 +374,7 @@ mod imp {
                 copy_requested_cb: RefCell::new(None),
                 info_requested_cb: RefCell::new(None),
                 action_selection_changed_cb: RefCell::new(None),
+                cut_paths: Default::default(),
                 selection_anchor: RefCell::new(None),
                 remove_from_collection_requested_cb: RefCell::new(None),
                 copy_to_folder_requested_cb: RefCell::new(None),
@@ -792,24 +812,30 @@ impl FilmstripPane {
                 widget.set_action_selection_to_path(&path);
             });
 
-            // Drag source: drag this item (or all multi-selected items) to a sidebar collection.
+            // Always offer COPY to peers. Only a local Cut may move a source.
             let drag_source = gtk4::DragSource::new();
             drag_source.set_actions(gdk4::DragAction::COPY);
             item_box.add_controller(drag_source.clone());
 
             let list_item_weak = list_item.downgrade();
             let widget_weak_drag = widget_weak_setup.clone();
+            let count = Rc::new(Cell::new(0));
+            let count_for_icon = count.clone();
+            drag_source.connect_drag_begin(move |_, drag| {
+                let n = count_for_icon.get();
+                let label =
+                    gtk4::Label::new(Some(&format!("{n} image{}", if n == 1 { "" } else { "s" })));
+                label.set_widget_name(&label.text());
+                label.add_css_class("transfer-label");
+                gtk4::DragIcon::for_drag(drag).set_child(Some(&label));
+            });
             drag_source.connect_prepare(move |_, _, _| {
                 let list_item = list_item_weak.upgrade()?;
                 let dragged_path = list_item_path(&list_item)?;
                 let widget = widget_weak_drag.upgrade()?;
                 let paths = widget.resolve_targets(Some(&dragged_path));
-                let paths_str: String = paths
-                    .iter()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                Some(gdk4::ContentProvider::for_value(&paths_str.to_value()))
+                count.set(paths.len());
+                super::window::transfer::provider(&paths)
             });
 
             // Double-click is handled by ListView::activate at the pane level.
@@ -873,6 +899,14 @@ impl FilmstripPane {
             if let Some(ib) = item_box.as_ref() {
                 unsafe {
                     ib.set_data("fs-path", entry.path());
+                }
+                if widget_weak_bind
+                    .upgrade()
+                    .is_some_and(|strip| strip.imp().cut_paths.borrow().contains(&entry.path()))
+                {
+                    ib.add_css_class("transfer-cut");
+                } else {
+                    ib.remove_css_class("transfer-cut");
                 }
                 let is_selected = widget_weak_bind
                     .upgrade()
@@ -1259,6 +1293,27 @@ impl FilmstripPane {
             });
         }
         group.add_action(&remove_collection);
+
+        for (name, cut) in [
+            ("copy-files", false),
+            ("cut-files", true),
+            ("paste-files", false),
+        ] {
+            let action = gio::SimpleAction::new(name, None);
+            let weak = self.downgrade();
+            action.connect_activate(move |_, _| {
+                let Some(strip) = weak.upgrade() else { return };
+                let Some(win) = strip.root().and_downcast::<super::window::SharprWindow>() else {
+                    return;
+                };
+                if name == "paste-files" {
+                    win.paste_files();
+                } else if let Some(ctx) = strip.imp().menu_ctx.borrow().as_ref() {
+                    win.copy_files(ctx.action_paths.clone(), cut);
+                }
+            });
+            group.add_action(&action);
+        }
 
         let copy_folder = gio::SimpleAction::new("copy-to-folder", None);
         {
@@ -2799,7 +2854,36 @@ impl FilmstripPane {
         );
     }
 
+    pub(crate) fn mark_cut(&self, paths: &[PathBuf]) {
+        fn update(widget: &gtk4::Widget, cut: &std::collections::HashSet<PathBuf>) {
+            if let Some(path) = unsafe { widget.data::<PathBuf>("fs-path") } {
+                if cut.contains(unsafe { path.as_ref() }) {
+                    widget.add_css_class("transfer-cut");
+                } else {
+                    widget.remove_css_class("transfer-cut");
+                }
+            }
+            let mut child = widget.first_child();
+            while let Some(c) = child {
+                update(&c, cut);
+                child = c.next_sibling();
+            }
+        }
+        let cut = paths.iter().cloned().collect();
+        update(self.imp().list_view.upcast_ref(), &cut);
+        self.imp().cut_paths.replace(cut);
+    }
+
+    pub(crate) fn cancel_pixel_copy(&self) {
+        if let Some(decoder) = self.imp().clipboard_decoder.borrow().as_ref() {
+            decoder.invalidate();
+        }
+    }
+
     pub(crate) fn copy_image_to_clipboard(&self, path: &Path) {
+        if let Some(win) = self.root().and_downcast::<super::window::SharprWindow>() {
+            win.start_pixel_copy();
+        }
         let visible = |path: &Path| {
             self.imp().state.borrow().as_ref().is_some_and(|state| {
                 let state = state.borrow();

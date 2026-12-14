@@ -547,6 +547,16 @@ impl SharprWindow {
     /// Move to Folder…: moves `paths` into `dest_dir` under free names,
     /// carrying their buckets and tags, and drops them from the view.
     pub(super) fn move_to_folder(&self, paths: Vec<PathBuf>, dest_dir: PathBuf) {
+        self.move_to_folder_checked(paths, dest_dir, None, None);
+    }
+
+    pub(super) fn move_to_folder_checked(
+        &self,
+        paths: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        guard: Option<Box<crate::transfer::Guard>>,
+        cut_serial: Option<u64>,
+    ) {
         if !self.browse_live()
             || !self.allow_file_paths(
                 paths
@@ -563,21 +573,32 @@ impl SharprWindow {
         }
         let total = paths.len();
         let title = format!("Moving {}…", files_text(total));
-        self.queue_file_job(Job::Move { paths, dest_dir }, title, move |win, report| {
-            let moved: Vec<PathBuf> = report.done.iter().map(|(p, _)| p.clone()).collect();
-            win.drop_paths_from_view(&moved);
-            win.show_new_files(new_paths(&report), |_| {});
-            // Buckets follow a moved file, so an open bucket still holds it,
-            // now in its new folder.
-            let scope = win.imp().state.borrow().scope.clone();
-            if let ViewScope::Collection(id) = scope {
-                win.refresh_bucket_if_members_changed(id);
-            }
-            win.destination_changed();
-            win.add_receipt(crate::ui::receipt::Receipt::new(&summary(
-                "Moved", &report, total,
-            )));
-        });
+        self.queue_file_job(
+            Job::Move {
+                paths,
+                dest_dir,
+                guard,
+            },
+            title,
+            move |win, report| {
+                let moved: Vec<PathBuf> = report.done.iter().map(|(p, _)| p.clone()).collect();
+                if let Some(serial) = cut_serial.filter(|_| !moved.is_empty()) {
+                    win.finish_cut(serial);
+                }
+                win.drop_paths_from_view(&moved);
+                win.show_new_files(new_paths(&report), |_| {});
+                // Buckets follow a moved file, so an open bucket still holds it,
+                // now in its new folder.
+                let scope = win.imp().state.borrow().scope.clone();
+                if let ViewScope::Collection(id) = scope {
+                    win.refresh_bucket_if_members_changed(id);
+                }
+                win.destination_changed();
+                win.add_receipt(crate::ui::receipt::Receipt::new(&summary(
+                    "Moved", &report, total,
+                )));
+            },
+        );
     }
 
     pub(super) fn send_to_work(
@@ -812,6 +833,15 @@ impl SharprWindow {
 
     /// Copy to Folder…: copies `paths` into `dest_dir`; sources are only read.
     pub(super) fn copy_to_folder(&self, paths: Vec<PathBuf>, dest_dir: PathBuf) {
+        self.copy_to_folder_checked(paths, dest_dir, None);
+    }
+
+    pub(super) fn copy_to_folder_checked(
+        &self,
+        paths: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        guard: Option<Box<crate::transfer::Guard>>,
+    ) {
         if !self.browse_live()
             || !self.allow_file_paths(
                 paths
@@ -828,13 +858,21 @@ impl SharprWindow {
         }
         let total = paths.len();
         let title = format!("Copying {}…", files_text(total));
-        self.queue_file_job(Job::Copy { paths, dest_dir }, title, move |win, report| {
-            win.show_new_files(new_paths(&report), |_| {});
-            win.destination_changed();
-            win.add_receipt(crate::ui::receipt::Receipt::new(&summary(
-                "Copied", &report, total,
-            )));
-        });
+        self.queue_file_job(
+            Job::Copy {
+                paths,
+                dest_dir,
+                guard,
+            },
+            title,
+            move |win, report| {
+                win.show_new_files(new_paths(&report), |_| {});
+                win.destination_changed();
+                win.add_receipt(crate::ui::receipt::Receipt::new(&summary(
+                    "Copied", &report, total,
+                )));
+            },
+        );
     }
 
     /// Rename…: renames `path` in place, carrying its buckets and tags.

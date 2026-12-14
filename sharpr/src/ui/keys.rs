@@ -205,6 +205,19 @@ pub static KEYS: &[Key] = &[
         Browse,
         "Copy the image to the clipboard"
     ),
+    key!("browse.copy-files", "<Control><Alt>c", Browse, "Copy files"),
+    key!(
+        "browse.cut-files",
+        "<Control>x",
+        Browse,
+        "Cut files for a move in Sharpr"
+    ),
+    key!(
+        "browse.paste-files",
+        "<Control>v",
+        Browse,
+        "Paste files here"
+    ),
     key!(
         "browse.duplicate",
         "<Control>d",

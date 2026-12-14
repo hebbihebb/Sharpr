@@ -145,7 +145,11 @@ Select images and press Ctrl+E, or choose **Export…** on the image menu. **For
 
 ## File Actions
 
-**Rename… (F2)** opens with the name selected, ready to type over; the extension stays as a chip beside it (click the chip to change it too). **Duplicate (Ctrl+D)**, **Copy to Folder…** and **Move to Folder…** never replace an existing file: new files get free names such as `name (copy)`. Rename and Move carry bucket membership with the file. **Copy to Clipboard (Ctrl+C)** prepares the full image in the background. **Move to Trash (Delete)** moves files to the system trash with **Undo Ctrl+Z** on the receipt line; nothing in a disabled folder is touched.
+**Copy Files (Ctrl+Alt+C)** puts the selected files on the clipboard. For a move within Sharpr, use **Cut Files (Ctrl+X)**. Cut images dim until you press Escape, replace the clipboard, or move them. Open an enabled library folder and press **Ctrl+V**. Other applications receive copies only.
+
+Drag images to a folder to copy them, to a bucket to add membership, or to a Workbench to open Send to Work. Hold the drag over the Library button to reveal hidden destinations. Files from the file manager must already be in an enabled library folder. Use the folder itself as the destination instead of a filtered search.
+
+**Rename… (F2)** opens with the name selected, ready to type over; the extension stays as a chip beside it (click the chip to change it too). **Duplicate (Ctrl+D)**, **Copy to Folder…** and **Move to Folder…** never replace an existing file: new files get free names such as `name (copy)`. Rename and Move carry bucket membership with the file. **Copy Image (Ctrl+C)** prepares the full image in the background. **Move to Trash (Delete)** moves files to the system trash with **Undo Ctrl+Z** on the receipt line; nothing in a disabled folder is touched.
 
 ## Preferences And Help
 

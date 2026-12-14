@@ -8393,7 +8393,7 @@ fn d58_scope_targeting_and_filtered_boards() {
     for label in [
         "Info",
         "16:9 Guide",
-        "Copy to Clipboard",
+        "Copy Image",
         "Show Similar",
         "Rename…",
         "Duplicate",
@@ -11465,5 +11465,74 @@ fn floating_search_overlay_keyboard_filter_pill_and_focus_return() {
     pump_until(|| state.borrow().library.image_count() == 2 && !pill.is_visible());
     assert!(!window.browse_has_search());
 
+    window.close();
+}
+
+#[test]
+#[ignore = "requires the isolated GTK fixture and a private clipboard"]
+fn managed_file_clipboard_copy_cut_paste_and_escape() {
+    let (root, window) = phase4_window_with("managed-transfer", 0, |root| {
+        image::RgbImage::from_pixel(12, 8, image::Rgb([90, 120, 40]))
+            .save(root.join("a\n# 1.png"))
+            .unwrap();
+        std::fs::create_dir(root.join("target")).unwrap();
+        1
+    });
+    let src = root.join("a\n# 1.png");
+    let dest = root.join("target");
+    let bytes = std::fs::read(&src).unwrap();
+    let strip = window.imp().filmstrip.borrow().clone().unwrap();
+    strip.take_focus();
+    pump_until(|| strip.selected_single_path() == Some(src.clone()));
+    assert!(window_shortcut(&window, "<Control><Alt>c"));
+    let clipboard = window.clipboard();
+    pump_until(|| {
+        clipboard
+            .formats()
+            .contains_type(gdk4::FileList::static_type())
+    });
+    assert!(clipboard.formats().contain_mime_type("text/uri-list"));
+    let files = glib::MainContext::default()
+        .block_on(
+            clipboard.read_value_future(gdk4::FileList::static_type(), glib::Priority::DEFAULT),
+        )
+        .unwrap()
+        .get::<gdk4::FileList>()
+        .unwrap();
+    assert_eq!(files.files()[0].path(), Some(src.clone()));
+    // Simulate a peer owning only the public URI format. Always copy.
+    let payload = format!("{}\r\n", gio::File::for_path(&src).uri());
+    clipboard
+        .set_content(Some(&gdk4::ContentProvider::for_bytes(
+            "text/uri-list",
+            &glib::Bytes::from_owned(payload.into_bytes()),
+        )))
+        .unwrap();
+    window.imp().state.borrow_mut().scope = ViewScope::Folder(dest.clone());
+    assert!(window_shortcut(&window, "<Control>v"));
+    let copy = dest.join(src.file_name().unwrap());
+    pump_until(|| copy.exists() && window.imp().file_jobs_pending.borrow().is_empty());
+    assert_eq!(std::fs::read(&copy).unwrap(), bytes);
+    assert_eq!(std::fs::read(&src).unwrap(), bytes);
+    window.imp().state.borrow_mut().scope = ViewScope::Folder(root.clone());
+    assert!(window_shortcut(&window, "<Control>x"));
+    pump_until(|| strip.imp().cut_paths.borrow().contains(&src));
+    assert!(window.browse_escape());
+    assert!(strip.imp().cut_paths.borrow().is_empty());
+    assert!(window_shortcut(&window, "<Control>x"));
+    pump_until(|| strip.imp().cut_paths.borrow().contains(&src));
+    clipboard.set_text("collection:42");
+    pump_until(|| strip.imp().cut_paths.borrow().is_empty());
+    assert!(window_shortcut(&window, "<Control>x"));
+    pump_until(|| strip.imp().cut_paths.borrow().contains(&src));
+    window.imp().state.borrow_mut().scope = ViewScope::Folder(dest.clone());
+    assert!(window_shortcut(&window, "<Control>v"));
+    pump_until(|| !src.exists() && window.imp().file_jobs_pending.borrow().is_empty());
+    let outputs: Vec<_> = std::fs::read_dir(dest)
+        .unwrap()
+        .map(|f| std::fs::read(f.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(outputs, vec![bytes.clone(), bytes]);
+    assert!(strip.imp().cut_paths.borrow().is_empty());
     window.close();
 }

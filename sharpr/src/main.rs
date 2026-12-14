@@ -27,6 +27,7 @@ mod quality;
 mod table;
 mod tags;
 mod thumbnails;
+mod transfer;
 mod ui;
 mod upgrade;
 mod visual_search;

@@ -57,6 +57,7 @@ mod similar_controller;
 mod table_controller;
 mod table_workbench;
 mod tag_controller;
+pub(crate) mod transfer;
 
 // ---------------------------------------------------------------------------
 // Shared application state (main thread only, Rc<RefCell<>>)
@@ -485,6 +486,7 @@ mod imp {
     use async_channel::Receiver;
 
     pub struct SharprWindow {
+        pub(super) transfers: transfer::Transfers,
         pub state: Rc<RefCell<AppState>>,
         pub viewer: RefCell<Option<ViewerPane>>,
         pub thumbnail_worker: RefCell<Option<ThumbnailWorker>>,
@@ -610,6 +612,7 @@ mod imp {
                 sharpness_result_rx: RefCell::new(None),
                 global_thumbnail_op: RefCell::new(None),
                 receipt_line: RefCell::new(None),
+                transfers: Default::default(),
                 sheet_host: RefCell::new(None),
                 sidebar: RefCell::new(None),
                 filmstrip: RefCell::new(None),
@@ -1122,6 +1125,7 @@ impl SharprWindow {
     /// The enabled part of the library changed: running background passes
     /// over the old scope stop, and new ones cover the new scope.
     pub fn library_scope_changed(&self) {
+        self.invalidate_changed_transfer_scope();
         if self.app_state().borrow().bucket_migration_pending {
             return;
         }
@@ -1318,6 +1322,9 @@ impl SharprWindow {
     /// selection. False when there was nothing to leave (fullscreen is
     /// next, in the shortcut).
     pub(crate) fn browse_escape(&self) -> bool {
+        if self.cancel_cut() {
+            return true;
+        }
         // Dismiss any open collapsed overlay sidebar before touching Info,
         // search, or selection.
         for split in [
@@ -2268,15 +2275,7 @@ impl SharprWindow {
 
         self.setup_workbench_sidebar(&sidebar);
 
-        // Dragging to a bucket changes tags transactionally in a worker.
-        {
-            let weak = self.downgrade();
-            sidebar.connect_drop_paths_to_collection(move |id, paths| {
-                if let Some(win) = weak.upgrade() {
-                    win.change_collection_tags(id, paths, false);
-                }
-            });
-        }
+        self.setup_transfers();
 
         // Double-click on filmstrip item → open in default viewer.
         {
@@ -2563,6 +2562,7 @@ impl SharprWindow {
         inner_split.set_vexpand(true);
         outer_split.set_content(Some(&inner_split));
 
+        transfer::spring_open(&sidebar_toggle, &outer_split);
         sidebar_toggle.set_active(true);
         sidebar_toggle
             .bind_property("active", &outer_split, "show-sidebar")
@@ -3159,6 +3159,13 @@ impl SharprWindow {
             ("<Control>b", |_, strip| {
                 strip.request_add_selection_to_bucket()
             }),
+            ("<Control><Alt>c", |win, strip| {
+                win.copy_files(strip.selected_paths_for_action(), false)
+            }),
+            ("<Control>x", |win, strip| {
+                win.copy_files(strip.selected_paths_for_action(), true)
+            }),
+            ("<Control>v", |win, _| win.paste_files()),
             ("<Control>c", |_, strip| {
                 strip.selected_single_path().is_some_and(|path| {
                     strip.copy_image_to_clipboard(&path);

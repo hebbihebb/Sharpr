@@ -14,6 +14,11 @@ use crate::config::settings::LibraryConfig;
 use crate::library_index::Collection;
 use crate::model::walk;
 use crate::ui::state::AppState;
+use crate::ui::window::transfer::{install_drop, Target};
+
+#[derive(Clone, glib::Boxed)]
+#[boxed_type(name = "SharprBucketDrag")]
+struct BucketDrag(i64);
 
 type FolderSelectedCallback = Box<dyn Fn(PathBuf) + 'static>;
 type FolderIgnoredChangedCallback = Box<dyn Fn(PathBuf, bool) + 'static>;
@@ -25,7 +30,6 @@ type CollectionPromoteRequestedCallback = Box<dyn Fn(i64) + 'static>;
 type CollectionMoveRequestedCallback = Box<dyn Fn(i64) + 'static>;
 type CollectionReparentRequestedCallback = Box<dyn Fn(i64, i64) + 'static>;
 type CollectionDeleteRequestedCallback = Box<dyn Fn(i64) + 'static>;
-type DropPathsToCollectionCallback = Box<dyn Fn(i64, Vec<std::path::PathBuf>) + 'static>;
 
 /// How often a running folder scan hands what it found to the sidebar.
 const FOLDER_SCAN_BATCH: Duration = Duration::from_millis(200);
@@ -71,7 +75,6 @@ mod imp {
         pub collection_move_requested_cb: RefCell<Option<CollectionMoveRequestedCallback>>,
         pub collection_reparent_requested_cb: RefCell<Option<CollectionReparentRequestedCallback>>,
         pub collection_delete_requested_cb: RefCell<Option<CollectionDeleteRequestedCallback>>,
-        pub drop_paths_to_collection_cb: RefCell<Option<DropPathsToCollectionCallback>>,
         pub suppress_folder_signal: Cell<bool>,
         pub suppress_collection_signal: Cell<bool>,
         pub collapsed_folder_paths: RefCell<HashSet<PathBuf>>,
@@ -115,7 +118,6 @@ mod imp {
                 collection_move_requested_cb: RefCell::new(None),
                 collection_reparent_requested_cb: RefCell::new(None),
                 collection_delete_requested_cb: RefCell::new(None),
-                drop_paths_to_collection_cb: RefCell::new(None),
                 suppress_folder_signal: Cell::new(false),
                 suppress_collection_signal: Cell::new(false),
                 collapsed_folder_paths: RefCell::new(HashSet::new()),
@@ -319,6 +321,7 @@ impl SidebarPane {
             .vexpand(true)
             .child(&vbox)
             .build();
+        crate::ui::window::transfer::edge_scroll(&unified_scroll);
         imp.toolbar_view.append(&unified_scroll);
         imp.toolbar_view.set_parent(self);
     }
@@ -910,47 +913,26 @@ impl SidebarPane {
             let collection_id = row.collection_id();
             drag_source.connect_prepare(move |_, _, _| {
                 Some(gdk4::ContentProvider::for_value(
-                    &format!("collection:{collection_id}").to_value(),
+                    &BucketDrag(collection_id).to_value(),
                 ))
             });
             row.add_controller(drag_source);
         }
 
-        // Drop target: accept path strings dragged from the filmstrip.
         let id = row.collection_id();
+        install_drop(row, Target::Bucket(id));
         let widget_weak = self.downgrade();
-        let drop_target = gtk4::DropTarget::new(
-            glib::Type::STRING,
-            gdk4::DragAction::COPY | gdk4::DragAction::MOVE,
-        );
+        let drop_target = gtk4::DropTarget::new(BucketDrag::static_type(), gdk4::DragAction::MOVE);
         drop_target.connect_drop(move |_, value, _, _| {
-            let paths_str = match value.get::<String>() {
-                Ok(s) => s,
-                Err(_) => return false,
+            let (Some(sidebar), Ok(BucketDrag(source))) =
+                (widget_weak.upgrade(), value.get::<BucketDrag>())
+            else {
+                return false;
             };
-            if let Some(source_id) = paths_str
-                .strip_prefix("collection:")
-                .and_then(|id| id.parse::<i64>().ok())
-            {
-                if source_id == id {
-                    return false;
-                }
-                if let Some(widget) = widget_weak.upgrade() {
-                    widget.emit_collection_reparent_requested(source_id, id);
-                }
-                return true;
-            }
-            let paths: Vec<std::path::PathBuf> = paths_str
-                .lines()
-                .filter(|l| !l.is_empty())
-                .map(std::path::PathBuf::from)
-                .collect();
-            if paths.is_empty() {
+            if !valid_bucket_parent(&sidebar.imp().collections.borrow(), source, id) {
                 return false;
             }
-            if let Some(widget) = widget_weak.upgrade() {
-                widget.emit_drop_paths_to_collection(id, paths);
-            }
+            sidebar.emit_collection_reparent_requested(source, id);
             true
         });
         row.add_controller(drop_target);
@@ -1178,19 +1160,6 @@ impl SidebarPane {
         }
     }
 
-    pub fn connect_drop_paths_to_collection<F: Fn(i64, Vec<std::path::PathBuf>) + 'static>(
-        &self,
-        f: F,
-    ) {
-        *self.imp().drop_paths_to_collection_cb.borrow_mut() = Some(Box::new(f));
-    }
-
-    fn emit_drop_paths_to_collection(&self, id: i64, paths: Vec<std::path::PathBuf>) {
-        if let Some(cb) = self.imp().drop_paths_to_collection_cb.borrow().as_ref() {
-            cb(id, paths);
-        }
-    }
-
     fn toggle_collection_collapsed(&self, id: i64) {
         let imp = self.imp();
         {
@@ -1204,6 +1173,7 @@ impl SidebarPane {
     }
 
     fn attach_folder_row_menu(&self, row: &FolderRow) {
+        install_drop(row, Target::Folder(row.path()));
         if let Some(disclosure) = row.disclosure_button() {
             let row_weak = row.downgrade();
             let widget_weak = self.downgrade();
