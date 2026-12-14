@@ -23,6 +23,7 @@ The October 2026 browsing and copy modules are committed in the Phase 0 checkpoi
 | `ui/sidebar.rs` | Folder tree, Work and buckets (the Tags page was removed on 2026-10-13, D20) |
 | `table/`, `ui/table/`, `ui/table_page.rs`, `ui/window/table_controller.rs` | Table Mode (D53, D57) uses stable card IDs, a spatial grid, a camera, piles and layout history. One GtkSnapshot canvas draws everything in a plain GTK page. The window controller owns the browse return state and one retained board. Compare carries an explicit Table return target. |
 | `ui/export_dialog.rs`, `ui/crop_mode.rs`, `ui/crop_view.rs`, `export/batch.rs` | Phase 6 output: the "Export…" dialog and its background batch job, and Crop Copy in the viewer at full size, with zoom and pan (`crop_view.rs` is the pure view geometry; a full-resolution decode for zooming in runs on a worker) |
+| `ui/window/location.rs`, `ui/window/go_to.rs` | Browse history stores up to 50 places in memory. Folder paths, bucket IDs and Workbench IDs identify places. Completed opens record a visit. Returning restores sort, search, preview, marks and scroll using the surviving paths. The finder reads the listed tree and visits each bucket once. |
 | `ui/state.rs` | `AppState` (`Rc<RefCell<_>>`, GTK thread only) and `ViewScope` |
 | `model/library.rs` | `LibraryManager`: list store, path index, selection, and metadata caches |
 | `model/browse.rs` | Pure aspect, resolution, and orientation filter and sort logic |

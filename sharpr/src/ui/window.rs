@@ -193,38 +193,49 @@ fn collections_for_sidebar(state: &AppState) -> Vec<Collection> {
 }
 
 fn flatten_collection_paths(collections: &[Collection]) -> Vec<(i64, String)> {
-    let mut by_parent: HashMap<Option<i64>, Vec<Collection>> = HashMap::new();
+    let mut out = Vec::with_capacity(collections.len());
+    visit_collection_paths(collections, " > ", |bucket, _, label| {
+        out.push((bucket.id, label.to_owned()))
+    });
+    out
+}
+
+/// Visit each bucket once in display order. Keep the parent path separate so
+/// the finder never needs to parse a name or rescan the tree for each row.
+fn visit_collection_paths(
+    collections: &[Collection],
+    separator: &str,
+    mut visit: impl FnMut(&Collection, &str, &str),
+) {
+    let mut by_parent: HashMap<Option<i64>, Vec<&Collection>> = HashMap::new();
     for collection in collections {
         by_parent
             .entry(collection.parent_id)
             .or_default()
-            .push(collection.clone());
+            .push(collection);
     }
     for children in by_parent.values_mut() {
         children.sort_by_cached_key(|c| c.name.to_lowercase());
     }
-
-    fn walk(
-        parent_id: Option<i64>,
-        prefix: Option<String>,
-        by_parent: &HashMap<Option<i64>, Vec<Collection>>,
-        out: &mut Vec<(i64, String)>,
-    ) {
-        if let Some(children) = by_parent.get(&parent_id) {
-            for child in children {
-                let label = match &prefix {
-                    Some(prefix) => format!("{prefix} > {}", child.name),
-                    None => child.name.clone(),
-                };
-                out.push((child.id, label.clone()));
-                walk(Some(child.id), Some(label), by_parent, out);
-            }
+    let mut stack = vec![(
+        by_parent.remove(&None).unwrap_or_default().into_iter(),
+        String::new(),
+    )];
+    while let Some((siblings, prefix)) = stack.last_mut() {
+        let Some(child) = siblings.next() else {
+            stack.pop();
+            continue;
+        };
+        let label = if prefix.is_empty() {
+            child.name.clone()
+        } else {
+            format!("{prefix}{separator}{}", child.name)
+        };
+        visit(child, prefix, &label);
+        if let Some(children) = by_parent.remove(&Some(child.id)) {
+            stack.push((children.into_iter(), label));
         }
     }
-
-    let mut out = Vec::new();
-    walk(None, None, &by_parent, &mut out);
-    out
 }
 
 struct MetadataIndexResult {

@@ -180,22 +180,24 @@ impl SharprWindow {
     fn go_to_candidates(&self) -> Vec<Candidate> {
         let here = self.current_place();
         let mut places = self.recent_places();
-        {
-            let mut seen: std::collections::HashSet<i64> = places
-                .iter()
-                .filter_map(|place| match place {
-                    Place::Bucket(id) => Some(*id),
-                    _ => None,
-                })
-                .collect();
-            let buckets = collections_for_sidebar(&self.imp().state.borrow());
-            places.extend(
-                flatten_collection_paths(&buckets)
-                    .into_iter()
-                    .filter(|(id, _)| seen.insert(*id))
-                    .map(|(id, _)| Place::Bucket(id)),
-            );
-        }
+        let mut trails = HashMap::new();
+        let recent_buckets: std::collections::HashSet<_> = places
+            .iter()
+            .filter_map(|p| match p {
+                Place::Bucket(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        visit_collection_paths(
+            &self.imp().state.borrow().collections,
+            " › ",
+            |bucket, above, _| {
+                trails.insert(bucket.id, (bucket.name.clone(), above.to_owned()));
+                if !recent_buckets.contains(&bucket.id) {
+                    places.push(Place::Bucket(bucket.id));
+                }
+            },
+        );
         let benches = self.listed_workbenches();
         for bench in &benches {
             let place = Place::Workbench(bench.id);
@@ -233,6 +235,10 @@ impl SharprWindow {
         places
             .into_iter()
             .filter_map(|place| {
+                if let Place::Bucket(id) = place {
+                    let (name, above) = trails.remove(&id)?;
+                    return Some(Candidate::new(place, name, above));
+                }
                 let mut crumbs = self.crumbs_of(&place);
                 let name = crumbs.pop()?.label;
                 Some(Candidate::new(place, name, trail_text(&crumbs)))
