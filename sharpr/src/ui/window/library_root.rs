@@ -200,6 +200,7 @@ impl SharprWindow {
             viewer.clear();
         }
         if let Some(strip) = self.imp().filmstrip.borrow().as_ref() {
+            strip.reset_selection_anchor();
             strip.refresh();
             strip.refresh_multi_selection_visuals();
         }

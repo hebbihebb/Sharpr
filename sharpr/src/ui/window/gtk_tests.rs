@@ -8758,7 +8758,7 @@ fn d58_table_entry_selection_strip_and_mode_bars() {
     screenshot(&window, &captures.join("browse-strip-1024.png"));
 
     // The strip's Compare opens Compare on the three; Done names Browse.
-    let [compare, table_button, clear] = strip.shown_buttons();
+    let [compare, clear] = strip.shown_buttons();
     compare.emit_clicked();
     assert_eq!(stack.visible_child_name().as_deref(), Some("compare"));
     let page = window.imp().compare_page.borrow().clone().unwrap();
@@ -8797,16 +8797,16 @@ fn d58_table_entry_selection_strip_and_mode_bars() {
     pump_until(|| !strip.root.is_visible());
     select(&paths[..2]);
     pump_until(|| strip.root.is_mapped());
-    let [_, _, clear_now] = strip.shown_buttons();
+    let [_, clear_now] = strip.shown_buttons();
     assert_eq!(clear_now, clear);
     clear.emit_clicked();
     assert!(!state.borrow().selection_explicit);
     pump_until(|| !strip.root.is_visible());
 
-    // The strip's Table puts just the selection on a session board.
+    // The header Table button puts just the selection on a session board (no duplicate in strip).
     select(&paths[..2]);
     pump_until(|| strip.root.is_mapped());
-    table_button.emit_clicked();
+    entry.emit_clicked();
     assert!(window.table_active());
     let table = window.table().unwrap();
     assert_eq!(table.page.canvas.with_board(|b| b.len()), Some(2));
@@ -10493,8 +10493,8 @@ fn d58_phase5_states_hint_escape_strip_and_dark() {
     pump_until(|| state.borrow().scope == ViewScope::Folder(mountains.clone()));
     assert!(!browse_escape_key(&window), "nothing left for Browse");
 
-    // The Selection Strip: one Compare, one Table and one Esc button, at
-    // any width; a search keeps an explicit selection.
+    // The Selection Strip: one Compare and one Esc button (no duplicate Table),
+    // at any width; a search keeps an explicit selection.
     {
         let mut st = state.borrow_mut();
         st.selected_paths = paths.iter().cloned().collect();
@@ -10509,7 +10509,7 @@ fn d58_phase5_states_hint_escape_strip_and_dark() {
             .map(|button| button_text(&button))
             .collect::<Vec<_>>()
     };
-    assert_eq!(names(&strip).len(), 3, "{:?}", names(&strip));
+    assert_eq!(names(&strip).len(), 2, "{:?}", names(&strip));
     let inner = window
         .imp()
         .presentation_inner_split
@@ -10520,10 +10520,10 @@ fn d58_phase5_states_hint_escape_strip_and_dark() {
     screenshot(&window, &captures.join("phase5-strip-1024.png"));
     let normal = (strip.shows_keycaps(), strip.count_text());
     let (min, max) = (inner.min_sidebar_width(), inner.max_sidebar_width());
-    inner.set_min_sidebar_width(150.0);
-    inner.set_max_sidebar_width(170.0);
+    inner.set_min_sidebar_width(110.0);
+    inner.set_max_sidebar_width(130.0);
     pump_until(|| !strip.shows_keycaps());
-    assert_eq!(names(&strip).len(), 3);
+    assert_eq!(names(&strip).len(), 2);
     assert_eq!(strip.count_text(), "3");
     inner.set_min_sidebar_width(min);
     inner.set_max_sidebar_width(max);
@@ -12075,5 +12075,221 @@ fn the_breadcrumb_and_history_follow_every_kind_of_place() {
     assert_eq!(shown_trail(&window), ["Go to…"], "nothing is open");
     assert!(window.go_in_history(true), "the place before it is");
     pump_until(|| scope() == ViewScope::Workbench(bench.id) && count() == 1);
+    window.close();
+}
+
+/// AUDIT PR1 decisive check: explicit-one mark survives ListView recycling
+/// with distinct preview cursor; explicit zero targets nothing until navigation
+/// or Escape; switching folders resets stale anchor so Shift-click extends
+/// from the new cursor.
+#[test]
+#[ignore = "requires isolated GSettings/data directories and an off-screen GTK session"]
+fn browse_selection_truthful_recycle_explicit_zero_and_anchor_reset() {
+    let root = isolated_fixture("pr1-selection-truthful");
+    let folder_a = root.join("Alpha");
+    let folder_b = root.join("Beta");
+    std::fs::create_dir_all(&folder_a).unwrap();
+    std::fs::create_dir_all(&folder_b).unwrap();
+    let make = |dir: &Path, name: &str, rgb: [u8; 3]| {
+        let p = dir.join(name);
+        image::RgbImage::from_pixel(32, 18, image::Rgb(rgb))
+            .save(&p)
+            .unwrap();
+        p
+    };
+    // 260 images in Alpha so scrolling to the end exceeds GTK4's ~200-item
+    // ListView widget pool and forces real factory unbind + recycle.
+    for i in 0..260u16 {
+        make(
+            &folder_a,
+            &format!("img-{i:03}.png"),
+            [(20 + i * 3) as u8, 80, 140],
+        );
+    }
+    for i in 0..5u8 {
+        make(
+            &folder_b,
+            &format!("beta-{i:02}.png"),
+            [140, 20 + i.wrapping_mul(40), 80],
+        );
+    }
+
+    gtk4::init().unwrap();
+    crate::register_resources();
+    let mut settings = AppSettings::load();
+    settings.libraries.clear();
+    settings
+        .add_library("Test", root.clone(), FolderMode::TopLevel)
+        .unwrap();
+    settings.set_active_library_last_folder(Some(folder_a.clone()));
+    let app = gtk4::Application::builder()
+        .application_id("io.github.hebbihebb.Sharpr.Pr1SelectionTest")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = SharprWindow::new(&app);
+    window.set_default_size(1024, 600);
+    window.present();
+    let state = window.app_state();
+    pump_until(|| {
+        let st = state.borrow();
+        window.is_mapped()
+            && !st.bucket_migration_pending
+            && !st.library.is_loading_folder()
+            && st.library.image_count() == 260
+    });
+    let filmstrip = window.imp().filmstrip.borrow().clone().unwrap();
+    let strip = filmstrip.selection_strip().unwrap();
+    let [compare, _clear] = strip.shown_buttons();
+
+    let path_a = state.borrow().library.entry_at(0).unwrap().path();
+    let path_b = state.borrow().library.entry_at(1).unwrap().path();
+
+    // Helper: inspect bound row classes in the filmstrip ListView.
+    let bound_row_classes = |target: &Path| -> Option<(bool, bool)> {
+        let mut row = filmstrip.imp().list_view.first_child();
+        while let Some(current) = row {
+            if let Some(row_box) = current.first_child().and_downcast::<gtk4::Box>() {
+                let mut child = row_box.first_child();
+                while let Some(c) = child {
+                    if let Some(item_box) = c.downcast_ref::<gtk4::Box>() {
+                        let matches = unsafe {
+                            item_box
+                                .data::<PathBuf>("fs-path")
+                                .is_some_and(|p| p.as_ref() == target)
+                        };
+                        if matches {
+                            return Some((
+                                item_box.has_css_class("multi-selected"),
+                                row_box.has_css_class("sharpr-preview-row"),
+                            ));
+                        }
+                    }
+                    child = c.next_sibling();
+                }
+            }
+            row = current.next_sibling();
+        }
+        None
+    };
+
+    // 1. Decisive recycle check: Preview A, Ctrl-mark B, Ctrl-toggle A off.
+    pump_until(|| bound_row_classes(&path_a).is_some() && bound_row_classes(&path_b).is_some());
+    filmstrip.toggle_action_selection_path(&path_b);
+    filmstrip.toggle_action_selection_path(&path_a);
+    assert_eq!(filmstrip.selected_paths_for_action(), vec![path_b.clone()]);
+    pump_until(|| strip.root.is_mapped());
+    assert!(
+        strip.count_text() == "1 selected" || strip.count_text() == "1",
+        "strip must show 1 selected, got {:?}",
+        strip.count_text()
+    );
+    assert!(
+        !compare.is_visible(),
+        "Compare button must hide when only 1 image is selected"
+    );
+    assert_eq!(
+        bound_row_classes(&path_a),
+        Some((false, true)),
+        "A is previewed, not marked"
+    );
+    assert_eq!(
+        bound_row_classes(&path_b),
+        Some((true, false)),
+        "B is marked, not previewed"
+    );
+
+    // Scroll B completely out of the ListView factory pool, then scroll back to top.
+    let vadj = filmstrip.imp().scroll.vadjustment();
+    pump_until(|| vadj.upper() > vadj.page_size() * 3.0);
+    filmstrip
+        .imp()
+        .list_view
+        .scroll_to(259, gtk4::ListScrollFlags::NONE, None);
+    vadj.set_value((vadj.upper() - vadj.page_size()).max(0.0));
+    pump_until(|| bound_row_classes(&path_b).is_none());
+    filmstrip
+        .imp()
+        .list_view
+        .scroll_to(0, gtk4::ListScrollFlags::NONE, None);
+    vadj.set_value(0.0);
+    pump_until(|| bound_row_classes(&path_b).is_some() && bound_row_classes(&path_a).is_some());
+    assert_eq!(
+        bound_row_classes(&path_b),
+        Some((true, false)),
+        "B must stay visibly marked after factory recycling"
+    );
+    assert_eq!(
+        bound_row_classes(&path_a),
+        Some((false, true)),
+        "A must stay previewed and unmarked after factory recycling"
+    );
+    assert_eq!(filmstrip.selected_paths_for_action(), vec![path_b.clone()]);
+    // Opening the keyboard context menu must target B, not preview A.
+    assert!(filmstrip.open_context_menu_for_current());
+    {
+        let menu_ctx = filmstrip.imp().menu_ctx.borrow();
+        let ctx = menu_ctx.as_ref().expect("menu context captured");
+        assert_eq!(ctx.action_paths, vec![path_b.clone()]);
+        assert_eq!(ctx.clicked_path, path_b);
+    }
+    // Dismiss popover before continuing.
+    let mut row = filmstrip.imp().list_view.first_child();
+    while let Some(current) = row {
+        for pop in find_widgets::<gtk4::PopoverMenu>(&current) {
+            pop.popdown();
+        }
+        row = current.next_sibling();
+    }
+    filmstrip.take_focus();
+    pump_until(|| window.browse_shortcut_allowed());
+
+    // 2. Explicit zero: Ctrl-toggle B off -> targets NOTHING (no fallback to A).
+    filmstrip.toggle_action_selection_path(&path_b);
+    assert!(
+        filmstrip.selected_paths_for_action().is_empty(),
+        "explicit zero must target nothing, never fall back to preview A"
+    );
+    assert_eq!(filmstrip.selected_single_path(), None);
+    assert!(
+        !filmstrip.open_context_menu_for_current(),
+        "keyboard context menu must not open on explicit zero"
+    );
+    assert!(strip.root.is_visible());
+    assert!(
+        strip.count_text() == "0 selected" || strip.count_text() == "0",
+        "strip must show 0 selected on explicit zero, got {:?}",
+        strip.count_text()
+    );
+    assert!(!compare.is_visible());
+
+    // Escape exits explicit zero and restores implicit preview target A.
+    assert!(browse_escape_key(&window));
+    assert!(!state.borrow().selection_explicit);
+    assert!(!strip.root.is_visible());
+    assert_eq!(filmstrip.selected_paths_for_action(), vec![path_a.clone()]);
+
+    // 3. Switching folder clears stale anchor so Shift-click extends from new cursor.
+    filmstrip.set_action_selection_to_path(&path_b);
+    *filmstrip.imp().selection_anchor.borrow_mut() = Some(path_b.clone());
+    if let Some(open) = window.imp().open_folder_cb.borrow().as_ref() {
+        open(folder_b.clone());
+    }
+    pump_until(|| {
+        let st = state.borrow();
+        matches!(&st.scope, ViewScope::Folder(f) if f == &folder_b)
+            && !st.library.is_loading_folder()
+            && st.library.image_count() == 5
+    });
+    let beta0 = state.borrow().library.entry_at(0).unwrap().path();
+    let beta1 = state.borrow().library.entry_at(1).unwrap().path();
+    let beta2 = state.borrow().library.entry_at(2).unwrap().path();
+    filmstrip.select_range_to_path(&beta2);
+    assert_eq!(
+        filmstrip.selected_paths_for_action(),
+        vec![beta0, beta1, beta2],
+        "Shift-click after folder switch must extend from the new folder's cursor (0..=2)"
+    );
+
     window.close();
 }

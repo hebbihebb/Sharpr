@@ -421,6 +421,8 @@ window.sharpr .sharpr-sidebar .caption.dim-label { font-family: var(--sharpr-mon
 window.sharpr .sharpr-filmstrip .caption { font-size: 11px; }
 window.sharpr .filmstrip-index-label { font-size: 11px; font-weight: 500; padding: 2px 6px; background-color: var(--sharpr-pill-bg); color: var(--sharpr-canvas-fg); border-radius: var(--sharpr-radius); }
 .multi-selected { outline: 2px solid var(--sharpr-accent); outline-offset: -2px; border-radius: var(--sharpr-radius); }
+window.sharpr .sharpr-preview-cursor { min-width: 3px; border-radius: 1px; background-color: transparent; }
+window.sharpr .sharpr-preview-row .sharpr-preview-cursor { background-color: var(--sharpr-text); }
 window.sharpr scrollbar.sharpr-fast-scroll.vertical { padding: 0; }
 window.sharpr scrollbar.sharpr-fast-scroll.vertical trough { margin: 2px; }
 window.sharpr scrollbar.sharpr-fast-scroll.vertical slider { min-width: 10px; min-height: 44px; margin: 0; border: none; border-radius: var(--sharpr-radius); }
@@ -609,6 +611,7 @@ window.sharpr.sharpr-high-contrast windowcontrols > button > image,
 window.sharpr.sharpr-high-contrast .filmstrip-index-label,
 window.sharpr.sharpr-high-contrast switch { box-shadow: inset 0 0 0 1px var(--sharpr-hc-fg); }
 window.sharpr.sharpr-high-contrast .multi-selected { outline-width: 3px; }
+window.sharpr.sharpr-high-contrast .sharpr-preview-row .sharpr-preview-cursor { background-color: var(--sharpr-hc-fg); }
 window.sharpr.sharpr-high-contrast button.toggle:checked {
   background-color: var(--sharpr-hc-fg);
   color: var(--sharpr-hc-bg);

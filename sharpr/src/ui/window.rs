@@ -1651,8 +1651,11 @@ impl SharprWindow {
                     st.settings
                         .set_active_library_last_folder_deferred(Some(path.clone()));
                     st.selected_paths.clear();
+                    st.selection_explicit = false;
                     st.scope = ViewScope::Folder(path.clone());
                 }
+                filmstrip_c.reset_selection_anchor();
+                filmstrip_c.refresh_multi_selection_visuals();
                 if let Some(win) = window_weak.upgrade() {
                     if let Some(src) = win.imp().settings_save_source.borrow_mut().take() {
                         src.remove();
@@ -3744,12 +3747,12 @@ impl SharprWindow {
         }
     }
 
-    /// Esc in Browse: forgets a selection chosen on purpose. Returns
-    /// whether there was one.
+    /// Esc in Browse: forgets a selection chosen on purpose (including
+    /// explicit zero). Returns whether explicit selection was active.
     pub(crate) fn clear_explicit_selection(&self) -> bool {
         let cleared = {
             let mut state = self.imp().state.borrow_mut();
-            if !state.selection_explicit || state.selected_paths.is_empty() {
+            if !state.selection_explicit {
                 false
             } else {
                 state.selected_paths.clear();
@@ -3759,6 +3762,7 @@ impl SharprWindow {
         };
         if cleared {
             if let Some(filmstrip) = self.imp().filmstrip.borrow().as_ref() {
+                filmstrip.reset_selection_anchor();
                 filmstrip.refresh_multi_selection_visuals();
             }
         }
@@ -3821,6 +3825,12 @@ impl SharprWindow {
         };
         button.set_sensitive(live && count > 0);
         button.set_tooltip_text(Some(&tooltip));
+        let a11y_label = if selected >= 2 {
+            format!("Table ({selected} selected)")
+        } else {
+            "Table".to_owned()
+        };
+        button.update_property(&[gtk4::accessible::Property::Label(&a11y_label)]);
     }
 
     fn build_primary_menu() -> gio::Menu {

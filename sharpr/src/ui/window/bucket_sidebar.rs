@@ -125,7 +125,12 @@ impl SharprWindow {
                     state_c.borrow_mut().bucket_members =
                         Some((id, paths.iter().cloned().collect()));
                     win.update_empty_title();
-                    state_c.borrow_mut().selected_paths.clear();
+                    {
+                        let mut st = state_c.borrow_mut();
+                        st.selected_paths.clear();
+                        st.selection_explicit = false;
+                    }
+                    filmstrip_c.reset_selection_anchor();
                     load_virtual_async(&state_c, &paths);
                     crate::bench_event!(
                         "collection.load",
@@ -136,6 +141,7 @@ impl SharprWindow {
                         }),
                     );
                     filmstrip_c.refresh_virtual();
+                    filmstrip_c.refresh_multi_selection_visuals();
                     let has_first = state_c.borrow().library.entry_at(0).is_some();
                     if has_first {
                         let first = win
@@ -247,11 +253,17 @@ impl SharprWindow {
                                     serde_json::json!({"id":id})
                                 );
                                 if deleted_active && state.borrow().scope == scope {
-                                    state.borrow_mut().scope = ViewScope::Search;
-                                    state.borrow_mut().selected_paths.clear();
+                                    {
+                                        let mut st = state.borrow_mut();
+                                        st.scope = ViewScope::Search;
+                                        st.selected_paths.clear();
+                                        st.selection_explicit = false;
+                                    }
                                     load_virtual_async(&state, &[]);
                                     viewer.clear();
+                                    filmstrip.reset_selection_anchor();
                                     filmstrip.refresh_virtual();
+                                    filmstrip.refresh_multi_selection_visuals();
                                 }
                                 refresh();
                             }

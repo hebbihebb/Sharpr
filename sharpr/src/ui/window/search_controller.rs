@@ -1104,9 +1104,7 @@ impl SharprWindow {
                 .state
                 .try_borrow()
                 .is_ok_and(|st| st.selection_explicit);
-            status
-                .selected
-                .set_visible(selected > 1 || (explicit && selected == 1));
+            status.selected.set_visible(explicit || selected > 1);
             status.selected.set_text(&format!("{selected} selected"));
         }
     }
@@ -1693,7 +1691,9 @@ impl SharprWindow {
                     );
                     let selected = if ranked && !extend { None } else { selected };
                     if !extend {
-                        win.imp().state.borrow_mut().selected_paths.clear();
+                        let mut st = win.imp().state.borrow_mut();
+                        st.selected_paths.clear();
+                        st.selection_explicit = false;
                     }
                     load_virtual_async(&win.imp().state, &paths);
                     if extend {
@@ -1705,12 +1705,15 @@ impl SharprWindow {
                             .retain(|path| shown.contains(path));
                     }
                     win.present_browse_paths(selected.as_deref());
-                    if extend {
-                        if let (Some(filmstrip), Some(scroll)) =
-                            (win.imp().filmstrip.borrow().as_ref(), scroll)
-                        {
-                            filmstrip.refresh_multi_selection_visuals();
-                            filmstrip.restore_scroll_position(scroll);
+                    if let Some(filmstrip) = win.imp().filmstrip.borrow().as_ref() {
+                        if !extend {
+                            filmstrip.reset_selection_anchor();
+                        }
+                        filmstrip.refresh_multi_selection_visuals();
+                        if extend {
+                            if let Some(scroll) = scroll {
+                                filmstrip.restore_scroll_position(scroll);
+                            }
                         }
                     }
                     if sort_only

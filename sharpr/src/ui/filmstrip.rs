@@ -14,7 +14,7 @@ use gtk4::subclass::prelude::*;
 use crate::model::library::{SortField, SortOrder};
 use crate::model::ImageEntry;
 use crate::thumbnails::worker::WorkerRequest;
-use crate::ui::state::{resolve_targets, AppState, ViewScope};
+use crate::ui::state::{is_explicitly_marked, resolve_targets, AppState, ViewScope};
 use crate::ui::window::{SharprWindow, WorkPathKind};
 
 type ImageSelectedCallback = Box<dyn Fn(u32) + 'static>;
@@ -670,11 +670,20 @@ impl FilmstripPane {
                 .downcast_ref::<gtk4::ListItem>()
                 .expect("factory object must be ListItem");
 
+            let row_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+            row_box.set_margin_top(4);
+            row_box.set_margin_bottom(4);
+            row_box.set_margin_start(10);
+            row_box.set_margin_end(6);
+
+            let preview_cursor = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+            preview_cursor.set_width_request(3);
+            preview_cursor.set_vexpand(true);
+            preview_cursor.set_can_target(false);
+            preview_cursor.add_css_class("sharpr-preview-cursor");
+
             let item_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-            item_box.set_margin_top(4);
-            item_box.set_margin_bottom(4);
-            item_box.set_margin_start(4);
-            item_box.set_margin_end(4);
+            item_box.set_hexpand(true);
 
             let overlay = gtk4::Overlay::new();
             let picture = gtk4::Picture::new();
@@ -727,6 +736,8 @@ impl FilmstripPane {
             // first would make the popover the first_child(), breaking traversal.
             item_box.append(&overlay);
             item_box.append(&filename_label);
+            row_box.append(&preview_cursor);
+            row_box.append(&item_box);
 
             // Context menu: a GtkPopoverMenu whose model is swapped before each popup.
             // Actions are dispatched through the pane-level "filmstrip" action group
@@ -750,6 +761,7 @@ impl FilmstripPane {
                 list_item.set_data("fs-cue", cue.clone());
                 list_item.set_data("fs-filename-label", filename_label.clone());
                 list_item.set_data("fs-item-box", item_box.clone());
+                list_item.set_data("fs-row-box", row_box.clone());
             }
 
             let gesture_right = gtk4::GestureClick::new();
@@ -860,7 +872,7 @@ impl FilmstripPane {
                 }
             });
 
-            list_item.set_child(Some(&item_box));
+            list_item.set_child(Some(&row_box));
         });
 
         factory.connect_bind(move |_, obj| {
@@ -872,7 +884,7 @@ impl FilmstripPane {
                 Some(entry) => entry,
                 None => return,
             };
-            let (picture, index_label, badge, filename_label, item_box) = unsafe {
+            let (picture, index_label, badge, filename_label, item_box, row_box) = unsafe {
                 let picture = list_item
                     .data::<gtk4::Picture>("fs-picture")
                     .map(|p| p.as_ref().clone());
@@ -888,13 +900,36 @@ impl FilmstripPane {
                 let item_box = list_item
                     .data::<gtk4::Box>("fs-item-box")
                     .map(|p| p.as_ref().clone());
+                let row_box = list_item
+                    .data::<gtk4::Box>("fs-row-box")
+                    .map(|p| p.as_ref().clone());
                 match (picture, index_label, badge, filename_label) {
-                    (Some(p), Some(i), Some(b), Some(f)) => (p, i, b, f, item_box),
+                    (Some(p), Some(i), Some(b), Some(f)) => (p, i, b, f, item_box, row_box),
                     _ => return,
                 }
             };
 
-            // Restore multi-select visual state when items are recycled.
+            // Restore explicit mark and preview cursor when items are recycled,
+            // using the exact same predicate as refresh and count feedback.
+            let (is_marked, is_preview) = widget_weak_bind
+                .upgrade()
+                .and_then(|w| {
+                    w.imp()
+                        .state
+                        .borrow()
+                        .as_ref()
+                        .and_then(|s| s.try_borrow().ok())
+                        .map(|s| {
+                            let path = entry.path();
+                            let marked = is_explicitly_marked(&s, &path);
+                            let preview = s
+                                .library
+                                .selected_entry()
+                                .is_some_and(|e| e.path() == path);
+                            (marked, preview)
+                        })
+                })
+                .unwrap_or((false, false));
             if let Some(ib) = item_box.as_ref() {
                 unsafe {
                     ib.set_data("fs-path", entry.path());
@@ -907,24 +942,17 @@ impl FilmstripPane {
                 } else {
                     ib.remove_css_class("transfer-cut");
                 }
-                let is_selected = widget_weak_bind
-                    .upgrade()
-                    .and_then(|w| {
-                        w.imp()
-                            .state
-                            .borrow()
-                            .as_ref()
-                            .and_then(|s| s.try_borrow().ok())
-                            .map(|s| {
-                                s.selected_paths.len() > 1
-                                    && s.selected_paths.contains(&entry.path())
-                            })
-                    })
-                    .unwrap_or(false);
-                if is_selected {
+                if is_marked {
                     ib.add_css_class("multi-selected");
                 } else {
                     ib.remove_css_class("multi-selected");
+                }
+            }
+            if let Some(rb) = row_box.as_ref() {
+                if is_preview {
+                    rb.add_css_class("sharpr-preview-row");
+                } else {
+                    rb.remove_css_class("sharpr-preview-row");
                 }
             }
 
@@ -1018,6 +1046,19 @@ impl FilmstripPane {
                     .map(|p| p.as_ref().clone())
                 {
                     show_cue(&label, None);
+                }
+                if let Some(ib) = list_item
+                    .data::<gtk4::Box>("fs-item-box")
+                    .map(|p| p.as_ref().clone())
+                {
+                    ib.remove_css_class("multi-selected");
+                    let _ = ib.steal_data::<PathBuf>("fs-path");
+                }
+                if let Some(rb) = list_item
+                    .data::<gtk4::Box>("fs-row-box")
+                    .map(|p| p.as_ref().clone())
+                {
+                    rb.remove_css_class("sharpr-preview-row");
                 }
             }
         });
@@ -2082,6 +2123,7 @@ impl FilmstripPane {
         if let Some(cb) = self.imp().image_selected_cb.borrow().as_ref() {
             cb(index);
         }
+        self.sync_preview_visuals();
     }
 
     fn emit_trash_requested(&self, paths: Vec<PathBuf>) {
@@ -2219,51 +2261,35 @@ impl FilmstripPane {
     }
 
     /// Opens the image menu for the effective selection from the keyboard
-    /// (Shift+F10 or the Menu key). Returns false when no row is on screen.
+    /// (Shift+F10 or the Menu key). Returns false when no target is available
+    /// (including explicit zero) or no anchor row is on screen.
     pub fn open_context_menu_for_current(&self) -> bool {
         if !self.is_mapped() {
             return false;
         }
-        if self.selected_paths_for_action().is_empty() {
+        let targets = self.selected_paths_for_action();
+        let Some(first_target) = targets.first().cloned() else {
             return false;
-        }
-        let Some(path) = self
+        };
+        let preview = self
             .imp()
             .state
             .borrow()
             .as_ref()
             .and_then(|state| state.borrow().library.selected_entry())
-            .map(|entry| entry.path())
-        else {
-            return false;
-        };
-        let mut row = self.imp().list_view.first_child();
-        while let Some(current) = row {
-            if let Some(item_box) = current.first_child() {
-                let matches = unsafe {
-                    item_box
-                        .data::<PathBuf>("fs-path")
-                        .is_some_and(|p| p.as_ref() == &path)
-                };
-                let popover = unsafe {
-                    item_box
-                        .data::<gtk4::PopoverMenu>("fs-popover")
-                        .map(|p| p.as_ref().clone())
-                };
-                if let (true, Some(popover)) = (matches, popover) {
-                    let Some(bounds) = item_box.compute_bounds(&self.imp().scroll) else {
-                        return false;
-                    };
-                    if bounds.y() + bounds.height() <= 0.0
-                        || bounds.y() >= self.imp().scroll.height() as f32
-                    {
-                        return false;
-                    }
-                    self.open_context_menu(&popover, path, false, false);
-                    return true;
-                }
+            .map(|entry| entry.path());
+        // Anchor on the first action target if it is on screen, else the preview row.
+        for candidate in [Some(first_target.clone()), preview]
+            .into_iter()
+            .flatten()
+        {
+            if let Some((item_box, popover)) =
+                find_visible_item_popover(&self.imp().list_view, &self.imp().scroll, &candidate)
+            {
+                let _ = item_box;
+                self.open_context_menu(&popover, candidate, false, false);
+                return true;
             }
-            row = current.next_sibling();
         }
         false
     }
@@ -2391,24 +2417,39 @@ impl FilmstripPane {
         }
     }
 
+    /// Clears the range-selection anchor (e.g. when switching folders or scopes)
+    /// so a subsequent Shift-click extends from the new cursor rather than a stale path.
+    pub fn reset_selection_anchor(&self) {
+        *self.imp().selection_anchor.borrow_mut() = None;
+    }
+
     /// Selects every image from the selection anchor (the last plain or
-    /// Ctrl-click, or else the current image) to `path`, inclusive.
+    /// Ctrl-click if still in this view, or else the current cursor) to `path`, inclusive.
     pub fn select_range_to_path(&self, path: &Path) {
         let anchor = self.imp().selection_anchor.borrow().clone();
+        let mut resolved_anchor = None;
         if let Some(state) = self.imp().state.borrow().as_ref() {
             let mut state = state.borrow_mut();
-            let anchor = anchor
-                .or_else(|| state.library.selected_entry().map(|e| e.path()))
-                .and_then(|anchor| state.library.index_of_path(&anchor));
+            let valid_anchor = anchor
+                .as_deref()
+                .and_then(|p| state.library.index_of_path(p));
             let Some(end) = state.library.index_of_path(path) else {
                 return;
             };
-            let start = anchor.unwrap_or(end);
+            let start = valid_anchor
+                .or(state.library.selected_index)
+                .unwrap_or(end);
+            if valid_anchor.is_none() {
+                resolved_anchor = state.library.entry_at(start).map(|e| e.path());
+            }
             let range: Vec<PathBuf> = (start.min(end)..=start.max(end))
                 .filter_map(|i| state.library.entry_at(i).map(|e| e.path()))
                 .collect();
             state.selected_paths = range.into_iter().collect();
             state.selection_explicit = true;
+        }
+        if let Some(anchor_path) = resolved_anchor {
+            *self.imp().selection_anchor.borrow_mut() = Some(anchor_path);
         }
         self.refresh_multi_selection_visuals();
     }
@@ -2453,8 +2494,11 @@ impl FilmstripPane {
     }
 
     pub fn clear_multi_selection(&self) {
+        *self.imp().selection_anchor.borrow_mut() = None;
         if let Some(state) = self.imp().state.borrow().as_ref() {
-            state.borrow_mut().selected_paths.clear();
+            let mut state = state.borrow_mut();
+            state.selected_paths.clear();
+            state.selection_explicit = false;
         }
         self.refresh_multi_selection_visuals();
     }
@@ -2474,7 +2518,7 @@ impl FilmstripPane {
     pub fn toggle_action_selection_path(&self, path: &Path) {
         if let Some(state) = self.imp().state.borrow().as_ref() {
             let mut state = state.borrow_mut();
-            if state.selected_paths.is_empty() {
+            if !state.selection_explicit && state.selected_paths.is_empty() {
                 if let Some(current) = state.library.selected_entry().map(|entry| entry.path()) {
                     state.selected_paths.insert(current);
                 }
@@ -2489,8 +2533,8 @@ impl FilmstripPane {
         self.refresh_multi_selection_visuals();
     }
 
-    /// Shows the selection strip for two or more images chosen on purpose,
-    /// with their count.
+    /// Shows the selection strip whenever an explicit selection is active
+    /// (including 1 selected and explicit 0), hiding inapplicable Compare below 2.
     pub fn sync_selection_strip(&self) {
         let count = self
             .imp()
@@ -2498,16 +2542,15 @@ impl FilmstripPane {
             .borrow()
             .as_ref()
             .and_then(|state| {
-                state.try_borrow().ok().map(|state| {
+                state.try_borrow().ok().and_then(|state| {
                     let browsing = !matches!(state.scope, ViewScope::Table | ViewScope::Compare);
-                    if browsing && state.selection_explicit && state.selected_paths.len() >= 2 {
-                        resolve_targets(&state, None).len()
+                    if browsing && state.selection_explicit && state.library.image_count() > 0 {
+                        Some(resolve_targets(&state, None).len())
                     } else {
-                        0
+                        None
                     }
                 })
-            })
-            .unwrap_or(0);
+            });
         if let Some(strip) = self.imp().selection_strip.borrow().as_ref() {
             strip.show(count);
         }
@@ -2515,6 +2558,7 @@ impl FilmstripPane {
 
     /// The strip's Esc: forgets the chosen images.
     fn clear_explicit_selection(&self) {
+        *self.imp().selection_anchor.borrow_mut() = None;
         if let Some(state) = self.imp().state.borrow().as_ref() {
             let mut state = state.borrow_mut();
             state.selected_paths.clear();
@@ -2529,24 +2573,50 @@ impl FilmstripPane {
         self.imp().selection_strip.borrow().clone()
     }
 
-    pub fn refresh_multi_selection_visuals(&self) {
-        let (selected_paths, explicit) = self
+    pub fn sync_preview_visuals(&self) {
+        let preview_path = self
             .imp()
             .state
             .borrow()
             .as_ref()
             .and_then(|state| state.try_borrow().ok())
-            .map(|state| (state.selected_paths.clone(), state.selection_explicit))
+            .and_then(|state| state.library.selected_entry().map(|entry| entry.path()));
+        sync_visible_preview_classes(
+            self.imp().list_view.upcast_ref::<gtk4::Widget>(),
+            preview_path.as_deref(),
+        );
+    }
+
+    pub fn refresh_multi_selection_visuals(&self) {
+        let (selected_paths, show_multi, live_count, preview_path) = self
+            .imp()
+            .state
+            .borrow()
+            .as_ref()
+            .and_then(|state| state.try_borrow().ok())
+            .map(|state| {
+                let show_multi =
+                    state.selection_explicit || state.selected_paths.len() > 1;
+                let live_count = if show_multi {
+                    resolve_targets(&state, None).len()
+                } else {
+                    0
+                };
+                let preview = state.library.selected_entry().map(|entry| entry.path());
+                (state.selected_paths.clone(), show_multi, live_count, preview)
+            })
             .unwrap_or_default();
-        // A single image chosen on purpose is marked too: actions use it.
-        let show_multi = selected_paths.len() > 1 || (explicit && !selected_paths.is_empty());
         if let Some(callback) = self.imp().action_selection_changed_cb.borrow().as_ref() {
-            callback(selected_paths.len());
+            callback(live_count);
         }
         sync_visible_selection_classes(
             self.imp().list_view.upcast_ref::<gtk4::Widget>(),
             &selected_paths,
             show_multi,
+        );
+        sync_visible_preview_classes(
+            self.imp().list_view.upcast_ref::<gtk4::Widget>(),
+            preview_path.as_deref(),
         );
         self.sync_selection_strip();
     }
@@ -2653,10 +2723,9 @@ impl EmptyView {
 }
 
 /// The 26 px strip at the filmstrip's foot (D58): `N selected  Compare
-/// Ctrl+⇧C  Table Alt+T  Esc`, or `N  Compare  Table  Esc` when narrow,
-/// with the full keys in the tooltips. One set of buttons: only the text
-/// inside each (its key cap, the word "selected") gives way, so a screen
-/// reader meets each action once.
+/// Ctrl+⇧C  Esc`, or `N  Compare  Esc` when narrow (Compare hides below 2;
+/// Table lives once in the filmstrip header bar). One set of buttons: only the
+/// text inside each gives way, so a screen reader meets each action once.
 #[derive(Clone)]
 pub(crate) struct SelectionStrip {
     pub root: gtk4::Box,
@@ -2664,10 +2733,9 @@ pub(crate) struct SelectionStrip {
     pub count: crate::ui::adaptive::AdaptiveBin,
     counts: [gtk4::Label; 2],
     compare: gtk4::Button,
-    table: gtk4::Button,
     clear: gtk4::Button,
-    /// The Compare and Table texts, with and without their key caps.
-    captions: [crate::ui::adaptive::AdaptiveBin; 2],
+    /// Compare's text, with and without its key cap.
+    compare_caption: crate::ui::adaptive::AdaptiveBin,
 }
 
 impl SelectionStrip {
@@ -2690,21 +2758,16 @@ impl SelectionStrip {
         count.set_hexpand(true);
         count.set_halign(gtk4::Align::Start);
         root.append(&count);
-        let keyed = |text: &str, id: &str| {
-            let caption = crate::ui::adaptive::AdaptiveBin::new(&[
-                crate::ui::look::key_label(text, &crate::ui::keys::cap_of(id)).upcast(),
-                gtk4::Label::new(Some(text)).upcast(),
-            ]);
-            let button = gtk4::Button::new();
-            button.add_css_class("flat");
-            button.set_child(Some(&caption));
-            button.update_property(&[gtk4::accessible::Property::Label(text)]);
-            (button, caption)
-        };
-        let (compare, compare_caption) = keyed("Compare", "compare.open");
+        let compare_caption = crate::ui::adaptive::AdaptiveBin::new(&[
+            crate::ui::look::key_label("Compare", &crate::ui::keys::cap_of("compare.open"))
+                .upcast(),
+            gtk4::Label::new(Some("Compare")).upcast(),
+        ]);
+        let compare = gtk4::Button::new();
+        compare.add_css_class("flat");
+        compare.set_child(Some(&compare_caption));
+        compare.update_property(&[gtk4::accessible::Property::Label("Compare")]);
         compare.set_action_name(Some("win.compare"));
-        let (table, table_caption) = keyed("Table", "table.open");
-        table.set_action_name(Some("win.table"));
         let clear = gtk4::Button::new();
         clear.set_child(Some(&crate::ui::look::keycap("Esc")));
         clear.add_css_class("flat");
@@ -2716,7 +2779,7 @@ impl SelectionStrip {
                 filmstrip.clear_explicit_selection();
             }
         });
-        for button in [&compare, &table, &clear] {
+        for button in [&compare, &clear] {
             root.append(button);
         }
         Self {
@@ -2724,40 +2787,45 @@ impl SelectionStrip {
             count,
             counts: [long, short],
             compare,
-            table,
             clear,
-            captions: [compare_caption, table_caption],
+            compare_caption,
         }
     }
 
-    fn show(&self, count: usize) {
-        self.root.set_visible(count >= 2);
-        if count < 2 {
+    fn show(&self, count: Option<usize>) {
+        let Some(count) = count else {
+            self.root.set_visible(false);
             return;
-        }
+        };
+        self.root.set_visible(true);
         self.counts[0].set_text(&format!("{count} selected"));
         self.counts[1].set_text(&count.to_string());
+        let tooltip = match count {
+            0 => "No images selected · press Esc or click an image".to_owned(),
+            1 => "1 image selected".to_owned(),
+            n => format!("{n} images selected"),
+        };
         for label in &self.counts {
-            label.set_tooltip_text(Some(&format!("{count} images selected")));
+            label.set_tooltip_text(Some(&tooltip));
         }
-        self.compare.set_tooltip_text(Some(&format!(
-            "Compare the {count} selected images, two at a time (Ctrl+Shift+C)"
-        )));
-        self.table.set_tooltip_text(Some(&format!(
-            "Sort the {count} selected images on a table · session only (Alt+T)"
-        )));
+        self.compare.set_visible(count >= 2);
+        if count >= 2 {
+            self.compare.set_tooltip_text(Some(&format!(
+                "Compare the {count} selected images, two at a time (Ctrl+Shift+C)"
+            )));
+        }
     }
 
-    /// The strip's buttons: Compare, Table, Esc.
+    /// The strip's buttons: Compare and Esc.
     #[cfg_attr(not(test), allow(dead_code))] // The GTK tests use them.
-    pub(crate) fn shown_buttons(&self) -> [gtk4::Button; 3] {
-        [self.compare.clone(), self.table.clone(), self.clear.clone()]
+    pub(crate) fn shown_buttons(&self) -> [gtk4::Button; 2] {
+        [self.compare.clone(), self.clear.clone()]
     }
 
-    /// Whether Compare and Table show their key caps now.
+    /// Whether Compare shows its key cap now.
     #[cfg_attr(not(test), allow(dead_code))] // The GTK tests read it.
     pub(crate) fn shows_keycaps(&self) -> bool {
-        self.captions.iter().all(|caption| caption.shown() == 0)
+        self.compare_caption.shown() == 0
     }
 
     #[cfg_attr(not(test), allow(dead_code))] // The GTK tests read it.
@@ -2835,22 +2903,86 @@ fn sync_visible_pill_colors(widget: &gtk4::Widget, colors: &HashMap<PathBuf, Str
     }
 }
 
+fn find_visible_item_popover(
+    list_view: &gtk4::ListView,
+    scroll: &gtk4::ScrolledWindow,
+    path: &Path,
+) -> Option<(gtk4::Box, gtk4::PopoverMenu)> {
+    fn walk(widget: &gtk4::Widget, path: &Path) -> Option<(gtk4::Box, gtk4::PopoverMenu)> {
+        if let Some(item_box) = widget.downcast_ref::<gtk4::Box>() {
+            let matches = unsafe {
+                item_box
+                    .data::<PathBuf>("fs-path")
+                    .is_some_and(|p| p.as_ref() == path)
+            };
+            if matches {
+                let popover = unsafe {
+                    item_box
+                        .data::<gtk4::PopoverMenu>("fs-popover")
+                        .map(|p| p.as_ref().clone())
+                };
+                if let Some(popover) = popover {
+                    return Some((item_box.clone(), popover));
+                }
+            }
+        }
+        let mut child = widget.first_child();
+        while let Some(current) = child {
+            if let Some(found) = walk(&current, path) {
+                return Some(found);
+            }
+            child = current.next_sibling();
+        }
+        None
+    }
+
+    let (item_box, popover) = walk(list_view.upcast_ref(), path)?;
+    let bounds = item_box.compute_bounds(scroll)?;
+    if bounds.y() + bounds.height() <= 0.0 || bounds.y() >= scroll.height() as f32 {
+        return None;
+    }
+    Some((item_box, popover))
+}
+
+fn sync_visible_preview_classes(widget: &gtk4::Widget, preview_path: Option<&Path>) {
+    let mut row = widget.first_child();
+    while let Some(current) = row {
+        if let Some(row_box) = current.first_child().and_downcast::<gtk4::Box>() {
+            // Find the item_box child carrying fs-path inside row_box.
+            let mut child = row_box.first_child();
+            let mut is_preview = false;
+            while let Some(c) = child {
+                if let Some(item_box) = c.downcast_ref::<gtk4::Box>() {
+                    if let Some(path) = unsafe { item_box.data::<PathBuf>("fs-path") } {
+                        is_preview = preview_path.is_some_and(|p| p == unsafe { path.as_ref() });
+                        break;
+                    }
+                }
+                child = c.next_sibling();
+            }
+            if is_preview {
+                row_box.add_css_class("sharpr-preview-row");
+            } else {
+                row_box.remove_css_class("sharpr-preview-row");
+            }
+        }
+        row = current.next_sibling();
+    }
+}
+
 fn sync_visible_selection_classes(
     widget: &gtk4::Widget,
     selected_paths: &std::collections::HashSet<PathBuf>,
     show_multi: bool,
 ) {
     if let Some(item_box) = widget.downcast_ref::<gtk4::Box>() {
-        let is_selected = unsafe {
-            item_box
-                .data::<PathBuf>("fs-path")
-                .map(|path| show_multi && selected_paths.contains(path.as_ref()))
-                .unwrap_or(false)
-        };
-        if is_selected {
-            item_box.add_css_class("multi-selected");
-        } else {
-            item_box.remove_css_class("multi-selected");
+        if let Some(path) = unsafe { item_box.data::<PathBuf>("fs-path") } {
+            let is_selected = show_multi && selected_paths.contains(unsafe { path.as_ref() });
+            if is_selected {
+                item_box.add_css_class("multi-selected");
+            } else {
+                item_box.remove_css_class("multi-selected");
+            }
         }
     }
 

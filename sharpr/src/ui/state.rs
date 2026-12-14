@@ -111,8 +111,18 @@ impl AppState {
     }
 }
 
+/// Whether `path` should be visibly marked as part of an explicit action
+/// selection. Shared by row binding, visual refresh, and count feedback so
+/// explicit-one marks never vanish across widget recycling.
+pub(crate) fn is_explicitly_marked(state: &AppState, path: &Path) -> bool {
+    (state.selection_explicit || state.selected_paths.len() > 1)
+        && state.selected_paths.contains(path)
+}
+
 /// Resolve only live paths. A pointer action outside the selection acts on
-/// that row alone. Keyboard actions prefer the explicit selection.
+/// that row alone. Keyboard actions prefer the explicit selection; explicit
+/// zero (`selection_explicit == true` with no live selected paths) yields an
+/// empty list instead of falling back to the previewed image.
 pub(crate) fn resolve_targets(state: &AppState, clicked: Option<&Path>) -> Vec<PathBuf> {
     let enabled = |path: &Path| {
         !state
@@ -120,11 +130,11 @@ pub(crate) fn resolve_targets(state: &AppState, clicked: Option<&Path>) -> Vec<P
             .iter()
             .any(|folder| path.starts_with(folder))
     };
-    let selected = match clicked {
-        Some(path) => state.selected_paths.contains(path),
+    let use_selection = match clicked {
+        Some(path) => is_explicitly_marked(state, path),
         None => state.selection_explicit || state.selected_paths.len() > 1,
     };
-    if selected && !state.selected_paths.is_empty() {
+    if use_selection {
         let mut paths: Vec<_> = state
             .selected_paths
             .iter()

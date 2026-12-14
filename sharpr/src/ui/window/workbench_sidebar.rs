@@ -648,8 +648,14 @@ impl SharprWindow {
             }
         }
         if !preserve_selection {
+            if let Some(filmstrip) = self.imp().filmstrip.borrow().as_ref() {
+                filmstrip.reset_selection_anchor();
+            }
             load_virtual_async(&self.app_state(), &[]);
             self.present_browse_paths(None);
+            if let Some(filmstrip) = self.imp().filmstrip.borrow().as_ref() {
+                filmstrip.refresh_multi_selection_visuals();
+            }
         }
         control.opened.replace(Some(workbench.clone()));
         if let Some(sidebar) = self.imp().sidebar.borrow().as_ref() {
