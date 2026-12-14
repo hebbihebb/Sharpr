@@ -15,6 +15,7 @@ Sharpr is built for collections of thousands of downloaded images, generated art
 ## What It Does
 
 - **Fast multi-root browsing.** Point Sharpr at one or more library root folders (each colour-coded in the sidebar) and disable any subfolder you want excluded from scans, search, and indexing. Visible thumbnails decode first under a bounded memory window so huge folders stay responsive and scrollbar jumps fill immediately without blank rows. Adjacent images prefetch in parallel through sandboxed `glycin` loaders so stepping through 4K/8K wallpapers feels instant.
+- **Quick navigation & file transfers.** Click the breadcrumbs above the viewer, or press `Ctrl+L` to jump to any folder, bucket, or Workbench by name. Back and forward return to each place as you left it. Copy, cut, and paste files between folders, or drag them to and from other apps (always as copies).
 - **Offline visual search & typed filters.** Start typing anywhere (or press `Ctrl+F`) to search by content — `mountains at dusk`, `woman on a sofa`, `watercolor` — powered locally by EmbeddingGemma 2 through [llama.cpp](https://github.com/ggml-org/llama.cpp). Recognised filter words (`4k`, `below 4k`, `png`, `jxl`, `16:9`, `portrait`, `landscape`, `upscaled`, `bordered`) turn into removable chips, and `-` excludes matches (`tower -water`, `-png`, `-16:9`, `-work`). Search covers the current folder or bucket first, with a switch for the whole library, and reports index coverage and match strength honestly.
 - **Show Similar.** Press `Ctrl+Shift+S` on any image to find **Exact** versions (copies, resizes, conversions, crops, edits), **Close** series (bursts and visual variants), or **Similar** images across the current view or the whole library using stored vectors only. It also works from several selected images or a whole bucket, and **Distinct First**, **Least Alike** and **Brightness** sort a folder by what its images show.
 - **Content-fingerprinted buckets.** Hand-picked, nestable groups (with parent inheritance) that never move or copy your files. `Ctrl+Shift+B` repeats the last bucket. Membership follows each image's content fingerprint (`XXH3-128`), so reorganising or renaming files in your file manager doesn't break your buckets. Crops, exports, and duplicates made outside Work are automatically grouped with their originals under an **Edits** bucket (configurable in Preferences).
@@ -90,7 +91,9 @@ Press **`Ctrl+?`** anywhere to open the searchable, mode-aware Keys Sheet. Highl
 | Shortcut | Action |
 | --- | --- |
 | Start typing, or `Ctrl+F` | Search & typed filter chips (`4k`, `png`, `16:9`, `upscaled`, `-word`) |
+| `Ctrl+L` | Go to a folder, bucket, or Workbench by name |
 | `Alt+←` / `Alt+→` | Previous / next image |
+| `Alt+Shift+←` / `Alt+Shift+→` | Back / forward through places |
 | `Scroll` / `Ctrl+0` | Zoom at pointer / fit to viewer |
 | `Alt+T` | Open Table Mode (sorting canvas) |
 | `Space` (on Table / Compare) | Peek full-res card / Flip Compare pair |
@@ -101,6 +104,8 @@ Press **`Ctrl+?`** anywhere to open the searchable, mode-aware Keys Sheet. Highl
 | `Ctrl+Shift+O` | Open image's or receipt's Workbench |
 | `Ctrl+G` / `Ctrl+Shift+G` | Toggle 16:9 guide / Crop Copy |
 | `Ctrl+E` | Batch Export selection |
+| `Ctrl+C` / `Ctrl+Alt+C` | Copy the image / copy files |
+| `Ctrl+X` / `Ctrl+V` | Cut files (to move within Sharpr) / paste files |
 | `Ctrl+I` | Pin Info readout |
 | `Ctrl+Z` | Undo active receipt line (Browse) or layout change (Table) |
 | `F2` / `Delete` | Rename (extension-safe) / Move to trash |
