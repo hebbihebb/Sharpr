@@ -643,14 +643,10 @@ impl SharprWindow {
             let mut state = state.borrow_mut();
             state.scope = scope.clone();
             if !preserve_selection {
-                state.selected_paths.clear();
-                state.selection_explicit = false;
+                state.selection.reset_for_scope_change();
             }
         }
         if !preserve_selection {
-            if let Some(filmstrip) = self.imp().filmstrip.borrow().as_ref() {
-                filmstrip.reset_selection_anchor();
-            }
             load_virtual_async(&self.app_state(), &[]);
             self.present_browse_paths(None);
             if let Some(filmstrip) = self.imp().filmstrip.borrow().as_ref() {
@@ -691,7 +687,22 @@ impl SharprWindow {
                     )));
                     Vec::new()
                 });
+                let saved_selection = preserve_selection.then(|| {
+                    let st = win.app_state();
+                    let st = st.borrow();
+                    st.selection.snapshot(&st.library)
+                });
                 load_virtual_async(&win.app_state(), &paths);
+                if let Some(snap) = saved_selection {
+                    let st = win.app_state();
+                    let mut st = st.borrow_mut();
+                    let AppState {
+                        ref library,
+                        ref mut selection,
+                        ..
+                    } = *st;
+                    selection.restore_snapshot(library, &snap);
+                }
                 let returning = win.returning_preview();
                 win.present_browse_paths(returning.or(preferred).as_deref());
                 if read {

@@ -44,8 +44,7 @@ struct BrowseReturn {
     source: Source,
     panels: SidePanels,
     focus: glib::WeakRef<gtk4::Widget>,
-    selection: HashSet<PathBuf>,
-    selection_explicit: bool,
+    selection: crate::ui::state::SelectionSnapshot,
     survivors: Option<Vec<PathBuf>>,
 }
 
@@ -346,14 +345,19 @@ impl SharprWindow {
         let searching = self.browse_has_search();
         let whole_scope = targets.as_ref().is_some_and(HashSet::is_empty);
         let workbench = self.selected_workbench();
-        let (mut source, images, selected, explicit, focus_path) = {
+        let (mut source, images, selected, snapshot, focus_path) = {
             let state = self.imp().state.borrow();
-            let selected = state.selected_paths.clone();
+            let snapshot = state.selection.snapshot(&state.library);
+            let selected = if state.selection.explicit {
+                snapshot.paths.clone()
+            } else {
+                HashSet::new()
+            };
             let members = targets
                 .as_ref()
                 .filter(|paths| !paths.is_empty())
                 .or_else(|| {
-                    (!whole_scope && state.selection_explicit && selected.len() >= 2)
+                    (!whole_scope && state.selection.explicit && selected.len() >= 2)
                         .then_some(&selected)
                 });
             let identity = board_identity(&state.scope, searching, members.is_some(), loading);
@@ -420,7 +424,7 @@ impl SharprWindow {
                 source,
                 images,
                 selected,
-                state.selection_explicit,
+                snapshot,
                 state.library.selected_entry().map(|entry| entry.path()),
             )
         };
@@ -473,8 +477,7 @@ impl SharprWindow {
             source,
             panels,
             focus: saved_focus,
-            selection: selected,
-            selection_explicit: explicit,
+            selection: snapshot,
             survivors: None,
         }));
         self.imp().state.borrow_mut().scope = ViewScope::Table;
@@ -551,14 +554,16 @@ impl SharprWindow {
         let first = {
             let mut state = self.imp().state.borrow_mut();
             state.scope = saved.source.scope;
-            state.selection_explicit = saved.selection_explicit || saved.survivors.is_some();
-            state.selected_paths = saved.survivors.as_ref().map_or(saved.selection, |paths| {
-                paths
-                    .iter()
-                    .filter(|path| state.library.index_of_path(path).is_some())
-                    .cloned()
-                    .collect()
-            });
+            let AppState {
+                ref library,
+                ref mut selection,
+                ..
+            } = *state;
+            if let Some(paths) = saved.survivors.as_ref() {
+                selection.set_explicit_paths(library, paths.iter().cloned());
+            } else {
+                selection.restore_snapshot(library, &saved.selection);
+            }
             saved.survivors.as_ref().and_then(|paths| {
                 paths
                     .iter()
@@ -566,9 +571,11 @@ impl SharprWindow {
             })
         };
         if saved.survivors.is_some() {
-            table
-                .mirrored
-                .replace(Some(self.imp().state.borrow().selected_paths.clone()));
+            let mirrored = {
+                let st = self.imp().state.borrow();
+                st.selection.selected_paths_set(&st.library)
+            };
+            table.mirrored.replace(Some(mirrored));
         }
         self.restore_side_panels(saved.panels);
         if let Some(filmstrip) = self.imp().filmstrip.borrow().as_ref() {
@@ -952,7 +959,13 @@ impl SharprWindow {
             table.page.canvas.set_live(path, live);
             if !live {
                 if let Some(saved) = table.browsing.borrow_mut().as_mut() {
-                    saved.selection.remove(path);
+                    saved.selection.paths.remove(path);
+                    if saved.selection.anchor.as_deref() == Some(path.as_path()) {
+                        saved.selection.anchor = None;
+                    }
+                    if saved.selection.preview.as_deref() == Some(path.as_path()) {
+                        saved.selection.preview = None;
+                    }
                     if let Some(survivors) = saved.survivors.as_mut() {
                         survivors.retain(|p| p != path);
                     }
@@ -975,8 +988,14 @@ impl SharprWindow {
         table.page.canvas.rename_path(old, new.to_path_buf());
         if let Some(saved) = table.browsing.borrow_mut().as_mut() {
             saved.source.rename_path(old, new);
-            if saved.selection.remove(old) {
-                saved.selection.insert(new.to_path_buf());
+            if saved.selection.paths.remove(old) {
+                saved.selection.paths.insert(new.to_path_buf());
+            }
+            if saved.selection.anchor.as_deref() == Some(old) {
+                saved.selection.anchor = Some(new.to_path_buf());
+            }
+            if saved.selection.preview.as_deref() == Some(old) {
+                saved.selection.preview = Some(new.to_path_buf());
             }
             if let Some(paths) = &mut saved.survivors {
                 for path in paths.iter_mut().filter(|p| *p == old) {

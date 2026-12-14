@@ -236,10 +236,9 @@ pub(crate) struct BrowseSnapshot {
     pub folder: Option<PathBuf>,
     pub entries: Vec<ImageEntry>,
     pub selected: Option<PathBuf>,
-    pub action_selection: std::collections::HashSet<PathBuf>,
-    /// Whether that selection was chosen on purpose, so clearing a search
-    /// brings back the Selection Strip and its targets as they were.
-    pub selection_explicit: bool,
+    /// Path-keyed selection snapshot, so clearing a search brings back the
+    /// Selection Strip and surviving targets as they were.
+    pub selection: crate::ui::state::SelectionSnapshot,
     pub scroll: f64,
     pub sort_order: crate::model::library::SortOrder,
     pub members_changed: bool,
@@ -462,8 +461,7 @@ impl SharprWindow {
             folder: st.library.current_folder.clone(),
             entries,
             selected,
-            action_selection: st.selected_paths.clone(),
-            selection_explicit: st.selection_explicit,
+            selection: st.selection.snapshot(&st.library),
             scroll,
             sort_order: st.sort_order,
             members_changed: false,
@@ -496,12 +494,12 @@ impl SharprWindow {
         }
         {
             let mut st = self.imp().state.borrow_mut();
-            st.selected_paths = snapshot
-                .action_selection
-                .into_iter()
-                .filter(|p| st.library.index_of_path(p).is_some())
-                .collect();
-            st.selection_explicit = snapshot.selection_explicit && !st.selected_paths.is_empty();
+            let AppState {
+                ref library,
+                ref mut selection,
+                ..
+            } = *st;
+            selection.restore_snapshot(library, &snapshot.selection);
         }
         if let Some(sidebar) = self.imp().sidebar.borrow().as_ref() {
             apply_scope_to_sidebar(&snapshot.scope, sidebar);
@@ -1103,7 +1101,7 @@ impl SharprWindow {
                 .imp()
                 .state
                 .try_borrow()
-                .is_ok_and(|st| st.selection_explicit);
+                .is_ok_and(|st| st.selection.explicit);
             status.selected.set_visible(explicit || selected > 1);
             status.selected.set_text(&format!("{selected} selected"));
         }
@@ -1118,7 +1116,7 @@ impl SharprWindow {
         };
         let chosen = {
             let st = self.imp().state.borrow();
-            st.selected_paths.len() > 1 || (st.selection_explicit && !st.selected_paths.is_empty())
+            st.selection.has_explicit_nonempty()
         };
         if chosen {
             filmstrip.request_add_selection_to_bucket();
@@ -1690,25 +1688,25 @@ impl SharprWindow {
                         Some(VisualSummary::Ranked { .. } | VisualSummary::Similar { .. })
                     );
                     let selected = if ranked && !extend { None } else { selected };
-                    if !extend {
-                        let mut st = win.imp().state.borrow_mut();
-                        st.selected_paths.clear();
-                        st.selection_explicit = false;
-                    }
+                    let extend_snapshot = if extend {
+                        let st = win.imp().state.borrow();
+                        Some(st.selection.snapshot(&st.library))
+                    } else {
+                        win.imp().state.borrow_mut().selection.reset_for_scope_change();
+                        None
+                    };
                     load_virtual_async(&win.imp().state, &paths);
-                    if extend {
-                        let shown: std::collections::HashSet<_> = paths.iter().collect();
-                        win.imp()
-                            .state
-                            .borrow_mut()
-                            .selected_paths
-                            .retain(|path| shown.contains(path));
+                    if let Some(snap) = extend_snapshot {
+                        let mut st = win.imp().state.borrow_mut();
+                        let AppState {
+                            ref library,
+                            ref mut selection,
+                            ..
+                        } = *st;
+                        selection.restore_snapshot(library, &snap);
                     }
                     win.present_browse_paths(selected.as_deref());
                     if let Some(filmstrip) = win.imp().filmstrip.borrow().as_ref() {
-                        if !extend {
-                            filmstrip.reset_selection_anchor();
-                        }
                         filmstrip.refresh_multi_selection_visuals();
                         if extend {
                             if let Some(scroll) = scroll {

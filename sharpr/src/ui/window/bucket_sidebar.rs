@@ -125,12 +125,7 @@ impl SharprWindow {
                     state_c.borrow_mut().bucket_members =
                         Some((id, paths.iter().cloned().collect()));
                     win.update_empty_title();
-                    {
-                        let mut st = state_c.borrow_mut();
-                        st.selected_paths.clear();
-                        st.selection_explicit = false;
-                    }
-                    filmstrip_c.reset_selection_anchor();
+                    state_c.borrow_mut().selection.reset_for_scope_change();
                     load_virtual_async(&state_c, &paths);
                     crate::bench_event!(
                         "collection.load",
@@ -256,12 +251,10 @@ impl SharprWindow {
                                     {
                                         let mut st = state.borrow_mut();
                                         st.scope = ViewScope::Search;
-                                        st.selected_paths.clear();
-                                        st.selection_explicit = false;
+                                        st.selection.reset_for_scope_change();
                                     }
                                     load_virtual_async(&state, &[]);
                                     viewer.clear();
-                                    filmstrip.reset_selection_anchor();
                                     filmstrip.refresh_virtual();
                                     filmstrip.refresh_multi_selection_visuals();
                                 }

@@ -162,8 +162,12 @@ impl SharprWindow {
         {
             let mut st = state.borrow_mut();
             for path in removed {
+                // `MultiSelection` automatically removes the deleted row's bit
+                // and shifts subsequent positions down when `store.remove` runs.
                 st.library.remove_path(path);
-                remove_path_from_action_selection(&mut st, path);
+            }
+            if st.library.image_count() == 0 {
+                st.selection.reset_for_scope_change();
             }
         }
         if selected.is_some_and(|path| !removed.contains(&path)) {

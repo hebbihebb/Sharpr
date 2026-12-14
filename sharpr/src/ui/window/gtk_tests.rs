@@ -1075,9 +1075,8 @@ fn visual_search_ranks_by_content() {
     let first = paths()[0].clone();
     let third = paths()[2].clone();
     filmstrip.set_action_selection_to_path(&first);
-    *filmstrip.imp().selection_anchor.borrow_mut() = Some(first);
     filmstrip.select_range_to_path(&third);
-    assert_eq!(window.imp().state.borrow().selected_paths.len(), 3);
+    assert_eq!(window.imp().state.borrow().selection.selected_count(), 3);
     let status = window.imp().search_status.borrow().clone().unwrap();
     assert_eq!(status.selected.text().as_str(), "3 selected");
     // Ctrl-clicking all but one away leaves a selection of one, which
@@ -1654,7 +1653,7 @@ fn copies_are_found_and_trashed_only_on_request() {
     assert_eq!(ticked(), 1);
     assert!(!checks[0].is_active(), "the survivor is not ticked");
     assert!(
-        window.imp().state.borrow().selected_paths.is_empty(),
+        !window.imp().state.borrow().selection.explicit,
         "browsing selection untouched"
     );
     button("Select None").emit_clicked();
@@ -1743,7 +1742,7 @@ fn compare_narrows_five_images_to_one() {
         Some(window.upcast_ref::<gtk4::Widget>()),
         "Ctrl+A is handled by the window, not the list"
     );
-    assert_eq!(window.imp().state.borrow().selected_paths.len(), 5);
+    assert_eq!(window.imp().state.borrow().selection.selected_count(), 5);
     window.show_inline_search();
     window
         .imp()
@@ -1967,7 +1966,7 @@ fn compare_narrows_five_images_to_one() {
     pump_until(|| window.imp().state.borrow().scope != ViewScope::Compare);
     let st = window.imp().state.borrow();
     assert_eq!(
-        st.selected_paths.iter().cloned().collect::<Vec<_>>(),
+        st.selection.selected_paths_in_order(&st.library, &[]),
         vec![winner.clone()],
         "the survivor stays selected"
     );
@@ -1981,7 +1980,7 @@ fn compare_narrows_five_images_to_one() {
     page.handle_key(gdk4::Key::bracketright, none);
     stack.set_visible_child_name("viewer");
     pump_until(|| window.imp().state.borrow().scope != ViewScope::Compare);
-    assert_eq!(window.imp().state.borrow().selected_paths.len(), 4);
+    assert_eq!(window.imp().state.borrow().selection.selected_count(), 4);
     assert!(page.survivors().is_empty(), "Compare was closed");
     assert!(!super::file_actions_blocked(window.upcast_ref()));
     assert!(inner.shows_sidebar(), "the filmstrip is back");
@@ -7097,8 +7096,12 @@ fn table_mode_keyboard_round_trip_and_session_layout() {
     {
         let mut state = window.imp().state.borrow_mut();
         state.scope = ViewScope::Folder(root.clone());
-        state.selected_paths = original_selection.clone();
-        state.selection_explicit = true;
+        let crate::ui::state::AppState {
+            ref library,
+            ref mut selection,
+            ..
+        } = *state;
+        selection.set_explicit_paths(library, original_selection.iter().cloned());
     }
     let original_focus = gtk4::prelude::GtkWindowExt::focus(&window).unwrap();
     let enter = || {
@@ -7152,7 +7155,10 @@ fn table_mode_keyboard_round_trip_and_session_layout() {
     pump_until(|| gtk4::prelude::GtkWindowExt::focus(&window).as_ref() == Some(&original_focus));
     assert_eq!(show(), initial_panels);
     assert_eq!(
-        window.imp().state.borrow().selected_paths,
+        {
+            let st = window.imp().state.borrow();
+            st.selection.selected_paths_set(&st.library)
+        },
         original_selection
     );
     assert_eq!(
@@ -7182,7 +7188,10 @@ fn table_mode_keyboard_round_trip_and_session_layout() {
     key(gdk4::Key::Escape, none);
     assert_eq!(show(), initial_panels);
     assert_eq!(
-        window.imp().state.borrow().selected_paths,
+        {
+            let st = window.imp().state.borrow();
+            st.selection.selected_paths_set(&st.library)
+        },
         survivors.iter().cloned().collect()
     );
     enter();
@@ -8336,8 +8345,12 @@ fn d58_scope_targeting_and_filtered_boards() {
     viewer.grab_focus();
     {
         let mut state = state.borrow_mut();
-        state.selected_paths = [selected.clone()].into_iter().collect();
-        state.selection_explicit = true;
+        let crate::ui::state::AppState {
+            ref library,
+            ref mut selection,
+            ..
+        } = *state;
+        selection.set_explicit_paths(library, [selected.clone()]);
     }
     assert!(window_shortcut(&window, "F2"));
     pump_until(|| window.has_modal_sheet());
@@ -8385,8 +8398,15 @@ fn d58_scope_targeting_and_filtered_boards() {
         .any(|label| label.contains("Replace Originals") || label.contains("Last Bucket")));
 
     let mixed = [viewed.clone(), winner.clone()];
-    state.borrow_mut().selected_paths = mixed.iter().cloned().collect();
-    state.borrow_mut().selection_explicit = true;
+    {
+        let mut st = state.borrow_mut();
+        let crate::ui::state::AppState {
+            ref library,
+            ref mut selection,
+            ..
+        } = *st;
+        selection.set_explicit_paths(library, mixed.iter().cloned());
+    }
     assert!(strip.open_viewer_menu(&viewer, 50.0, 50.0));
     let popover = &viewer.imp().image_menu;
     let labels = menu_rows(&popover.menu_model().unwrap())
@@ -8729,8 +8749,12 @@ fn d58_table_entry_selection_strip_and_mode_bars() {
     let select = |chosen: &[PathBuf]| {
         {
             let mut state = state.borrow_mut();
-            state.selected_paths = chosen.iter().cloned().collect();
-            state.selection_explicit = true;
+            let crate::ui::state::AppState {
+                ref library,
+                ref mut selection,
+                ..
+            } = *state;
+            selection.set_explicit_paths(library, chosen.iter().cloned());
         }
         filmstrip.refresh_multi_selection_visuals();
     };
@@ -8793,14 +8817,14 @@ fn d58_table_entry_selection_strip_and_mode_bars() {
     // Esc clears the explicit selection, and the strip goes.
     viewer.grab_focus();
     assert!(window_shortcut(&window, "Escape"));
-    assert!(state.borrow().selected_paths.is_empty());
+    assert!(!state.borrow().selection.explicit);
     pump_until(|| !strip.root.is_visible());
     select(&paths[..2]);
     pump_until(|| strip.root.is_mapped());
     let [_, clear_now] = strip.shown_buttons();
     assert_eq!(clear_now, clear);
     clear.emit_clicked();
-    assert!(!state.borrow().selection_explicit);
+    assert!(!state.borrow().selection.explicit);
     pump_until(|| !strip.root.is_visible());
 
     // The header Table button puts just the selection on a session board (no duplicate in strip).
@@ -10497,8 +10521,12 @@ fn d58_phase5_states_hint_escape_strip_and_dark() {
     // at any width; a search keeps an explicit selection.
     {
         let mut st = state.borrow_mut();
-        st.selected_paths = paths.iter().cloned().collect();
-        st.selection_explicit = true;
+        let crate::ui::state::AppState {
+            ref library,
+            ref mut selection,
+            ..
+        } = *st;
+        selection.set_explicit_paths(library, paths.iter().cloned());
     }
     filmstrip.refresh_multi_selection_visuals();
     let strip = filmstrip.selection_strip().unwrap();
@@ -10541,10 +10569,10 @@ fn d58_phase5_states_hint_escape_strip_and_dark() {
     window.close_browse_search();
     pump_until(|| state.borrow().library.image_count() == 3);
     assert!(
-        state.borrow().selection_explicit,
+        state.borrow().selection.explicit,
         "Search keeps the explicit selection"
     );
-    assert_eq!(state.borrow().selected_paths.len(), 3);
+    assert_eq!(state.borrow().selection.selected_count(), 3);
     pump_until(|| strip.root.is_mapped());
     window.close();
 }
@@ -10676,8 +10704,12 @@ fn d58_final_screenshots() {
     let filmstrip = window.imp().filmstrip.borrow().clone().unwrap();
     {
         let mut st = state.borrow_mut();
-        st.selected_paths = winners.iter().cloned().collect();
-        st.selection_explicit = true;
+        let crate::ui::state::AppState {
+            ref library,
+            ref mut selection,
+            ..
+        } = *st;
+        selection.set_explicit_paths(library, winners.iter().cloned());
     }
     filmstrip.refresh_multi_selection_visuals();
     let strip = filmstrip.selection_strip().unwrap();
@@ -11112,31 +11144,33 @@ fn all_sheets_keyboard_operable_esc_and_focus_restore() {
         outer.set_show_sidebar(true);
         {
             let mut st = state.borrow_mut();
-            st.selected_paths = [sub.join("one.png"), sub.join("two.png")]
-                .into_iter()
-                .collect();
-            st.selection_explicit = true;
+            let crate::ui::state::AppState {
+                ref library,
+                ref mut selection,
+                ..
+            } = *st;
+            selection.set_explicit_paths(library, [sub.join("one.png"), sub.join("two.png")]);
         }
         filmstrip.refresh_multi_selection_visuals();
-        pump_until(|| state.borrow().selection_explicit && outer.shows_sidebar());
+        pump_until(|| state.borrow().selection.explicit && outer.shows_sidebar());
         assert!(window.browse_escape());
         assert!(
             !outer.shows_sidebar(),
             "first Escape must close the collapsed sidebar overlay"
         );
         assert!(
-            state.borrow().selection_explicit,
+            state.borrow().selection.explicit,
             "first Escape must not clear the explicit selection while overlay was open"
         );
         assert!(
             window.browse_escape(),
-            "second Escape must clear explicit selection (allowed={}, explicit={}, paths={})",
+            "second Escape must clear explicit selection (allowed={}, explicit={}, count={})",
             window.browse_shortcut_allowed(),
-            state.borrow().selection_explicit,
-            state.borrow().selected_paths.len(),
+            state.borrow().selection.explicit,
+            state.borrow().selection.selected_count(),
         );
         assert!(
-            !state.borrow().selection_explicit,
+            !state.borrow().selection.explicit,
             "second Escape must clear the explicit selection"
         );
     }
@@ -11693,8 +11727,8 @@ fn strip_view(window: &SharprWindow) -> (PathBuf, HashSet<PathBuf>, bool, f64) {
     let strip = window.imp().filmstrip.borrow().clone().unwrap();
     (
         state.library.selected_entry().unwrap().path(),
-        state.selected_paths.clone(),
-        state.selection_explicit && !state.selected_paths.is_empty(),
+        state.selection.selected_paths_set(&state.library),
+        state.selection.has_explicit_nonempty(),
         strip.scroll_position(),
     )
 }
@@ -11797,8 +11831,8 @@ fn a_place_found_by_keyboard_comes_back_as_it_was_left() {
     pump_until(|| strip_view(&window).0 == at(9));
     {
         let mut state = state.borrow_mut();
-        state.selected_paths = [at(8), at(11)].into();
-        state.selection_explicit = true;
+        let AppState { library, selection, .. } = &mut *state;
+        selection.set_explicit_paths(library, [at(8), at(11)]);
     }
     strip.refresh_multi_selection_visuals();
     settle(200);
@@ -11903,8 +11937,8 @@ fn a_place_found_by_keyboard_comes_back_as_it_was_left() {
     settle(200);
     {
         let mut state = state.borrow_mut();
-        state.selected_paths = [at(13)].into();
-        state.selection_explicit = true;
+        let AppState { library, selection, .. } = &mut *state;
+        selection.set_explicit_paths(library, [at(13)]);
     }
     strip.refresh_multi_selection_visuals();
     strip
@@ -12145,8 +12179,8 @@ fn browse_selection_truthful_recycle_explicit_zero_and_anchor_reset() {
     let path_a = state.borrow().library.entry_at(0).unwrap().path();
     let path_b = state.borrow().library.entry_at(1).unwrap().path();
 
-    // Helper: inspect bound row classes in the filmstrip ListView.
-    let bound_row_classes = |target: &Path| -> Option<(bool, bool)> {
+    // Helper: inspect bound row classes AND native GtkListItem::is_selected (AT-SPI bit).
+    let bound_row_state = |target: &Path| -> Option<(bool, bool, bool)> {
         let mut row = filmstrip.imp().list_view.first_child();
         while let Some(current) = row {
             if let Some(row_box) = current.first_child().and_downcast::<gtk4::Box>() {
@@ -12159,9 +12193,16 @@ fn browse_selection_truthful_recycle_explicit_zero_and_anchor_reset() {
                                 .is_some_and(|p| p.as_ref() == target)
                         };
                         if matches {
+                            let li_selected = unsafe {
+                                item_box
+                                    .data::<glib::WeakRef<gtk4::ListItem>>("fs-list-item")
+                                    .and_then(|w| w.as_ref().upgrade())
+                                    .is_some_and(|li| li.is_selected())
+                            };
                             return Some((
                                 item_box.has_css_class("multi-selected"),
                                 row_box.has_css_class("sharpr-preview-row"),
+                                li_selected,
                             ));
                         }
                     }
@@ -12174,7 +12215,7 @@ fn browse_selection_truthful_recycle_explicit_zero_and_anchor_reset() {
     };
 
     // 1. Decisive recycle check: Preview A, Ctrl-mark B, Ctrl-toggle A off.
-    pump_until(|| bound_row_classes(&path_a).is_some() && bound_row_classes(&path_b).is_some());
+    pump_until(|| bound_row_state(&path_a).is_some() && bound_row_state(&path_b).is_some());
     filmstrip.toggle_action_selection_path(&path_b);
     filmstrip.toggle_action_selection_path(&path_a);
     assert_eq!(filmstrip.selected_paths_for_action(), vec![path_b.clone()]);
@@ -12189,15 +12230,36 @@ fn browse_selection_truthful_recycle_explicit_zero_and_anchor_reset() {
         "Compare button must hide when only 1 image is selected"
     );
     assert_eq!(
-        bound_row_classes(&path_a),
-        Some((false, true)),
-        "A is previewed, not marked"
+        bound_row_state(&path_a),
+        Some((false, true, false)),
+        "A is previewed, not marked, and AT-SPI unselected"
     );
     assert_eq!(
-        bound_row_classes(&path_b),
-        Some((true, false)),
-        "B is marked, not previewed"
+        bound_row_state(&path_b),
+        Some((true, false, true)),
+        "B is marked, not previewed, and AT-SPI selected"
     );
+
+    // Stepping preview with Alt+Right (navigate_to) must preserve explicit mark B!
+    let path_c = state.borrow().library.entry_at(2).unwrap().path();
+    filmstrip.navigate_to(2);
+    assert_eq!(
+        filmstrip.selected_paths_for_action(),
+        vec![path_b.clone()],
+        "stepping preview must preserve explicit mark B"
+    );
+    assert_eq!(
+        bound_row_state(&path_c),
+        Some((false, true, false)),
+        "C is now previewed and unmarked"
+    );
+    assert_eq!(
+        bound_row_state(&path_b),
+        Some((true, false, true)),
+        "B stays marked after stepping preview"
+    );
+    // Step preview back to A for the recycle check.
+    filmstrip.navigate_to(0);
 
     // Scroll B completely out of the ListView factory pool, then scroll back to top.
     let vadj = filmstrip.imp().scroll.vadjustment();
@@ -12207,21 +12269,21 @@ fn browse_selection_truthful_recycle_explicit_zero_and_anchor_reset() {
         .list_view
         .scroll_to(259, gtk4::ListScrollFlags::NONE, None);
     vadj.set_value((vadj.upper() - vadj.page_size()).max(0.0));
-    pump_until(|| bound_row_classes(&path_b).is_none());
+    pump_until(|| bound_row_state(&path_b).is_none());
     filmstrip
         .imp()
         .list_view
         .scroll_to(0, gtk4::ListScrollFlags::NONE, None);
     vadj.set_value(0.0);
-    pump_until(|| bound_row_classes(&path_b).is_some() && bound_row_classes(&path_a).is_some());
+    pump_until(|| bound_row_state(&path_b).is_some() && bound_row_state(&path_a).is_some());
     assert_eq!(
-        bound_row_classes(&path_b),
-        Some((true, false)),
-        "B must stay visibly marked after factory recycling"
+        bound_row_state(&path_b),
+        Some((true, false, true)),
+        "B must stay visibly marked and AT-SPI selected after factory recycling"
     );
     assert_eq!(
-        bound_row_classes(&path_a),
-        Some((false, true)),
+        bound_row_state(&path_a),
+        Some((false, true, false)),
         "A must stay previewed and unmarked after factory recycling"
     );
     assert_eq!(filmstrip.selected_paths_for_action(), vec![path_b.clone()]);
@@ -12265,13 +12327,12 @@ fn browse_selection_truthful_recycle_explicit_zero_and_anchor_reset() {
 
     // Escape exits explicit zero and restores implicit preview target A.
     assert!(browse_escape_key(&window));
-    assert!(!state.borrow().selection_explicit);
+    assert!(!state.borrow().selection.explicit);
     assert!(!strip.root.is_visible());
     assert_eq!(filmstrip.selected_paths_for_action(), vec![path_a.clone()]);
 
     // 3. Switching folder clears stale anchor so Shift-click extends from new cursor.
     filmstrip.set_action_selection_to_path(&path_b);
-    *filmstrip.imp().selection_anchor.borrow_mut() = Some(path_b.clone());
     if let Some(open) = window.imp().open_folder_cb.borrow().as_ref() {
         open(folder_b.clone());
     }

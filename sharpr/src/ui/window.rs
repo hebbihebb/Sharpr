@@ -111,13 +111,6 @@ fn is_active_folder_load(state: &AppState, path: &Path, token: u64) -> bool {
         && state.library.is_current_load(path, token)
 }
 
-fn remove_path_from_action_selection(state: &mut AppState, path: &Path) {
-    state.selected_paths.remove(path);
-    state
-        .selected_paths
-        .retain(|selected| state.library.entry_for_path(selected).is_some());
-}
-
 /// Look prototype: Sort, then the filters, in one menu. A filter here adds
 /// the same chip as typing it (option A), so what is active always shows.
 /// `▦ Table Alt+T` (D58): a flat 26 px button in neutral ink. Its key cap
@@ -1221,8 +1214,6 @@ impl SharprWindow {
             st.write_exclusions.update(&disabled_folders);
             st.settings
                 .set_active_library_ignored_folders(disabled_folders.clone());
-            st.selected_paths
-                .retain(|selected| !path_is_disabled(selected, &disabled_folders));
 
             if ignored
                 && st
@@ -1232,14 +1223,24 @@ impl SharprWindow {
                     .map(|folder| folder.starts_with(&path))
                     .unwrap_or(false)
             {
+                st.selection.reset_for_scope_change();
                 let _ = st.library.load_virtual(&[]);
                 st.scope = ViewScope::Search;
             } else if !matches!(st.scope, ViewScope::Folder(_)) {
+                let mut snap = st.selection.snapshot(&st.library);
+                snap.paths
+                    .retain(|selected| !path_is_disabled(selected, &disabled_folders));
                 let visible_paths: Vec<PathBuf> = (0..st.library.image_count())
                     .filter_map(|i| st.library.entry_at(i).map(|e| e.path()))
                     .filter(|image_path| !path_is_disabled(image_path, &st.disabled_folders))
                     .collect();
                 let _ = st.library.load_virtual(&visible_paths);
+                let AppState {
+                    ref library,
+                    ref mut selection,
+                    ..
+                } = *st;
+                selection.restore_snapshot(library, &snap);
             }
             st.disabled_folders.clone()
         };
@@ -1650,11 +1651,9 @@ impl SharprWindow {
                     load_token = st.library.load_token();
                     st.settings
                         .set_active_library_last_folder_deferred(Some(path.clone()));
-                    st.selected_paths.clear();
-                    st.selection_explicit = false;
+                    st.selection.reset_for_scope_change();
                     st.scope = ViewScope::Folder(path.clone());
                 }
-                filmstrip_c.reset_selection_anchor();
                 filmstrip_c.refresh_multi_selection_visuals();
                 if let Some(win) = window_weak.upgrade() {
                     if let Some(src) = win.imp().settings_save_source.borrow_mut().take() {
@@ -2045,18 +2044,27 @@ impl SharprWindow {
 
                                 if !same_paths {
                                     // Folder contents changed since the cached result —
-                                    // save selection, reload, restore.
-                                    let selected_path = {
+                                    // save selection snapshot, reload, restore surviving paths.
+                                    let (selected_path, snap) = {
                                         let st = state_rx.borrow();
-                                        st.library
+                                        let selected_path = st
+                                            .library
                                             .selected_index
                                             .and_then(|i| st.library.entry_at(i))
-                                            .map(|e| e.path())
+                                            .map(|e| e.path());
+                                        let snap = st.selection.snapshot(&st.library);
+                                        (selected_path, snap)
                                     };
-                                    state_rx
-                                        .borrow_mut()
-                                        .library
-                                        .load_indexed_folder(&path_rx, rows);
+                                    {
+                                        let mut st = state_rx.borrow_mut();
+                                        st.library.load_indexed_folder(&path_rx, rows);
+                                        let AppState {
+                                            ref library,
+                                            ref mut selection,
+                                            ..
+                                        } = *st;
+                                        selection.restore_snapshot(library, &snap);
+                                    }
                                     filmstrip_rx.refresh();
                                     let target = {
                                         let st = state_rx.borrow();
@@ -2341,10 +2349,12 @@ impl SharprWindow {
                         return;
                     };
                     state.library.selected_index = Some(index);
-                    state
+                    let path = state
                         .library
                         .entry_at(index)
-                        .map(|entry: ImageEntry| entry.path())
+                        .map(|entry: ImageEntry| entry.path());
+                    state.selection.preview_path = path.clone();
+                    path
                 };
                 if let Some(path) = path {
                     let current_page = content_stack_c.visible_child_name().unwrap_or_default();
@@ -3250,7 +3260,7 @@ impl SharprWindow {
                 })
             }),
             ("<Control><Shift>g", |win, strip| {
-                let explicit = win.imp().state.borrow().selection_explicit;
+                let explicit = win.imp().state.borrow().selection.explicit;
                 let viewed_with_guide = if explicit {
                     None
                 } else {
@@ -3752,17 +3762,15 @@ impl SharprWindow {
     pub(crate) fn clear_explicit_selection(&self) -> bool {
         let cleared = {
             let mut state = self.imp().state.borrow_mut();
-            if !state.selection_explicit {
-                false
-            } else {
-                state.selected_paths.clear();
-                state.selection_explicit = false;
-                true
-            }
+            let AppState {
+                ref library,
+                ref mut selection,
+                ..
+            } = *state;
+            selection.clear_explicit(library)
         };
         if cleared {
             if let Some(filmstrip) = self.imp().filmstrip.borrow().as_ref() {
-                filmstrip.reset_selection_anchor();
                 filmstrip.refresh_multi_selection_visuals();
             }
         }
@@ -3802,7 +3810,7 @@ impl SharprWindow {
             return;
         };
         let count = state.library.image_count();
-        let selected = if state.selection_explicit && state.selected_paths.len() >= 2 {
+        let selected = if state.selection.explicit && state.selection.selected_count() >= 2 {
             crate::ui::state::resolve_targets(&state, None).len()
         } else {
             0

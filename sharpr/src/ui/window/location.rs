@@ -10,7 +10,7 @@
 use super::search_controller::BrowseOptions;
 use super::*;
 use crate::model::library::{SortField, SortOrder};
-use std::collections::HashSet;
+use crate::ui::state::SelectionSnapshot;
 
 /// How many places Back can walk through.
 const HISTORY_MAX: usize = 50;
@@ -132,9 +132,7 @@ pub(super) fn bucket_crumbs(id: i64, buckets: &[Collection]) -> Vec<Crumb> {
 /// images comes back to the same pictures.
 #[derive(Clone, Default)]
 struct View {
-    preview: Option<PathBuf>,
-    marks: HashSet<PathBuf>,
-    explicit: bool,
+    selection: SelectionSnapshot,
     top: Option<PathBuf>,
     /// How far the top row was scrolled past the edge.
     offset: f64,
@@ -522,7 +520,7 @@ impl SharprWindow {
             .returning
             .borrow()
             .as_ref()
-            .and_then(|bookmark| bookmark.base.preview.clone())
+            .and_then(|bookmark| bookmark.base.selection.preview.clone())
     }
 
     fn take_pending(&self, scope: &ViewScope) -> Option<Pending> {
@@ -596,7 +594,7 @@ impl SharprWindow {
             .as_ref()
             .map(|bookmark| bookmark.base.clone());
         let shown = self.shown_path();
-        if let Some(base) = base.filter(|base| base.preview == shown) {
+        if let Some(base) = base.filter(|base| base.selection.preview == shown) {
             self.restore_scroll(&base);
         }
     }
@@ -729,9 +727,7 @@ impl SharprWindow {
                 .as_ref()
                 .map_or(0.0, |strip| strip.scroll_position());
             View {
-                preview: state.library.selected_entry().map(|entry| entry.path()),
-                marks: state.selected_paths.clone(),
-                explicit: state.selection_explicit,
+                selection: state.selection.snapshot(&state.library),
                 top: state
                     .library
                     .entry_at((scroll / row) as u32)
@@ -741,9 +737,7 @@ impl SharprWindow {
             }
         };
         let unfiltered = imp.browse_snapshot.borrow().as_ref().map(|snapshot| View {
-            preview: snapshot.selected.clone(),
-            marks: snapshot.action_selection.clone(),
-            explicit: snapshot.selection_explicit,
+            selection: snapshot.selection.clone(),
             top: snapshot
                 .entries
                 .get((snapshot.scroll / row) as usize)
@@ -790,29 +784,15 @@ impl SharprWindow {
         };
         let index = {
             let mut state = self.imp().state.borrow_mut();
-            let marks: HashSet<PathBuf> = view
-                .marks
-                .iter()
-                .filter(|path| state.library.index_of_path(path).is_some())
-                .cloned()
-                .collect();
-            state.selection_explicit = view.explicit && !marks.is_empty();
-            state.selected_paths = marks;
-            let index = view
-                .preview
-                .as_deref()
-                .and_then(|path| state.library.index_of_path(path));
-            if index.is_some() {
-                state.library.selected_index = index;
-            }
-            index
+            let previous = state.library.selected_index;
+            let AppState { library, selection, .. } = &mut *state;
+            selection.restore_snapshot(library, &view.selection);
+            selection.preview_index(library).filter(|i| Some(*i) != previous)
         };
-        strip.refresh_multi_selection_visuals();
         if let Some(index) = index {
-            if strip.imp().selection_model.selected() != index {
-                strip.navigate_to(index);
-            }
+            strip.navigate_to(index);
         }
+        strip.refresh_multi_selection_visuals();
         self.restore_scroll(view);
     }
 

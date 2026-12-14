@@ -188,8 +188,7 @@ impl SharprWindow {
             let mut state = state.borrow_mut();
             edit(&mut state.settings)?;
             state.scope = ViewScope::Search;
-            state.selected_paths.clear();
-            state.selection_explicit = false;
+            state.selection.reset_for_scope_change();
             let _ = state.library.load_virtual(&[]);
         }
         drop(_guard);
@@ -200,7 +199,6 @@ impl SharprWindow {
             viewer.clear();
         }
         if let Some(strip) = self.imp().filmstrip.borrow().as_ref() {
-            strip.reset_selection_anchor();
             strip.refresh();
             strip.refresh_multi_selection_visuals();
         }

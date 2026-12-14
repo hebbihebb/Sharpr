@@ -217,12 +217,12 @@ impl SharprWindow {
         self.set_mode_header(None);
         if done.is_none() {
             let mut state = self.imp().state.borrow_mut();
-            state.selected_paths = survivors
-                .iter()
-                .filter(|path| state.library.index_of_path(path).is_some())
-                .cloned()
-                .collect();
-            state.selection_explicit = true;
+            let AppState {
+                ref library,
+                ref mut selection,
+                ..
+            } = *state;
+            selection.set_explicit_paths(library, survivors.iter().cloned());
         }
         if let Some(stack) = self.imp().content_stack.borrow().as_ref() {
             stack.set_transition_type(gtk4::StackTransitionType::SlideRight);
