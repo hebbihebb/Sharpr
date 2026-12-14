@@ -246,6 +246,13 @@ window.sharpr .sharpr-split-sidebar.sharpr-split-overlay {
   background-color: var(--sharpr-surface);
   box-shadow: inset -1px 0 var(--sharpr-hairline-strong), 6px 0 20px rgba(0, 0, 0, 0.55);
 }
+window.sharpr .sharpr-split-handle { background-color: transparent; }
+window.sharpr .sharpr-split-handle:hover {
+  background-image: linear-gradient(to right, transparent 2px, var(--sharpr-hairline-strong) 2px, var(--sharpr-hairline-strong) 4px, transparent 4px);
+}
+window.sharpr .sharpr-split-handle.dragging {
+  background-image: linear-gradient(to right, transparent 2px, var(--sharpr-accent) 2px, var(--sharpr-accent) 4px, transparent 4px);
+}
 
 /* Top bars & compact square window controls (D58) */
 window.sharpr headerbar.sharpr-top {
@@ -386,8 +393,19 @@ window.sharpr .sharpr-manual-table label { font-size: 12px; }
 /* Sidebar & Filmstrip */
 .collection-child-row { opacity: 0.94; }
 .collection-root-row { opacity: 1.0; }
-.collection-disclosure { min-width: 20px; min-height: 20px; padding: 0; }
-window.sharpr .sharpr-sidebar .navigation-sidebar > row { min-height: 24px; padding: 0 6px; }
+window.sharpr button.collection-disclosure {
+  min-width: 14px;
+  min-height: 18px;
+  padding: 0;
+  -gtk-icon-size: 12px;
+}
+window.sharpr .sharpr-tree-guide {
+  min-width: 1px;
+  background-color: var(--sharpr-hairline);
+  margin-top: 2px;
+  margin-bottom: 2px;
+}
+window.sharpr .sharpr-sidebar .navigation-sidebar > row { min-height: 24px; padding: 0 4px; }
 window.sharpr .sharpr-sidebar label { font-size: 13px; }
 window.sharpr .sharpr-section-heading { min-height: 20px; margin: 8px 6px 4px 12px; }
 window.sharpr .sharpr-section-heading label { font-size: 11px; font-weight: 600; letter-spacing: 0.06em; color: var(--sharpr-text-3); }
@@ -407,12 +425,38 @@ window.sharpr scrollbar.sharpr-fast-scroll.vertical slider { min-width: 10px; mi
 window.sharpr .sharpr-selection-strip { min-height: 26px; padding: 0 4px; box-shadow: inset 0 1px var(--sharpr-hairline); }
 window.sharpr .sharpr-selection-strip button { min-height: 22px; padding: 0 6px; }
 window.sharpr .sharpr-selection-count { font-size: 12px; padding: 0 4px; }
-window.sharpr .sharpr-row-table { min-height: 18px; min-width: 18px; padding: 0 2px; opacity: 0; }
+window.sharpr button.sharpr-row-table { min-height: 18px; min-width: 18px; padding: 0 2px; opacity: 0; }
 window.sharpr .navigation-sidebar > row:hover .sharpr-row-table,
 window.sharpr .navigation-sidebar > row:selected .sharpr-row-table,
 window.sharpr .sharpr-row-table:hover { opacity: 1; }
 
-/* Search chips, cues & Rename extension chip */
+/* Search chips, floating search overlay, active-filter pill & Rename extension chip */
+window.sharpr .sharpr-search-overlay {
+  background-color: var(--sharpr-surface);
+  color: var(--sharpr-text);
+  border-radius: var(--sharpr-radius);
+  box-shadow: inset 0 0 0 1px var(--sharpr-hairline-strong), 0 10px 28px rgba(0, 0, 0, 0.55);
+}
+window.sharpr .sharpr-search-overlay-row { padding: 8px; }
+window.sharpr .sharpr-search-overlay-row entry { min-height: 28px; }
+window.sharpr .sharpr-active-search-pill > button {
+  min-height: 24px;
+  padding: 0 8px;
+  font-family: var(--sharpr-mono);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--sharpr-text);
+  background-color: color-mix(in srgb, var(--sharpr-accent-bg) 18%, var(--sharpr-surface-2));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sharpr-accent) 55%, transparent);
+}
+window.sharpr .sharpr-active-search-pill > button:hover {
+  background-color: color-mix(in srgb, var(--sharpr-accent-bg) 28%, var(--sharpr-surface-2));
+}
+window.sharpr .sharpr-active-search-pill > button:last-child {
+  min-width: 22px;
+  padding: 0 4px;
+  -gtk-icon-size: 12px;
+}
 window.sharpr .sharpr-filter-chip > button {
   min-height: 22px;
   padding: 0 5px;
@@ -553,3 +597,9 @@ window.sharpr.sharpr-high-contrast .sharpr-row-table,
 window.sharpr.sharpr-high-contrast .sharpr-peek-hud.animated.idle { opacity: 1; transition: none; }
 window.sharpr.sharpr-high-contrast .filmstrip-search-cue.warning-cue,
 window.sharpr.sharpr-high-contrast .sharpr-outside-notice { box-shadow: inset 0 0 0 1px var(--sharpr-warning); }
+window.sharpr.sharpr-high-contrast .sharpr-search-overlay,
+window.sharpr.sharpr-high-contrast .sharpr-active-search-pill > button {
+  background-color: var(--sharpr-hc-bg);
+  color: var(--sharpr-hc-fg);
+  box-shadow: inset 0 0 0 1px var(--sharpr-hc-fg);
+}

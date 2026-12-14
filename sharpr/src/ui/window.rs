@@ -501,7 +501,12 @@ mod imp {
         pub filmstrip: RefCell<Option<FilmstripPane>>,
         pub inline_search_entry: RefCell<Option<gtk4::SearchEntry>>,
         pub pending_created_copy: RefCell<Option<PathBuf>>,
-        pub inline_search_revealer: RefCell<Option<gtk4::Revealer>>,
+        pub search_overlay: RefCell<Option<gtk4::Box>>,
+        pub search_button: RefCell<Option<gtk4::Button>>,
+        pub active_search_pill: RefCell<Option<gtk4::Box>>,
+        pub active_search_label: RefCell<Option<gtk4::Label>>,
+        pub search_restore_focus: RefCell<Option<glib::WeakRef<gtk4::Widget>>>,
+        pub outside_bar: RefCell<Option<gtk4::Revealer>>,
         pub search_whole_library: RefCell<Option<gtk4::CheckButton>>,
         pub search_chips: RefCell<Option<gtk4::FlowBox>>,
         pub search_suggestions: RefCell<Option<gtk4::FlowBox>>,
@@ -608,7 +613,12 @@ mod imp {
                 filmstrip: RefCell::new(None),
                 inline_search_entry: RefCell::new(None),
                 pending_created_copy: RefCell::new(None),
-                inline_search_revealer: RefCell::new(None),
+                search_overlay: RefCell::new(None),
+                search_button: RefCell::new(None),
+                active_search_pill: RefCell::new(None),
+                active_search_label: RefCell::new(None),
+                search_restore_focus: RefCell::new(None),
+                outside_bar: RefCell::new(None),
                 search_whole_library: RefCell::new(None),
                 search_chips: RefCell::new(None),
                 search_suggestions: RefCell::new(None),
@@ -1327,6 +1337,10 @@ impl SharprWindow {
             return true;
         }
         if self.browse_shortcut_allowed() {
+            if self.search_overlay_visible() && !self.browse_has_search() {
+                self.dismiss_search_overlay(true);
+                return true;
+            }
             if self.browse_has_search() {
                 self.close_browse_search();
                 return true;
@@ -1459,6 +1473,15 @@ impl SharprWindow {
             let mut st = state_close.borrow_mut();
             st.settings.window_width = w;
             st.settings.window_height = h;
+            if let Some(outer) = win.imp().presentation_outer_split.borrow().as_ref() {
+                let sw = outer.sidebar_width();
+                if sw > 0 {
+                    st.settings.sidebar_width = sw.clamp(
+                        crate::config::settings::SIDEBAR_WIDTH_MIN,
+                        crate::config::settings::SIDEBAR_WIDTH_MAX,
+                    );
+                }
+            }
             st.settings.save();
             drop(st);
             win.flush_table_layout();
@@ -1520,8 +1543,16 @@ impl SharprWindow {
         }
         let outer_split = SplitView::new();
         *self.imp().presentation_outer_split.borrow_mut() = Some(outer_split.clone());
-        outer_split.set_max_sidebar_width(280.0);
-        outer_split.set_min_sidebar_width(200.0);
+        outer_split.set_min_sidebar_width(crate::config::settings::SIDEBAR_WIDTH_MIN as f64);
+        outer_split.set_max_sidebar_width(crate::config::settings::SIDEBAR_WIDTH_MAX as f64);
+        outer_split.set_sidebar_width(state.borrow().settings.sidebar_width);
+        outer_split.set_resizable(true);
+        {
+            let state_resize = state.clone();
+            outer_split.connect_width_changed(move |width| {
+                state_resize.borrow_mut().settings.set_sidebar_width(width);
+            });
+        }
         outer_split.connect_collapsed_notify(|split| {
             if split.is_collapsed() {
                 split.set_show_sidebar(false);
@@ -2311,12 +2342,14 @@ impl SharprWindow {
             viewer_header,
             sidebar_toggle,
             ops_indicator,
-            preview_search_revealer,
+            search_button,
+            search_overlay,
             preview_search_entry,
         ) = self.build_viewer_header(&viewer_menu_btn);
 
         *self.imp().inline_search_entry.borrow_mut() = Some(preview_search_entry.clone());
-        *self.imp().inline_search_revealer.borrow_mut() = Some(preview_search_revealer.clone());
+        *self.imp().search_overlay.borrow_mut() = Some(search_overlay.clone());
+        *self.imp().search_button.borrow_mut() = Some(search_button.clone());
 
         *self.imp().presentation_inner_split.borrow_mut() = Some(inner_split.clone());
         *self.imp().presentation_header.borrow_mut() = Some(viewer_header.clone());
@@ -2380,7 +2413,12 @@ impl SharprWindow {
             });
             self.add_action(&add_chip);
         }
-        self.build_search_chip_bar(&viewer_toolbar, &viewer_header);
+        self.build_search_chip_bar(
+            &viewer_toolbar,
+            &viewer_header,
+            &search_button,
+            &search_overlay,
+        );
 
         use crate::ui::compare_page::ComparePage;
         let compare_page = ComparePage::new();
@@ -2477,14 +2515,44 @@ impl SharprWindow {
 
         content_stack.set_visible_child_name("welcome");
 
-        // The receipt line floats at the viewer's foot, over every page of
-        // the content stack (D58).
+        // The receipt line floats at the viewer's foot, and the on-demand
+        // search overlay floats near the top without shifting layout.
         let viewer_overlay = gtk4::Overlay::new();
         viewer_overlay.set_vexpand(true);
         viewer_overlay.set_child(Some(&content_stack));
         viewer_overlay.add_overlay(receipt_line.widget());
+        viewer_overlay.add_overlay(&search_overlay);
         viewer_toolbar.append(&viewer_overlay);
         inner_split.set_content(Some(&viewer_toolbar));
+
+        // Dismiss the floating search overlay when clicking outside it.
+        {
+            let click_away = gtk4::GestureClick::new();
+            click_away.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            let weak = self.downgrade();
+            let split_weak = outer_split.downgrade();
+            click_away.connect_pressed(move |_, _, x, y| {
+                let (Some(win), Some(split)) = (weak.upgrade(), split_weak.upgrade()) else {
+                    return;
+                };
+                if !win.search_overlay_visible() {
+                    return;
+                }
+                let picked = split.pick(x, y, gtk4::PickFlags::DEFAULT);
+                let in_overlay =
+                    picked.as_ref().is_some_and(|w| {
+                        win.imp().search_overlay.borrow().as_ref().is_some_and(|o| {
+                            w == o.upcast_ref::<gtk4::Widget>() || w.is_ancestor(o)
+                        }) || win.imp().search_button.borrow().as_ref().is_some_and(|b| {
+                            w == b.upcast_ref::<gtk4::Widget>() || w.is_ancestor(b)
+                        })
+                    });
+                if !in_overlay {
+                    win.dismiss_search_overlay(false);
+                }
+            });
+            outer_split.add_controller(click_away);
+        }
 
         // Outer split: explorer sidebar | inner_split.
         outer_split.set_sidebar(Some(&sidebar));
@@ -2512,11 +2580,6 @@ impl SharprWindow {
         // <= 1500 px collapses the Library sidebar; <= 800 px collapses the filmstrip.
         outer_split.set_collapse_threshold(1500);
         inner_split.set_collapse_threshold(800);
-
-        // Look prototype: a narrower sidebar leaves more room for the
-        // filmstrip and the viewer.
-        outer_split.set_min_sidebar_width(170.0);
-        outer_split.set_max_sidebar_width(210.0);
         // The window's content sits under one overlay: the in-window modal
         // sheet host covers it while a sheet is open (D58).
         let root_overlay = gtk4::Overlay::new();
@@ -2602,26 +2665,39 @@ impl SharprWindow {
             preview_search_entry.connect_activate(move |entry| {
                 if let Some(win) = weak.upgrade() {
                     win.take_completed_search_chips(entry, true);
+                    if win.search_overlay_visible() && win.browse_has_search() {
+                        win.dismiss_search_overlay(true);
+                    }
                 }
             });
             let weak = self.downgrade();
             preview_search_entry.connect_changed(move |entry| {
                 if let Some(win) = weak.upgrade() {
                     win.rebuild_search_suggestions(entry.text().as_str());
+                    win.sync_active_search_pill();
                 }
             });
             let weak = self.downgrade();
             let key = gtk4::EventControllerKey::new();
-            key.connect_key_pressed(move |_, key, _, _| {
-                if key != gtk4::gdk::Key::Escape {
+            key.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            key.connect_key_pressed(move |_, key, _, modifiers| {
+                let plain = !modifiers.intersects(
+                    gdk4::ModifierType::CONTROL_MASK
+                        | gdk4::ModifierType::ALT_MASK
+                        | gdk4::ModifierType::SHIFT_MASK,
+                );
+                if key != gtk4::gdk::Key::Escape || !plain {
                     return glib::Propagation::Proceed;
                 }
                 if let Some(win) = weak.upgrade() {
-                    win.close_browse_search();
+                    if win.search_overlay_visible() {
+                        win.dismiss_search_overlay(true);
+                        return glib::Propagation::Stop;
+                    }
                 }
-                glib::Propagation::Stop
+                glib::Propagation::Proceed
             });
-            preview_search_entry.add_controller(key);
+            search_overlay.add_controller(key);
         }
 
         {
@@ -2660,15 +2736,17 @@ impl SharprWindow {
                 let Some(win) = window_weak.upgrade() else {
                     return glib::Propagation::Proceed;
                 };
-                let Some(revealer) = win.imp().inline_search_revealer.borrow().clone() else {
-                    return glib::Propagation::Proceed;
-                };
                 let Some(entry) = win.imp().inline_search_entry.borrow().clone() else {
                     return glib::Propagation::Proceed;
                 };
                 content_stack_c.set_visible_child_name("viewer");
-                if !revealer.reveals_child() {
-                    revealer.set_reveal_child(true);
+                if ch == '/' {
+                    win.show_inline_search();
+                    return glib::Propagation::Stop;
+                }
+                let was_open = win.search_overlay_visible();
+                win.show_inline_search();
+                if !was_open && !win.browse_has_search() {
                     win.imp().inline_search_suppressed.set(true);
                     entry.set_text("");
                     win.imp().inline_search_suppressed.set(false);
@@ -2676,7 +2754,6 @@ impl SharprWindow {
                 let mut text = entry.text().to_string();
                 text.push(ch);
                 entry.set_text(&text);
-                entry.set_can_focus(true);
                 entry.grab_focus();
                 entry.set_position(-1);
                 glib::Propagation::Stop
@@ -3244,21 +3321,76 @@ impl SharprWindow {
         true
     }
 
+    pub(super) fn search_overlay_visible(&self) -> bool {
+        self.imp()
+            .search_overlay
+            .borrow()
+            .as_ref()
+            .is_some_and(|o| o.is_visible())
+    }
+
+    pub(super) fn search_overlay_has_focus(&self) -> bool {
+        let Some(focus) = gtk4::prelude::GtkWindowExt::focus(self) else {
+            return false;
+        };
+        self.imp()
+            .search_overlay
+            .borrow()
+            .as_ref()
+            .is_some_and(|o| {
+                o.is_visible() && (focus == *o.upcast_ref::<gtk4::Widget>() || focus.is_ancestor(o))
+            })
+    }
+
     fn show_inline_search(&self) {
         if file_actions_blocked(self.upcast_ref()) {
             return;
+        }
+        if !self.search_overlay_visible() {
+            let prior = gtk4::prelude::GtkWindowExt::focus(self).filter(|w| {
+                !self
+                    .imp()
+                    .search_overlay
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|o| w == o.upcast_ref::<gtk4::Widget>() || w.is_ancestor(o))
+            });
+            *self.imp().search_restore_focus.borrow_mut() = prior.map(|w| w.downgrade());
         }
         // Pre-warm the visual search query server while the user types.
         if let Some(searcher) = self.imp().visual_searcher.borrow().as_ref() {
             searcher.warm_up();
         }
-        if let Some(revealer) = self.imp().inline_search_revealer.borrow().as_ref() {
-            revealer.set_reveal_child(true);
+        if let Some(overlay) = self.imp().search_overlay.borrow().as_ref() {
+            overlay.set_visible(true);
         }
+        self.sync_active_search_pill();
         if let Some(entry) = self.imp().inline_search_entry.borrow().as_ref() {
             entry.set_can_focus(true);
             entry.grab_focus();
             entry.set_position(-1);
+        }
+    }
+
+    /// Hides the floating search overlay without clearing an active filter.
+    /// Any active query remains visible as the compact headerbar filter pill.
+    pub(super) fn dismiss_search_overlay(&self, restore_focus: bool) {
+        if let Some(overlay) = self.imp().search_overlay.borrow().as_ref() {
+            overlay.set_visible(false);
+        }
+        self.sync_active_search_pill();
+        let prior = self.imp().search_restore_focus.borrow_mut().take();
+        if restore_focus {
+            if let Some(widget) = prior
+                .and_then(|w| w.upgrade())
+                .filter(|w| w.is_mapped() && w.is_visible() && w.is_sensitive() && w.can_focus())
+            {
+                widget.grab_focus();
+                return;
+            }
+            if let Some(filmstrip) = self.imp().filmstrip.borrow().as_ref() {
+                filmstrip.imp().list_view.grab_focus();
+            }
         }
     }
 
@@ -3267,6 +3399,7 @@ impl SharprWindow {
         self.clear_inline_search(true);
         *self.imp().browse_snapshot.borrow_mut() = snapshot;
         self.restore_browse_view();
+        self.sync_active_search_pill();
     }
 
     fn clear_inline_search(&self, hide: bool) {
@@ -3291,17 +3424,15 @@ impl SharprWindow {
         self.imp().inline_search_suppressed.set(false);
         self.update_search_placeholder();
         if hide {
-            if let Some(revealer) = self.imp().inline_search_revealer.borrow().as_ref() {
-                revealer.set_reveal_child(false);
+            if let Some(overlay) = self.imp().search_overlay.borrow().as_ref() {
+                overlay.set_visible(false);
             }
-            // The box stays on screen but gives the keys back to the filmstrip.
-            if let Some(entry) = self.imp().inline_search_entry.borrow().as_ref() {
-                entry.set_can_focus(false);
-            }
+            self.imp().search_restore_focus.borrow_mut().take();
             if let Some(filmstrip) = self.imp().filmstrip.borrow().as_ref() {
                 filmstrip.imp().list_view.grab_focus();
             }
         }
+        self.sync_active_search_pill();
     }
 
     /// Drain thumbnail results from the worker pool on the GLib main context.
@@ -3701,8 +3832,8 @@ impl SharprWindow {
         self.add_action(&pref_action);
     }
 
-    /// Build the viewer header bar.
-    /// Returns `(header, sidebar_toggle, ops_indicator, preview_search_revealer, preview_search_entry)`.
+    /// Build the viewer header bar and the on-demand floating search overlay.
+    /// Returns `(header, sidebar_toggle, ops_indicator, search_button, search_overlay, preview_search_entry)`.
     fn build_viewer_header(
         &self,
         menu_btn: &gtk4::MenuButton,
@@ -3710,47 +3841,121 @@ impl SharprWindow {
         gtk4::HeaderBar,
         gtk4::ToggleButton,
         OpsIndicator,
-        gtk4::Revealer,    // preview_search_revealer
+        gtk4::Button,      // search_button
+        gtk4::Box,         // search_overlay
         gtk4::SearchEntry, // preview_search_entry
     ) {
         let header = gtk4::HeaderBar::new();
 
         let sidebar_toggle = gtk4::ToggleButton::new();
         sidebar_toggle.set_icon_name("sidebar-show-symbolic");
-        sidebar_toggle.set_tooltip_text(Some("Toggle Library"));
+        sidebar_toggle.set_tooltip_text(Some("Toggle Library (F9)"));
         sidebar_toggle.add_css_class("flat");
         header.pack_start(&sidebar_toggle);
-        // Look prototype: search always in the middle of the viewer's bar.
         header.add_css_class("sharpr-top");
+
+        // Headerbar center stays uncluttered when unfiltered; while a filter is
+        // active and the floating search overlay is hidden, a compact pill shows
+        // the active query and offers 1-click reopen or clear.
+        let center_slot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        center_slot.set_halign(gtk4::Align::Center);
+        center_slot.set_valign(gtk4::Align::Center);
+
+        let active_pill = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        active_pill.set_widget_name("active-search-pill");
+        active_pill.add_css_class("linked");
+        active_pill.add_css_class("sharpr-active-search-pill");
+        active_pill.set_visible(false);
+
+        let pill_edit_content = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let pill_icon = gtk4::Image::from_icon_name("system-search-symbolic");
+        pill_icon.set_pixel_size(14);
+        let pill_label = gtk4::Label::new(None);
+        pill_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        pill_label.set_max_width_chars(34);
+        pill_edit_content.append(&pill_icon);
+        pill_edit_content.append(&pill_label);
+
+        let pill_edit = gtk4::Button::new();
+        pill_edit.set_child(Some(&pill_edit_content));
+        pill_edit.set_tooltip_text(Some("Edit active search (Ctrl+F)"));
+        {
+            let weak = self.downgrade();
+            pill_edit.connect_clicked(move |_| {
+                if let Some(win) = weak.upgrade() {
+                    win.show_inline_search();
+                }
+            });
+        }
+
+        let pill_clear = gtk4::Button::from_icon_name("window-close-symbolic");
+        pill_clear.set_tooltip_text(Some("Clear search (Esc)"));
+        pill_clear.update_property(&[gtk4::accessible::Property::Label("Clear active search")]);
+        {
+            let weak = self.downgrade();
+            pill_clear.connect_clicked(move |_| {
+                if let Some(win) = weak.upgrade() {
+                    win.close_browse_search();
+                }
+            });
+        }
+
+        active_pill.append(&pill_edit);
+        active_pill.append(&pill_clear);
+        center_slot.append(&active_pill);
+        header.set_title_widget(Some(&center_slot));
+
+        *self.imp().active_search_pill.borrow_mut() = Some(active_pill);
+        *self.imp().active_search_label.borrow_mut() = Some(pill_label);
+
+        // Compact headerbar search trigger beside ops & primary menu.
+        let search_button = gtk4::Button::from_icon_name("system-search-symbolic");
+        search_button.set_widget_name("header-search-button");
+        search_button.add_css_class("flat");
+        search_button.set_tooltip_text(Some("Search (Ctrl+F or /)"));
+        search_button.update_property(&[gtk4::accessible::Property::Label("Search")]);
+        {
+            let weak = self.downgrade();
+            search_button.connect_clicked(move |_| {
+                if let Some(win) = weak.upgrade() {
+                    if win.search_overlay_visible() {
+                        win.dismiss_search_overlay(true);
+                    } else {
+                        win.show_inline_search();
+                    }
+                }
+            });
+        }
+
+        header.pack_end(menu_btn);
+
+        let ops_indicator = OpsIndicator::new();
+        header.pack_end(&ops_indicator);
+        header.pack_end(&search_button);
+
+        // On-demand floating search overlay (hidden until Ctrl+F, /, button,
+        // or type-anywhere).
+        let search_overlay = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        search_overlay.set_widget_name("floating-search-overlay");
+        search_overlay.add_css_class("sharpr-search-overlay");
+        search_overlay.set_halign(gtk4::Align::Center);
+        search_overlay.set_valign(gtk4::Align::Start);
+        search_overlay.set_margin_top(10);
+        search_overlay.set_margin_start(12);
+        search_overlay.set_margin_end(12);
+        search_overlay.set_visible(false);
+
+        let search_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        search_row.add_css_class("sharpr-search-overlay-row");
 
         let preview_search_entry = gtk4::SearchEntry::new();
         preview_search_entry
             .set_placeholder_text(Some(&search_controller::search_placeholder(None)));
-        preview_search_entry.set_width_request(360);
-        // Always visible, so it must not take the window's first focus:
-        // focusable only once search is wanted (a click, Ctrl+F, typing).
-        preview_search_entry.set_can_focus(false);
-        {
-            let click = gtk4::GestureClick::new();
-            click.set_propagation_phase(gtk4::PropagationPhase::Capture);
-            let entry = preview_search_entry.downgrade();
-            click.connect_pressed(move |_, _, _, _| {
-                if let Some(entry) = entry.upgrade() {
-                    entry.set_can_focus(true);
-                    entry.grab_focus();
-                }
-            });
-            preview_search_entry.add_controller(click);
-        }
+        preview_search_entry.set_width_request(300);
+        preview_search_entry.set_hexpand(true);
 
-        let preview_search_revealer = gtk4::Revealer::new();
-        preview_search_revealer.set_transition_type(gtk4::RevealerTransitionType::SlideRight);
-        let search_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let title_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        title_row.append(&preview_search_entry);
-        title_row.append(&preview_search_revealer);
-        header.set_title_widget(Some(&title_row));
         let all_library = gtk4::CheckButton::with_label("Whole library");
+        all_library.set_valign(gtk4::Align::Center);
         *self.imp().search_whole_library.borrow_mut() = Some(all_library.clone());
         let weak = self.downgrade();
         all_library.connect_toggled(move |button| {
@@ -3770,20 +3975,32 @@ impl SharprWindow {
                 win.run_scoped_search(query);
             }
         });
+
+        let hide_btn = gtk4::Button::from_icon_name("window-close-symbolic");
+        hide_btn.add_css_class("flat");
+        hide_btn.set_valign(gtk4::Align::Center);
+        hide_btn.set_tooltip_text(Some("Hide search (Esc)"));
+        hide_btn.update_property(&[gtk4::accessible::Property::Label("Hide search")]);
+        {
+            let weak = self.downgrade();
+            hide_btn.connect_clicked(move |_| {
+                if let Some(win) = weak.upgrade() {
+                    win.dismiss_search_overlay(true);
+                }
+            });
+        }
+
+        search_row.append(&preview_search_entry);
         search_row.append(&all_library);
-        preview_search_revealer.set_child(Some(&search_row));
-        preview_search_revealer.set_reveal_child(false);
-
-        header.pack_end(menu_btn);
-
-        let ops_indicator = OpsIndicator::new();
-        header.pack_end(&ops_indicator);
+        search_row.append(&hide_btn);
+        search_overlay.append(&search_row);
 
         (
             header,
             sidebar_toggle,
             ops_indicator,
-            preview_search_revealer,
+            search_button,
+            search_overlay,
             preview_search_entry,
         )
     }

@@ -157,8 +157,8 @@ impl SharprWindow {
             }
             self.imp().inline_search_suppressed.set(false);
         }
-        if let Some(revealer) = self.imp().inline_search_revealer.borrow().as_ref() {
-            revealer.set_reveal_child(true);
+        if let Some(overlay) = self.imp().search_overlay.borrow().as_ref() {
+            overlay.set_visible(true);
         }
         self.imp().inline_search_suppressed.set(true);
         if let Some(entry) = self.imp().inline_search_entry.borrow().as_ref() {
@@ -166,6 +166,7 @@ impl SharprWindow {
         }
         self.imp().inline_search_suppressed.set(false);
         self.rebuild_search_chips();
+        self.sync_active_search_pill();
         self.run_scoped_search(String::new());
     }
 

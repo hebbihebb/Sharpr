@@ -25,11 +25,21 @@ pub(super) struct ModeHeader {
     start: gtk4::Box,
     end: gtk4::Box,
     browse: gtk4::Widget,
+    search_button: gtk4::Button,
+    search_overlay: gtk4::Box,
+    overlay_was_open: Cell<bool>,
     chips: gtk4::Revealer,
+    outside_bar: gtk4::Revealer,
 }
 
 impl ModeHeader {
-    pub fn new(header: &gtk4::HeaderBar, chips: &gtk4::Revealer) -> Self {
+    pub fn new(
+        header: &gtk4::HeaderBar,
+        search_button: &gtk4::Button,
+        search_overlay: &gtk4::Box,
+        chips: &gtk4::Revealer,
+        outside_bar: &gtk4::Revealer,
+    ) -> Self {
         let browse = header.title_widget().expect("browse header content");
         let start = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         let end = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
@@ -42,26 +52,40 @@ impl ModeHeader {
             start,
             end,
             browse,
+            search_button: search_button.clone(),
+            search_overlay: search_overlay.clone(),
+            overlay_was_open: Cell::new(false),
             chips: chips.clone(),
+            outside_bar: outside_bar.clone(),
         }
     }
 
     fn set(&self, content: Option<&ModeControls>) {
+        let was_active = self.active();
         for slot in [&self.start, &self.end] {
             if let Some(old) = slot.first_child() {
                 slot.remove(&old);
             }
         }
         if let Some(content) = content {
+            if !was_active {
+                self.overlay_was_open.set(self.search_overlay.is_visible());
+            }
             self.start.append(&content.start);
             self.end.append(&content.end);
             self.header.set_title_widget(Some(&content.center));
+            self.search_overlay.set_visible(false);
         } else {
             self.header.set_title_widget(Some(&self.browse));
+            if was_active && self.overlay_was_open.take() {
+                self.search_overlay.set_visible(true);
+            }
         }
         self.start.set_visible(content.is_some());
         self.end.set_visible(content.is_some());
+        self.search_button.set_visible(content.is_none());
         self.chips.set_visible(content.is_none());
+        self.outside_bar.set_visible(content.is_none());
         // A mode owns the bar: its hairline turns to the accent (D58).
         if content.is_some() {
             self.header.add_css_class("sharpr-mode-active");
@@ -121,6 +145,7 @@ impl SharprWindow {
         if let Some(header) = self.imp().presentation_header.borrow().as_ref() {
             header.set_visible(content.is_some() || !self.imp().presentation_mode.get());
         }
+        self.sync_active_search_pill();
         self.queue_browse_entries();
     }
 

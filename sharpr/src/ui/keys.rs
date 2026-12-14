@@ -162,7 +162,7 @@ pub static KEYS: &[Key] = &[
         "<Control>f",
         Modes,
         "Search: describe images, or filters such as 4k png 16:9",
-        "typing anywhere starts a search too"
+        "press / or start typing anywhere to open the search overlay"
     ),
     key!(
         "view.sidebar",

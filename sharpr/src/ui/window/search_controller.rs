@@ -769,8 +769,57 @@ impl SharprWindow {
             .as_ref()
             .is_some_and(|status| status.bar.is_visible());
         if let Some(bar) = self.imp().search_chip_bar.borrow().as_ref() {
-            let has_notice = self.outside_notice_visible();
-            bar.set_reveal_child(has_chips || has_suggestions || has_status || has_notice);
+            bar.set_reveal_child(has_chips || has_suggestions || has_status);
+        }
+        if let Some(outside) = self.imp().outside_bar.borrow().as_ref() {
+            outside.set_reveal_child(self.outside_notice_visible());
+        }
+        self.sync_active_search_pill();
+    }
+
+    /// Compact summary of the active search/filter for the headerbar pill
+    /// shown while the floating search overlay is dismissed.
+    pub(super) fn active_search_summary(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        {
+            let options = self.imp().browse_options.borrow();
+            if let Some((target, level)) = &options.similar {
+                let kind = level.label().to_lowercase();
+                if target.single_path().is_some() {
+                    parts.push(format!("similar ({kind}): {}", target.label));
+                } else {
+                    parts.push(format!("like {} ({kind})", target.label));
+                }
+            }
+            if let Some(entry) = self.imp().inline_search_entry.borrow().as_ref() {
+                let text = entry.text();
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    parts.push(trimmed.to_string());
+                }
+            }
+            for chip in &options.chips.chips {
+                parts.push(chip.label().to_lowercase());
+            }
+            if options.whole_library {
+                parts.push("whole library".to_string());
+            }
+        }
+        parts.join(" · ")
+    }
+
+    /// Shows the compact headerbar filter pill whenever a query/filter is
+    /// active and the floating search overlay is hidden.
+    pub(super) fn sync_active_search_pill(&self) {
+        let summary = self.active_search_summary();
+        let show = !summary.is_empty() && !self.search_overlay_visible();
+        if let Some(label) = self.imp().active_search_label.borrow().as_ref() {
+            if label.text().as_str() != summary {
+                label.set_text(&summary);
+            }
+        }
+        if let Some(pill) = self.imp().active_search_pill.borrow().as_ref() {
+            pill.set_visible(show);
         }
     }
 
@@ -1110,6 +1159,7 @@ impl SharprWindow {
             .browse_generation
             .store(generation, std::sync::atomic::Ordering::Relaxed);
         let options = self.imp().browse_options.borrow().clone();
+        self.sync_active_search_pill();
         if query.trim().is_empty() && !options.has_filters() && !sort_only {
             self.set_search_cues(Default::default());
             self.show_search_status(None);
@@ -2213,25 +2263,27 @@ fn match_candidates(candidates: &[PathBuf], query: &str) -> Vec<PathBuf> {
 }
 
 impl SharprWindow {
-    /// Builds the bar under the viewer header that holds the search chips,
-    /// the word suggestions and the visual-search status, and hands it to
-    /// the mode header. Called once from `setup`.
+    /// Builds the chip/suggestion/status area inside the floating search
+    /// overlay, places the moved-edit notice under the viewer header, and
+    /// hands them to the mode header. Called once from `setup`.
     pub(super) fn build_search_chip_bar(
         &self,
         viewer_toolbar: &gtk4::Box,
         viewer_header: &gtk4::HeaderBar,
+        search_button: &gtk4::Button,
+        search_overlay: &gtk4::Box,
     ) {
-        // Typed filter chips sit in their own bar under the header and wrap,
-        // so they never widen the window past its minimum size.
+        // Typed filter chips wrap inside the floating search overlay so they
+        // never widen the window past its minimum size.
         let search_chips = gtk4::FlowBox::new();
         search_chips.set_selection_mode(gtk4::SelectionMode::None);
         search_chips.set_halign(gtk4::Align::Start);
         search_chips.set_max_children_per_line(32);
         search_chips.set_column_spacing(6);
         search_chips.set_row_spacing(6);
-        search_chips.set_margin_start(12);
-        search_chips.set_margin_end(12);
-        search_chips.set_margin_top(6);
+        search_chips.set_margin_start(10);
+        search_chips.set_margin_end(10);
+        search_chips.set_margin_top(2);
         search_chips.set_margin_bottom(6);
         // Filter words that complete what is being typed (decision D16).
         let search_suggestions = gtk4::FlowBox::new();
@@ -2239,20 +2291,23 @@ impl SharprWindow {
         search_suggestions.set_halign(gtk4::Align::Start);
         search_suggestions.set_max_children_per_line(32);
         search_suggestions.set_column_spacing(4);
-        search_suggestions.set_margin_start(12);
-        search_suggestions.set_margin_end(12);
+        search_suggestions.set_margin_start(10);
+        search_suggestions.set_margin_end(10);
         search_suggestions.set_margin_bottom(6);
         search_suggestions.set_visible(false);
         // How much of the scope visual search covered and how well it matched
         // (principle 5), with more results on request.
         let search_status = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        search_status.set_margin_start(12);
-        search_status.set_margin_end(12);
-        search_status.set_margin_bottom(6);
+        search_status.set_margin_start(10);
+        search_status.set_margin_end(10);
+        search_status.set_margin_bottom(8);
         search_status.set_visible(false);
         let search_status_label = gtk4::Label::new(None);
         search_status_label.add_css_class("dim-label");
         search_status_label.set_wrap(true);
+        search_status_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        search_status_label.set_width_chars(1);
+        search_status_label.set_max_width_chars(62);
         search_status_label.set_xalign(0.0);
         search_status_label.set_hexpand(true);
         let search_more = gtk4::Button::with_label("Show More");
@@ -2292,7 +2347,6 @@ impl SharprWindow {
         chip_bar.append(&search_chips);
         chip_bar.append(&search_suggestions);
         chip_bar.append(&search_status);
-        chip_bar.append(&self.build_outside_notice());
         *self.imp().search_status.borrow_mut() = Some(SearchStatus {
             bar: search_status,
             label: search_status_label,
@@ -2303,12 +2357,22 @@ impl SharprWindow {
         let search_chips_revealer = gtk4::Revealer::new();
         search_chips_revealer.set_transition_type(gtk4::RevealerTransitionType::SlideDown);
         search_chips_revealer.set_child(Some(&chip_bar));
-        viewer_toolbar.append(&search_chips_revealer);
+        search_overlay.append(&search_chips_revealer);
+
+        let outside_bar = gtk4::Revealer::new();
+        outside_bar.set_transition_type(gtk4::RevealerTransitionType::SlideDown);
+        outside_bar.set_child(Some(&self.build_outside_notice()));
+        viewer_toolbar.append(&outside_bar);
+
         *self.imp().search_chips.borrow_mut() = Some(search_chips);
         *self.imp().search_suggestions.borrow_mut() = Some(search_suggestions);
+        *self.imp().outside_bar.borrow_mut() = Some(outside_bar.clone());
         *self.imp().mode_header.borrow_mut() = Some(mode_header::ModeHeader::new(
             viewer_header,
+            search_button,
+            search_overlay,
             &search_chips_revealer,
+            &outside_bar,
         ));
         *self.imp().search_chip_bar.borrow_mut() = Some(search_chips_revealer);
     }
