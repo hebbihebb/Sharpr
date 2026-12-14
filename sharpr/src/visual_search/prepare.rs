@@ -317,19 +317,6 @@ fn decode_jpeg_reduced(path: &Path) -> Option<DynamicImage> {
         .map(DynamicImage::ImageRgb8)
 }
 
-/// Writes a `width`×`height` image of one colour in `mime`, with glycin.
-#[cfg(test)]
-pub(crate) fn encode_with_glycin(
-    mime: &'static str,
-    path: &Path,
-    (width, height): (u32, u32),
-    rgb: [u8; 3],
-) {
-    let image = image::RgbImage::from_pixel(width, height, image::Rgb(rgb));
-    let bytes = encode_heif(mime, &DynamicImage::ImageRgb8(image)).unwrap();
-    std::fs::write(path, bytes).unwrap();
-}
-
 /// Whether an `encode_heif` error is libheif saying it has no encoder for the
 /// format, as on Ubuntu without `libheif-plugin-x265` for HEIC.
 #[cfg(test)]

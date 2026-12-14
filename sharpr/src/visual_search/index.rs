@@ -1047,12 +1047,7 @@ mod tests {
         std::fs::write(root.join("broken.jpg"), b"not an image").unwrap();
         // Work Order item 22: AVIF and HEIC index through glycin.
         for (mime, name) in [("image/avif", "green.avif"), ("image/heif", "green.heic")] {
-            super::super::prepare::encode_with_glycin(
-                mime,
-                &root.join(name),
-                (64, 48),
-                [30, 200, 30],
-            );
+            super::super::prepare::write_green_heif(mime, &root.join(name));
         }
         let index = Arc::new(LibraryIndex::open_in_memory().unwrap());
         fingerprint(&index, &root, &[]);
