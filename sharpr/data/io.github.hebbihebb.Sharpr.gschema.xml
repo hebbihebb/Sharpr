@@ -207,6 +207,11 @@
       <default>900</default>
       <summary>Window height</summary>
     </key>
+    <key name="sidebar-width" type="i">
+      <default>230</default>
+      <summary>Library sidebar width</summary>
+      <description>User-selected width of the left Library sidebar in logical pixels.</description>
+    </key>
     <key name="pipeline-history-cap" type="i">
       <default>500</default>
       <summary>Pipeline history cap</summary>

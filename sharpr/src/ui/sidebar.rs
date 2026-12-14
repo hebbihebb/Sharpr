@@ -258,10 +258,6 @@ impl SidebarPane {
             }
         });
 
-        let scroll = gtk4::ScrolledWindow::new();
-        scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
-        scroll.set_propagate_natural_height(true);
-        scroll.set_child(Some(&imp.list_box));
         let active_library_label = imp.active_library_label.clone();
         active_library_label.set_text("Folders");
         let folders_heading = section_heading(&active_library_label, None);
@@ -311,14 +307,19 @@ impl SidebarPane {
 
         let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         vbox.append(&folders_heading);
-        vbox.append(&scroll);
+        vbox.append(&imp.list_box);
         imp.bucket_box.append(&collections_header);
         imp.bucket_box.append(&imp.collection_list);
         vbox.append(&imp.workbench_box);
         vbox.append(&imp.bucket_box);
 
-        vbox.set_vexpand(true);
-        imp.toolbar_view.append(&vbox);
+        let unified_scroll = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .vscrollbar_policy(gtk4::PolicyType::Automatic)
+            .vexpand(true)
+            .child(&vbox)
+            .build();
+        imp.toolbar_view.append(&unified_scroll);
         imp.toolbar_view.set_parent(self);
     }
 
@@ -1660,8 +1661,11 @@ mod folder_row_imp {
     pub struct FolderRow {
         pub path: RefCell<PathBuf>,
         pub ignored: Cell<bool>,
+        pub depth: Cell<u32>,
         pub has_children: Cell<bool>,
         pub disclosure_button: RefCell<Option<gtk4::Button>>,
+        pub content_box: RefCell<Option<gtk4::Box>>,
+        pub tree_guide: RefCell<Option<gtk4::Box>>,
     }
 
     #[glib::object_subclass]
@@ -1693,10 +1697,12 @@ impl FolderRow {
     ) -> Self {
         let row: Self = glib::Object::new();
         *row.imp().path.borrow_mut() = path;
+        row.imp().depth.set(depth);
         row.imp().has_children.set(has_children);
 
         let icon_name = folder_icon_name(&row.path());
         let icon = gtk4::Image::from_icon_name(icon_name);
+        icon.set_pixel_size(14);
         if let Some(color) = color {
             apply_icon_color(&icon, color);
         }
@@ -1706,22 +1712,45 @@ impl FolderRow {
         disclosure.set_icon_name(folder_disclosure_icon_name(is_collapsed));
         disclosure.set_sensitive(has_children);
         disclosure.set_opacity(if has_children { 1.0 } else { 0.0 });
+        // Root rows keep the 14 px disclosure rail so top-level icons align;
+        // leaf children collapse it to 0 px and sit beside a 1 px tree guide.
+        disclosure.set_visible(depth == 0 || has_children);
         disclosure.set_tooltip_text(Some("Expand or collapse"));
         *row.imp().disclosure_button.borrow_mut() = Some(disclosure.clone());
         let name_label = gtk4::Label::new(Some(label));
         name_label.set_halign(gtk4::Align::Start);
+        name_label.set_xalign(0.0);
         name_label.set_hexpand(true);
+        name_label.set_width_chars(1);
         name_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
-        let hbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        hbox.set_margin_start(8 + (depth as i32 * 18));
-        hbox.set_margin_end(8);
-        hbox.set_margin_top(3);
-        hbox.set_margin_bottom(3);
-        hbox.append(&disclosure);
+        let hbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
+        hbox.set_margin_end(6);
+        hbox.set_margin_top(2);
+        hbox.set_margin_bottom(2);
+        if depth == 0 {
+            hbox.set_margin_start(2);
+            hbox.append(&disclosure);
+        } else {
+            let guide = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+            guide.add_css_class("sharpr-tree-guide");
+            guide.set_vexpand(true);
+            guide.set_margin_end(14);
+            guide.set_visible(!has_children);
+            hbox.set_margin_start(if has_children {
+                10 + ((depth - 1) as i32 * 8)
+            } else {
+                9 + ((depth - 1) as i32 * 8)
+            });
+            hbox.append(&guide);
+            hbox.append(&disclosure);
+            *row.imp().tree_guide.borrow_mut() = Some(guide);
+        }
+        *row.imp().content_box.borrow_mut() = Some(hbox.clone());
         hbox.append(&icon);
         hbox.append(&name_label);
 
+        row.set_tooltip_text(Some(label));
         row.set_child(Some(&hbox));
         row
     }
@@ -1748,10 +1777,24 @@ impl FolderRow {
         if self.imp().has_children.replace(has_children) == has_children {
             return;
         }
+        let depth = self.imp().depth.get();
         if let Some(disclosure) = self.disclosure_button() {
             disclosure.set_icon_name(folder_disclosure_icon_name(is_collapsed));
             disclosure.set_sensitive(has_children);
             disclosure.set_opacity(if has_children { 1.0 } else { 0.0 });
+            disclosure.set_visible(depth == 0 || has_children);
+        }
+        if depth > 0 {
+            if let Some(guide) = self.imp().tree_guide.borrow().as_ref() {
+                guide.set_visible(!has_children);
+            }
+            if let Some(hbox) = self.imp().content_box.borrow().as_ref() {
+                hbox.set_margin_start(if has_children {
+                    10 + ((depth - 1) as i32 * 8)
+                } else {
+                    9 + ((depth - 1) as i32 * 8)
+                });
+            }
         }
     }
 
@@ -1849,13 +1892,14 @@ impl CollectionRow {
         });
         disclosure.set_sensitive(has_children);
         disclosure.set_opacity(if has_children { 1.0 } else { 0.0 });
+        disclosure.set_visible(depth == 0 || has_children);
         disclosure.set_tooltip_text(Some("Expand or collapse"));
         *row.imp().disclosure_button.borrow_mut() = Some(disclosure.clone());
 
         // Keep collections on the same symbolic icon coloring path as folders.
         // The previous background-painted badge could regress into a broken icon.
         let badge = gtk4::Image::from_icon_name("sharpr-bucket-symbolic");
-        badge.set_pixel_size(15);
+        badge.set_pixel_size(14);
         badge.set_halign(gtk4::Align::Center);
         badge.set_valign(gtk4::Align::Center);
         apply_icon_color(&badge, effective_color);
@@ -1863,25 +1907,43 @@ impl CollectionRow {
 
         let name_label = gtk4::Label::new(Some(&collection.name));
         name_label.set_halign(gtk4::Align::Start);
+        name_label.set_xalign(0.0);
         name_label.set_hexpand(true);
+        name_label.set_width_chars(1);
         name_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
         let mut count_buf = itoa::Buffer::new();
         let count_label = gtk4::Label::new(Some(count_buf.format(collection.item_count)));
         count_label.add_css_class("dim-label");
         count_label.add_css_class("caption");
+        count_label.set_margin_start(4);
         count_label.set_tooltip_text(Some(&format!(
             "{} image{}",
             collection.item_count,
             if collection.item_count == 1 { "" } else { "s" }
         )));
 
-        let hbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        hbox.set_margin_start(8 + (depth as i32 * 18));
-        hbox.set_margin_end(8);
-        hbox.set_margin_top(3);
-        hbox.set_margin_bottom(3);
-        hbox.append(&disclosure);
+        let hbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
+        hbox.set_margin_end(6);
+        hbox.set_margin_top(2);
+        hbox.set_margin_bottom(2);
+        if depth == 0 {
+            hbox.set_margin_start(2);
+            hbox.append(&disclosure);
+        } else {
+            let guide = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+            guide.add_css_class("sharpr-tree-guide");
+            guide.set_vexpand(true);
+            guide.set_margin_end(14);
+            guide.set_visible(!has_children);
+            hbox.set_margin_start(if has_children {
+                10 + ((depth - 1) as i32 * 8)
+            } else {
+                9 + ((depth - 1) as i32 * 8)
+            });
+            hbox.append(&guide);
+            hbox.append(&disclosure);
+        }
         hbox.append(&badge);
         hbox.append(&name_label);
         hbox.append(&count_label);
@@ -1891,6 +1953,7 @@ impl CollectionRow {
             row.add_css_class("collection-root-row");
         }
 
+        row.set_tooltip_text(Some(&collection.name));
         row.set_child(Some(&hbox));
         row
     }

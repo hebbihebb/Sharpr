@@ -56,6 +56,10 @@ impl LibraryConfig {
     }
 }
 
+pub const SIDEBAR_WIDTH_MIN: i32 = 180;
+pub const SIDEBAR_WIDTH_MAX: i32 = 420;
+pub const SIDEBAR_WIDTH_DEFAULT: i32 = 230;
+
 /// Application settings persisted via `gio::Settings`.
 #[derive(Clone)]
 pub struct AppSettings {
@@ -71,6 +75,8 @@ pub struct AppSettings {
     pub window_width: i32,
     /// Restored main window height in logical pixels.
     pub window_height: i32,
+    /// Restored left Library sidebar width in logical pixels.
+    pub sidebar_width: i32,
     /// Legacy single-library root kept for migration compatibility.
     pub library_root: Option<PathBuf>,
     /// Persisted library definitions.
@@ -118,6 +124,7 @@ impl std::fmt::Debug for AppSettings {
             .field("edit_buckets", &self.edit_buckets)
             .field("window_width", &self.window_width)
             .field("window_height", &self.window_height)
+            .field("sidebar_width", &self.sidebar_width)
             .field("library_root", &self.library_root)
             .field("libraries", &self.libraries)
             .field("active_library_id", &self.active_library_id)
@@ -139,6 +146,7 @@ impl Default for AppSettings {
             edit_buckets: true,
             window_width: 1400,
             window_height: 900,
+            sidebar_width: SIDEBAR_WIDTH_DEFAULT,
             library_root: None,
             active_library_id: Some(library.id.clone()),
             libraries: vec![library],
@@ -198,6 +206,9 @@ impl AppSettings {
             edit_buckets: settings.boolean("edit-buckets"),
             window_width: settings.int("window-width").clamp(400, 7680),
             window_height: settings.int("window-height").clamp(300, 4320),
+            sidebar_width: settings
+                .int("sidebar-width")
+                .clamp(SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX),
             library_root,
             libraries,
             active_library_id,
@@ -235,6 +246,11 @@ impl AppSettings {
         let _ = self
             .settings
             .set_int("window-height", self.window_height.clamp(300, 4320));
+        let _ = self.settings.set_int(
+            "sidebar-width",
+            self.sidebar_width
+                .clamp(SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX),
+        );
         let _ = self
             .settings
             .set_string("library-root", &path_string(self.library_root.as_ref()));
@@ -253,6 +269,12 @@ impl AppSettings {
             "thumbnail-cache-max",
             self.thumbnail_cache_max.clamp(100, 2000),
         );
+    }
+
+    pub fn set_sidebar_width(&mut self, width: i32) {
+        let clamped = width.clamp(SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX);
+        self.sidebar_width = clamped;
+        let _ = self.settings.set_int("sidebar-width", clamped);
     }
 
     pub fn active_library(&self) -> Option<&LibraryConfig> {
@@ -761,6 +783,7 @@ mod tests {
             edit_buckets: true,
             window_width: 10,
             window_height: 50000,
+            sidebar_width: 999,
             library_root: Some(PathBuf::from("/tmp/library")),
             libraries: vec![library],
             active_library_id: Some("library-1".into()),
@@ -776,6 +799,7 @@ mod tests {
         assert!(!settings.boolean("metadata-visible"));
         assert_eq!(settings.int("window-width"), 400);
         assert_eq!(settings.int("window-height"), 4320);
+        assert_eq!(settings.int("sidebar-width"), SIDEBAR_WIDTH_MAX);
         assert_eq!(settings.string("library-root").as_str(), "/tmp/library");
         assert_eq!(settings.string("active-library-id").as_str(), "library-1");
         assert!(settings.string("libraries-json").contains("\"Primary\""));

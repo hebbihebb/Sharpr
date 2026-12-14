@@ -166,13 +166,7 @@ impl SharprWindow {
         let hint = crate::ui::sidebar::sidebar_hint();
         section.append(&hint);
         self.imp().workbenches.hint.replace(Some(hint));
-        let scroll = gtk4::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk4::PolicyType::Never)
-            .propagate_natural_height(true)
-            .max_content_height(168)
-            .child(list)
-            .build();
-        section.append(&scroll);
+        section.append(list);
         let weak = self.downgrade();
         list.connect_row_activated(move |_, row| {
             let Some(win) = weak.upgrade() else { return };
@@ -492,19 +486,21 @@ impl SharprWindow {
             label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
             label.set_xalign(0.0);
             label.set_hexpand(true);
+            label.set_width_chars(1);
             let count = gtk4::Label::new(Some(&listing.count.to_string()));
             count.add_css_class("caption");
             count.add_css_class("dim-label");
-            // Laid out as a folder row (an empty triangle slot, a 16 px
-            // glyph, 8 px apart), so Work names line up with Folders and
+            count.set_margin_start(4);
+            // Laid out as a folder row (an empty triangle slot, a 14 px
+            // glyph, 5 px apart), so Work names line up with Folders and
             // Buckets (D58).
             let glyph = gtk4::Image::from_icon_name("sharpr-workbench-symbolic");
-            glyph.set_pixel_size(16);
-            let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-            content.set_margin_start(8);
-            content.set_margin_end(8);
-            content.set_margin_top(3);
-            content.set_margin_bottom(3);
+            glyph.set_pixel_size(14);
+            let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
+            content.set_margin_start(2);
+            content.set_margin_end(6);
+            content.set_margin_top(2);
+            content.set_margin_bottom(2);
             content.append(&crate::ui::sidebar::disclosure_slot());
             content.append(&glyph);
             content.append(&label);
