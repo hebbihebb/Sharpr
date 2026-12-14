@@ -75,6 +75,9 @@ struct ImageMenu<'a> {
     remove_bucket: Option<&'a str>,
     send_to_work: bool,
     send_home: bool,
+    copy_winner_home: bool,
+    assign_original: bool,
+    return_original: bool,
     open_workbench: Option<i64>,
     comfy_presets: Vec<(String, String, bool)>,
 }
@@ -169,7 +172,7 @@ fn build_context_menu_model(context: ImageMenu<'_>) -> gio::Menu {
     if context.send_to_work {
         add(
             &work,
-            "Send to Work…",
+            "Send to Edit Bench",
             "filmstrip.send-to-work",
             Some("<Control><Shift>w"),
         );
@@ -177,14 +180,34 @@ fn build_context_menu_model(context: ImageMenu<'_>) -> gio::Menu {
     if context.send_home {
         add(
             &work,
-            "Send Home…",
+            if context.copy_winner_home {
+                "Copy Winner Home…"
+            } else {
+                "Send Home…"
+            },
             "filmstrip.send-home",
             Some("<Control><Shift>p"),
         );
     }
+    if context.assign_original {
+        add(
+            &work,
+            "Assign to Original…",
+            "filmstrip.assign-original",
+            None,
+        );
+    }
+    if context.return_original {
+        add(
+            &work,
+            "Return Original & Discard Drafts",
+            "filmstrip.return-original",
+            None,
+        );
+    }
     if let Some(id) = context.open_workbench {
         let item = menu_item(
-            "Open Its Workbench ↗",
+            "Open in Edit Bench ↗",
             "win.open-linked-workbench",
             Some("<Control><Shift>o"),
         );
@@ -342,6 +365,12 @@ mod imp {
         pub path_colors_generation: Cell<u64>,
         /// Whole-library search: how each shown image relates to Work.
         pub search_cues: RefCell<HashMap<PathBuf, crate::model::browse::Cue>>,
+        /// Edit Bench: per-original version badge (`Original`, `Crop`,
+        /// `Upscale · from Crop`, `External`, …).
+        pub bench_cues: RefCell<HashMap<PathBuf, crate::model::browse::Cue>>,
+        /// Edit Bench subfolder filter strip (hidden outside Edit Bench).
+        pub bench_bar: gtk4::Box,
+        pub bench_chips_box: gtk4::Box,
         pub cached_index: RefCell<Option<Arc<crate::library_index::LibraryIndex>>>,
         pub last_scroll_value: Cell<f64>,
         pub last_buffer_scan_time: Cell<Option<std::time::Instant>>,
@@ -411,6 +440,15 @@ mod imp {
                 path_colors: RefCell::new(None),
                 path_colors_generation: Cell::new(0),
                 search_cues: Default::default(),
+                bench_cues: Default::default(),
+                bench_bar: {
+                    let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+                    bar.set_widget_name("edit-bench-bar");
+                    bar.add_css_class("sharpr-bench-bar");
+                    bar.set_visible(false);
+                    bar
+                },
+                bench_chips_box: gtk4::Box::new(gtk4::Orientation::Horizontal, 4),
                 cached_index: RefCell::new(None),
                 last_scroll_value: Cell::new(0.0),
                 last_buffer_scan_time: Cell::new(None),
@@ -997,7 +1035,12 @@ impl FilmstripPane {
                     .map(|label| label.as_ref().clone())
             };
             if let (Some(label), Some(widget)) = (cue, widget_weak_bind.upgrade()) {
-                show_cue(&label, widget.imp().search_cues.borrow().get(&entry.path()));
+                let search = widget.imp().search_cues.borrow();
+                if let Some(c) = search.get(&entry.path()) {
+                    show_cue(&label, Some(c));
+                } else {
+                    show_cue(&label, widget.imp().bench_cues.borrow().get(&entry.path()));
+                }
             }
 
             filename_label.set_text(&entry.filename());
@@ -1216,7 +1259,16 @@ impl FilmstripPane {
             .add_named(&imp.empty_view.root, Some("empty"));
         imp.empty_view.show(&imp.empty_state.borrow());
 
+        let bench_scroll = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Automatic)
+            .vscrollbar_policy(gtk4::PolicyType::Never)
+            .hexpand(true)
+            .child(&imp.bench_chips_box)
+            .build();
+        imp.bench_bar.append(&bench_scroll);
+
         imp.root_box.set_vexpand(true);
+        imp.root_box.append(&imp.bench_bar);
         imp.root_box.append(&imp.content_stack);
         imp.toolbar_view.append(&imp.root_box);
         if let Some(strip) = imp.selection_strip.borrow().as_ref() {
@@ -1544,6 +1596,44 @@ impl FilmstripPane {
         });
         group.add_action(&send_home);
 
+        let assign_original = gio::SimpleAction::new("assign-original", None);
+        let weak = self.downgrade();
+        assign_original.connect_activate(move |_, _| {
+            let Some(strip) = weak.upgrade() else { return };
+            let Some(window) = strip.root().and_downcast::<super::window::SharprWindow>() else {
+                return;
+            };
+            let path = strip
+                .imp()
+                .menu_ctx
+                .borrow()
+                .as_ref()
+                .map(|context| context.clicked_path.clone());
+            if let Some(path) = path {
+                window.present_assign_original_sheet(path);
+            }
+        });
+        group.add_action(&assign_original);
+
+        let return_original = gio::SimpleAction::new("return-original", None);
+        let weak = self.downgrade();
+        return_original.connect_activate(move |_, _| {
+            let Some(strip) = weak.upgrade() else { return };
+            let Some(window) = strip.root().and_downcast::<super::window::SharprWindow>() else {
+                return;
+            };
+            let path = strip
+                .imp()
+                .menu_ctx
+                .borrow()
+                .as_ref()
+                .map(|context| context.clicked_path.clone());
+            if let Some(path) = path {
+                window.request_return_original_for_path(path);
+            }
+        });
+        group.add_action(&return_original);
+
         let run_comfy =
             gio::SimpleAction::new("run-comfy-preset", Some(&String::static_variant_type()));
         let weak = self.downgrade();
@@ -1762,6 +1852,61 @@ impl FilmstripPane {
 
     pub fn set_search_cues(&self, cues: HashMap<PathBuf, crate::model::browse::Cue>) {
         *self.imp().search_cues.borrow_mut() = cues;
+    }
+
+    pub fn set_bench_cues(&self, cues: HashMap<PathBuf, crate::model::browse::Cue>) {
+        *self.imp().bench_cues.borrow_mut() = cues;
+    }
+
+    pub fn clear_bench_ui(&self) {
+        self.imp().bench_cues.borrow_mut().clear();
+        let chips = &self.imp().bench_chips_box;
+        while let Some(child) = chips.first_child() {
+            chips.remove(&child);
+        }
+        self.imp().bench_bar.set_visible(false);
+    }
+
+    pub fn set_bench_subfolders(
+        &self,
+        subfolders: &[String],
+        active: Option<&str>,
+        on_select: impl Fn(Option<String>) + 'static,
+        on_add: impl Fn() + 'static,
+    ) {
+        let imp = self.imp();
+        let chips = &imp.bench_chips_box;
+        while let Some(child) = chips.first_child() {
+            chips.remove(&child);
+        }
+        let on_select = Rc::new(on_select);
+        let make_chip = |label: &str, value: Option<String>, is_active: bool| {
+            let btn = gtk4::Button::with_label(label);
+            btn.add_css_class("flat");
+            btn.add_css_class("sharpr-bench-chip");
+            if is_active {
+                btn.add_css_class("active");
+            }
+            let cb = on_select.clone();
+            btn.connect_clicked(move |_| cb(value.clone()));
+            btn
+        };
+        chips.append(&make_chip("All", None, active.is_none()));
+        for name in subfolders {
+            chips.append(&make_chip(
+                name,
+                Some(name.clone()),
+                active.is_some_and(|a| a == name),
+            ));
+        }
+        let add_btn = gtk4::Button::from_icon_name("list-add-symbolic");
+        add_btn.add_css_class("flat");
+        add_btn.add_css_class("sharpr-bench-chip");
+        add_btn.set_tooltip_text(Some("Add Subfolder…"));
+        add_btn.update_property(&[gtk4::accessible::Property::Label("Add Subfolder")]);
+        add_btn.connect_clicked(move |_| on_add());
+        chips.append(&add_btn);
+        imp.bench_bar.set_visible(true);
     }
 
     /// Runs `change`, which adds rows to the store, without announcing the
@@ -2344,6 +2489,10 @@ impl FilmstripPane {
         } else {
             Vec::new()
         };
+        let in_bench = single && matches!(win.work_path_kind(first), WorkPathKind::InWorkbench(_));
+        let copy_winner_home = in_bench && win.is_path_in_edit_bench(first);
+        let assign_original = in_bench && win.can_assign_bench_original(first);
+        let return_original = in_bench && win.can_return_bench_original(first);
         popover.set_menu_model(Some(&build_context_menu_model(ImageMenu {
             count: action_paths.len(),
             guide,
@@ -2352,7 +2501,10 @@ impl FilmstripPane {
             send_to_work: action_paths
                 .iter()
                 .all(|path| win.work_path_kind(path) == WorkPathKind::Ordinary),
-            send_home: single && matches!(win.work_path_kind(first), WorkPathKind::InWorkbench(_)),
+            send_home: in_bench,
+            copy_winner_home,
+            assign_original,
+            return_original,
             open_workbench,
             comfy_presets,
         })));

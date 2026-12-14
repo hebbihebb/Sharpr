@@ -397,18 +397,31 @@ impl SharprWindow {
                                     WorkPathKind::InWorkbench(id) => Some(id),
                                     _ => None,
                                 })
-                                .ok_or("Choose a Workbench")?,
+                                .ok_or("Choose Edit Bench or a Workbench")?,
                             Target::Bucket(_) => unreachable!(),
                         };
-                        if win.workbench_folder_for_id(id).is_none()
-                            || paths.iter().any(|p| p.starts_with(&scope.work))
-                        {
-                            return Err("Choose ordinary library images to send to Work".into());
+                        if paths.iter().any(|p| p.starts_with(&scope.work)) {
+                            return Err("Choose ordinary library images to send to Edit Bench".into());
                         }
                         if cut {
                             win.cancel_cut();
                         }
-                        win.request_send_to_bench(paths, Some(id));
+                        if id == 0 || win.is_edit_bench_id(id) {
+                            let wb_scope = win.workbench_scope();
+                            if wb_scope.validate().is_ok() {
+                                win.send_to_work(
+                                    paths,
+                                    wb_scope,
+                                    crate::workbench::Destination::EditBench,
+                                );
+                            } else {
+                                win.request_send_paths(paths);
+                            }
+                        } else if win.workbench_folder_for_id(id).is_some() {
+                            win.request_send_to_bench(paths, Some(id));
+                        } else {
+                            return Err("Choose ordinary library images to send to Edit Bench".into());
+                        }
                     }
                 }
                 Ok(())
@@ -448,14 +461,14 @@ pub(crate) fn install_drop(widget: &impl IsA<gtk4::Widget>, target: Target) {
         }
         let verb = match &hint {
             Target::Bucket(_) => "Add to bucket",
-            Target::Work(_) => "Send to Work…",
+            Target::Work(_) => "Send to Edit Bench",
             Target::Folder(p) => {
                 let st = win.imp().state.borrow();
                 if !crate::buckets::visible(p, &st.settings.library_roots(), &st.disabled_folders) {
                     return DragAction::empty();
                 }
                 if p.starts_with(&st.work_root) {
-                    "Send to Work…"
+                    "Send to Edit Bench"
                 } else {
                     "Copy here"
                 }

@@ -314,6 +314,21 @@ impl SharprWindow {
                 crumbs
             }
             Place::Workbench(id) => {
+                if self.is_edit_bench_id(*id) {
+                    let mut crumbs = vec![Crumb {
+                        label: "Edit Bench".into(),
+                        place: place.clone(),
+                    }];
+                    if self.current_place().as_ref() == Some(place) {
+                        if let Some(sub) = self.active_edit_bench_subfolder() {
+                            crumbs.push(Crumb {
+                                label: sub,
+                                place: place.clone(),
+                            });
+                        }
+                    }
+                    return crumbs;
+                }
                 let label = self
                     .known_workbench(*id)
                     .map(|bench| workbench_sidebar::workbench_name(&bench).to_owned())
@@ -363,6 +378,11 @@ impl SharprWindow {
         if self.current_place().as_ref() == Some(place) {
             if self.imp().location.pending.borrow().is_none() && self.browse_has_search() {
                 self.close_browse_search();
+            }
+            if let Place::Workbench(id) = place {
+                if self.is_edit_bench_id(*id) && self.active_edit_bench_subfolder().is_some() {
+                    self.set_edit_bench_subfolder(None);
+                }
             }
             return;
         }
@@ -458,6 +478,9 @@ impl SharprWindow {
     /// An opener is about to replace the view with `scope`. Call it before
     /// the search, the selection or the rows are touched.
     pub(super) fn leaving(&self, scope: &ViewScope) {
+        if !matches!(scope, ViewScope::Workbench(_)) {
+            self.clear_edit_bench_ui();
+        }
         let Some(place) = Place::of(scope) else {
             return;
         };

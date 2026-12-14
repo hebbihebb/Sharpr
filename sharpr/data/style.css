@@ -528,6 +528,9 @@ window.sharpr .sharpr-filter-chip.negative > button {
 }
 window.sharpr .filmstrip-search-cue { font-family: var(--sharpr-mono); font-size: 10px; padding: 1px 5px; border-radius: var(--sharpr-radius); background: var(--sharpr-osd-bg); box-shadow: inset 0 0 0 1px var(--sharpr-osd-line); color: var(--sharpr-text); }
 window.sharpr .filmstrip-search-cue.warning-cue { box-shadow: inset 0 0 0 1px var(--sharpr-warning); color: var(--sharpr-warning); }
+window.sharpr .sharpr-bench-bar { padding: 4px 8px; border-bottom: 1px solid var(--sharpr-border); }
+window.sharpr .sharpr-bench-bar button.sharpr-bench-chip { font-family: var(--sharpr-mono); font-size: 11px; min-height: 22px; min-width: 0; padding: 1px 8px; border-radius: var(--sharpr-radius); }
+window.sharpr .sharpr-bench-bar button.sharpr-bench-chip.active { background-color: var(--sharpr-accent-tint); box-shadow: inset 0 0 0 1px var(--sharpr-accent); color: var(--sharpr-text); }
 window.sharpr .sharpr-outside-notice { margin: 0 12px 6px 12px; padding: 2px 8px; border-radius: var(--sharpr-radius); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sharpr-warning) 45%, transparent); }
 window.sharpr .sharpr-rename entry { font-family: var(--sharpr-mono); }
 window.sharpr .sharpr-rename button.sharpr-extension-chip {
@@ -675,6 +678,7 @@ window.sharpr.sharpr-high-contrast .sharpr-row-table,
 window.sharpr.sharpr-high-contrast .sharpr-peek-hud.animated.idle { opacity: 1; transition: none; }
 window.sharpr.sharpr-high-contrast .filmstrip-search-cue.warning-cue,
 window.sharpr.sharpr-high-contrast .sharpr-outside-notice { box-shadow: inset 0 0 0 1px var(--sharpr-warning); }
+window.sharpr.sharpr-high-contrast .sharpr-bench-bar button.sharpr-bench-chip.active { background-color: var(--sharpr-hc-bg); box-shadow: inset 0 0 0 2px var(--sharpr-hc-accent); }
 window.sharpr.sharpr-high-contrast .sharpr-search-overlay,
 window.sharpr.sharpr-high-contrast headerbar.sharpr-top .sharpr-active-search-pill > button,
 window.sharpr.sharpr-high-contrast headerbar.sharpr-top .sharpr-active-search-pill.warning > button {

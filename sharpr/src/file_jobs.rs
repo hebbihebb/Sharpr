@@ -62,6 +62,16 @@ pub enum Job {
         name: String,
     },
     SendHome(Box<SendHomeRequest>),
+    /// Edit Bench (D65): copies winner home leaving original + drafts on bench.
+    CopyWinnerHome(Box<SendHomeRequest>),
+    /// Edit Bench (D65): returns staged original to source folder and moves its
+    /// derived drafts to system trash.
+    ReturnOriginalFromBench {
+        scope: Scope,
+        workbench: workbench::Workbench,
+        original_path: PathBuf,
+        discard_drafts: Vec<PathBuf>,
+    },
     /// "Move original to Work & link" for an edit moved home by hand; undone
     /// by `UndoSendHome`.
     LinkOutsideWinner(Box<LinkRequest>),
@@ -85,7 +95,7 @@ impl Job {
                 .flat_map(|file| [file.placed.clone(), file.original.clone()])
                 .collect(),
             Job::WorkbenchSubfolder { workbench, .. } => vec![workbench.folder.path.clone()],
-            Job::SendHome(req) => {
+            Job::SendHome(req) | Job::CopyWinnerHome(req) => {
                 let mut paths = vec![req.winner.clone(), req.destination_path()];
                 if let Some(orig) = &req.retire_original {
                     paths.push(orig.clone());
@@ -97,6 +107,13 @@ impl Job {
                 }
                 paths
             }
+            Job::ReturnOriginalFromBench {
+                original_path,
+                discard_drafts,
+                ..
+            } => std::iter::once(original_path.clone())
+                .chain(discard_drafts.iter().cloned())
+                .collect(),
             Job::LinkOutsideWinner(request) => vec![
                 request.finding.original.clone(),
                 request.finding.winner.clone(),
@@ -441,6 +458,69 @@ pub fn run(
                     Some(placed)
                 });
                 step(&mut report, &winner, outcome);
+            }
+        }
+        Job::CopyWinnerHome(request) => {
+            if cancelled() {
+                report.cancelled = true;
+            } else {
+                let winner = request.winner.clone();
+                let mut request = request;
+                request.scope.disabled.extend(ctx.disabled.paths());
+                let outcome = stores()
+                    .and_then(|(index, tags)| workbench::copy_winner_home(&index, &tags, &request));
+                let outcome = outcome.map(|done| {
+                    let placed = done.winner.to.clone();
+                    report.sent_home = Some(Box::new(done));
+                    Some(placed)
+                });
+                step(&mut report, &winner, outcome);
+            }
+        }
+        Job::ReturnOriginalFromBench {
+            mut scope,
+            workbench,
+            original_path,
+            discard_drafts,
+        } => {
+            scope.disabled.extend(ctx.disabled.paths());
+            if cancelled() {
+                report.cancelled = true;
+            } else {
+                let outcome = stores().and_then(|(index, tags)| {
+                    workbench::return_original_from_bench(
+                        &index,
+                        &tags,
+                        &scope,
+                        &workbench,
+                        &original_path,
+                    )
+                    .map(|ret| Some(ret.to))
+                });
+                let returned_ok = outcome.is_ok();
+                step(&mut report, &original_path, outcome);
+                if returned_ok {
+                    for draft in discard_drafts {
+                        if cancelled() {
+                            report.cancelled = true;
+                            break;
+                        }
+                        if !draft.exists() {
+                            continue;
+                        }
+                        let outcome = ctx
+                            .disabled
+                            .check([draft.as_path()])
+                            .and_then(|()| (ctx.trash)(&draft))
+                            .map(|()| {
+                                if let Some(index) = &ctx.index {
+                                    let _ = index.remove_edit_lineage(&draft);
+                                }
+                                None
+                            });
+                        step(&mut report, &draft, outcome);
+                    }
+                }
             }
         }
         Job::LinkOutsideWinner(request) => {

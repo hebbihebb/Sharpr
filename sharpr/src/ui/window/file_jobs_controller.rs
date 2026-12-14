@@ -651,10 +651,17 @@ impl SharprWindow {
                     .first()
                     .map(|sent| sent.workbench.clone())
                     .filter(|first| report.sent.iter().all(|sent| sent.workbench.id == first.id));
+                let work_root = win.imp().state.borrow().work_root.clone();
                 let place = bench
                     .as_ref()
-                    .map(|bench| format!("Work/{}", file_name(&bench.folder.path)))
-                    .unwrap_or_else(|| "Work".into());
+                    .map(|bench| {
+                        if bench.folder.path == work_root {
+                            "Edit Bench".to_string()
+                        } else {
+                            format!("Work/{}", file_name(&bench.folder.path))
+                        }
+                    })
+                    .unwrap_or_else(|| "Edit Bench".into());
                 let message = if report.failed.is_empty() && !report.cancelled {
                     format!("Sent {} to {place}", files_text(report.done.len()))
                 } else {
@@ -713,6 +720,102 @@ impl SharprWindow {
                 win.add_receipt(crate::ui::receipt::Receipt::new(&summary(
                     "Restored", &report, total,
                 )));
+            },
+        );
+    }
+
+    pub(super) fn copy_winner_home(&self, request: crate::workbench::SendHomeRequest) {
+        if self
+            .without_pending(vec![request.winner.clone()])
+            .is_empty()
+        {
+            return;
+        }
+        let title = format!("Copying “{}” home…", file_name(&request.winner));
+        self.queue_file_job(
+            Job::CopyWinnerHome(Box::new(request)),
+            title,
+            |win, mut report| {
+                win.show_new_files(new_paths(&report), |_| {});
+                win.refresh_workbench_after_job();
+                if let Some(viewer) = win.imp().viewer.borrow().as_ref() {
+                    viewer.refresh_membership();
+                }
+                let message = if let Some((_, error)) = report.failed.first() {
+                    error.clone()
+                } else if let Some((_, Some(dest))) = report.done.first() {
+                    format!("Copied “{}” home", file_name(dest))
+                } else {
+                    "Copy Winner Home stopped".to_string()
+                };
+                let receipt = crate::ui::receipt::Receipt::new(&message);
+                if let Some(sent_home) = report.sent_home.take() {
+                    receipt.set_timeout(12);
+                    let weak = win.downgrade();
+                    let record = RefCell::new(Some(sent_home));
+                    receipt.add_action(
+                        "Undo",
+                        Some(crate::ui::receipt::ReceiptKey::Undo),
+                        move || {
+                            if let (Some(win), Some(sent)) = (weak.upgrade(), record.take()) {
+                                win.undo_send_home(*sent);
+                            }
+                        },
+                    );
+                }
+                win.add_receipt(receipt);
+            },
+        );
+    }
+
+    pub(super) fn return_original_and_discard_drafts(
+        &self,
+        workbench: crate::workbench::Workbench,
+        original_path: PathBuf,
+        discard_drafts: Vec<PathBuf>,
+    ) {
+        let mut check = vec![original_path.clone()];
+        check.extend(discard_drafts.iter().cloned());
+        if self.without_pending(check).is_empty() {
+            return;
+        }
+        let scope = self.workbench_scope();
+        let title = format!("Returning “{}”…", file_name(&original_path));
+        self.queue_file_job(
+            Job::ReturnOriginalFromBench {
+                scope,
+                workbench,
+                original_path: original_path.clone(),
+                discard_drafts,
+            },
+            title,
+            move |win, report| {
+                let removed: Vec<PathBuf> = report.done.iter().map(|(old, _)| old.clone()).collect();
+                let trashed_drafts: Vec<PathBuf> = report
+                    .done
+                    .iter()
+                    .filter(|(_, dest)| dest.is_none())
+                    .map(|(old, _)| old.clone())
+                    .collect();
+                win.table_file_presence(&removed, false);
+                win.drop_paths_from_view(&removed);
+                win.show_new_files(new_paths(&report), |_| {});
+                win.refresh_workbench_after_job();
+                let message = if let Some((_, error)) = report.failed.first() {
+                    error.clone()
+                } else if trashed_drafts.is_empty() {
+                    "Returned original to its source folder".to_string()
+                } else {
+                    format!(
+                        "Returned original & moved {} to trash",
+                        images_text(trashed_drafts.len())
+                    )
+                };
+                if !trashed_drafts.is_empty() {
+                    win.add_receipt(win.trash_receipt(&message, trashed_drafts));
+                } else {
+                    win.add_receipt(crate::ui::receipt::Receipt::new(&message));
+                }
             },
         );
     }

@@ -98,7 +98,7 @@ impl Finder {
         let total = found.len();
         self.note.set_text(&match total {
             0 if self.candidates.is_empty() => "Nothing is listed yet".to_owned(),
-            0 => "No folder, bucket or Workbench matches".to_owned(),
+            0 => "No folder, bucket or Edit Bench matches".to_owned(),
             1 => "1 place".to_owned(),
             _ if total > SHOWN => format!("{SHOWN} of {total} places · type to narrow"),
             _ => format!("{total} places"),
@@ -259,9 +259,9 @@ impl SharprWindow {
         entry.set_hexpand(true);
         entry.set_valign(gtk4::Align::Center);
         entry.set_search_delay(0);
-        entry.set_placeholder_text(Some("Folder, bucket or Workbench"));
+        entry.set_placeholder_text(Some("Folder, bucket or Edit Bench"));
         entry.update_property(&[gtk4::accessible::Property::Label(
-            "Find a folder, bucket or Workbench",
+            "Find a folder, bucket or Edit Bench",
         )]);
         bar.append(&entry);
         let close = crate::ui::look::key_button("Close", &crate::ui::keys::cap("Escape"));

@@ -491,7 +491,11 @@ impl SharprWindow {
         let (name, detail) = match &source.scope {
             ViewScope::Workbench(_) => match self.opened_workbench(&source.scope) {
                 Some(bench) => (
-                    format!("Work/{}", super::workbench_sidebar::workbench_name(&bench)),
+                    if self.is_edit_bench_id(bench.id) {
+                        "Edit Bench".to_string()
+                    } else {
+                        format!("Work/{}", super::workbench_sidebar::workbench_name(&bench))
+                    },
                     format!("Workbench {}", bench.folder.path.display()),
                 ),
                 None => ("Work".to_owned(), "A Workbench".to_owned()),
