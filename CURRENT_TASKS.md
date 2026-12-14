@@ -4,11 +4,11 @@
 
 ## Next
 
-D64 / Work Order 52. Managed transfers, bucket row reuse, responsive shell and navigation are integrated. The transfer build passed 480 tests and byte-checked Wayland clipboard and pointer transfers with Nautilus. The combined branch passed the offscreen shell and navigation checks, repeat Nautilus drag, typed bucket drag and cross-bucket paste. Bucket measurements are in `docs/reference/development.md`. Integrate selection next, then check the full build and compare the release baseline `.tmp/desktop-before` from `d5d4b87` against the candidate using the prepared `.tmp/perf-neon` fixture on gigabyte.
+D64 / Work Order 52 — **verified & deployed candidate on `feature/desktop-interactions`, awaiting user review (Accept / Improve / Reject)**. All five audit tracks (selection, bucket row reuse, responsive shell & contrast, breadcrumb + Ctrl+L navigation, and managed file transfers) are integrated, reviewed by Opus with all 3 defects + neighbor-fallback fixed, and verified on `gigabyte`: `./check.sh` (494/494 unit tests, fmt, clippy, deny, machete), full off-screen GTK suite (80/80), Wayland clipboard/drag interop with Nautilus, 1,000-bucket benchmark (`docs/reference/development.md`), and paired 5-rep release baseline (`.tmp/perf-neon/runs/20261214-212405/report.md`, all 57 metrics `ok` in both `warm-idle` and `cold-idle`).
 
 ## Performance
 
-Compare paired builds on gigabyte with `tools/gigabyte-baseline.sh` (`docs/reference/development.md`, Performance Baselines). The last accepted run was December 13, 2026: pure-GTK4 Libadwaita removal (`feature/remove-libadwaita`) against `main`, 5 warm-idle + 5 cold-idle runs — startup improved 16–21% (`startup_exec_to_folder_ms` 347 → 275 ms warm, 349 → 293 ms cold), idle startup RSS dropped 132.7 → 121.7 MiB (-11.0 MiB), and cold-idle `peak_rss_mb` dropped 1446 → 1415 MB. The study behind performance PRs 1–4 is on `perf/neon-exploration` (`PERF_BASELINE.md`, `PERF_RESULTS.md`).
+Compare paired builds on gigabyte with `tools/gigabyte-baseline.sh` (`docs/reference/development.md`, Performance Baselines). Latest paired run (December 14, 2026, `feature/desktop-interactions` vs `d5d4b87`, 5 warm-idle + 5 cold-idle runs, `.tmp/perf-neon/runs/20261214-212405/report.md`): all 57 metrics passed in both variants (`startup_folder_ms` 275 → 273 ms warm, 265 → 270 ms cold; 0 startup stalls; `blank_visible_rows` 0; `fling_stop_to_thumbnails_ms` 16 → 15 ms warm, 15 → 14 ms cold; cold-idle `peak_rss_mb` 1536 → 1423 MiB). Last accepted baseline was December 13, 2026 (`feature/remove-libadwaita` vs `main`).
 
 Not measured: the desktop's graphics-card renderer, input handling before the shortcut, a cold operating-system file cache, HEIC browsing, and graphics memory.
 
