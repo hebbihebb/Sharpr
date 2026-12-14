@@ -1,10 +1,10 @@
 # Current Tasks
 
-## Active: None
+## Active: Desktop interactions · `feature/desktop-interactions`
 
 ## Next
 
-No open Work Order items. Optional ideas are in `ROADMAP.md` → Backlog.
+Implement the accepted desktop audit in five reviewable units. Verify combined GTK behavior, file safety and paired browsing performance on gigabyte before handoff. See D64 and Work Order 52.
 
 ## Performance
 

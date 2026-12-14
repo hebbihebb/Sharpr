@@ -29,11 +29,11 @@ A brief states **Goal** (what must work), **Done when** (the evidence that ends 
 
 | # | Task |
 | --- | --- |
-| — | All Work Order items complete (optional ideas live in Backlog below) |
+| 52 | Desktop refinement (D64) · selection, bucket performance, shell, navigation and managed transfers |
 
 ## Item Briefs
 
-None currently open.
+**52 · Desktop refinement.** Make marks and command targets agree after scrolling, avoid repeated bucket-tree work, preserve panel intent and contrast, expose the current location with keyboard navigation, and support file transfers between enabled library locations. Preserve image copying and Workbench provenance. Verify on gigabyte with isolated GTK, byte checks, the full check script and paired release browsing logs.
 
 ## Backlog
 
