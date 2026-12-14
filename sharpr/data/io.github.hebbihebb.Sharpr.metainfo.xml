@@ -24,7 +24,7 @@
   <launchable type="desktop-id">io.github.hebbihebb.Sharpr.desktop</launchable>
   <screenshots>
     <screenshot type="default">
-      <caption>Folders, filmstrip and viewer.</caption>
+      <caption>Filmstrip and viewer.</caption>
       <image>https://raw.githubusercontent.com/hebbihebb/Sharpr/main/screenshot.webp</image>
     </screenshot>
   </screenshots>

@@ -2,7 +2,13 @@
 
 A fast, offline image library and curation instrument for Linux — for finding, sorting, judging, and preparing wallpaper-grade images from large, messy collections. Built with Rust, GTK4, and SQLite.
 
-![Sharpr: the library sidebar, filmstrip, and image viewer](./screenshot.webp)
+![Sharpr browsing a folder: the filmstrip beside the image viewer](./screenshot.webp)
+
+*Browse: the filmstrip and viewer, with the sidebar hidden.*
+
+![Sharpr Table Mode: a folder of images laid out on the sorting canvas](./screenshot-table.webp)
+
+*Table Mode (`Alt+T`): the same folder spread out on the sorting canvas.*
 
 Sharpr is built for collections of thousands of downloaded images, generated artwork, and photos whose filenames are meaningless and whose metadata can't be trusted. You browse real folders, search by describing what an image shows, organize candidates in content-fingerprinted buckets or on a spatial sorting table, round-trip edits through external tools with Workbenches, and export clean copies — all privately on your own machine.
 
