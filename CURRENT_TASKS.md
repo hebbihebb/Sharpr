@@ -4,7 +4,7 @@
 
 ## Next
 
-Implement the accepted desktop audit in five reviewable units. Verify combined GTK behavior, file safety and paired browsing performance on gigabyte before handoff. See D64 and Work Order 52.
+D64 / Work Order 52. Managed transfers implemented in `740f622`. The gigabyte check passed (480 tests), along with isolated GTK and a byte-checked Wayland round trip through Nautilus by clipboard and pointer drag. The file name contained a newline, # and a space. Recheck the integrated selection, bucket, shell and navigation changes before review. The release baseline binary is `.tmp/desktop-before` from `d5d4b87`. Use the prepared `.tmp/perf-neon` fixture for paired runs on gigabyte.
 
 ## Performance
 
