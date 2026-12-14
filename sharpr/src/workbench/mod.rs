@@ -15,11 +15,32 @@ use self::fs::{Directory, Mounts};
 use crate::library_index::LibraryIndex;
 use crate::model::walk::{is_hidden, may_descend_into};
 use crate::model::LibraryManager;
-pub use moves::{interrupted_moves, undo_send_to_work, SendBatch};
-pub use send_home::{
-    original_filename, plan_send_home, relink_pairs_for_send_home, send_home, undo_send_home,
-    validate_send_home_filename, MovedFile, SendHomePlan, SendHomeRequest, SentHome,
+pub use moves::{
+    interrupted_moves, return_original_from_bench, undo_send_to_work, ReturnedOriginal, SendBatch,
 };
+pub use send_home::{
+    copy_winner_home, original_filename, plan_send_home, relink_pairs_for_send_home, send_home,
+    undo_send_home, validate_send_home_filename, MovedFile, SendHomePlan, SendHomeRequest,
+    SentHome,
+};
+
+/// Canonical stage subfolders inside the unified Edit Bench (D65).
+pub const STAGE_SUBFOLDERS: &[&str] = &[
+    "originals",
+    "cropped",
+    "upscaled",
+    "cleaned",
+    "duplicated",
+    "exported",
+    "compressed",
+    "retired-winners",
+];
+
+pub fn is_stage_subfolder(name: &str) -> bool {
+    STAGE_SUBFOLDERS
+        .iter()
+        .any(|stage| stage.eq_ignore_ascii_case(name))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Folder {
@@ -51,6 +72,8 @@ pub struct Scope {
 
 #[derive(Clone, Debug)]
 pub enum Destination {
+    /// Unified Edit Bench (`scope.root` itself, originals in `scope.root/originals/`).
+    EditBench,
     New(String),
     OnePerImage,
     Existing(Workbench),
@@ -348,7 +371,7 @@ fn verified_workbench(
     mounts: &Mounts,
 ) -> Result<Directory, String> {
     let path = &workbench.folder.path;
-    if path.parent() != Some(scope.root.as_path()) {
+    if path != &scope.root && path.parent() != Some(scope.root.as_path()) {
         return Err("The Workbench is outside the active Work folder".into());
     }
     let dir = scope.directory(path, mounts)?;
@@ -356,6 +379,97 @@ fn verified_workbench(
         return Err(format!("Workbench folder changed: {}", path.display()));
     }
     Ok(dir)
+}
+
+/// Ensures the unified Edit Bench root (`scope.root`) exists and is registered
+/// in `workbenches` (`path == scope.root`).
+pub fn ensure_edit_bench(index: &LibraryIndex, scope: &Scope) -> Result<Workbench, String> {
+    let mounts = Mounts::read().map_err(text)?;
+    let root = scope
+        .work_root(&mounts, true)?
+        .ok_or_else(|| "Edit Bench folder is unavailable".to_string())?;
+    root.verify(&mounts)?;
+    let folder = root.folder().map_err(text)?;
+    index
+        .register_workbench(&scope.root, &folder)
+        .map_err(text)
+}
+
+/// Discovers the unified Edit Bench (if `scope.root` exists) and returns its
+/// registered `Workbench` plus total image count across all subfolders
+/// (including stage subfolders and legacy `Work/<name>/` folders).
+pub fn discover_edit_bench(
+    index: &LibraryIndex,
+    scope: &Scope,
+) -> Result<Option<Listing>, String> {
+    let mounts = Mounts::read().map_err(text)?;
+    let Some(root) = scope.work_root(&mounts, false)? else {
+        return Ok(None);
+    };
+    root.verify(&mounts)?;
+    let info = root.folder().map_err(text)?;
+    let mut count = 0;
+    walk(scope, &root, info.dev, |_| count += 1, |_| {});
+    root.verify(&mounts)?;
+    let workbench = index
+        .register_workbench(&scope.root, &info)
+        .map_err(text)?;
+    Ok(Some(Listing { workbench, count }))
+}
+
+/// Lists direct visible non-disabled subfolders inside `workbench`, ordered with
+/// canonical Edit Bench stages first and custom/legacy folders alphabetically.
+pub fn edit_bench_subfolders(scope: &Scope, workbench: &Workbench) -> Result<Vec<String>, String> {
+    let mounts = Mounts::read().map_err(text)?;
+    let dir = verified_workbench(scope, workbench, &mounts)?;
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(dir.pinned()).map_err(text)? {
+        let entry = entry.map_err(text)?;
+        let os_name = entry.file_name();
+        let Some(name) = os_name.to_str() else {
+            continue;
+        };
+        if is_hidden(&os_name)
+            || dir.is_mountpoint(Path::new(name))
+            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            continue;
+        }
+        let full = dir.path.join(name);
+        if scope.disabled.iter().any(|d| full.starts_with(d)) {
+            continue;
+        }
+        names.push(name.to_string());
+    }
+    dir.verify(&mounts)?;
+    names.sort_by(|a, b| {
+        let rank = |s: &str| {
+            STAGE_SUBFOLDERS
+                .iter()
+                .position(|stage| stage.eq_ignore_ascii_case(s))
+                .unwrap_or(STAGE_SUBFOLDERS.len())
+        };
+        rank(a).cmp(&rank(b)).then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
+    });
+    Ok(names)
+}
+
+/// Ensures `<workbench>/<stage>` exists safely under `scope` (local mount, no
+/// symlinks, not disabled) and returns its path.
+pub fn ensure_stage_dir(
+    scope: &Scope,
+    workbench: &Workbench,
+    stage: &str,
+) -> Result<PathBuf, String> {
+    let mounts = Mounts::read().map_err(text)?;
+    let dir = verified_workbench(scope, workbench, &mounts)?;
+    let name = Path::new(folder_name(stage)?);
+    let out_path = dir.path.join(name);
+    scope.library_root(&out_path)?;
+    dir.verify(&mounts)?;
+    let (sub, _) = ensure_child(&dir, name).map_err(text)?;
+    sub.verify(&mounts)?;
+    Ok(out_path)
 }
 
 pub fn create_subfolder(

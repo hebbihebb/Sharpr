@@ -10,6 +10,19 @@ use super::identity::{move_fingerprint_row, write_member_records, MemberRecord};
 use super::{now_secs, path_to_string, LibraryIndex, BUCKET_MEMBERSHIP_VERSION, WORKBENCH_VERSION};
 use crate::workbench::{Folder, PendingMove, Workbench};
 
+/// Structural edit lineage row (D65): maps one derived image on the Edit Bench
+/// to its immediate parent and root original. Structural links only — never
+/// prompts, seeds, or generation parameters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditLineage {
+    pub output_path: PathBuf,
+    pub parent_path: PathBuf,
+    pub root_original_path: PathBuf,
+    pub workbench_id: i64,
+    pub op_label: String,
+    pub created_at: i64,
+}
+
 /// One stored origin record for a file inside a Workbench.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkbenchOrigin {
@@ -277,8 +290,9 @@ impl LibraryIndex {
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let stored = {
-            let mut stmt =
-                tx.prepare("SELECT id FROM workbenches WHERE root_path = ?1 AND available = 1")?;
+            let mut stmt = tx.prepare(
+                "SELECT id FROM workbenches WHERE root_path = ?1 AND path != ?1 AND available = 1",
+            )?;
             let active = stmt.query_map([path_to_string(root)], |row| row.get::<_, i64>(0))?;
             active.collect::<rusqlite::Result<std::collections::HashSet<_>>>()?
         };
@@ -870,6 +884,370 @@ impl LibraryIndex {
         }
         tx.commit().map_err(text)
     }
+
+    pub fn workbench_by_path(&self, path: &Path) -> rusqlite::Result<Option<Workbench>> {
+        let conn = self.conn()?;
+        if version(&conn)? < WORKBENCH_VERSION {
+            return Ok(None);
+        }
+        conn.query_row(
+            "SELECT id, path, dev, ino, birth FROM workbenches WHERE path = ?1 AND available = 1",
+            [path_to_string(path)],
+            |row| {
+                Ok(Workbench {
+                    id: row.get(0)?,
+                    folder: Folder {
+                        path: PathBuf::from(row.get::<_, String>(1)?),
+                        dev: row.get::<_, i64>(2)? as u64,
+                        ino: row.get::<_, i64>(3)? as u64,
+                        birth: row.get(4)?,
+                    },
+                })
+            },
+        )
+        .optional()
+    }
+
+    /// Returns all `workbench_origins` rows across the unified Edit Bench and
+    /// any legacy Workbenches under `root_path`.
+    pub fn workbench_origins_for_root(&self, root_path: &Path) -> rusqlite::Result<Vec<(Workbench, WorkbenchOrigin)>> {
+        let conn = self.conn()?;
+        if version(&conn)? < WORKBENCH_VERSION {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare(
+            "SELECT w.id, w.path, w.dev, w.ino, w.birth,
+                    o.original_path, o.origin_folder, o.original_fingerprint, o.relative_path, o.retired_at, o.status
+             FROM workbench_origins o
+             JOIN workbenches w ON w.id = o.workbench_id
+             WHERE w.root_path = ?1 AND w.available = 1
+             ORDER BY o.relative_path",
+        )?;
+        let rows = stmt.query_map([path_to_string(root_path)], |row| {
+            let wb = Workbench {
+                id: row.get(0)?,
+                folder: Folder {
+                    path: PathBuf::from(row.get::<_, String>(1)?),
+                    dev: row.get::<_, i64>(2)? as u64,
+                    ino: row.get::<_, i64>(3)? as u64,
+                    birth: row.get(4)?,
+                },
+            };
+            let origin = WorkbenchOrigin {
+                workbench_id: wb.id,
+                original_path: PathBuf::from(row.get::<_, String>(5)?),
+                origin_folder: PathBuf::from(row.get::<_, String>(6)?),
+                original_fingerprint: row.get(7)?,
+                relative_path: PathBuf::from(row.get::<_, String>(8)?),
+                retired_at: row.get(9)?,
+                status: row.get(10)?,
+            };
+            Ok((wb, origin))
+        })?;
+        rows.collect()
+    }
+
+    /// Records structural parent-pointer lineage for a derived Edit Bench file.
+    /// Automatically resolves `root_original_path` by following `parent_path`'s
+    /// existing lineage row if present, so chained edits always share one root.
+    pub fn record_edit_lineage(
+        &self,
+        output_path: &Path,
+        parent_path: &Path,
+        fallback_root: Option<&Path>,
+        workbench_id: i64,
+        op_label: &str,
+    ) -> rusqlite::Result<EditLineage> {
+        let conn = self.conn()?;
+        let root_original_path = resolve_root_on_conn(&conn, parent_path)?
+            .unwrap_or_else(|| fallback_root.unwrap_or(parent_path).to_path_buf());
+        let created_at = now_secs();
+        conn.execute(
+            "INSERT OR REPLACE INTO edit_lineage
+             (output_path, parent_path, root_original_path, workbench_id, op_label, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                path_to_string(output_path),
+                path_to_string(parent_path),
+                path_to_string(&root_original_path),
+                workbench_id,
+                op_label,
+                created_at,
+            ],
+        )?;
+        Ok(EditLineage {
+            output_path: output_path.to_path_buf(),
+            parent_path: parent_path.to_path_buf(),
+            root_original_path,
+            workbench_id,
+            op_label: op_label.to_string(),
+            created_at,
+        })
+    }
+
+    /// Assigns an external (unassigned) Edit Bench file to an existing original root.
+    pub fn assign_edit_lineage(
+        &self,
+        output_path: &Path,
+        root_original_path: &Path,
+        workbench_id: i64,
+    ) -> rusqlite::Result<EditLineage> {
+        self.record_edit_lineage(
+            output_path,
+            root_original_path,
+            Some(root_original_path),
+            workbench_id,
+            "External",
+        )
+    }
+
+    pub fn edit_lineage_for_output(&self, output_path: &Path) -> rusqlite::Result<Option<EditLineage>> {
+        let conn = self.conn()?;
+        conn.query_row(
+            "SELECT output_path, parent_path, root_original_path, workbench_id, op_label, created_at
+             FROM edit_lineage WHERE output_path = ?1",
+            [path_to_string(output_path)],
+            read_edit_lineage_row,
+        )
+        .optional()
+    }
+
+    pub fn edit_lineage_for_workbench(&self, workbench_id: i64) -> rusqlite::Result<Vec<EditLineage>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT output_path, parent_path, root_original_path, workbench_id, op_label, created_at
+             FROM edit_lineage WHERE workbench_id = ?1
+             ORDER BY created_at ASC, output_path ASC",
+        )?;
+        let rows = stmt.query_map([workbench_id], read_edit_lineage_row)?;
+        rows.collect()
+    }
+
+    pub fn edit_lineage_for_root(&self, root_original_path: &Path) -> rusqlite::Result<Vec<EditLineage>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT output_path, parent_path, root_original_path, workbench_id, op_label, created_at
+             FROM edit_lineage WHERE root_original_path = ?1
+             ORDER BY created_at ASC, output_path ASC",
+        )?;
+        let rows = stmt.query_map([path_to_string(root_original_path)], read_edit_lineage_row)?;
+        rows.collect()
+    }
+
+    pub fn all_edit_lineage(&self) -> rusqlite::Result<Vec<EditLineage>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT output_path, parent_path, root_original_path, workbench_id, op_label, created_at
+             FROM edit_lineage
+             ORDER BY created_at ASC, output_path ASC",
+        )?;
+        let rows = stmt.query_map([], read_edit_lineage_row)?;
+        rows.collect()
+    }
+
+    pub fn remove_edit_lineage(&self, output_path: &Path) -> rusqlite::Result<()> {
+        self.conn()?.execute(
+            "DELETE FROM edit_lineage WHERE output_path = ?1",
+            [path_to_string(output_path)],
+        )?;
+        Ok(())
+    }
+
+    /// Commits a Copy-Winner-Home operation (D65): copies bucket memberships
+    /// from the original/winner to `sent_home_path` WITHOUT removing the bench's
+    /// original rows or retiring the bench original, and records a link back to
+    /// the Edit Bench.
+    pub fn commit_copy_winner_home(
+        &self,
+        workbench_id: i64,
+        winner_from: &Path,
+        sent_home_path: &Path,
+        winner_fingerprint: &str,
+        original_path: Option<&Path>,
+        original_in_work: Option<&Path>,
+    ) -> Result<SendHomeDbOutcome, String> {
+        let text = |error: rusqlite::Error| error.to_string();
+        let mut conn = self.curation_conn().map_err(text)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(text)?;
+        if version(&tx).map_err(text)? < WORKBENCH_VERSION {
+            return Err("Finish upgrading Workbenches before copying winners home".into());
+        }
+
+        let mut source_paths: Vec<String> = vec![path_to_string(winner_from)];
+        if let Some(orig) = original_path {
+            source_paths.push(path_to_string(orig));
+        }
+        if let Some(orig_work) = original_in_work {
+            source_paths.push(path_to_string(orig_work));
+        }
+        source_paths.sort();
+        source_paths.dedup();
+
+        let mut added_bucket_rows: Vec<MemberRecord> = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT collection_id, last_path, fingerprint, added_at FROM bucket_members
+                     ORDER BY collection_id, last_path",
+                )
+                .map_err(text)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(MemberRecord {
+                        collection_id: row.get(0)?,
+                        last_path: PathBuf::from(row.get::<_, String>(1)?),
+                        fingerprint: row.get(2)?,
+                        added_at: row.get(3)?,
+                    })
+                })
+                .map_err(text)?;
+            for row in rows {
+                let row = row.map_err(text)?;
+                if source_paths.contains(&path_to_string(&row.last_path)) {
+                    match added_bucket_rows
+                        .iter_mut()
+                        .find(|existing| existing.collection_id == row.collection_id)
+                    {
+                        Some(existing) => existing.added_at = existing.added_at.min(row.added_at),
+                        None => added_bucket_rows.push(MemberRecord {
+                            collection_id: row.collection_id,
+                            last_path: sent_home_path.to_path_buf(),
+                            fingerprint: Some(winner_fingerprint.to_string()),
+                            added_at: row.added_at,
+                        }),
+                    }
+                }
+            }
+        }
+        write_member_records(&tx, &[], &added_bucket_rows).map_err(text)?;
+
+        let mut removed_links = Vec::new();
+        let home_str = path_to_string(sent_home_path);
+        if let Some(existing) = tx
+            .query_row(
+                "SELECT sent_home_path, winner_fingerprint, workbench_id, original_path, created_at
+                 FROM workbench_links WHERE sent_home_path = ?1",
+                [&home_str],
+                read_link_row,
+            )
+            .optional()
+            .map_err(text)?
+        {
+            tx.execute(
+                "DELETE FROM workbench_links WHERE sent_home_path = ?1",
+                [&home_str],
+            )
+            .map_err(text)?;
+            removed_links.push(existing);
+        }
+
+        let now = now_secs();
+        let original_ref = original_path.unwrap_or(winner_from);
+        let added_link = StoredWorkbenchLink {
+            sent_home_path: sent_home_path.to_path_buf(),
+            winner_fingerprint: winner_fingerprint.to_string(),
+            workbench_id,
+            original_path: original_ref.to_path_buf(),
+            created_at: now,
+        };
+        tx.execute(
+            "INSERT INTO workbench_links
+             (sent_home_path, winner_fingerprint, workbench_id, original_path, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                path_to_string(&added_link.sent_home_path),
+                &added_link.winner_fingerprint,
+                added_link.workbench_id,
+                path_to_string(&added_link.original_path),
+                added_link.created_at
+            ],
+        )
+        .map_err(text)?;
+        tx.commit().map_err(text)?;
+        Ok(SendHomeDbOutcome {
+            removed_bucket_rows: Vec::new(),
+            added_bucket_rows,
+            removed_links,
+            added_link,
+            retired_origin_relative: None,
+            inserted_origin_relative: None,
+            previous_origin: None,
+        })
+    }
+
+    pub fn undo_copy_winner_home(&self, outcome: &SendHomeDbOutcome) -> Result<(), String> {
+        let text = |error: rusqlite::Error| error.to_string();
+        let mut conn = self.curation_conn().map_err(text)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(text)?;
+        write_member_records(&tx, &outcome.added_bucket_rows, &[]).map_err(text)?;
+        tx.execute(
+            "DELETE FROM workbench_links WHERE sent_home_path = ?1",
+            [path_to_string(&outcome.added_link.sent_home_path)],
+        )
+        .map_err(text)?;
+        for link in &outcome.removed_links {
+            tx.execute(
+                "INSERT OR REPLACE INTO workbench_links
+                 (sent_home_path, winner_fingerprint, workbench_id, original_path, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    path_to_string(&link.sent_home_path),
+                    &link.winner_fingerprint,
+                    link.workbench_id,
+                    path_to_string(&link.original_path),
+                    link.created_at
+                ],
+            )
+            .map_err(text)?;
+        }
+        tx.commit().map_err(text)
+    }
+}
+
+fn read_edit_lineage_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EditLineage> {
+    Ok(EditLineage {
+        output_path: PathBuf::from(row.get::<_, String>(0)?),
+        parent_path: PathBuf::from(row.get::<_, String>(1)?),
+        root_original_path: PathBuf::from(row.get::<_, String>(2)?),
+        workbench_id: row.get(3)?,
+        op_label: row.get(4)?,
+        created_at: row.get(5)?,
+    })
+}
+
+fn resolve_root_on_conn(conn: &Connection, path: &Path) -> rusqlite::Result<Option<PathBuf>> {
+    conn.query_row(
+        "SELECT root_original_path FROM edit_lineage WHERE output_path = ?1",
+        [path_to_string(path)],
+        |row| row.get::<_, String>(0).map(PathBuf::from),
+    )
+    .optional()
+}
+
+pub(super) fn rename_edit_lineage_in_tx(
+    tx: &Transaction<'_>,
+    from: &Path,
+    to: &Path,
+) -> rusqlite::Result<()> {
+    let from_str = path_to_string(from);
+    let to_str = path_to_string(to);
+    tx.execute(
+        "UPDATE edit_lineage SET output_path = ?2 WHERE output_path = ?1",
+        params![&from_str, &to_str],
+    )?;
+    tx.execute(
+        "UPDATE edit_lineage SET parent_path = ?2 WHERE parent_path = ?1",
+        params![&from_str, &to_str],
+    )?;
+    tx.execute(
+        "UPDATE edit_lineage SET root_original_path = ?2 WHERE root_original_path = ?1",
+        params![&from_str, &to_str],
+    )?;
+    Ok(())
 }
 
 fn read_link_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredWorkbenchLink> {

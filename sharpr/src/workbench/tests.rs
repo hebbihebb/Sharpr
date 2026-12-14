@@ -1151,3 +1151,202 @@ fn same_name_send_home_archives_first_and_round_trips_original_and_winner() {
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn edit_lineage_chains_and_follows_rename() {
+    let f = Fixture::new();
+    let orig_a = f.source("Wallpapers/IMG_1.png", b"orig-a-bytes");
+    let sent = SendBatch::new(&f.index, &f.tags, &f.scope, Destination::EditBench)
+        .unwrap()
+        .send_to_work(&orig_a)
+        .unwrap();
+    let crop_dir = ensure_stage_dir(&f.scope, &sent.workbench, "cropped").unwrap();
+    let up_dir = ensure_stage_dir(&f.scope, &sent.workbench, "upscaled").unwrap();
+    let crop_path = crop_dir.join("IMG_1-crop.png");
+    let up_path = up_dir.join("IMG_1-crop-up.png");
+    fs::write(&crop_path, b"crop-bytes").unwrap();
+    fs::write(&up_path, b"up-bytes").unwrap();
+
+    let lin_crop = f
+        .index
+        .record_edit_lineage(&crop_path, &sent.placed, None, sent.workbench.id, "Crop")
+        .unwrap();
+    assert_eq!(lin_crop.root_original_path, sent.placed);
+    assert_eq!(lin_crop.parent_path, sent.placed);
+
+    // Chained edit from Crop resolves root back to original automatically.
+    let lin_up = f
+        .index
+        .record_edit_lineage(&up_path, &crop_path, None, sent.workbench.id, "Upscale")
+        .unwrap();
+    assert_eq!(lin_up.parent_path, crop_path);
+    assert_eq!(lin_up.root_original_path, sent.placed);
+
+    // Renaming the crop updates both output_path and child's parent_path.
+    let renamed_crop = crop_dir.join("IMG_1-cropped-v2.png");
+    f.index
+        .relocate_file(&crop_path, &renamed_crop, &f.tags)
+        .unwrap();
+    assert!(f
+        .index
+        .edit_lineage_for_output(&crop_path)
+        .unwrap()
+        .is_none());
+    let after_crop = f
+        .index
+        .edit_lineage_for_output(&renamed_crop)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_crop.root_original_path, sent.placed);
+    let after_up = f
+        .index
+        .edit_lineage_for_output(&up_path)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_up.parent_path, renamed_crop);
+    assert_eq!(after_up.root_original_path, sent.placed);
+}
+
+#[test]
+fn send_home_prefix_collision_and_cross_original_earlier_winner_fixed() {
+    let f = Fixture::new();
+    let img_1 = f.source("Wallpapers/IMG_1.png", b"img-1-bytes");
+    let img_10 = f.source("Wallpapers/IMG_10.png", b"img-10-bytes");
+    let mut batch = SendBatch::new(&f.index, &f.tags, &f.scope, Destination::New("Pair".into())).unwrap();
+    let sent_1 = batch.send_to_work(&img_1).unwrap();
+    let sent_10 = batch.send_to_work(&img_10).unwrap();
+    let wb = sent_1.workbench.clone();
+
+    let up_dir = wb.folder.path.join("upscaled");
+    fs::create_dir_all(&up_dir).unwrap();
+    let up_1 = up_dir.join("IMG_1-upscaled.png");
+    let up_10 = up_dir.join("IMG_10-upscaled.png");
+    let unknown = up_dir.join("completely-unrelated.png");
+    fs::write(&up_1, b"up-1").unwrap();
+    fs::write(&up_10, b"up-10").unwrap();
+    fs::write(&unknown, b"unknown").unwrap();
+
+    // Bug 1a: IMG_10-upscaled must match IMG_10, never IMG_1.
+    let plan_10 = plan_send_home(&f.index, &f.scope, &up_10).unwrap();
+    assert_eq!(plan_10.original_path.as_deref(), Some(img_10.as_path()));
+    assert_eq!(
+        plan_10.original_in_work.as_deref(),
+        Some(sent_10.placed.as_path())
+    );
+
+    // Bug 1b: an unassigned external file in a multi-image bench must NOT
+    // silently fall back to origins.first().
+    let plan_unknown = plan_send_home(&f.index, &f.scope, &unknown).unwrap();
+    assert!(plan_unknown.origin_folder.is_none());
+    assert!(plan_unknown.original_path.is_none());
+
+    // Bug 2: sending home IMG_1's winner must NOT make IMG_10's plan propose
+    // retiring IMG_1's winner as an "earlier winner".
+    let plan_1 = plan_send_home(&f.index, &f.scope, &up_1).unwrap();
+    assert_eq!(plan_1.original_path.as_deref(), Some(img_1.as_path()));
+    let done_1 = send_home(
+        &f.index,
+        &f.tags,
+        &SendHomeRequest {
+            scope: f.scope.clone(),
+            workbench: wb.clone(),
+            winner: up_1,
+            destination_folder: plan_1.origin_folder.unwrap(),
+            filename: plan_1.suggested_filename,
+            retire_original: plan_1.original_in_origin,
+            original_in_work: plan_1.original_in_work,
+            original_path: plan_1.original_path,
+            earlier_winner: plan_1.earlier_winner,
+            use_original_name: false,
+            original_stamp: plan_1.original_stamp,
+            keep_both: false,
+        },
+    )
+    .unwrap();
+    assert!(done_1.winner.to.is_file());
+
+    let plan_10_after = plan_send_home(&f.index, &f.scope, &up_10).unwrap();
+    assert_eq!(
+        plan_10_after.earlier_winner, None,
+        "IMG_1's winner must never be proposed for retirement when sending home IMG_10"
+    );
+}
+
+#[test]
+fn edit_bench_stage_copy_winner_home_return_original_and_undo_preserve_originals() {
+    let f = Fixture::new();
+    let orig_a = f.source("FolderA/sunset.jpg", b"folder-a-sunset-original");
+    let orig_b = f.source("FolderB/sunset.jpg", b"folder-b-sunset-original");
+    let bucket = f.bucket(&[&orig_a]);
+
+    // Staging two same-stem files from different folders gets unique names in
+    // EditBench/originals/ with zero collision.
+    let mut batch =
+        SendBatch::new(&f.index, &f.tags, &f.scope, Destination::EditBench).unwrap();
+    let sent_a = batch.send_to_work(&orig_a).unwrap();
+    let sent_b = batch.send_to_work(&orig_b).unwrap();
+    assert_eq!(sent_a.workbench.folder.path, f.scope.root);
+    assert_eq!(sent_b.workbench.folder.path, f.scope.root);
+    assert_ne!(sent_a.placed, sent_b.placed);
+    assert_eq!(fs::read(&sent_a.placed).unwrap(), b"folder-a-sunset-original");
+    assert_eq!(fs::read(&sent_b.placed).unwrap(), b"folder-b-sunset-original");
+
+    let up_dir = ensure_stage_dir(&f.scope, &sent_a.workbench, "upscaled").unwrap();
+    let winner_a = up_dir.join("sunset-4k.png");
+    fs::write(&winner_a, b"sunset-4k-winner").unwrap();
+    f.index
+        .record_edit_lineage(&winner_a, &sent_a.placed, None, sent_a.workbench.id, "Upscale")
+        .unwrap();
+
+    // Plan uses exact lineage to route winner_a back to FolderA.
+    let plan = plan_send_home(&f.index, &f.scope, &winner_a).unwrap();
+    assert_eq!(plan.workbench.id, sent_a.workbench.id);
+    assert_eq!(
+        plan.origin_folder.as_deref(),
+        Some(f.scope.library_roots[0].join("FolderA").as_path())
+    );
+    assert_eq!(plan.original_path.as_deref(), Some(orig_a.as_path()));
+
+    // Copy Winner Home leaves bench original + winner untouched on disk.
+    let copied = copy_winner_home(
+        &f.index,
+        &f.tags,
+        &SendHomeRequest {
+            scope: f.scope.clone(),
+            workbench: plan.workbench.clone(),
+            winner: winner_a.clone(),
+            destination_folder: plan.origin_folder.clone().unwrap(),
+            filename: plan.suggested_filename.clone(),
+            retire_original: None,
+            original_in_work: plan.original_in_work.clone(),
+            original_path: plan.original_path.clone(),
+            earlier_winner: None,
+            use_original_name: false,
+            original_stamp: None,
+            keep_both: true,
+        },
+    )
+    .unwrap();
+    assert!(copied.copied_only);
+    assert_eq!(fs::read(&copied.winner.to).unwrap(), b"sunset-4k-winner");
+    assert_eq!(fs::read(&winner_a).unwrap(), b"sunset-4k-winner");
+    assert_eq!(fs::read(&sent_a.placed).unwrap(), b"folder-a-sunset-original");
+    let members = f.members(bucket);
+    assert!(members.contains(&copied.winner.to));
+    assert!(members.contains(&sent_a.placed));
+
+    // Undo removes ONLY the home copy; bench original and winner remain intact.
+    undo_send_home(&f.index, &f.tags, &f.scope, &copied).unwrap();
+    assert!(!copied.winner.to.exists());
+    assert_eq!(fs::read(&winner_a).unwrap(), b"sunset-4k-winner");
+    assert_eq!(fs::read(&sent_a.placed).unwrap(), b"folder-a-sunset-original");
+    assert_eq!(f.members(bucket), vec![sent_a.placed.clone()]);
+
+    // Return original from bench restores FolderA/sunset.jpg byte-for-byte.
+    let returned =
+        return_original_from_bench(&f.index, &f.tags, &f.scope, &sent_a.workbench, &sent_a.placed)
+            .unwrap();
+    assert_eq!(returned.to, orig_a);
+    assert_eq!(fs::read(&orig_a).unwrap(), b"folder-a-sunset-original");
+    assert!(!sent_a.placed.exists());
+}

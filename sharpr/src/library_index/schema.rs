@@ -122,6 +122,24 @@ pub(super) fn initialize_schema(conn: &Connection) -> rusqlite::Result<()> {
             dismissed_at INTEGER NOT NULL,
             PRIMARY KEY (fp_a, fp_b, folder)
         );
+
+        -- Structural edit lineage (D65): maps each derived image on the Edit
+        -- Bench to its immediate parent and root original. Structural links
+        -- only — never prompts, seeds, or generation parameters.
+        CREATE TABLE IF NOT EXISTS edit_lineage (
+            output_path TEXT PRIMARY KEY,
+            parent_path TEXT NOT NULL,
+            root_original_path TEXT NOT NULL,
+            workbench_id INTEGER NOT NULL,
+            op_label TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_edit_lineage_workbench
+            ON edit_lineage(workbench_id, root_original_path);
+        CREATE INDEX IF NOT EXISTS idx_edit_lineage_root
+            ON edit_lineage(root_original_path);
+        CREATE INDEX IF NOT EXISTS idx_edit_lineage_parent
+            ON edit_lineage(parent_path);
         ",
     )?;
     conn.execute(

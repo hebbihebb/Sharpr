@@ -579,6 +579,7 @@ pub fn link_original(
             made_originals,
             made_retired_winners: false,
             made_workbench,
+            copied_only: false,
         })
     })();
     if result.is_err() {

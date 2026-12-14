@@ -19,7 +19,9 @@ mod workbench;
 mod workbench_board;
 use crate::db_version::{BUCKET_MEMBERSHIP_VERSION, PRE_MEMBERSHIP_VERSION, WORKBENCH_VERSION};
 use schema::initialize_schema;
-pub use workbench::{SendHomeCommit, SendHomeDbOutcome, StoredWorkbenchLink};
+pub use workbench::{
+    EditLineage, SendHomeCommit, SendHomeDbOutcome, StoredWorkbenchLink, WorkbenchOrigin,
+};
 #[cfg(test)]
 pub(crate) use workbench_board::tests::workbench_index;
 pub use workbench_board::{StoredBoard, StoredCard, StoredPile};

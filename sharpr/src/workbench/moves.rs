@@ -174,6 +174,10 @@ impl<'a> SendBatch<'a> {
             }
             return Ok((dir, *made));
         }
+        if let Destination::EditBench = &self.destination {
+            root.verify(&self.mounts)?;
+            return Ok((root.below(Path::new("")).map_err(text)?, false));
+        }
         if let Destination::Existing(workbench) = &self.destination {
             return Ok((
                 verified_workbench(self.scope, workbench, &self.mounts)?,
@@ -183,7 +187,7 @@ impl<'a> SendBatch<'a> {
         let name = match &self.destination {
             Destination::New(name) => folder_name(name)?.into(),
             Destination::OnePerImage => suggested_name(source),
-            Destination::Existing(_) => unreachable!(),
+            Destination::EditBench | Destination::Existing(_) => unreachable!(),
         };
         root.verify(&self.mounts)?;
         for copy in 1..=10_000 {
@@ -323,6 +327,97 @@ pub fn undo_send_to_work(
         }
     }
     Ok(())
+}
+
+/// Record of returning a staged original from the Edit Bench back to its
+/// recorded source folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReturnedOriginal {
+    pub from: PathBuf,
+    pub to: PathBuf,
+}
+
+/// Moves a staged original from `<workbench>/<relative_path>` (typically
+/// `originals/<file>`) back to its recorded `original_path` if that slot is
+/// free, carrying tags, buckets, and fingerprints, and removes its
+/// `workbench_origins` row.
+pub fn return_original_from_bench(
+    index: &LibraryIndex,
+    tags: &TagDatabase,
+    scope: &Scope,
+    workbench: &crate::workbench::Workbench,
+    bench_original_path: &Path,
+) -> Result<ReturnedOriginal, String> {
+    let mounts = Mounts::read().map_err(text)?;
+    let wb_dir = verified_workbench(scope, workbench, &mounts)?;
+    let relative = bench_original_path
+        .strip_prefix(&workbench.folder.path)
+        .map_err(|_| "Original is not inside this Edit Bench".to_string())?;
+    let origins = index.workbench_origins(workbench.id).map_err(text)?;
+    let origin = origins
+        .into_iter()
+        .find(|o| o.relative_path == relative)
+        .ok_or_else(|| "This image has no recorded source folder to return to".to_string())?;
+    scope.library_root(bench_original_path)?;
+    scope.library_root(&origin.original_path)?;
+    let src_parent = bench_original_path
+        .parent()
+        .ok_or("Staged original has no folder")?;
+    let src_dir = scope.directory(src_parent, &mounts)?;
+    let dest_dir = scope.directory(&origin.origin_folder, &mounts)?;
+    let src_name = Path::new(
+        bench_original_path
+            .file_name()
+            .ok_or("Staged original has no filename")?,
+    );
+    let dest_name = Path::new(
+        origin
+            .original_path
+            .file_name()
+            .ok_or("Recorded original has no filename")?,
+    );
+    let open = src_dir.open_file(src_name).map_err(text)?;
+    let stamp = FileStamp::read(&open.metadata().map_err(text)?)?;
+    if stamp.dev != dest_dir.folder().map_err(text)?.dev || src_dir.mount != dest_dir.mount {
+        return Err(CROSS_DRIVE.into());
+    }
+    let fingerprint = crate::fingerprint::hash_open_file(open).map_err(text)?;
+    match dest_dir.entry(dest_name) {
+        Ok(_) => {
+            return Err(format!(
+                "Cannot return original because {} already exists",
+                origin.original_path.display()
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    relocate(
+        index,
+        tags,
+        &mounts,
+        &src_dir,
+        src_name,
+        &dest_dir,
+        dest_name,
+        stamp,
+        &fingerprint,
+        true,
+        |tx| {
+            tx.execute(
+                "DELETE FROM workbench_origins WHERE workbench_id = ?1 AND relative_path = ?2",
+                rusqlite::params![workbench.id, relative.to_str()],
+            )?;
+            Ok(())
+        },
+    )?;
+    if let Ok(originals_dir) = wb_dir.child(Path::new("originals")) {
+        wb_dir.remove_empty(&originals_dir);
+    }
+    Ok(ReturnedOriginal {
+        from: bench_original_path.to_path_buf(),
+        to: origin.original_path,
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

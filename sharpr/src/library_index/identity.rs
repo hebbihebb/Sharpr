@@ -206,6 +206,7 @@ impl LibraryIndex {
         )
         .map_err(|e| e.to_string())?;
         super::workbench::relocate_link_in_tx(&tx, from, to).map_err(|e| e.to_string())?;
+        super::workbench::rename_edit_lineage_in_tx(&tx, from, to).map_err(|e| e.to_string())?;
         prepare(&tx).map_err(|e| e.to_string())?;
         move_file()?;
         if let Err(error) = tags.rename_path(from, to) {

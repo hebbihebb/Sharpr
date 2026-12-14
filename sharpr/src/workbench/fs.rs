@@ -267,6 +267,23 @@ impl Directory {
             .open(self.pinned().join(name))
     }
 
+    pub fn create_file_exclusive(&self, name: &Path) -> io::Result<File> {
+        if self.is_mountpoint(name) {
+            return Err(io::Error::other(
+                "nested mounts are unavailable in Workbenches",
+            ));
+        }
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(self.pinned().join(name))
+    }
+
+    pub fn unlink(&self, name: &Path) -> io::Result<()> {
+        std::fs::remove_file(self.pinned().join(name))
+    }
+
     pub fn rename(&self, name: &Path, dest: &Self, new_name: &Path) -> io::Result<()> {
         crate::file_ops::rename_no_replace_at(
             self.file.as_raw_fd(),
