@@ -1006,7 +1006,7 @@ impl SharprWindow {
 
     /// Lets go of the keyboard focus when it is inside `container`, before
     /// its children are removed; true when it did.
-    fn release_focus_in(&self, container: &gtk4::Widget) -> bool {
+    pub(super) fn release_focus_in(&self, container: &gtk4::Widget) -> bool {
         let inside = gtk4::prelude::GtkWindowExt::focus(self)
             .is_some_and(|focus| focus == *container || focus.is_ancestor(container));
         if inside {

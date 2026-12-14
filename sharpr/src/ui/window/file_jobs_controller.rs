@@ -158,6 +158,9 @@ impl SharprWindow {
             return;
         };
         let state = self.imp().state.clone();
+        // Release focus from any filmstrip row about to be removed so GTK
+        // never walks focus into the sidebar folder list when the row unmaps.
+        let had_focus = self.release_focus_in(filmstrip.upcast_ref());
         let (selected, mut fallback_index) = {
             let st = state.borrow();
             let idx = st.selection.preview_index(&st.library);
@@ -182,6 +185,9 @@ impl SharprWindow {
         }
         if selected.is_some_and(|path| !removed.contains(&path)) {
             filmstrip.refresh_multi_selection_visuals();
+            if had_focus && gtk4::prelude::GtkWindowExt::focus(self).is_none() {
+                filmstrip.take_focus();
+            }
             return;
         }
         let new_count = state.borrow().library.image_count();
@@ -198,6 +204,9 @@ impl SharprWindow {
                 .map(|e: ImageEntry| e.path());
             if let Some(next_path) = next_path {
                 filmstrip.set_action_selection_to_path(&next_path);
+            }
+            if had_focus && gtk4::prelude::GtkWindowExt::focus(self).is_none() {
+                filmstrip.take_focus();
             }
         }
     }

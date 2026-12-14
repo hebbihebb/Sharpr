@@ -12855,3 +12855,194 @@ fn focus_outlines_stay_scoped_to_controls_not_containers() {
     window.close_sheet();
     window.close();
 }
+
+#[test]
+#[ignore = "requires isolated GSettings/data directories and an off-screen GTK session"]
+fn filter_survives_guide_toggle_overlay_dismiss_and_trash() {
+    let root = isolated_fixture("filter-survives-actions");
+    let folder = root.join("Mixed");
+    std::fs::create_dir_all(&folder).unwrap();
+    let make = |name: &str, w: u32, h: u32, rgb: [u8; 3]| {
+        let p = folder.join(name);
+        image::RgbImage::from_pixel(w, h, image::Rgb(rgb))
+            .save(&p)
+            .unwrap();
+        p
+    };
+    let _wide1 = make("a-wide1.png", 320, 180, [40, 80, 120]);
+    let _wide2 = make("b-wide2.png", 320, 180, [50, 90, 130]);
+    let sq1 = make("c-sq1.png", 200, 200, [140, 60, 40]);
+    let _sq2 = make("d-sq2.png", 200, 200, [160, 80, 50]);
+    let _sq3 = make("e-sq3.png", 200, 200, [180, 100, 60]);
+
+    gtk4::init().unwrap();
+    crate::register_resources();
+    let mut settings = AppSettings::load();
+    settings.libraries.clear();
+    settings
+        .add_library("Test", root.clone(), FolderMode::TopLevel)
+        .unwrap();
+    settings.set_active_library_last_folder(Some(folder.clone()));
+    let app = gtk4::Application::builder()
+        .application_id("io.github.hebbihebb.Sharpr.FilterSurvivesActionsTest")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = SharprWindow::new(&app);
+    window.set_default_size(1280, 760);
+    window.present();
+
+    let state = window.imp().state.clone();
+    pump_until(|| window.is_mapped() && state.borrow().library.image_count() == 5);
+    let sidebar = window.imp().sidebar.borrow().clone().unwrap();
+    pump_until(|| sidebar.listed_folders().contains(&folder));
+    sidebar.select_folder(&folder);
+    settle(150);
+
+    // 1. Apply "Not 16:9" from the Sort & Filter menu action.
+    gtk4::prelude::WidgetExt::activate_action(
+        &window,
+        "win.add-filter-chip",
+        Some(&"-16:9".to_variant()),
+    )
+    .unwrap();
+    pump_until(|| {
+        state.borrow().library.image_count() == 3
+            && !window.imp().browse_options.borrow().chips.is_empty()
+    });
+
+    // 2. Dismiss search overlay (as clicking outside does) and toggle 16:9 Guide.
+    window.dismiss_search_overlay(false);
+    gtk4::prelude::WidgetExt::activate_action(&window, "win.toggle-guide", None).unwrap();
+    settle(300);
+    assert!(
+        window.imp_viewer().unwrap().guide_visible(),
+        "16:9 guide must toggle on"
+    );
+    assert_eq!(
+        state.borrow().library.image_count(),
+        3,
+        "toggling 16:9 guide must keep the -16:9 filter active"
+    );
+    assert!(
+        !window.imp().browse_options.borrow().chips.is_empty(),
+        "filter chip must remain active after toggling 16:9 guide"
+    );
+
+    // 3. Focus filmstrip and delete one filtered image; filter must stay at 2.
+    let filmstrip = window.imp().filmstrip.borrow().clone().unwrap();
+    filmstrip.take_focus();
+    settle(100);
+    window.trash_paths(vec![sq1.clone()]);
+    pump_until(|| !sq1.exists() && state.borrow().library.image_count() == 2);
+    settle(300);
+    assert_eq!(
+        state.borrow().library.image_count(),
+        2,
+        "deleting a filtered image must keep the -16:9 filter active instead of reloading all 4"
+    );
+    assert!(
+        !window.imp().browse_options.borrow().chips.is_empty(),
+        "filter chip must remain active after deleting an image"
+    );
+
+    // 4. Redundant open_folder for the same filtered folder must not reset the filter.
+    let open = window.imp().open_folder_cb.borrow().clone().unwrap();
+    open(folder.clone());
+    settle(250);
+    assert_eq!(state.borrow().library.image_count(), 2);
+    assert!(!window.imp().browse_options.borrow().chips.is_empty());
+
+    window.close();
+}
+
+#[test]
+#[ignore = "requires isolated GSettings/data directories and an off-screen GTK session"]
+fn compare_lone_survivor_shows_location_and_runs_winner_actions() {
+    let root = isolated_fixture("compare-winner-actions");
+    let folder = root.join("Wallpapers");
+    std::fs::create_dir_all(&folder).unwrap();
+    let p1 = folder.join("alpha.png");
+    let p2 = folder.join("beta.png");
+    image::RgbImage::from_pixel(320, 180, image::Rgb([30, 110, 200]))
+        .save(&p1)
+        .unwrap();
+    image::RgbImage::from_pixel(320, 180, image::Rgb([200, 90, 40]))
+        .save(&p2)
+        .unwrap();
+    let orig_bytes = std::fs::read(&p1).unwrap();
+
+    gtk4::init().unwrap();
+    crate::register_resources();
+    let mut settings = AppSettings::load();
+    settings.libraries.clear();
+    settings
+        .add_library("Test", root.clone(), FolderMode::TopLevel)
+        .unwrap();
+    settings.set_active_library_last_folder(Some(folder.clone()));
+    let app = gtk4::Application::builder()
+        .application_id("io.github.hebbihebb.Sharpr.CompareWinnerActionsTest")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = SharprWindow::new(&app);
+    window.set_default_size(1024, 600);
+    window.present();
+
+    let state = window.imp().state.clone();
+    pump_until(|| window.is_mapped() && state.borrow().library.image_count() == 2);
+    let filmstrip = window.imp().filmstrip.borrow().clone().unwrap();
+    filmstrip.select_all();
+    assert!(window.compare_selected());
+    let page = window.imp().compare_page.borrow().clone().unwrap();
+    pump_until(|| window.imp().state.borrow().scope == ViewScope::Compare);
+
+    // Narrow to 1 survivor (alpha.png).
+    page.keep(crate::ui::compare_item::Side::Left);
+    assert_eq!(page.survivors(), vec![p1.clone()]);
+    assert!(page.imp().last_bar.is_visible());
+    assert!(page.imp().last_line.is_visible());
+    assert!(page.imp().last_actions.is_visible());
+    assert!(
+        page.imp().last_line.text().contains("Wallpapers"),
+        "lone survivor bar must show folder location, got {:?}",
+        page.imp().last_line.text()
+    );
+    assert_eq!(
+        page.imp().last_line.tooltip_text().as_deref(),
+        Some(p1.to_string_lossy().as_ref())
+    );
+
+    // Click "Copy Files" right from the lone-survivor bar -> closes Compare,
+    // selects alpha.png in Browse, and puts FileList on the clipboard.
+    let copy_btn = find_widgets::<gtk4::Button>(page.imp().last_actions.upcast_ref())
+        .into_iter()
+        .find(|b| button_text(b) == "Copy Files")
+        .expect("Copy Files button on lone survivor bar");
+    copy_btn.emit_clicked();
+    pump_until(|| window.imp().state.borrow().scope != ViewScope::Compare);
+    pump_until(|| {
+        window
+            .clipboard()
+            .formats()
+            .contains_type(gdk4::FileList::static_type())
+    });
+    assert_eq!(filmstrip.selected_paths_for_action(), vec![p1.clone()]);
+    assert_eq!(std::fs::read(&p1).unwrap(), orig_bytes);
+
+    // Re-enter Compare, narrow to 1, and exit with Done (Esc) -> focus returns to filmstrip.
+    filmstrip.select_all();
+    assert!(window.compare_selected());
+    pump_until(|| window.imp().state.borrow().scope == ViewScope::Compare);
+    page.keep(crate::ui::compare_item::Side::Left);
+    page.close();
+    pump_until(|| window.imp().state.borrow().scope != ViewScope::Compare);
+    let focus = gtk4::prelude::GtkWindowExt::focus(&window);
+    assert!(
+        focus.is_some_and(|w| w == *filmstrip.upcast_ref::<gtk4::Widget>()
+            || w.is_ancestor(filmstrip.upcast_ref::<gtk4::Widget>())),
+        "exiting Compare must return keyboard focus to the filmstrip"
+    );
+
+    window.close();
+}

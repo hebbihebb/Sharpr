@@ -21,6 +21,35 @@ use decodes::{Gate, Held, Job, Step, Tier};
 pub mod replace;
 
 type CloseCallback = Box<dyn Fn(Vec<PathBuf>)>;
+type WinnerActionCallback = std::rc::Rc<dyn Fn(PathBuf, WinnerAction)>;
+
+/// Actions offered on the lone survivor when Compare narrows a Browse
+/// selection down to one winner. Each closes Compare first so Compare itself
+/// still never mutates files (D28).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WinnerAction {
+    CopyFiles,
+    CopyToFolder,
+    MoveToFolder,
+    AddToBucket,
+    Reveal,
+}
+
+fn winner_folder_display(path: &Path) -> Option<String> {
+    let parent = path.parent()?;
+    let parts: Vec<String> = parent
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    match parts.len() {
+        0 => None,
+        1 => Some(parts[0].clone()),
+        n => Some(format!("{}/{}", parts[n - 2], parts[n - 1])),
+    }
+}
 
 glib::wrapper! {
     pub struct ComparePage(ObjectSubclass<imp::ComparePage>)
@@ -36,6 +65,29 @@ impl ComparePage {
     /// `callback` gets the survivors when Compare closes.
     pub fn set_close_cb<F: Fn(Vec<PathBuf>) + 'static>(&self, callback: F) {
         *self.imp().close_cb.borrow_mut() = Some(Box::new(callback));
+    }
+
+    /// Runs a Browse file action on the lone survivor after closing Compare.
+    pub fn set_winner_action_cb<F: Fn(PathBuf, WinnerAction) + 'static>(&self, callback: F) {
+        *self.imp().winner_action_cb.borrow_mut() = Some(std::rc::Rc::new(callback));
+    }
+
+    /// Whether the lone-survivor bar offers direct Browse file actions.
+    pub(crate) fn set_winner_actions_enabled(&self, enabled: bool) {
+        self.imp().allow_winner_actions.set(enabled);
+        let lone = !self.has_pair() && !self.survivors().is_empty();
+        self.imp().last_actions.set_visible(enabled && lone);
+    }
+
+    fn trigger_winner_action(&self, action: WinnerAction) {
+        let Some(winner) = self.survivors().into_iter().next() else {
+            return;
+        };
+        let cb = self.imp().winner_action_cb.borrow().clone();
+        self.close();
+        if let Some(cb) = cb {
+            cb(winner, action);
+        }
     }
 
     /// Starts comparing `paths`, two at a time, in this order.
@@ -300,9 +352,29 @@ impl ComparePage {
             "Started with {total} images; choosing a side never changes files"
         )));
         imp.undo.set_sensitive(can_undo);
-        // Two images: the Keep bar; the last one: a line saying so.
-        imp.keep_bar.set_visible(pair[1].is_some());
-        imp.last_line.set_visible(pair[1].is_none());
+        // Two images: the Keep bar; the last one: location + optional actions.
+        let lone = pair[1].is_none();
+        imp.keep_bar.set_visible(!lone);
+        imp.last_bar.set_visible(lone);
+        imp.last_line.set_visible(lone);
+        let actions_on = lone && imp.allow_winner_actions.get();
+        imp.last_actions.set_visible(actions_on);
+        if lone {
+            if let Some(winner) = pair[0].as_deref() {
+                let place = winner_folder_display(winner);
+                let text = match (place.as_deref(), actions_on) {
+                    (Some(folder), true) => format!("Last image left · {folder}"),
+                    (None, true) => "Last image left".to_string(),
+                    (Some(folder), false) => {
+                        format!("Last image left · {folder} · Done (Esc) keeps it selected")
+                    }
+                    (None, false) => "Last image left · Done (Esc) keeps it selected".to_string(),
+                };
+                imp.last_line.set_text(&text);
+                imp.last_line
+                    .set_tooltip_text(Some(&winner.display().to_string()));
+            }
+        }
         for (side, image) in pair.iter().enumerate() {
             let caption = &imp.captions[side];
             if let Some(path) = image {
@@ -705,8 +777,12 @@ mod imp {
         pub keep: [gtk4::Button; 2],
         /// Keep Left and Keep Right, mirrored on the centre line.
         pub keep_bar: gtk4::Box,
-        /// In the Keep bar's place once one image is left.
+        /// In the Keep bar's place once one image is left: location + actions.
+        pub last_bar: gtk4::Box,
         pub last_line: gtk4::Label,
+        pub last_actions: gtk4::Box,
+        pub allow_winner_actions: Cell<bool>,
+        pub winner_action_cb: RefCell<Option<WinnerActionCallback>>,
         /// Per side: the image couldn't be shown, so it can't be kept.
         pub failed: Cell<[bool; 2]>,
         /// Per side: the image's size, to mark the larger.
@@ -751,7 +827,11 @@ mod imp {
                 captions: Default::default(),
                 keep: [gtk4::Button::new(), gtk4::Button::new()],
                 keep_bar: gtk4::Box::new(gtk4::Orientation::Horizontal, 0),
+                last_bar: gtk4::Box::new(gtk4::Orientation::Horizontal, 10),
                 last_line: gtk4::Label::new(Some("Last image left · Done (Esc) keeps it selected")),
+                last_actions: gtk4::Box::new(gtk4::Orientation::Horizontal, 6),
+                allow_winner_actions: Cell::new(false),
+                winner_action_cb: RefCell::new(None),
                 failed: Cell::new([false; 2]),
                 sizes: Cell::new([None; 2]),
                 counter: gtk4::Label::new(None),
@@ -1016,12 +1096,61 @@ fn build(page: &ComparePage) {
         bar.append(&cell);
     }
     imp.root.append(bar);
+    let last_bar = &imp.last_bar;
+    last_bar.set_halign(gtk4::Align::Center);
+    last_bar.set_margin_top(8);
+    last_bar.set_margin_bottom(6);
+    last_bar.set_margin_start(12);
+    last_bar.set_margin_end(12);
+    last_bar.set_visible(false);
     let last = &imp.last_line;
     last.add_css_class("sharpr-compare-last");
-    last.set_margin_top(8);
-    last.set_margin_bottom(6);
+    last.set_ellipsize(gtk4::pango::EllipsizeMode::Start);
+    last.set_max_width_chars(44);
     last.set_visible(false);
-    imp.root.append(last);
+    last_bar.append(last);
+    let actions = &imp.last_actions;
+    actions.set_visible(false);
+    for (label, tooltip, action) in [
+        (
+            "Copy Files",
+            "Close Compare and copy this file to the clipboard",
+            WinnerAction::CopyFiles,
+        ),
+        (
+            "Copy to Folder…",
+            "Close Compare and copy this image to another folder",
+            WinnerAction::CopyToFolder,
+        ),
+        (
+            "Move to Folder…",
+            "Close Compare and move this image to another folder",
+            WinnerAction::MoveToFolder,
+        ),
+        (
+            "Add to Bucket…",
+            "Close Compare and add this image to a bucket",
+            WinnerAction::AddToBucket,
+        ),
+        (
+            "Reveal",
+            "Close Compare and reveal this file in your file manager",
+            WinnerAction::Reveal,
+        ),
+    ] {
+        let btn = gtk4::Button::with_label(label);
+        btn.add_css_class("flat");
+        btn.set_tooltip_text(Some(tooltip));
+        let weak = page.downgrade();
+        btn.connect_clicked(move |_| {
+            if let Some(page) = weak.upgrade() {
+                page.trigger_winner_action(action);
+            }
+        });
+        actions.append(&btn);
+    }
+    last_bar.append(actions);
+    imp.root.append(last_bar);
     replace::build(page);
     imp.candidates.build(page, &imp.counter);
     imp.root.append(&imp.candidates.root);

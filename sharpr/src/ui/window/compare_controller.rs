@@ -164,6 +164,11 @@ impl SharprWindow {
                 )
             };
             page.set_exit_hints(done, undo);
+            page.set_winner_actions_enabled(
+                !page.reviewing()
+                    && self.imp().compare_done.borrow().is_none()
+                    && target == CompareReturnTarget::Viewer,
+            );
             self.set_mode_header(Some(&page.header()));
         }
         // The side panels make way, which also keeps the filmstrip's file
@@ -243,6 +248,28 @@ impl SharprWindow {
                 filmstrip.navigate_to(index);
             }
             filmstrip.refresh_multi_selection_visuals();
+            filmstrip.take_focus();
+        }
+    }
+
+    pub(super) fn run_compare_winner_action(
+        &self,
+        path: PathBuf,
+        action: crate::ui::compare_page::WinnerAction,
+    ) {
+        use crate::ui::compare_page::WinnerAction;
+        match action {
+            WinnerAction::CopyFiles => {
+                let _ = self.copy_files(vec![path], false);
+            }
+            WinnerAction::CopyToFolder => self.prompt_transfer_to_folder(vec![path], false),
+            WinnerAction::MoveToFolder => self.prompt_transfer_to_folder(vec![path], true),
+            WinnerAction::AddToBucket => {
+                if let Some(strip) = self.imp().filmstrip.borrow().as_ref() {
+                    let _ = strip.request_add_selection_to_bucket();
+                }
+            }
+            WinnerAction::Reveal => crate::ui::filmstrip::reveal_in_file_manager(&path),
         }
     }
 }

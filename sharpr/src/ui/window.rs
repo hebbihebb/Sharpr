@@ -736,11 +736,34 @@ impl SharprWindow {
         self.imp().state.clone()
     }
 
+    pub(super) fn prompt_transfer_to_folder(&self, paths: Vec<PathBuf>, moving: bool) {
+        let win_weak = self.downgrade();
+        let dialog = gtk4::FileDialog::new();
+        dialog.set_title(if moving {
+            "Move to Folder"
+        } else {
+            "Copy to Folder"
+        });
+        dialog.select_folder(Some(self), None::<&gio::Cancellable>, move |result| {
+            let Ok(file) = result else { return };
+            let Some(dest_dir) = file.path() else { return };
+            let Some(win) = win_weak.upgrade() else {
+                return;
+            };
+            if moving {
+                win.move_to_folder(paths, dest_dir);
+            } else {
+                win.copy_to_folder(paths, dest_dir);
+            }
+        });
+    }
+
     pub fn show_created_copy(&self, output: PathBuf) {
         let Some(folder) = output.parent().map(Path::to_path_buf) else {
             return;
         };
         *self.imp().pending_created_copy.borrow_mut() = Some(output);
+        self.imp().browse_snapshot.borrow_mut().take();
         self.imp().state.borrow_mut().library.current_folder = None;
         if let Some(open) = self.imp().open_folder_cb.borrow().as_ref() {
             open(folder);
@@ -1611,14 +1634,24 @@ impl SharprWindow {
                     sidebar_c.set_folder_ignored(&path, true);
                     return;
                 }
-                // Dedup: if this exact folder is already the active scope and the
-                // library is currently loading it, a concurrent startup trigger or
-                // retry idle is redundant — skip to preserve the in-progress scan.
+                // Dedup: if this exact folder is already the active scope
+                // (including while a scoped filter or search is running on it),
+                // skip redundant re-opens so focus bounces or startup retries
+                // never clear the active filter or restart an in-progress scan.
                 {
                     let st = state_c.borrow();
-                    if matches!(&st.scope, ViewScope::Folder(f) if f == &path)
-                        && st.library.current_folder.as_deref() == Some(path.as_path())
-                    {
+                    let already_open = matches!(&st.scope, ViewScope::Folder(f) if f == &path)
+                        && (st.library.current_folder.as_deref() == Some(path.as_path())
+                            || window_weak.upgrade().is_some_and(|w| {
+                                w.imp()
+                                    .browse_snapshot
+                                    .borrow()
+                                    .as_ref()
+                                    .is_some_and(|snap| {
+                                        snap.folder.as_deref() == Some(path.as_path())
+                                    })
+                            }));
+                    if already_open {
                         return;
                     }
                 }
@@ -2456,6 +2489,8 @@ impl SharprWindow {
                     };
                     entry.set_text(&joined);
                     entry.set_position(-1);
+                    win.take_completed_search_chips(&entry, false);
+                    win.run_scoped_search(entry.text().to_string());
                 }
             });
             self.add_action(&add_chip);
@@ -2480,6 +2515,12 @@ impl SharprWindow {
             compare_page.set_close_cb(move |survivors| {
                 if let Some(window) = window_weak.upgrade() {
                     window.exit_compare_mode(survivors);
+                }
+            });
+            let window_weak = self.downgrade();
+            compare_page.set_winner_action_cb(move |path, action| {
+                if let Some(window) = window_weak.upgrade() {
+                    window.run_compare_winner_action(path, action);
                 }
             });
         }
@@ -3343,28 +3384,9 @@ impl SharprWindow {
         for moving in [false, true] {
             let window_weak = self.downgrade();
             let on_request = move |paths: Vec<PathBuf>| {
-                let Some(win) = window_weak.upgrade() else {
-                    return;
-                };
-                let win_weak = win.downgrade();
-                let dialog = gtk4::FileDialog::new();
-                dialog.set_title(if moving {
-                    "Move to Folder"
-                } else {
-                    "Copy to Folder"
-                });
-                dialog.select_folder(Some(&win), None::<&gio::Cancellable>, move |result| {
-                    let Ok(file) = result else { return };
-                    let Some(dest_dir) = file.path() else { return };
-                    let Some(win) = win_weak.upgrade() else {
-                        return;
-                    };
-                    if moving {
-                        win.move_to_folder(paths, dest_dir);
-                    } else {
-                        win.copy_to_folder(paths, dest_dir);
-                    }
-                });
+                if let Some(win) = window_weak.upgrade() {
+                    win.prompt_transfer_to_folder(paths, moving);
+                }
             };
             if moving {
                 filmstrip.connect_move_to_folder_requested(on_request);
@@ -3468,6 +3490,9 @@ impl SharprWindow {
     /// Any active query remains visible as the compact headerbar filter pill.
     pub(super) fn dismiss_search_overlay(&self, restore_focus: bool) {
         if let Some(overlay) = self.imp().search_overlay.borrow().as_ref() {
+            // Release focus before hiding so GTK never walks focus to the
+            // sidebar folder list when the search entry unmaps.
+            self.release_focus_in(overlay.upcast_ref());
             overlay.set_visible(false);
         }
         self.sync_active_search_pill();
