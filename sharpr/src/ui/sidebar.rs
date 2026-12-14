@@ -1737,10 +1737,11 @@ impl FolderRow {
             guide.set_vexpand(true);
             guide.set_margin_end(14);
             guide.set_visible(!has_children);
+            let visual_depth = depth.min(8);
             hbox.set_margin_start(if has_children {
-                10 + ((depth - 1) as i32 * 8)
+                10 + ((visual_depth - 1) as i32 * 8)
             } else {
-                9 + ((depth - 1) as i32 * 8)
+                9 + ((visual_depth - 1) as i32 * 8)
             });
             hbox.append(&guide);
             hbox.append(&disclosure);
@@ -1789,10 +1790,11 @@ impl FolderRow {
                 guide.set_visible(!has_children);
             }
             if let Some(hbox) = self.imp().content_box.borrow().as_ref() {
+                let visual_depth = depth.min(8);
                 hbox.set_margin_start(if has_children {
-                    10 + ((depth - 1) as i32 * 8)
+                    10 + ((visual_depth - 1) as i32 * 8)
                 } else {
-                    9 + ((depth - 1) as i32 * 8)
+                    9 + ((visual_depth - 1) as i32 * 8)
                 });
             }
         }
@@ -1936,10 +1938,11 @@ impl CollectionRow {
             guide.set_vexpand(true);
             guide.set_margin_end(14);
             guide.set_visible(!has_children);
+            let visual_depth = depth.min(8);
             hbox.set_margin_start(if has_children {
-                10 + ((depth - 1) as i32 * 8)
+                10 + ((visual_depth - 1) as i32 * 8)
             } else {
-                9 + ((depth - 1) as i32 * 8)
+                9 + ((visual_depth - 1) as i32 * 8)
             });
             hbox.append(&guide);
             hbox.append(&disclosure);

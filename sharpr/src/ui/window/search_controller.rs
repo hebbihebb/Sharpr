@@ -809,16 +809,47 @@ impl SharprWindow {
     }
 
     /// Shows the compact headerbar filter pill whenever a query/filter is
-    /// active and the floating search overlay is hidden.
+    /// active and the floating search overlay is hidden. Appends a compact
+    /// match-strength or coverage warning when visual results are weak,
+    /// file-names-only, or partially indexed (product principle 5).
     pub(super) fn sync_active_search_pill(&self) {
-        let summary = self.active_search_summary();
+        let mut summary = self.active_search_summary();
+        let status_note = self.imp().search_status_pill.borrow().clone();
+        let mut warn = false;
+        if !summary.is_empty() {
+            if let Some((badge, is_warning)) = status_note {
+                summary.push_str(" · ");
+                summary.push_str(&badge);
+                warn = is_warning;
+            }
+        }
         let show = !summary.is_empty() && !self.search_overlay_visible();
         if let Some(label) = self.imp().active_search_label.borrow().as_ref() {
             if label.text().as_str() != summary {
                 label.set_text(&summary);
             }
         }
+        if let Some(edit) = self.imp().active_search_edit.borrow().as_ref() {
+            let full_status = self
+                .imp()
+                .search_status
+                .borrow()
+                .as_ref()
+                .filter(|s| s.bar.is_visible())
+                .map(|s| s.label.text().to_string())
+                .filter(|t| !t.is_empty());
+            if let Some(detail) = full_status {
+                edit.set_tooltip_text(Some(&format!("{detail}\nClick to edit search (Ctrl+F)")));
+            } else {
+                edit.set_tooltip_text(Some("Edit active search (Ctrl+F)"));
+            }
+        }
         if let Some(pill) = self.imp().active_search_pill.borrow().as_ref() {
+            if warn {
+                pill.add_css_class("warning");
+            } else {
+                pill.remove_css_class("warning");
+            }
             pill.set_visible(show);
         }
     }
@@ -1037,6 +1068,9 @@ impl SharprWindow {
             _ => None,
         };
         self.imp().search_index_note.replace(note);
+        self.imp()
+            .search_status_pill
+            .replace(summary.and_then(visual_status_pill_note));
         status.bar.set_visible(text.is_some());
         status.label.set_text(text.as_deref().unwrap_or_default());
         status.more.set_visible(matches!(
@@ -2131,6 +2165,28 @@ pub(super) fn search_placeholder(place: Option<&str>) -> String {
             format!("Search {name}: {HINT}")
         }
         None => format!("Search: {HINT}"),
+    }
+}
+
+fn visual_status_pill_note(summary: &VisualSummary) -> Option<(String, bool)> {
+    use crate::visual_search::search::Strength;
+    match summary {
+        VisualSummary::Unavailable(_) => Some(("names only".to_string(), true)),
+        VisualSummary::DetailPending { unmeasured } if *unmeasured > 0 => {
+            Some((format!("{unmeasured} unmeasured"), true))
+        }
+        VisualSummary::Ranked {
+            strength: Some(Strength::Weak),
+            ..
+        } => Some(("weak matches".to_string(), true)),
+        VisualSummary::Ranked {
+            indexed, eligible, ..
+        } if indexed < eligible => Some((format!("{indexed}/{eligible} indexed"), true)),
+        VisualSummary::Similar { found: None, .. } => Some(("not indexed".to_string(), true)),
+        VisualSummary::Similar {
+            indexed, eligible, ..
+        } if indexed < eligible => Some((format!("{indexed}/{eligible} indexed"), true)),
+        _ => None,
     }
 }
 

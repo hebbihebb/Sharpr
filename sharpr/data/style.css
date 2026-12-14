@@ -439,7 +439,7 @@ window.sharpr .sharpr-search-overlay {
 }
 window.sharpr .sharpr-search-overlay-row { padding: 8px; }
 window.sharpr .sharpr-search-overlay-row entry { min-height: 28px; }
-window.sharpr .sharpr-active-search-pill > button {
+window.sharpr headerbar.sharpr-top .sharpr-active-search-pill > button {
   min-height: 24px;
   padding: 0 8px;
   font-family: var(--sharpr-mono);
@@ -449,10 +449,17 @@ window.sharpr .sharpr-active-search-pill > button {
   background-color: color-mix(in srgb, var(--sharpr-accent-bg) 18%, var(--sharpr-surface-2));
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sharpr-accent) 55%, transparent);
 }
-window.sharpr .sharpr-active-search-pill > button:hover {
+window.sharpr headerbar.sharpr-top .sharpr-active-search-pill > button:hover {
   background-color: color-mix(in srgb, var(--sharpr-accent-bg) 28%, var(--sharpr-surface-2));
 }
-window.sharpr .sharpr-active-search-pill > button:last-child {
+window.sharpr headerbar.sharpr-top .sharpr-active-search-pill.warning > button {
+  background-color: color-mix(in srgb, var(--sharpr-warning) 16%, var(--sharpr-surface-2));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sharpr-warning) 60%, transparent);
+}
+window.sharpr headerbar.sharpr-top .sharpr-active-search-pill.warning > button:hover {
+  background-color: color-mix(in srgb, var(--sharpr-warning) 26%, var(--sharpr-surface-2));
+}
+window.sharpr headerbar.sharpr-top .sharpr-active-search-pill > button:last-child {
   min-width: 22px;
   padding: 0 4px;
   -gtk-icon-size: 12px;
@@ -598,7 +605,8 @@ window.sharpr.sharpr-high-contrast .sharpr-peek-hud.animated.idle { opacity: 1; 
 window.sharpr.sharpr-high-contrast .filmstrip-search-cue.warning-cue,
 window.sharpr.sharpr-high-contrast .sharpr-outside-notice { box-shadow: inset 0 0 0 1px var(--sharpr-warning); }
 window.sharpr.sharpr-high-contrast .sharpr-search-overlay,
-window.sharpr.sharpr-high-contrast .sharpr-active-search-pill > button {
+window.sharpr.sharpr-high-contrast headerbar.sharpr-top .sharpr-active-search-pill > button,
+window.sharpr.sharpr-high-contrast headerbar.sharpr-top .sharpr-active-search-pill.warning > button {
   background-color: var(--sharpr-hc-bg);
   color: var(--sharpr-hc-fg);
   box-shadow: inset 0 0 0 1px var(--sharpr-hc-fg);

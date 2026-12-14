@@ -11194,19 +11194,53 @@ fn sidebar_resize_bounds_collapse_and_width_persistence() {
     assert_eq!(outer.sidebar_width(), SIDEBAR_WIDTH_DEFAULT);
     assert!(outer.shows_sidebar() && !outer.is_collapsed());
     assert_eq!(sidebar.width(), SIDEBAR_WIDTH_DEFAULT);
+    let folder_scroll = sidebar
+        .imp()
+        .list_box
+        .ancestor(gtk4::ScrolledWindow::static_type())
+        .expect("folders must be inside a ScrolledWindow");
+    let work_scroll = sidebar
+        .imp()
+        .workbench_list
+        .ancestor(gtk4::ScrolledWindow::static_type())
+        .expect("workbenches must be inside a ScrolledWindow");
+    let bucket_scroll = sidebar
+        .imp()
+        .collection_list
+        .ancestor(gtk4::ScrolledWindow::static_type())
+        .expect("buckets must be inside a ScrolledWindow");
+    assert_eq!(
+        folder_scroll, work_scroll,
+        "Folders and Work must share one unified ScrolledWindow"
+    );
+    assert_eq!(
+        folder_scroll, bucket_scroll,
+        "Folders and Buckets must share one unified ScrolledWindow"
+    );
+    assert!(
+        outer.imp().handle.is_child_visible(),
+        "resize handle must be active when sidebar is shown"
+    );
 
-    // Bounds clamping at minimum and maximum.
-    outer.set_sidebar_width(40);
+    // Bounds clamping at minimum and maximum via drag deltas.
+    outer.apply_drag_delta(SIDEBAR_WIDTH_DEFAULT, -500);
     pump_until(|| sidebar.width() == SIDEBAR_WIDTH_MIN);
     assert_eq!(outer.sidebar_width(), SIDEBAR_WIDTH_MIN);
 
-    outer.set_sidebar_width(999);
+    outer.apply_drag_delta(SIDEBAR_WIDTH_MIN, 900);
     pump_until(|| sidebar.width() == SIDEBAR_WIDTH_MAX);
     assert_eq!(outer.sidebar_width(), SIDEBAR_WIDTH_MAX);
 
-    // Custom user width preserves filmstrip width and survives collapse/expand.
-    outer.set_sidebar_width(312);
+    // Drag to custom user width: preserves filmstrip width, persists on
+    // drag-end before close, and survives collapse/expand.
+    outer.apply_drag_delta(SIDEBAR_WIDTH_DEFAULT, 312 - SIDEBAR_WIDTH_DEFAULT);
+    outer.commit_drag();
     pump_until(|| sidebar.width() == 312);
+    assert_eq!(
+        AppSettings::load().sidebar_width,
+        312,
+        "drag-end must persist sidebar width immediately"
+    );
     assert_eq!(
         filmstrip.width(),
         initial_filmstrip_w,
@@ -11215,11 +11249,12 @@ fn sidebar_resize_bounds_collapse_and_width_persistence() {
 
     gio::prelude::ActionGroupExt::activate_action(&window, "toggle-sidebar", None);
     pump_until(|| !outer.shows_sidebar());
+    assert!(!outer.imp().handle.is_child_visible());
     gio::prelude::ActionGroupExt::activate_action(&window, "toggle-sidebar", None);
     pump_until(|| outer.shows_sidebar() && sidebar.width() == 312);
     assert_eq!(outer.sidebar_width(), 312);
 
-    // Close window (triggers close-request persistence) and open a fresh window.
+    // Close window and open a fresh window to verify persistence across restarts.
     window.close();
     settle(150);
     assert_eq!(AppSettings::load().sidebar_width, 312);
@@ -11289,17 +11324,37 @@ fn floating_search_overlay_keyboard_filter_pill_and_focus_return() {
     let entry = window.imp().inline_search_entry.borrow().clone().unwrap();
     let search_btn = window.imp().search_button.borrow().clone().unwrap();
     let pill = window.imp().active_search_pill.borrow().clone().unwrap();
+    let pill_edit = window.imp().active_search_edit.borrow().clone().unwrap();
     let pill_label = window.imp().active_search_label.borrow().clone().unwrap();
     let filmstrip = window.imp().filmstrip.borrow().clone().unwrap();
+    let outer = window
+        .imp()
+        .presentation_outer_split
+        .borrow()
+        .clone()
+        .unwrap();
 
-    // Hidden by default; headerbar stays clean.
+    // Hidden by default; headerbar stays clean; header search/pill buttons do
+    // not steal focus on pointer click so Esc returns focus to the prior pane.
     assert!(!overlay.is_visible());
     assert!(!entry.is_mapped());
     assert!(!pill.is_visible());
     assert!(search_btn.is_mapped());
+    assert!(!search_btn.property::<bool>("focus-on-click"));
+    assert!(!pill_edit.property::<bool>("focus-on-click"));
 
-    // Focus the filmstrip, open via headerbar search button, dismiss via Esc,
-    // and verify focus returns to the filmstrip.
+    // Opening search while a collapsed Library sidebar overlay is visible must
+    // dismiss that sidebar first so search never opens behind the split scrim.
+    assert!(outer.is_collapsed());
+    outer.set_show_sidebar(true);
+    pump_until(|| outer.shows_sidebar());
+    window.show_inline_search();
+    pump_until(|| overlay.is_visible() && !outer.shows_sidebar());
+    window.dismiss_search_overlay(true);
+    pump_until(|| !overlay.is_visible());
+
+    // Focus the filmstrip, open via headerbar search button, dismiss, and
+    // verify focus returns to the filmstrip.
     filmstrip.imp().list_view.grab_focus();
     pump_until(|| focus_of(&window).is_some_and(|w| w.is_ancestor(&filmstrip)));
     search_btn.emit_clicked();
@@ -11319,8 +11374,26 @@ fn floating_search_overlay_keyboard_filter_pill_and_focus_return() {
         "empty dismissed search must not show an active-filter pill"
     );
 
+    // Decisive Enter regression: typing "4k" and immediately pressing Enter
+    // must extract the chip, run the filter, dismiss the overlay, AND leave
+    // the active-filter pill and filtered image count in agreement.
+    window.show_inline_search();
+    pump_until(|| overlay.is_visible());
+    entry.set_text("4k");
+    entry.emit_activate();
+    pump_until(|| {
+        !overlay.is_visible() && pill.is_visible() && state.borrow().library.image_count() == 1
+    });
+    assert!(
+        pill_label.text().contains("4k"),
+        "pill must show 4k chip, got: {:?}",
+        pill_label.text()
+    );
+    window.close_browse_search();
+    pump_until(|| state.borrow().library.image_count() == 2 && !pill.is_visible());
+
     // Filter with chip + query, dismiss overlay -> active-filter pill appears
-    // while filtered results stay active.
+    // while filtered results stay active, and surfaces status/coverage warnings.
     window.show_inline_search();
     pump_until(|| overlay.is_visible());
     entry.set_text("4k mountain");
@@ -11332,12 +11405,19 @@ fn floating_search_overlay_keyboard_filter_pill_and_focus_return() {
         "pill stays hidden while overlay is open"
     );
 
+    window.show_search_status(Some(&search_controller::VisualSummary::Unavailable(
+        "Model missing".into(),
+    )));
     window.dismiss_search_overlay(true);
     pump_until(|| !overlay.is_visible() && pill.is_visible());
     let summary = pill_label.text().to_string();
     assert!(
-        summary.contains("mountain") && summary.contains("4k"),
-        "active-filter pill must summarize query and chips, got: {summary:?}"
+        summary.contains("mountain") && summary.contains("4k") && summary.contains("names only"),
+        "active-filter pill must summarize query, chips, and coverage warning, got: {summary:?}"
+    );
+    assert!(
+        pill.has_css_class("warning"),
+        "names-only / weak status must highlight the active-filter pill"
     );
     assert_eq!(
         state.borrow().library.image_count(),
@@ -11358,6 +11438,21 @@ fn floating_search_overlay_keyboard_filter_pill_and_focus_return() {
     pill_buttons[1].emit_clicked();
     pump_until(|| state.borrow().library.image_count() == 2 && !pill.is_visible());
     assert!(!window.browse_has_search());
+
+    // Entering Compare mode hides search button & overlay; exiting restores them.
+    window.show_inline_search();
+    pump_until(|| overlay.is_visible());
+    let paths = vec![pics.join("alpine-dawn.png"), pics.join("mountain-4k.png")];
+    window.enter_compare_mode(paths);
+    pump_until(|| is_comparing(window.upcast_ref()));
+    assert!(!search_btn.is_visible());
+    assert!(!overlay.is_visible());
+    window.imp().compare_page.borrow().as_ref().unwrap().close();
+    pump_until(|| {
+        !is_comparing(window.upcast_ref()) && search_btn.is_visible() && overlay.is_visible()
+    });
+    window.dismiss_search_overlay(true);
+    pump_until(|| !overlay.is_visible());
 
     // Second Escape in Browse clears a dismissed active filter too.
     window.show_inline_search();

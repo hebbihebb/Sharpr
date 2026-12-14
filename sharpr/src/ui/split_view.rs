@@ -116,7 +116,7 @@ mod imp {
             (lo, hi)
         }
 
-        fn effective_bounds(&self, total_width: i32) -> (i32, i32) {
+        pub(super) fn effective_bounds(&self, total_width: i32) -> (i32, i32) {
             let (lo, hi) = self.width_bounds();
             if total_width <= 0 {
                 return (lo, hi);
@@ -143,7 +143,10 @@ mod imp {
             } else {
                 (total_width as f64 * 0.25).round() as i32
             };
-            desired.clamp(lo, hi).max(min).min(total_width.max(0))
+            desired
+                .clamp(lo, hi)
+                .max(min.min(hi))
+                .min(total_width.max(0))
         }
     }
 
@@ -199,23 +202,14 @@ mod imp {
                 ) else {
                     return;
                 };
-                let (lo, hi) = imp.effective_bounds(split.width());
                 let delta = (pt.x() - imp.drag_start_pointer_x.get()).round() as i32;
-                let next = (imp.drag_start_width.get() + delta).clamp(lo, hi);
-                if imp.user_width.replace(next) != next {
-                    split.queue_resize();
-                }
+                split.apply_drag_delta(imp.drag_start_width.get(), delta);
             });
             let weak = obj.downgrade();
             drag.connect_drag_end(move |_, _, _| {
-                let Some(split) = weak.upgrade() else { return };
-                let imp = split.imp();
-                imp.handle.remove_css_class("dragging");
-                let width = imp.resolved_sidebar_width(split.width());
-                imp.user_width.set(width);
-                if let Some(cb) = imp.on_width_changed.borrow().as_ref() {
-                    cb(width);
-                };
+                if let Some(split) = weak.upgrade() {
+                    split.commit_drag();
+                }
             });
             let weak = obj.downgrade();
             drag.connect_cancel(move |_, _| {
@@ -438,16 +432,19 @@ impl SplitView {
         }
     }
 
+    /// Returns the user-preferred sidebar width (or resolved automatic width
+    /// when no user width has been chosen), never overwritten by temporary
+    /// narrow-window clamping.
     pub fn sidebar_width(&self) -> i32 {
         let imp = self.imp();
-        let w = self.width();
-        if w > 0 {
-            imp.resolved_sidebar_width(w)
+        let (lo, hi) = imp.width_bounds();
+        let user = imp.user_width.get();
+        if user > 0 {
+            user.clamp(lo, hi)
         } else {
-            let (lo, hi) = imp.width_bounds();
-            let user = imp.user_width.get();
-            if user > 0 {
-                user.clamp(lo, hi)
+            let w = self.width();
+            if w > 0 {
+                imp.resolved_sidebar_width(w).clamp(lo, hi)
             } else {
                 lo
             }
@@ -461,6 +458,31 @@ impl SplitView {
         if imp.user_width.replace(clamped) != clamped {
             self.queue_resize();
         }
+    }
+
+    pub(crate) fn apply_drag_delta(&self, start_width: i32, delta_x: i32) {
+        let imp = self.imp();
+        let (lo, hi) = imp.effective_bounds(self.width());
+        let next = (start_width + delta_x).clamp(lo, hi);
+        if imp.user_width.replace(next) != next {
+            self.queue_resize();
+        }
+    }
+
+    pub(crate) fn commit_drag(&self) {
+        let imp = self.imp();
+        imp.handle.remove_css_class("dragging");
+        let (lo, hi) = imp.width_bounds();
+        let current = imp.user_width.get();
+        let width = if current > 0 {
+            current.clamp(lo, hi)
+        } else {
+            imp.resolved_sidebar_width(self.width()).clamp(lo, hi)
+        };
+        imp.user_width.set(width);
+        if let Some(cb) = imp.on_width_changed.borrow().as_ref() {
+            cb(width);
+        };
     }
 
     pub fn connect_width_changed(&self, f: impl Fn(i32) + 'static) {

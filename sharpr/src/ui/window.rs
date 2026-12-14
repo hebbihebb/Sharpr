@@ -504,7 +504,9 @@ mod imp {
         pub search_overlay: RefCell<Option<gtk4::Box>>,
         pub search_button: RefCell<Option<gtk4::Button>>,
         pub active_search_pill: RefCell<Option<gtk4::Box>>,
+        pub active_search_edit: RefCell<Option<gtk4::Button>>,
         pub active_search_label: RefCell<Option<gtk4::Label>>,
+        pub search_status_pill: RefCell<Option<(String, bool)>>,
         pub search_restore_focus: RefCell<Option<glib::WeakRef<gtk4::Widget>>>,
         pub outside_bar: RefCell<Option<gtk4::Revealer>>,
         pub search_whole_library: RefCell<Option<gtk4::CheckButton>>,
@@ -616,7 +618,9 @@ mod imp {
                 search_overlay: RefCell::new(None),
                 search_button: RefCell::new(None),
                 active_search_pill: RefCell::new(None),
+                active_search_edit: RefCell::new(None),
                 active_search_label: RefCell::new(None),
+                search_status_pill: RefCell::new(None),
                 search_restore_focus: RefCell::new(None),
                 outside_bar: RefCell::new(None),
                 search_whole_library: RefCell::new(None),
@@ -2665,6 +2669,7 @@ impl SharprWindow {
             preview_search_entry.connect_activate(move |entry| {
                 if let Some(win) = weak.upgrade() {
                     win.take_completed_search_chips(entry, true);
+                    win.run_scoped_search(entry.text().to_string());
                     if win.search_overlay_visible() && win.browse_has_search() {
                         win.dismiss_search_overlay(true);
                     }
@@ -3346,6 +3351,18 @@ impl SharprWindow {
         if file_actions_blocked(self.upcast_ref()) {
             return;
         }
+        // Close any collapsed overlay sidebar so the floating search card
+        // never opens behind a split scrim.
+        for split in [
+            &self.imp().presentation_outer_split,
+            &self.imp().presentation_inner_split,
+        ] {
+            if let Some(split) = split.borrow().as_ref() {
+                if split.is_collapsed() && split.shows_sidebar() {
+                    split.set_show_sidebar(false);
+                }
+            }
+        }
         if !self.search_overlay_visible() {
             let prior = gtk4::prelude::GtkWindowExt::focus(self).filter(|w| {
                 !self
@@ -3872,12 +3889,13 @@ impl SharprWindow {
         pill_icon.set_pixel_size(14);
         let pill_label = gtk4::Label::new(None);
         pill_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        pill_label.set_max_width_chars(34);
+        pill_label.set_max_width_chars(44);
         pill_edit_content.append(&pill_icon);
         pill_edit_content.append(&pill_label);
 
         let pill_edit = gtk4::Button::new();
         pill_edit.set_child(Some(&pill_edit_content));
+        pill_edit.set_focus_on_click(false);
         pill_edit.set_tooltip_text(Some("Edit active search (Ctrl+F)"));
         {
             let weak = self.downgrade();
@@ -3906,12 +3924,14 @@ impl SharprWindow {
         header.set_title_widget(Some(&center_slot));
 
         *self.imp().active_search_pill.borrow_mut() = Some(active_pill);
+        *self.imp().active_search_edit.borrow_mut() = Some(pill_edit);
         *self.imp().active_search_label.borrow_mut() = Some(pill_label);
 
         // Compact headerbar search trigger beside ops & primary menu.
         let search_button = gtk4::Button::from_icon_name("system-search-symbolic");
         search_button.set_widget_name("header-search-button");
         search_button.add_css_class("flat");
+        search_button.set_focus_on_click(false);
         search_button.set_tooltip_text(Some("Search (Ctrl+F or /)"));
         search_button.update_property(&[gtk4::accessible::Property::Label("Search")]);
         {
