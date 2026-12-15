@@ -13129,3 +13129,242 @@ fn compare_lone_survivor_shows_location_and_runs_winner_actions() {
 
     window.close();
 }
+
+#[test]
+#[ignore = "requires isolated GSettings/data directories and an off-screen GTK session"]
+fn context_menu_copy_keeps_folder_and_bucket_scope() {
+    let root = isolated_fixture("context-menu-copy-scope");
+    let pictures = root.join("Pictures");
+    let wallpapers = pictures.join("Wallpapers");
+    std::fs::create_dir_all(&wallpapers).unwrap();
+    let img = wallpapers.join("alpha.png");
+    image::RgbImage::from_pixel(320, 180, image::Rgb([30, 110, 200]))
+        .save(&img)
+        .unwrap();
+
+    gtk4::init().unwrap();
+    crate::register_resources();
+    let mut settings = AppSettings::load();
+    settings.libraries.clear();
+    settings
+        .add_library("Test", pictures.clone(), FolderMode::DrillDown)
+        .unwrap();
+    settings.set_active_library_last_folder(Some(wallpapers.clone()));
+    let app = gtk4::Application::builder()
+        .application_id("io.github.hebbihebb.Sharpr.ContextMenuCopyScopeTest")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = SharprWindow::new(&app);
+    window.set_default_size(1600, 900);
+    window.present();
+
+    let state = window.imp().state.clone();
+    let sidebar = window.imp().sidebar.borrow().clone().unwrap();
+    let filmstrip = window.imp().filmstrip.borrow().clone().unwrap();
+    let viewer = window.imp_viewer().unwrap();
+
+    let focus_in_filmstrip = || {
+        focus_of(&window).is_some_and(|w| {
+            w == *filmstrip.upcast_ref::<gtk4::Widget>()
+                || w.is_ancestor(filmstrip.upcast_ref::<gtk4::Widget>())
+        })
+    };
+    let find_menu_button = |popover: &gtk4::PopoverMenu, label: &str| {
+        find_widgets::<gtk4::Widget>(popover.upcast_ref())
+            .into_iter()
+            .find(|w| {
+                w.type_().name() == "GtkModelButton"
+                    && find_widgets::<gtk4::Label>(w)
+                        .iter()
+                        .any(|l| l.text() == label)
+            })
+            .unwrap_or_else(|| panic!("menu button {label:?} not found"))
+    };
+
+    pump_until(|| {
+        window.is_mapped()
+            && state.borrow().scope == ViewScope::Folder(wallpapers.clone())
+            && state.borrow().library.image_count() == 1
+            && sidebar.imp().list_box.row_at_index(1).is_some()
+    });
+    pump_until(|| viewer.current_path().as_ref() == Some(&img));
+    settle(150);
+
+    // 1. Subfolder open: Copy Image from viewer context menu keeps scope and returns focus to filmstrip.
+    assert!(filmstrip.open_viewer_menu(&viewer, 40.0, 40.0));
+    let viewer_popover = viewer.imp().image_menu.clone();
+    pump_until(|| viewer_popover.is_mapped());
+    let copy_btn = find_menu_button(&viewer_popover, "Copy Image");
+    copy_btn.grab_focus();
+    settle(50);
+    copy_btn.activate();
+    settle(200);
+    assert_eq!(
+        state.borrow().scope,
+        ViewScope::Folder(wallpapers.clone()),
+        "Copy Image from viewer menu in subfolder must not jump to Pictures"
+    );
+    assert!(
+        focus_in_filmstrip(),
+        "focus after viewer Copy Image must return to filmstrip, got {:?}",
+        focus_of(&window)
+    );
+
+    // 2. Bucket open: Copy Image from viewer context menu keeps bucket scope and returns focus to filmstrip.
+    window.create_collection_with_paths("Art".into(), Vec::new(), vec![img.clone()]);
+    pump_until(|| sidebar.imp().collection_list.row_at_index(0).is_some());
+    let bucket_row = sidebar.imp().collection_list.row_at_index(0).unwrap();
+    let bucket_id = bucket_row
+        .downcast_ref::<crate::ui::sidebar::CollectionRow>()
+        .unwrap()
+        .collection_id();
+    sidebar.imp().collection_list.select_row(Some(&bucket_row));
+    pump_until(|| {
+        state.borrow().scope == ViewScope::Collection(bucket_id)
+            && state.borrow().library.image_count() == 1
+    });
+    pump_until(|| viewer.current_path().as_ref() == Some(&img));
+    settle(150);
+
+    assert!(filmstrip.open_viewer_menu(&viewer, 40.0, 40.0));
+    pump_until(|| viewer_popover.is_mapped());
+    let copy_btn = find_menu_button(&viewer_popover, "Copy Image");
+    copy_btn.grab_focus();
+    settle(50);
+    copy_btn.activate();
+    settle(200);
+    assert_eq!(
+        state.borrow().scope,
+        ViewScope::Collection(bucket_id),
+        "Copy Image from viewer menu in bucket must not jump to Pictures"
+    );
+    assert!(
+        focus_in_filmstrip(),
+        "focus after viewer Copy Image in bucket must return to filmstrip, got {:?}",
+        focus_of(&window)
+    );
+
+    // 2b. Bucket open: Copy Files from viewer context menu submenu keeps bucket scope and returns focus.
+    assert!(filmstrip.open_viewer_menu(&viewer, 40.0, 40.0));
+    pump_until(|| viewer_popover.is_mapped());
+    let copy_files_btn = find_menu_button(&viewer_popover, "Copy Files");
+    copy_files_btn.grab_focus();
+    settle(50);
+    copy_files_btn.activate();
+    settle(200);
+    assert_eq!(
+        state.borrow().scope,
+        ViewScope::Collection(bucket_id),
+        "Copy Files from viewer menu in bucket must not jump to Pictures"
+    );
+    assert!(
+        focus_in_filmstrip(),
+        "focus after viewer Copy Files in bucket must return to filmstrip, got {:?}",
+        focus_of(&window)
+    );
+
+    // 3. Bucket open: window TabForward from unset focus (as on Wayland popup close) must not open Pictures.
+    gtk4::prelude::GtkWindowExt::set_focus(&window, None::<&gtk4::Widget>);
+    window.child_focus(gtk4::DirectionType::TabForward);
+    settle(150);
+    assert_eq!(
+        state.borrow().scope,
+        ViewScope::Collection(bucket_id),
+        "TabForward into sidebar while in bucket must not open Pictures"
+    );
+    assert!(
+        sidebar.imp().list_box.selected_row().is_none(),
+        "TabForward while in bucket must not select a folder row"
+    );
+
+    // 4. Bucket open: Copy Image from filmstrip context menu keeps bucket scope and returns focus to filmstrip.
+    filmstrip.take_focus();
+    settle(50);
+    assert!(filmstrip.open_context_menu_for_current());
+    let row_popover = find_widgets::<gtk4::PopoverMenu>(filmstrip.upcast_ref())
+        .into_iter()
+        .find(|p| p.is_visible())
+        .expect("visible filmstrip popover");
+    pump_until(|| row_popover.is_mapped());
+    let copy_btn = find_menu_button(&row_popover, "Copy Image");
+    copy_btn.grab_focus();
+    settle(50);
+    copy_btn.activate();
+    settle(200);
+    assert_eq!(
+        state.borrow().scope,
+        ViewScope::Collection(bucket_id),
+        "Copy Image from filmstrip menu in bucket must not jump to Pictures"
+    );
+    assert!(
+        focus_in_filmstrip(),
+        "focus after filmstrip Copy Image must return to filmstrip, got {:?}",
+        focus_of(&window)
+    );
+
+    // 5. Bucket open: Add to Bucket… from viewer menu opens its picker and keeps focus there,
+    // then closing the picker returns focus to filmstrip without leaving the bucket.
+    assert!(filmstrip.open_viewer_menu(&viewer, 40.0, 40.0));
+    pump_until(|| viewer_popover.is_mapped());
+    let bucket_btn = find_menu_button(&viewer_popover, "Add to Bucket…");
+    bucket_btn.grab_focus();
+    settle(50);
+    bucket_btn.activate();
+    settle(150);
+    let picker = find_widgets::<gtk4::Popover>(window.upcast_ref())
+        .into_iter()
+        .find(|p| p.has_css_class("sharpr-picker") && p.is_visible())
+        .expect("Add to Bucket picker popover must open");
+    picker.popdown();
+    settle(150);
+    assert_eq!(state.borrow().scope, ViewScope::Collection(bucket_id));
+    assert!(
+        focus_in_filmstrip(),
+        "focus after Add to Bucket picker closes must return to filmstrip, got {:?}",
+        focus_of(&window)
+    );
+
+    // 6. Subfolder open: Rename… from viewer menu opens the modal sheet and keeps focus in it.
+    sidebar.clear_collection_selection();
+    sidebar.select_folder(&wallpapers);
+    window.imp().open_folder_cb.borrow().as_ref().unwrap()(wallpapers.clone());
+    pump_until(|| {
+        state.borrow().scope == ViewScope::Folder(wallpapers.clone())
+            && state.borrow().library.image_count() == 1
+    });
+    assert!(filmstrip.open_viewer_menu(&viewer, 40.0, 40.0));
+    pump_until(|| viewer_popover.is_mapped());
+    let rename_btn = find_menu_button(&viewer_popover, "Rename…");
+    rename_btn.grab_focus();
+    settle(50);
+    rename_btn.activate();
+    pump_until(|| window.has_modal_sheet());
+    settle(100);
+    assert!(
+        focus_of(&window)
+            .is_some_and(|w| w.type_().name() == "GtkText" || w.type_().name() == "GtkEntry"),
+        "Rename… must keep focus on the rename entry, got {:?}",
+        focus_of(&window)
+    );
+    window.close_sheet();
+    pump_until(|| !window.has_modal_sheet());
+
+    // 7. No sidebar row selected (e.g. Search / unselected): TabForward into sidebar must not open Pictures.
+    sidebar.clear_folder_selection();
+    sidebar.clear_collection_selection();
+    gtk4::prelude::GtkWindowExt::set_focus(&window, None::<&gtk4::Widget>);
+    window.child_focus(gtk4::DirectionType::TabForward);
+    settle(150);
+    assert_eq!(
+        state.borrow().scope,
+        ViewScope::Folder(wallpapers),
+        "TabForward with no sidebar row selected must not open Pictures"
+    );
+    assert!(
+        sidebar.imp().list_box.selected_row().is_none(),
+        "focusing fallback folder row must not select it"
+    );
+
+    window.close();
+}

@@ -167,14 +167,10 @@ mod imp {
                 .root()
                 .and_then(|root| root.focus())
                 .is_none_or(|focus| !focus.is_ancestor(&*sidebar));
-            // Revealing a collapsed sidebar assigns focus to the first list
-            // by default. That list selects the focused folder and opens it.
-            if entering
-                && self
-                    .workbench_list
-                    .selected_row()
-                    .is_some_and(|row| row.grab_focus())
-            {
+            // Entering the sidebar must not let GtkListBox's default focus walk
+            // select the first folder and open it (for example when browsing a
+            // bucket, Edit Bench, or search).
+            if entering && sidebar.focus_current_row() {
                 return true;
             }
             self.parent_focus(direction)
@@ -679,11 +675,22 @@ impl SidebarPane {
     /// opening anything.
     pub fn focus_current_row(&self) -> bool {
         let imp = self.imp();
-        let row = [&imp.list_box, &imp.workbench_list, &imp.collection_list]
+        if let Some(row) = [&imp.list_box, &imp.workbench_list, &imp.collection_list]
             .into_iter()
             .find_map(|list| list.selected_row())
-            .or_else(|| imp.list_box.row_at_index(0));
-        row.is_some_and(|row| row.grab_focus())
+        {
+            return row.grab_focus();
+        }
+        let Some(row) = imp.list_box.row_at_index(0) else {
+            return false;
+        };
+        let suppressed = imp.suppress_folder_signal.replace(true);
+        let focused = row.grab_focus();
+        if imp.list_box.selected_row().is_some() {
+            imp.list_box.unselect_all();
+        }
+        imp.suppress_folder_signal.set(suppressed);
+        focused
     }
 
     pub fn first_folder_path(&self) -> Option<PathBuf> {

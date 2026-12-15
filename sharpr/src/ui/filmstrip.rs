@@ -853,6 +853,18 @@ impl FilmstripPane {
             popover.set_autohide(true);
             popover.set_position(gtk4::PositionType::Bottom);
             popover.set_parent(&item_box);
+            {
+                let weak = widget_weak_setup.clone();
+                popover.connect_closed(move |popover| {
+                    if let Some(win) = weak
+                        .upgrade()
+                        .and_then(|strip| strip.root())
+                        .and_downcast::<SharprWindow>()
+                    {
+                        win.restore_browse_focus_after_popover(popover.upcast_ref());
+                    }
+                });
+            }
             // Shift+F10 finds a row's menu through this (decision D21).
             unsafe {
                 item_box.set_data("fs-popover", popover.clone());
@@ -2586,8 +2598,21 @@ impl FilmstripPane {
     /// Viewer and filmstrip share this menu model, context and action group.
     pub(crate) fn attach_viewer_menu(&self, viewer: &super::viewer::ViewerPane) {
         viewer.insert_action_group("filmstrip", Some(&self.imp().context_actions));
-        viewer.imp().image_menu.set_has_arrow(false);
-        viewer.imp().image_menu.set_parent(viewer);
+        let image_menu = &viewer.imp().image_menu;
+        image_menu.set_has_arrow(false);
+        image_menu.set_parent(viewer);
+        {
+            let weak = self.downgrade();
+            image_menu.connect_closed(move |popover| {
+                if let Some(win) = weak
+                    .upgrade()
+                    .and_then(|strip| strip.root())
+                    .and_downcast::<SharprWindow>()
+                {
+                    win.restore_browse_focus_after_popover(popover.upcast_ref());
+                }
+            });
+        }
         let gesture = gtk4::GestureClick::new();
         gesture.set_button(3);
         let weak_strip = self.downgrade();

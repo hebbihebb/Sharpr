@@ -855,11 +855,53 @@ impl SharprWindow {
         let at = self
             .compute_point(&host, &gtk4::graphene::Point::new(x as f32, y as f32))
             .unwrap_or_else(|| gtk4::graphene::Point::new(x as f32, y as f32));
-        self.popover_at(
+        let popover = self.popover_at(
             child,
             &host,
             &gdk4::Rectangle::new(at.x() as i32, at.y() as i32, 1, 1),
-        )
+        );
+        let weak = self.downgrade();
+        popover.connect_closed(move |popover| {
+            if let Some(win) = weak.upgrade() {
+                win.restore_browse_focus_after_popover(popover.upcast_ref());
+            }
+        });
+        popover
+    }
+
+    /// Returns focus to the filmstrip after a Browse popover closes unless a
+    /// modal sheet, mode, search overlay, sidebar overlay, or another popover
+    /// already took over.
+    pub(crate) fn restore_browse_focus_after_popover(&self, closing: &gtk4::Widget) {
+        if !self.is_mapped() || !self.browse_live() || self.search_overlay_visible() {
+            return;
+        }
+        if self
+            .imp()
+            .presentation_outer_split
+            .borrow()
+            .as_ref()
+            .is_some_and(|split| split.is_collapsed() && split.shows_sidebar())
+        {
+            return;
+        }
+        let focus = gtk4::prelude::GtkWindowExt::focus(self);
+        let in_other_popover = focus.as_ref().is_some_and(|w| {
+            w.ancestor(gtk4::Popover::static_type())
+                .is_some_and(|p| p != *closing)
+        });
+        if in_other_popover {
+            return;
+        }
+        if let Some(filmstrip) = self
+            .imp()
+            .filmstrip
+            .borrow()
+            .as_ref()
+            .filter(|strip| strip.is_mapped())
+        {
+            filmstrip.take_focus();
+        }
     }
 
     fn popover_at(
