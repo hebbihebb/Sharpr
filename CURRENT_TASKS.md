@@ -1,10 +1,12 @@
 # Current Tasks
 
-## Active: None (`main`)
+## Active: Edit Bench (D65, Work Order item 53, `feature/edit-bench`)
+
+Implemented and checked; waiting for the user's trial and acceptance before merging to `main`. Spec: `docs/reference/workbenches.md` (Edit Bench). Gemini 4 Neon wrote PRs A1–A3 and part of A4; Claude Opus 5.5 finished A4 (Export sheet, one completion for every edit, named Workbenches, loose Work photos, cross-drive originals) and B1–B2 (one Edit group on the image menus, wording; Replace Originals stays for upgrades made outside Sharpr).
 
 ## Next
 
-No open Work Order items (`ROADMAP.md`). Optional ideas live in the Backlog.
+No other open Work Order items (`ROADMAP.md`). Optional ideas live in the Backlog.
 
 ## Performance
 

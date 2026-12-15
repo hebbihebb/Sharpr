@@ -1,6 +1,24 @@
-# Workbenches and the Sorting Canvas
+# Workbenches, Edit Bench, and the Sorting Canvas
 
-Approved direction for Sharpr's Workbench & Table Mode evolution (user, December 7–8, 2026; decisions D50–D58 in `product.md`). **Status:** Merged into `main` and deployed (`15f0ea1`); refined by the D58 UI & Usability Design Pass. The research behind it is in `docs/research/workbenches/`: `concepts.md` and `canvas-design.md` (Gemini 4 Neon, interaction design), `systems-feasibility.md` and `plan-critique.md` (GPT-6.2 Sol), and `canvas-prototype.html`, the clickable prototype the user tried and accepted. Where those disagree with this file, this file wins.
+Approved direction for Sharpr's Workbench & Table Mode evolution (user, December 7–8, 2026; decisions D50–D58 in `product.md`), evolved into the unified **Edit Bench** paradigm in **D65** (December 14, 2026).
+
+## Edit Bench (D65)
+
+This section wins where the earlier specification below disagrees.
+
+- **One Edit Bench.** The sidebar has one row, `Edit Bench`, counting its originals and unassigned files. Its folder is the Work root (`settings.workbench_root()`, registered as an ordinary `workbenches` row whose path is the root). Images loose directly in the Work root are ordinary library images: the Work folder still opens as a folder, they are not counted, and they can be sent to the bench.
+- **Named Workbenches** are the pre-D65 folders `Work/<name>/` that have an `originals/` folder or rows in the database (`workbench::is_named_bench`). They keep their own origins, links, Table layout and Send Home, are listed after the bench's own images, and open on their own from their chip. Every other folder in the Work root (`cropped/`, `exported/`, a user's `compressed/`) is part of the Edit Bench, never a Workbench of its own. `owning_bench` decides which a path belongs to.
+- **Stages.** An edit's result goes to `<root>/<stage>/` (`cropped`, `duplicated`, the preset's subfolder, or the Export subfolder, `exported` or `compressed` by default), and its original moves to `<root>/originals/` under a free name with its origin record, unless it is already on the bench or in a named Workbench. An original on another drive than the bench stays in place; only the result goes to the bench (D56: no lost ability). Empty stage folders get no chip.
+- **Lineage.** `edit_lineage` records `output → parent, root original, op label` for every result Sharpr makes. No prompts, settings or seeds. The bench groups by it: each original, then its versions oldest first (`Crop`, `Upscale · from Crop`). A version whose original stayed on another drive still forms one group. `Assign to Original…` adds a row for an `External` file (`op_label` `Assigned`) and re-roots anything made from it. Rows stay when a draft is trashed, so a restore regroups it. Names are never used to guess an original on the Edit Bench.
+- **One completion** (`ui/window/bench_edit.rs`) for Crop, Duplicate, Export and ComfyUI: Table cards follow moved originals, the view moves to the bench with the result selected only if the user is still where they started (no sheet, crop, mask or text focus, same place; for ComfyUI, still viewing the image), otherwise the receipt offers **Open**. **Undo** trashes the results, returns the originals and the user to where they started (by history, so the view is as it was left). A failed or cancelled edit returns the original at once; ComfyUI moves it when the run starts.
+- **Export** always opens its sheet. Destination defaults to Edit Bench every time (subfolder follows the format until typed); **Folder only** writes straight to a folder and leaves originals alone.
+- **Copy Winner Home** copies the chosen version to the origin folder; the original and drafts stay until **Return Original & Discard Drafts**. With the origin's slot free it can take the original's name; Wallslæd is told only when a file is replaced by name (named-bench Send Home).
+- **Chips** filter the bench by subfolder (`All · originals · cropped · …`, `+` adds one). With a chip on, the Table board is a session board (never the bench's saved layout), and files the chip hides are not treated as arrivals.
+- **Retired:** automatic `Buckets → Edits` membership and its preference (rows already there stay), and the Send to Work picker (New / Existing / One per image).
+
+---
+
+Earlier Workbench & Table Mode specification (D50–D58; preserved below for Table Mode, reconciliation, outside moves, and guardrails):
 
 ## The problem
 

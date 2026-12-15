@@ -33,7 +33,7 @@ Tests marked **GTK** are in `src/ui/window/gtk_tests.rs`; the others are unit te
 | Re-link: members follow moved and edited files by content | `buckets` `relink_fills_fingerprints_and_follows_moved_and_edited_files`, `a_member_moved_outside_sharpr_is_found_by_content_never_by_name`; GTK `a_member_moved_outside_sharpr_shows_in_the_open_bucket`, `moving_an_image_out_of_an_open_bucket_keeps_the_bucket` |
 | Missing members are kept while they may come back | `buckets` `missing_members_stay_while_they_may_come_back`, `a_member_gone_from_the_library_leaves_its_buckets_after_a_pass` |
 | Upgrade and tag conversion keep every member | GTK `bucket_upgrade_is_deferred_until_after_window_construction_and_preserves_data`, `failed_bucket_upgrade_preserves_data_and_keeps_bucket_controls_disabled`, `unused_tags_are_offered_as_buckets`; `buckets` `migration_keeps_every_member_and_leaves_tags_untouched` |
-| Edits buckets collect originals and copies | GTK `edits_collect_originals_and_copies_in_buckets` |
+| Edits go to the Edit Bench with their original, grouped, with Undo home (D65; Edits buckets retired) | GTK `edits_from_browse_go_to_the_edit_bench_and_undo_home`; `bench_edit` tests; `workbench` `stage_for_edit_*` |
 
 ## 3. Search, filter chips and Show Similar
 
