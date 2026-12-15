@@ -572,9 +572,7 @@ impl SharprWindow {
                 .snapshot(|board, _| persist::from_stored(board, root, &stored))
                 .map(|(layout, camera)| canvas.apply_saved(layout, camera));
             if let Some(unplaced) = layout {
-                if !unplaced.is_empty() {
-                    table.page.push_arrived(unplaced);
-                }
+                self.table_take_in(table, unplaced);
             }
             // Later saves diff against what is on the board now, so rows
             // for files that are away are never touched.
@@ -914,9 +912,92 @@ impl SharprWindow {
                 )
             })
             .collect();
-        if !items.is_empty() {
-            table.page.push_arrived(items);
+        self.table_take_in(&table, items);
+    }
+
+    /// Files new to the open board. An edit Sharpr made (an `edit_lineage`
+    /// row) goes beside the image it came from, and an original Sharpr
+    /// moved in (`originals/` or an origin record) is placed at once: what
+    /// Sharpr itself put on the bench never hides in the Arrived tray.
+    /// Everything else waits there for the user.
+    pub(super) fn table_take_in(&self, table: &TableController, items: Vec<(PathBuf, CardMeta)>) {
+        if items.is_empty() {
+            return;
         }
+        let Some(index) = self.table_index() else {
+            table.page.push_arrived(items);
+            return;
+        };
+        let generation = table.load_generation.get();
+        let (root, workbench_id) = table
+            .persist
+            .borrow()
+            .as_ref()
+            .map(|p| (Some(p.root.clone()), Some(p.workbench_id)))
+            .unwrap_or_default();
+        let paths: Vec<PathBuf> = items.iter().map(|(path, _)| path.clone()).collect();
+        let weak = self.downgrade();
+        worker(
+            move || -> Vec<(Vec<PathBuf>, bool)> {
+                let origins: HashSet<PathBuf> = workbench_id
+                    .and_then(|id| index.workbench_origins(id).ok())
+                    .into_iter()
+                    .flatten()
+                    .map(|origin| origin.relative_path)
+                    .collect();
+                paths
+                    .iter()
+                    .map(|path| {
+                        let parents = index
+                            .edit_lineage_for_output(path)
+                            .ok()
+                            .flatten()
+                            .map(|lineage| {
+                                let mut parents = vec![lineage.parent_path];
+                                if lineage.root_original_path != parents[0] {
+                                    parents.push(lineage.root_original_path);
+                                }
+                                parents
+                            })
+                            .unwrap_or_default();
+                        let original = root
+                            .as_ref()
+                            .and_then(|root| path.strip_prefix(root).ok())
+                            .is_some_and(|relative| {
+                                origins.contains(relative) || grouping::in_originals(relative)
+                            });
+                        (parents, original)
+                    })
+                    .collect()
+            },
+            move |known| {
+                let Some(win) = weak.upgrade() else { return };
+                let Some(table) = win.table() else { return };
+                if table.load_generation.get() != generation || !table.page.canvas.is_loaded() {
+                    return;
+                }
+                let mut beside = Vec::new();
+                let mut place = Vec::new();
+                let mut arrived = Vec::new();
+                for ((path, meta), (parents, original)) in items.into_iter().zip(known) {
+                    if !parents.is_empty() {
+                        beside.push((path, meta, parents));
+                    } else if original {
+                        place.push((path, meta));
+                    } else {
+                        arrived.push((path, meta));
+                    }
+                }
+                // An edit whose sources are not on the board is still Sharpr's.
+                place.extend(table.page.canvas.place_beside(beside));
+                if !place.is_empty() {
+                    table.page.canvas.place_arrived(place, false);
+                }
+                if !arrived.is_empty() {
+                    table.page.push_arrived(arrived);
+                }
+            },
+        );
     }
 
     pub(super) fn table_fold(&self) {

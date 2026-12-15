@@ -377,6 +377,26 @@ impl Board {
         self.rerank();
     }
 
+    /// Brings a held-off card back beside `parent`, inside its pile if it
+    /// has one: an edit Sharpr made of `parent`. Like `place`, no layout
+    /// step; history keeps it loose where it lands.
+    pub fn place_beside(&mut self, id: CardId, parent: CardId) {
+        let target = self.card(parent).rect;
+        self.place(id, (target.right() + GRID_GAP, target.y));
+        let Some(pid) = self.card(parent).pile else {
+            return;
+        };
+        self.order.retain(|item| *item != Item::Card(id));
+        self.cards[id as usize].pile = Some(pid);
+        if let Some(pile) = self.pile_mut(pid) {
+            pile.members.push(id);
+        }
+        self.membership_changed(pid);
+        self.reflow(pid);
+        self.sync_grid(id);
+        self.rerank();
+    }
+
     /// Whether the card takes part in hit tests, lasso and keyboard focus:
     /// live and not hidden inside a folded pile.
     pub fn is_shown(&self, id: CardId) -> bool {
@@ -1696,4 +1716,28 @@ mod tests {
         }
         assert_eq!(steps, UNDO_DEPTH);
     }
+
+    #[test]
+    fn a_held_off_edit_comes_back_inside_its_parents_pile() {
+        let mut b = board(6);
+        let pid = b.group(&[1, 2]).unwrap();
+        // Card 4 is a file the saved layout did not know: held off.
+        b.set_path(4, PathBuf::from("/w/cropped/a.png"));
+        b.set_live(Path::new("/w/cropped/a.png"), false);
+        assert!(!b.is_live(4));
+        b.place_beside(4, 2);
+        assert!(b.is_live(4));
+        assert_eq!(b.card(4).pile, Some(pid));
+        assert_eq!(b.pile(pid).unwrap().members, vec![1, 2, 4]);
+        assert!(b.pile(pid).unwrap().frame.contains(b.card(4).rect.center()));
+        assert!(!b.order.contains(&Item::Card(4)));
+        // Beside a loose parent it stays loose, next to it.
+        b.set_path(5, PathBuf::from("/w/cropped/b.png"));
+        b.set_live(Path::new("/w/cropped/b.png"), false);
+        b.place_beside(5, 0);
+        assert!(b.is_live(5));
+        assert_eq!(b.card(5).pile, None);
+        assert!(b.card(5).rect.x > b.card(0).rect.x);
+    }
+
 }

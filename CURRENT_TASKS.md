@@ -1,10 +1,10 @@
 # Current Tasks
 
-## Active: None (`main`)
+## Active: Edit Workspaces (Work Order item 54, `feature/edit-workspaces`)
 
-## Next
+Plan: `docs/research/workbenches/edit-workspaces-plan.md` (accepted by the user December 15; audited by Neon). Phases: 0 reported bugs · 1 workspaces backend + `Sharpr Edits` root · 2 Edit action and menus · 3 Export sheet · 4 two-level bench + Table · 5 docs (D66). Progress:
 
-No open Work Order items (`ROADMAP.md`). Optional ideas live in the Backlog.
+- [ ] Phase 0  - [ ] Phase 1  - [ ] Phase 2  - [ ] Phase 3  - [ ] Phase 4  - [ ] Phase 5  - [ ] review + baseline
 
 ## Performance
 

@@ -4372,6 +4372,113 @@ fn edits_from_browse_go_to_the_edit_bench_and_undo_home() {
     window.close();
 }
 
+/// Reported December 15: images placed on the Edit Bench did not show on its
+/// Table. A board put away earlier and a saved layout both held new edits
+/// back in the Arrived tray (or left them off entirely). What Sharpr made
+/// goes beside the image it came from.
+#[test]
+#[ignore = "requires isolated GSettings/data directories and a graphical session"]
+fn edits_made_while_the_bench_table_is_away_join_it() {
+    let root = isolated_fixture("bench-table-joins");
+    let (photos, work) = (root.join("Photos"), root.join("Work"));
+    std::fs::create_dir_all(&photos).unwrap();
+    let files = ["a.png", "b.png"].map(|name| photos.join(name));
+    for (path, shade) in files.iter().zip([60u8, 160]) {
+        image::RgbImage::from_pixel(160, 90, image::Rgb([shade, 60, 40]))
+            .save(path)
+            .unwrap();
+    }
+    let [a, b] = &files;
+    gtk4::init().unwrap();
+    crate::register_resources();
+    let mut settings = AppSettings::load();
+    settings.libraries.clear();
+    settings
+        .add_library("Bench", root.clone(), FolderMode::DrillDown)
+        .unwrap();
+    settings.set_workbench_root(&work).unwrap();
+    settings.set_active_library_last_folder(Some(photos.clone()));
+    let app = gtk4::Application::builder()
+        .application_id("io.github.hebbihebb.Sharpr.GtkTest")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = SharprWindow::new(&app);
+    window.set_default_size(1024, 600);
+    window.present();
+    let state = window.app_state();
+    pump_until(|| {
+        let st = state.borrow();
+        window.is_mapped() && st.library.image_count() == 2 && !st.bucket_migration_pending
+    });
+    let listed = || state.borrow().library.image_count();
+    let on_bench = || {
+        window
+            .selected_workbench()
+            .is_some_and(|bench| window.is_edit_bench_id(bench.id))
+    };
+    let live = |path: &Path| {
+        let table = window.table().unwrap();
+        table
+            .page
+            .canvas
+            .snapshot(|board, _| board.id_for(path).is_some_and(|id| board.is_live(id)))
+            .unwrap_or(false)
+    };
+
+    // The first edit takes the user to the bench; its Table is saved.
+    window.duplicate_file(a.clone());
+    pump_until(|| on_bench() && listed() == 2);
+    let staged_a = work.join("originals/a.png");
+    window.enter_table(Some(HashSet::new()));
+    pump_until(|| window.table_active() && live(&staged_a));
+    let bench = window.edit_bench_workbench().unwrap();
+    pump_until(|| window.table_has_whole_workbench(bench.id));
+    settle(300);
+    window.exit_table();
+    pump_until(|| !window.table_active());
+
+    // An edit made in Browse while the board is put away.
+    window.go_to(&location::Place::Folder(photos.clone()));
+    pump_until(|| state.borrow().scope == ViewScope::Folder(photos.clone()));
+    window.duplicate_file(b.clone());
+    pump_until(|| on_bench() && listed() == 4);
+    let staged_b = work.join("originals/b.png");
+    let copy_b = std::fs::read_dir(work.join("duplicated"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.file_name().unwrap().to_string_lossy().starts_with('b'))
+        .unwrap();
+    window.enter_table(Some(HashSet::new()));
+    pump_until(|| window.table_active() && live(&staged_b) && live(&copy_b));
+    let table = window.table().unwrap();
+    assert!(!table.page.is_arrived(&copy_b));
+    assert!(!table.page.is_arrived(&staged_b));
+    // The copy sits beside its original.
+    let (orig_rect, copy_rect) = table
+        .page
+        .canvas
+        .snapshot(|board, _| {
+            (
+                board.card(board.id_for(&staged_b).unwrap()).rect,
+                board.card(board.id_for(&copy_b).unwrap()).rect,
+            )
+        })
+        .unwrap();
+    assert!((copy_rect.y - orig_rect.y).abs() < 1.0 && copy_rect.x > orig_rect.x);
+
+    // A file from another program still waits in Arrived.
+    let stray = work.join("gimp/stray.png");
+    std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
+    std::fs::copy(&staged_a, &stray).unwrap();
+    window.roots_changed();
+    pump_until(|| table.page.is_arrived(&stray));
+    assert!(!live(&stray));
+    window.exit_table();
+    window.close();
+}
+
 #[test]
 #[ignore = "requires isolated GSettings/data directories and a graphical session"]
 fn rename_from_the_menu_types_over_the_name_and_keeps_the_extension() {

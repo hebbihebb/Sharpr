@@ -29,7 +29,7 @@ A brief states **Goal** (what must work), **Done when** (the evidence that ends 
 
 | # | Task |
 | --- | --- |
-| — | *(No open Work Order items.)* |
+| 54 | **Edit Workspaces (D66, revises D65).** One deliberate **Edit** moves an original into its own workspace in `~/Pictures/Sharpr Edits/`; every edit stays there; flat edit menus; Export can move a batch into a new workspace or write to a folder only; the bench is a cover grid that opens each workspace on its own Table board. Plan and phases: `docs/research/workbenches/edit-workspaces-plan.md`. Model: Claude Opus 5.5, Medium (lead); Gemini 4 Neon audit; different-model review before merge. |
 
 ## Backlog
 

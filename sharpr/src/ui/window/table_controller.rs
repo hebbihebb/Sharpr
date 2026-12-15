@@ -453,6 +453,23 @@ impl SharprWindow {
             if let Some(apply) = table.deferred_layout.take() {
                 apply(self, &table);
             }
+            // Images that reached the source while the board was put away
+            // (an edit made in Browse) join it now, not only after reopening.
+            let shown: HashSet<PathBuf> = table
+                .page
+                .canvas
+                .snapshot(|board, _| {
+                    board
+                        .live_cards()
+                        .map(|id| board.card(id).path.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let missing: Vec<_> = images
+                .into_iter()
+                .filter(|(path, _)| !shown.contains(path) && !table.page.is_arrived(path))
+                .collect();
+            self.table_take_in(&table, missing);
         } else {
             table.mirrored.take();
             if images.is_empty() {
