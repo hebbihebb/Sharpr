@@ -4,7 +4,9 @@
 
 Plan: `docs/research/workbenches/edit-workspaces-plan.md` (accepted by the user December 15; audited by Neon). Phases: 0 reported bugs · 1 workspaces backend + `Sharpr Edits` root · 2 Edit action and menus · 3 Export sheet · 4 two-level bench + Table · 5 docs (D66). Progress:
 
-- [x] Phase 0  - [x] Phase 1  - [x] Phase 2  - [x] Phase 3  - [x] Phase 4  - [x] Phase 5  - [ ] review + baseline  - [ ] user acceptance
+- [x] Phase 0  - [x] Phase 1  - [x] Phase 2  - [x] Phase 3  - [x] Phase 4  - [x] Phase 5  - [x] review + baseline  - [ ] user acceptance
+
+Review (GPT-6.3 Astra, Medium, read-only): 7 findings, all confirmed and fixed in `f14958e` with tests. Baseline on gigabyte against `main` (`d975cb5`), 5 warm-idle + 5 cold-idle runs: 114 of 114 metrics within limits (`startup_folder_ms` 260 → 265, `thumbnail_scroll_p95_ms` 366 → 381, limit 436). Checks: `./check.sh` clean; 517 unit tests and 88 GTK tests pass.
 
 Not done (out of scope or left for later): Rename Workspace… on a cover; Alt+drag a card out of the Table; a migration tool for the old `Work` folder (U4: none planned).
 
