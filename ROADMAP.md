@@ -11,7 +11,7 @@ The product vision, firm requirements, workflows, UX principles, non-goals, and 
 - **Prepare:** crop and batch export, PNG by default with WebP and Original choices (D47); real detail (D48) and Replace with upgrade (D49).
 - **Curate & iterate:** the Edit Bench (`Work/`, D65), Copy Winner Home, live reconciliation, and the GTK4 Table Mode sorting canvas (D50–D57, D65; reference in `docs/reference/workbenches.md`).
 - **Hand off:** heavy image work stays in external tools.
-- **Next:** Work Order item 53 (Edit Bench) awaits the user's trial.
+- **Next:** no open Work Order items. Optional ideas are in the Backlog.
 
 ## Architecture Decision: Continue, Refactor Where Touched, No V2
 
@@ -29,7 +29,7 @@ A brief states **Goal** (what must work), **Done when** (the evidence that ends 
 
 | # | Task |
 | --- | --- |
-| 53 | **Edit Bench (D65).** Goal: one Edit Bench where every edit lands with its original, grouped by lineage, with Undo; Export to the bench or straight to a folder; Copy Winner Home. Done when: the user accepts a trial on their library. Guardrails: originals never modified; old Workbenches and loose Work photos keep working; no performance regression (paired baseline). Lead: Claude Opus 5.5 (Medium). |
+| — | *(No open Work Order items.)* |
 
 ## Backlog
 
