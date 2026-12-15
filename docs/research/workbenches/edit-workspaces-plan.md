@@ -1,6 +1,6 @@
 # Edit Workspaces: plan (revised after Neon's audit, December 15, 2026)
 
-Status: **planned**, revised after a read-only audit by Gemini 4 Neon (findings marked **[audit]**). Proposes D66, which revises D65. Nothing here is approved until the user accepts it. Branch: `feature/edit-workspaces`.
+Status: **accepted by the user December 15 and implemented** on `feature/edit-workspaces` (D66 in `product.md`; behaviour in `docs/reference/workbenches.md`). Revised after a read-only audit by Gemini 4 Neon (findings marked **[audit]**). Not built: Rename Workspace… on a cover, Alt+drag out of the Table, and the cover's "last change" line; covers are ordered newest first by when the workspace was made.
 
 ## Why
 

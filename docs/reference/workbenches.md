@@ -1,10 +1,23 @@
 # Workbenches, Edit Bench, and the Sorting Canvas
 
-Approved direction for Sharpr's Workbench & Table Mode evolution (user, December 7–8, 2026; decisions D50–D58 in `product.md`), evolved into the unified **Edit Bench** paradigm in **D65** (December 14, 2026).
+Approved direction for Sharpr's Workbench & Table Mode evolution (user, December 7–8, 2026; decisions D50–D58 in `product.md`), evolved into the unified **Edit Bench** paradigm in **D65** (December 14, 2026) and into **Edit Workspaces** in **D66** (December 15, 2026).
+
+## Edit Workspaces (D66)
+
+This section wins where the D65 section and the earlier specification below disagree.
+
+- **One workspace per original.** **Edit** (`Ctrl+Shift+W`, image menu, Table card menu; `send_to_bench(…, open: true)`) moves each original to `<root>/<workspace>/originals/` through `Destination::NewPerImage`. The workspace is named after the image (`workspace_name`: controls and `/` cleaned, leading dots dropped, at most 200 bytes, numbered `name 2…` when taken, never a stage name) and made with an exclusive `mkdir`. One image then opens on its own Table board (`open_workspace_on_table`); several open the Edit Bench overview. Dropping images on the Edit Bench row moves them the same way without opening anything.
+- **Edits stay in the workspace.** `stage_for_edit` keeps an image that is already in a workspace where it is and writes the result to `<workspace>/<stage>/`; an image outside one gets a workspace first. Batch export of several images outside a workspace uses `BatchStager`: one `Export <date time>` workspace for the whole batch (`Destination::New`). An original on another drive stays put; its results still get a workspace (`make_workspace`).
+- **Undo** puts originals home and removes a workspace it emptied (`prune_workspace`; never the root or the old Work folder). A view left on a removed workspace falls back to the Edit Bench overview.
+- **Root rule.** A root with no `originals/` of its own treats every visible subfolder as a workspace (`is_named_bench`). A root that has one, an Edit Bench from before D66, keeps the D65 rule. `link_original` with no known workspace therefore makes a fresh workspace instead of creating `<root>/originals/`.
+- **Default folder** `~/Pictures/Sharpr Edits` (`DEFAULT_EDIT_FOLDER`). When the setting was never chosen and `~/Pictures/Work` exists, that folder is the **legacy root** (`Scope.legacy`, `Scope::at`): read where it is, never moved. Paths inside it rescope to it for moves, Send Home, Undo and links. Its flat bench is called `Edit Bench (before workspaces)`.
+- **Two levels.** The Edit Bench row opens an overview: images of an old flat bench as before, then one cover per workspace (`workspace_covers`: its first original, else its first image), the legacy root's last. A cover's label is the workspace name; its tooltip gives the image count. Activating a cover (double-click, Enter) or Table on the overview (`Alt+T`, the row's ▦) opens that workspace's own saved Table board; a file arriving in a workspace refreshes the overview rather than adding a card. Inside a workspace the chips are its own subfolders and **+** adds one there.
+- **Menus** come from `ui/image_menu.rs` (`edit_entries`) for both the filmstrip and Table card menus. Outside a workspace: **Edit** and **Export**. Inside: Crop Copy, Duplicate, presets (the first eight flat; more in a titled ComfyUI section), then Export. **File Actions** is the only submenu.
+- **Search cues** say `Workspace <name>`, `Copy in workspace <name>`, and the viewer link `↗ <name> · N images`.
 
 ## Edit Bench (D65)
 
-This section wins where the earlier specification below disagrees.
+The D66 section above wins where this one disagrees.
 
 - **One Edit Bench.** The sidebar has one row, `Edit Bench`, counting its originals and unassigned files. Its folder is the Work root (`settings.workbench_root()`, registered as an ordinary `workbenches` row whose path is the root). Images loose directly in the Work root are ordinary library images: the Work folder still opens as a folder, they are not counted, and they can be sent to the bench.
 - **Named Workbenches** are the pre-D65 folders `Work/<name>/` that have an `originals/` folder or rows in the database (`workbench::is_named_bench`). They keep their own origins, links, Table layout and Send Home, are listed after the bench's own images, and open on their own from their chip. Every other folder in the Work root (`cropped/`, `exported/`, a user's `compressed/`) is part of the Edit Bench, never a Workbench of its own. `owning_bench` decides which a path belongs to.

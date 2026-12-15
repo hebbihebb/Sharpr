@@ -4,7 +4,9 @@
 
 Plan: `docs/research/workbenches/edit-workspaces-plan.md` (accepted by the user December 15; audited by Neon). Phases: 0 reported bugs · 1 workspaces backend + `Sharpr Edits` root · 2 Edit action and menus · 3 Export sheet · 4 two-level bench + Table · 5 docs (D66). Progress:
 
-- [ ] Phase 0  - [ ] Phase 1  - [ ] Phase 2  - [ ] Phase 3  - [ ] Phase 4  - [ ] Phase 5  - [ ] review + baseline
+- [x] Phase 0  - [x] Phase 1  - [x] Phase 2  - [x] Phase 3  - [x] Phase 4  - [x] Phase 5  - [ ] review + baseline  - [ ] user acceptance
+
+Not done (out of scope or left for later): Rename Workspace… on a cover; Alt+drag a card out of the Table; a migration tool for the old `Work` folder (U4: none planned).
 
 ## Performance
 
