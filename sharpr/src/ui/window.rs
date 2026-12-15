@@ -263,6 +263,9 @@ enum FolderOpenResult {
     },
 }
 
+/// Work waiting for the running file jobs to end.
+pub(crate) type AfterFileJobs = Box<dyn FnOnce(&SharprWindow)>;
+
 pub(crate) fn path_is_disabled(path: &std::path::Path, disabled_folders: &[PathBuf]) -> bool {
     disabled_folders
         .iter()
@@ -605,6 +608,8 @@ mod imp {
         pub(super) outside_moves: outside_notice::Controller,
         /// Files in a queued or running file job.
         pub(super) file_jobs_pending: RefCell<std::collections::HashSet<PathBuf>>,
+        /// Work waiting for the file jobs on its paths to end.
+        pub(super) file_jobs_waiting: RefCell<Vec<super::AfterFileJobs>>,
         /// Which side panels Compare hid, to show them again.
         pub(super) review_panels: Cell<Option<SidePanels>>,
         /// Who opened Compare and gets the survivors back instead of the
@@ -692,6 +697,7 @@ mod imp {
                 location: Default::default(),
                 outside_moves: Default::default(),
                 file_jobs_pending: RefCell::new(Default::default()),
+                file_jobs_waiting: RefCell::new(Vec::new()),
                 review_panels: Cell::new(None),
                 compare_done: RefCell::new(None),
                 last_replaced: RefCell::new(Vec::new()),
@@ -1121,8 +1127,13 @@ impl SharprWindow {
         if !self.allow_file_paths(sources.iter().map(PathBuf::as_path)) {
             return;
         }
-        let sources = self.without_pending(sources);
-        if sources.is_empty() {
+        // An image still being moved (a crop or move that just ran) is
+        // exported when the move ends, instead of being skipped silently.
+        if self.without_pending(sources.clone()).len() != sources.len() {
+            self.add_receipt(crate::ui::receipt::Receipt::new(
+                "The export starts when the current file move finishes",
+            ));
+            self.after_file_jobs(move |win| win.start_export_to_bench(sources, subfolder, options));
             return;
         }
         let (index, tags) = {

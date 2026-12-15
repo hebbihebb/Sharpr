@@ -69,7 +69,19 @@ pub(crate) fn export_images_checked(
     check: &dyn Fn(Option<&Path>) -> Result<(), String>,
 ) -> BatchReport {
     let mut report = BatchReport::default();
-    if let Err(error) = check(None)
+    // A relative folder would land wherever Sharpr was started from.
+    let absolute = || {
+        if options.destination.is_absolute() {
+            Ok(())
+        } else {
+            Err(format!(
+                "“{}” is not a full folder path",
+                options.destination.display()
+            ))
+        }
+    };
+    if let Err(error) = absolute()
+        .and_then(|()| check(None))
         .and_then(|()| std::fs::create_dir_all(&options.destination).map_err(|e| e.to_string()))
     {
         for source in sources {
@@ -615,6 +627,24 @@ mod tests {
             quality: 90,
             fit: None,
         }
+    }
+
+    #[test]
+    fn a_relative_export_folder_is_refused_and_nothing_is_written() {
+        let dir = temp_dir("relative");
+        let source = dir.join("photo.png");
+        pattern(16, 9).save(&source).unwrap();
+        let relative = Path::new("sharpr-relative-export-test");
+        let report = export_images(
+            std::slice::from_ref(&source),
+            &options(relative),
+            &|| false,
+            &|_, _| {},
+        );
+        assert!(report.written.is_empty());
+        assert_eq!(report.failed.len(), 1);
+        assert!(report.failed[0].1.contains("not a full folder path"));
+        assert!(!relative.exists());
     }
 
     #[test]

@@ -374,16 +374,10 @@ fn open(window: &SharprWindow, opening: Opening) {
             && st.tags.is_some()
             && window.workbench_scope().validate().is_ok()
     }));
-    let destination = Rc::new(RefCell::new(
-        window
-            .app_state()
-            .borrow()
-            .settings
-            .webp_export
-            .dir
-            .clone()
-            .unwrap_or_else(crate::config::settings::wallpapers_dir),
-    ));
+    let saved_dir = window.app_state().borrow().settings.webp_export.dir.clone();
+    let destination = Rc::new(RefCell::new(super::export_dialog::remembered_folder(
+        window, saved_dir,
+    )));
     let folder = gtk4::Button::new();
     folder.add_css_class("flat");
     let folder_label = |path: &std::path::Path| {

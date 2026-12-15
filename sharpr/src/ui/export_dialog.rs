@@ -26,12 +26,24 @@ fn folder_label(dir: &std::path::Path) -> String {
     }
 }
 
-fn folder_short_name(dir: &std::path::Path) -> String {
-    dir.file_name()
-        .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| folder_label(dir))
+/// The folder a Folder only export (or crop) starts in: the last one used,
+/// when it is a full path inside an enabled library folder; otherwise
+/// Wallpapers. A folder outside the library (a project folder chosen once)
+/// is never offered again by itself: reported December 15, an export went
+/// to the Sharpr repository the user had picked for README screenshots.
+pub(crate) fn remembered_folder(window: &SharprWindow, saved: Option<PathBuf>) -> PathBuf {
+    let state = window.app_state();
+    let state = state.borrow();
+    saved
+        .filter(|dir| dir.is_absolute())
+        .filter(|dir| !crate::ui::window::path_is_disabled(dir, &state.disabled_folders))
+        .filter(|dir| {
+            state
+                .settings
+                .active_library()
+                .is_some_and(|library| library.roots().iter().any(|root| dir.starts_with(root)))
+        })
+        .unwrap_or_else(wallpapers_dir)
 }
 
 pub fn present(window: &SharprWindow, sources: Vec<PathBuf>) {
@@ -46,9 +58,7 @@ pub fn present(window: &SharprWindow, sources: Vec<PathBuf>) {
             && window.workbench_scope().validate().is_ok();
         (st.settings.webp_export.clone(), avail)
     };
-    let folder = Rc::new(RefCell::new(
-        saved.dir.clone().unwrap_or_else(wallpapers_dir),
-    ));
+    let folder = Rc::new(RefCell::new(remembered_folder(window, saved.dir.clone())));
 
     let count = sources.len();
     let title = if count == 1 {
@@ -241,7 +251,7 @@ pub fn present(window: &SharprWindow, sources: Vec<PathBuf>) {
                 export.set_sensitive(valid);
             } else {
                 subfolder_error.set_visible(false);
-                let name = folder_short_name(&folder.borrow());
+                let name = folder_label(&folder.borrow());
                 note.set_text(
                     "Copies go straight to this folder. The originals stay where they are.",
                 );

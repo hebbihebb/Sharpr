@@ -567,12 +567,8 @@ pub fn wallpapers_dir() -> PathBuf {
 }
 
 fn string_path(settings: &gio::Settings, key: &str) -> Option<PathBuf> {
-    let value = settings.string(key);
-    if value.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(value.as_str()))
-    }
+    // A relative path would resolve against wherever Sharpr was started.
+    Some(PathBuf::from(settings.string(key).as_str())).filter(|path| path.is_absolute())
 }
 
 fn parse_libraries_json(raw: &str) -> Vec<LibraryConfig> {

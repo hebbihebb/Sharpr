@@ -4372,6 +4372,88 @@ fn edits_from_browse_go_to_the_edit_bench_and_undo_home() {
     window.close();
 }
 
+/// Reported December 15: an export once landed in the Sharpr repository
+/// (the folder chosen earlier for README screenshots, offered again as
+/// "Export to Sharpr"), and a WebP export sometimes needed a second try
+/// (an image still being moved was skipped without a word).
+#[test]
+#[ignore = "requires isolated GSettings/data directories and a graphical session"]
+fn export_never_reuses_an_outside_folder_and_waits_for_a_move() {
+    let root = isolated_fixture("export-outside-folder");
+    let (photos, work, outside) = (
+        root.join("Lib/Photos"),
+        root.join("Lib/Work"),
+        root.join("Projects/Sharpr"),
+    );
+    std::fs::create_dir_all(&photos).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let a = photos.join("a.png");
+    image::RgbImage::from_pixel(160, 90, image::Rgb([90, 60, 40]))
+        .save(&a)
+        .unwrap();
+    gtk4::init().unwrap();
+    crate::register_resources();
+    let mut settings = AppSettings::load();
+    settings.libraries.clear();
+    settings
+        .add_library("Lib", root.join("Lib"), FolderMode::DrillDown)
+        .unwrap();
+    settings.set_workbench_root(&work).unwrap();
+    settings.set_active_library_last_folder(Some(photos.clone()));
+    let mut export = settings.webp_export.clone();
+    export.dir = Some(outside.clone());
+    settings.set_webp_export(export);
+    let app = gtk4::Application::builder()
+        .application_id("io.github.hebbihebb.Sharpr.GtkTest")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = SharprWindow::new(&app);
+    window.set_default_size(1024, 600);
+    window.present();
+    let state = window.app_state();
+    pump_until(|| {
+        let st = state.borrow();
+        window.is_mapped() && st.library.image_count() == 1 && !st.bucket_migration_pending
+    });
+    assert_eq!(state.borrow().settings.webp_export.dir.as_ref(), Some(&outside));
+
+    // Folder only offers Wallpapers, not the outside folder used before.
+    crate::ui::export_dialog::present(&window, vec![a.clone()]);
+    pump_until(|| window.has_modal_sheet());
+    let dialog = active_sheet(&window).unwrap();
+    let confirm = export_to_folder_only(dialog.upcast_ref());
+    let label = confirm.label().unwrap();
+    assert!(label.ends_with("Wallpapers"), "{label}");
+    assert!(!label.contains("Sharpr"), "{label}");
+    window.close_sheet();
+    pump_until(|| !window.has_modal_sheet());
+
+    // An image still being moved: the export waits and then runs.
+    window
+        .imp()
+        .file_jobs_pending
+        .borrow_mut()
+        .insert(a.clone());
+    let options = crate::export::batch::ExportOptions {
+        format: crate::export::OutputFormat::Webp,
+        destination: PathBuf::new(),
+        lossless: true,
+        quality: 90,
+        fit: None,
+    };
+    window.start_export_to_bench(vec![a.clone()], "compressed".into(), options);
+    settle(300);
+    assert!(a.is_file(), "nothing moves while the file job runs");
+    assert!(!work.join("compressed").exists());
+    window.imp().file_jobs_pending.borrow_mut().clear();
+    window.run_file_job_waiters();
+    pump_until(|| work.join("compressed/a.webp").is_file());
+    assert!(work.join("originals/a.png").is_file());
+    assert!(!outside.read_dir().unwrap().any(|_| true));
+    window.close();
+}
+
 /// Reported December 15: images placed on the Edit Bench did not show on its
 /// Table. A board put away earlier and a saved layout both held new edits
 /// back in the Arrived tray (or left them off entirely). What Sharpr made

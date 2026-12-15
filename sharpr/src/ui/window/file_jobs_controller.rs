@@ -62,6 +62,25 @@ impl SharprWindow {
         paths.into_iter().filter(|p| !pending.contains(p)).collect()
     }
 
+    /// Runs the work that waited for the file jobs, once none is left.
+    pub(super) fn run_file_job_waiters(&self) {
+        if self.imp().file_jobs_pending.borrow().is_empty() {
+            let waiting = self.imp().file_jobs_waiting.take();
+            for then in waiting {
+                then(self);
+            }
+        }
+    }
+
+    /// Runs `then` once no file job is running (at once if none is).
+    pub(crate) fn after_file_jobs(&self, then: impl FnOnce(&SharprWindow) + 'static) {
+        if self.imp().file_jobs_pending.borrow().is_empty() {
+            then(self);
+        } else {
+            self.imp().file_jobs_waiting.borrow_mut().push(Box::new(then));
+        }
+    }
+
     /// Queues `job` behind earlier file jobs. It shows in the activity
     /// indicator; a job with more than one file also gets a progress receipt
     /// that counts and can cancel, gone when the job ends however it ends. `on_done` runs on the GTK thread with the result.
@@ -134,6 +153,7 @@ impl SharprWindow {
                 }
                 None => operation.fail("File worker stopped"),
             }
+            win.run_file_job_waiters();
         });
     }
 
