@@ -731,23 +731,38 @@ impl SharprWindow {
                     }
                     None => (None, 0),
                 };
-                let links = if edit_bench.is_none() && listings.is_empty() {
-                    Default::default()
-                } else {
-                    let valid_ids: HashSet<i64> = edit_bench
-                        .iter()
-                        .chain(listings.iter())
-                        .map(|row| row.workbench.id)
-                        .collect();
-                    index
-                        .workbench_records(&scope.root)
-                        .map_err(|error| error.to_string())?
-                        .links
-                        .into_iter()
-                        .filter(|link| valid_ids.contains(&link.workbench_id))
-                        .map(|link| (link.sent_home_path, link.workbench_id))
-                        .collect()
-                };
+                let mut links: HashMap<PathBuf, i64> =
+                    if edit_bench.is_none() && listings.is_empty() {
+                        Default::default()
+                    } else {
+                        let valid_ids: HashSet<i64> = edit_bench
+                            .iter()
+                            .chain(listings.iter())
+                            .map(|row| row.workbench.id)
+                            .collect();
+                        index
+                            .workbench_records(&scope.root)
+                            .map_err(|error| error.to_string())?
+                            .links
+                            .into_iter()
+                            .filter(|link| valid_ids.contains(&link.workbench_id))
+                            .map(|link| (link.sent_home_path, link.workbench_id))
+                            .collect()
+                    };
+                // Images sent home from the old Work folder keep their link (D66).
+                if let Some(legacy) = scope.legacy_scope() {
+                    if let Ok(records) = index.workbench_records(&legacy.root) {
+                        let known: HashSet<i64> =
+                            records.workbenches.iter().map(|bench| bench.id).collect();
+                        links.extend(
+                            records
+                                .links
+                                .into_iter()
+                                .filter(|link| known.contains(&link.workbench_id))
+                                .map(|link| (link.sent_home_path, link.workbench_id)),
+                        );
+                    }
+                }
                 Ok((edit_bench, active_items, listings, links))
             },
             move |result| {
@@ -925,10 +940,19 @@ impl SharprWindow {
                 .chain(listings.iter())
                 .map(|row| &row.workbench)
                 .find(|workbench| workbench.id == selected.id);
+            let legacy_open = {
+                let state = self.imp().state.borrow();
+                state.legacy_work_root.as_ref().is_some_and(|legacy| {
+                    *legacy != state.work_root && selected.folder.path.starts_with(legacy)
+                })
+            };
             if let Some(current) = matching {
                 if current.folder != selected.folder {
                     self.open_workbench(current.clone(), true, |_| {});
                 }
+            } else if legacy_open && selected.folder.path.is_dir() {
+                // A bench in the old Work folder is not in the Edit Bench's
+                // listing; it stays open while its folder is there (D66).
             } else {
                 self.imp().workbenches.opened.replace(None);
                 load_virtual_async(&self.app_state(), &[]);
@@ -1090,7 +1114,20 @@ impl SharprWindow {
                     )?;
                     return Ok((view, subfolders, origins, lineages, covers));
                 }
-                let subfolders = workbench::bench_subfolders(&work_scope, &wb_for_worker)?;
+                let subfolders = workbench::bench_subfolders(&work_scope, &wb_for_worker)?
+                    .into_iter()
+                    .filter(|name| !named.iter().any(|other| *other == bench.join(name)))
+                    .collect();
+                // The old Work folder's flat bench shows only its own images:
+                // each of its Workbenches has a cover of its own (D66).
+                let images: Vec<PathBuf> = images
+                    .into_iter()
+                    .filter(|path| {
+                        !named
+                            .iter()
+                            .any(|other| other != bench && path.starts_with(other))
+                    })
+                    .collect();
                 let view = arrange_bench(&images, bench, &named, &origins, &lineages);
                 Ok((view, subfolders, origins, lineages, HashMap::new()))
             },
@@ -1183,10 +1220,22 @@ impl SharprWindow {
             let removed = !self.is_edit_bench_id(workbench.id)
                 && workbench.folder.path.parent() == Some(self.workbench_scope().root.as_path())
                 && !workbench.folder.path.exists();
-            match self.edit_bench_workbench().filter(|_| removed) {
-                Some(edit_bench) => self.open_workbench(edit_bench, false, |_| {}),
-                None => self.open_workbench(workbench, true, |_| {}),
+            if !removed {
+                self.open_workbench(workbench, true, |_| {});
+                return;
             }
+            // Later, so an Undo that takes the user back where they started
+            // goes first; only a view still on the removed workspace moves.
+            let weak = self.downgrade();
+            glib::idle_add_local_once(move || {
+                let Some(win) = weak.upgrade() else { return };
+                let still_there = win
+                    .selected_workbench()
+                    .is_some_and(|open| open.id == workbench.id);
+                if let Some(edit_bench) = win.edit_bench_workbench().filter(|_| still_there) {
+                    win.open_workbench(edit_bench, false, |_| {});
+                }
+            });
         }
     }
 

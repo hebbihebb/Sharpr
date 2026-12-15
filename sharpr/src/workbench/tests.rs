@@ -1697,3 +1697,82 @@ fn an_image_that_cannot_move_is_edited_in_place() {
     assert_eq!(fs::read(&hidden).unwrap(), b"hidden");
     assert!(staged.stage_dir.starts_with(&f.scope.root));
 }
+
+#[test]
+fn pruning_leaves_a_workspace_that_still_holds_a_file_untouched() {
+    let f = Fixture::new();
+    let peak = f.source("Wallpapers/peak.png", b"peak");
+    let staged = stage_for_edit(&f.index, &f.tags, &f.scope, &peak, "cropped").unwrap();
+    let workspace = staged.workbench.folder.path.clone();
+    // The user's own empty folders, beside the original.
+    fs::create_dir_all(workspace.join("References/empty")).unwrap();
+    fs::create_dir_all(workspace.join(".keep")).unwrap();
+    prune_workspace(&f.scope, &staged.workbench);
+    assert!(workspace.join("References/empty").is_dir());
+    assert!(workspace.join(".keep").is_dir());
+    assert!(staged.stage_dir.is_dir());
+    assert_eq!(fs::read(&staged.staged_source).unwrap(), b"peak");
+
+    // With the original home again, nothing but folders is left: all goes.
+    undo_send_to_work(&f.index, &f.tags, &f.scope, staged.moved.as_ref().unwrap()).unwrap();
+    prune_workspace(&f.scope, &staged.workbench);
+    assert!(!workspace.exists());
+    assert!(f.scope.root.is_dir());
+}
+
+#[test]
+fn a_new_file_at_the_originals_old_path_is_not_taken_for_the_original() {
+    let f = Fixture::new();
+    let peak = f.source("Wallpapers/peak.png", b"peak");
+    let staged = stage_for_edit(&f.index, &f.tags, &f.scope, &peak, "cropped").unwrap();
+    let crop = staged.stage_dir.join("peak-crop.png");
+    fs::write(&crop, b"crop").unwrap();
+    // Another program saves a different picture under the freed name.
+    fs::write(&peak, b"someone else").unwrap();
+    let plan = plan_send_home(&f.index, &f.scope, &crop).unwrap();
+    assert_eq!(plan.original_in_origin, None);
+    assert_eq!(plan.original_in_work, Some(staged.staged_source.clone()));
+
+    // The original's own bytes back there are the original.
+    fs::write(&peak, b"peak").unwrap();
+    let plan = plan_send_home(&f.index, &f.scope, &crop).unwrap();
+    assert_eq!(plan.original_in_origin, Some(peak));
+}
+
+#[test]
+fn a_batch_goes_on_after_its_first_image_failed_and_was_undone() {
+    let f = Fixture::new();
+    let bad = f.source("Wallpapers/bad.png", b"bad");
+    let good = f.source("Wallpapers/good.png", b"good");
+    let mut batch = BatchStager::new(&f.index, &f.tags, &f.scope, "Export batch".into());
+    let first = batch.stage(&bad, "exported").unwrap();
+    // Its export failed: the move is undone, and the empty workspace goes.
+    undo_send_to_work(&f.index, &f.tags, &f.scope, first.moved.as_ref().unwrap()).unwrap();
+    assert!(!first.workbench.folder.path.exists());
+    let next = batch.stage(&good, "exported").unwrap();
+    assert!(next.workbench.folder.path.is_dir());
+    assert_eq!(fs::read(&next.staged_source).unwrap(), b"good");
+    assert_eq!(batch.workspace(), Some(&next.workbench));
+}
+
+#[test]
+fn linking_to_the_edit_bench_folder_itself_still_makes_a_workspace() {
+    let f = Fixture::new();
+    fs::create_dir_all(&f.scope.root).unwrap();
+    let root_bench = discover_edit_bench(&f.index, &f.scope).unwrap().unwrap().0;
+    let original = f.source("Wallpapers/fjord.jpg", b"original");
+    let winner = f.source("Wallpapers/fjord-final.png", b"edit");
+    let finding = Finding {
+        winner: winner.clone(),
+        original: original.clone(),
+        winner_fingerprint: f.fingerprint(&winner),
+        original_fingerprint: f.fingerprint(&original),
+        workbenches: vec![root_bench.clone()],
+        copy_in_work: None,
+    };
+    let sent = f.link(&finding, LinkTarget::Existing(root_bench)).unwrap();
+    assert_eq!(sent.workbench.folder.path, f.scope.root.join("fjord"));
+    assert!(!f.scope.root.join("originals").exists());
+    undo_send_home(&f.index, &f.tags, &f.scope, &sent).unwrap();
+    assert!(original.is_file() && !f.scope.root.join("fjord").exists());
+}

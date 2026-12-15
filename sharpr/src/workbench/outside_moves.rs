@@ -118,7 +118,14 @@ pub fn detect(
         if scope.library_root(&path).is_err() {
             continue;
         }
-        if let Ok(relative) = path.strip_prefix(&scope.root) {
+        // The old Work folder is Work too (D66).
+        let in_work = path.strip_prefix(&scope.root).or_else(|error| {
+            scope
+                .legacy
+                .as_ref()
+                .map_or(Err(error), |legacy| path.strip_prefix(legacy))
+        });
+        if let Ok(relative) = in_work {
             // `originals/` on the Edit Bench, or in a named Workbench.
             let in_originals = relative
                 .components()
@@ -461,6 +468,15 @@ pub fn link_original(
     let source_folder = source.folder().map_err(text)?;
 
     let mut made_workspace = None;
+    // The Edit Bench folder itself, found as the longest prefix of an edit
+    // whose workspace is gone, is no place for an originals/ folder (D66).
+    let flat_root = |workbench: &Workbench| {
+        workbench.folder.path == scope.root && !scope.root.join("originals").is_dir()
+    };
+    let target = match target {
+        LinkTarget::Existing(workbench) if flat_root(workbench) => &LinkTarget::EditBench,
+        other => other,
+    };
     let (root, workbench_dir) = match target {
         LinkTarget::Existing(workbench) => {
             let dir = verified_workbench(scope, workbench, &mounts)?;

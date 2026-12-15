@@ -909,6 +909,7 @@ mod tests {
             roots: vec![f.root.clone()],
             disabled: vec![],
             work: f.root.join("Work"),
+            legacy: None,
         };
         let guard = scope
             .snapshot(std::slice::from_ref(&src))

@@ -164,6 +164,7 @@ impl SharprWindow {
             roots: state.settings.library_roots(),
             disabled: state.disabled_folders.clone(),
             work: state.work_root.clone(),
+            legacy: state.legacy_work_root.clone(),
         }
     }
 
@@ -241,7 +242,7 @@ impl SharprWindow {
             strip.cancel_pixel_copy();
         }
         let scope = self.transfer_scope();
-        if cut && paths.iter().any(|p| p.starts_with(&scope.work)) {
+        if cut && paths.iter().any(|p| scope.in_work_folder(p)) {
             self.add_receipt(Receipt::new(
                 "Use Copy Winner Home for images on the Edit Bench",
             ));
@@ -337,7 +338,7 @@ impl SharprWindow {
                 };
                 let cut = local.as_ref().is_some_and(|o| o.cut);
                 let dir = match &target {
-                    Target::Folder(p) if !p.starts_with(&scope.work) => Some(p.clone()),
+                    Target::Folder(p) if !scope.in_work_folder(p) => Some(p.clone()),
                     Target::Bucket(_) if cut => {
                         return Err("Use Add to Bucket instead of Cut".to_string())
                     }

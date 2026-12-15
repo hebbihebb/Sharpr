@@ -335,10 +335,19 @@ pub fn plan_send_home(
             let in_work_path = workbench.folder.path.join(&origin.relative_path);
             let in_work = in_work_path.is_file().then_some(in_work_path);
             if folder_ok {
+                // With the original archived in the workspace, a file at its
+                // old path is another file unless it has the original's
+                // bytes (D66: Edit moves every original, so another program
+                // may reuse the name).
                 let in_origin = origin
                     .original_path
                     .is_file()
-                    .then(|| origin.original_path.clone());
+                    .then(|| origin.original_path.clone())
+                    .filter(|path| {
+                        in_work.is_none()
+                            || crate::fingerprint::hash_file(path)
+                                .is_ok_and(|hash| hash == origin.original_fingerprint)
+                    });
                 (
                     Some(origin.origin_folder.clone()),
                     None,

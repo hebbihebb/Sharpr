@@ -313,10 +313,10 @@ pub fn make_workspace(
         })
 }
 
-/// After an Undo, a Return or a failed edit: removes the empty folders
-/// left in the workspace, then the workspace itself if nothing is left
-/// (D66). Only empty folders go; the Edit Bench folder and the Work folder
-/// from before keep theirs.
+/// After an Undo, a Return or a failed edit: removes the workspace when
+/// nothing but empty folders is left in it (D66). A workspace that still
+/// holds a file is left exactly as it is; the Edit Bench folder and the Work
+/// folder from before are never removed.
 pub fn prune_workspace(scope: &Scope, workbench: &Workbench) {
     let scope = scope.at(&workbench.folder.path);
     if workbench.folder.path == scope.root || workbench.folder.path.parent() != Some(&scope.root) {
@@ -326,17 +326,57 @@ pub fn prune_workspace(scope: &Scope, workbench: &Workbench) {
     let Ok(dir) = verified_workbench(&scope, workbench, &mounts) else {
         return;
     };
-    if let Ok(entries) = std::fs::read_dir(dir.pinned()) {
-        for entry in entries.flatten() {
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                if let Ok(child) = dir.child(Path::new(&entry.file_name())) {
-                    dir.remove_empty(&child);
-                }
-            }
-        }
+    // Only a workspace with nothing but empty folders left goes, all of it:
+    // one that still holds a file keeps every folder, the user's own empty
+    // ones included.
+    if !only_empty_folders(&scope, &dir, 0) {
+        return;
     }
+    remove_empty_tree(&dir);
     if let Ok(Some(root)) = scope.work_root(&mounts, false) {
         root.remove_empty(&dir);
+    }
+}
+
+/// Whether `dir` holds nothing but empty folders (no file, link, mount or
+/// disabled folder, at any depth).
+fn only_empty_folders(scope: &Scope, dir: &Directory, depth: usize) -> bool {
+    if depth > 32
+        || scope
+            .disabled
+            .iter()
+            .any(|disabled| dir.path.starts_with(disabled))
+    {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir.pinned()) else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        let name = entry.file_name();
+        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if !is_dir || dir.is_mountpoint(Path::new(&name)) {
+            return false;
+        }
+        match dir.child(Path::new(&name)) {
+            Ok(child) if only_empty_folders(scope, &child, depth + 1) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Removes the empty folders inside `dir`, deepest first.
+fn remove_empty_tree(dir: &Directory) {
+    let Ok(entries) = std::fs::read_dir(dir.pinned()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if let Ok(child) = dir.child(Path::new(&entry.file_name())) {
+            remove_empty_tree(&child);
+            dir.remove_empty(&child);
+        }
     }
 }
 
@@ -819,6 +859,15 @@ impl<'a> BatchStager<'a> {
         let stage = stage_name(stage)?;
         if owning_bench(self.index, self.scope, source)?.is_some() {
             return stage_for_edit(self.index, self.tags, self.scope, source, stage);
+        }
+        // An image that failed undoes its move, which removes the batch's
+        // workspace if it was the first: the next one makes it again.
+        if self
+            .workspace
+            .as_ref()
+            .is_some_and(|workspace| !workspace.folder.path.is_dir())
+        {
+            self.workspace = None;
         }
         let destination = match &self.workspace {
             Some(workspace) => Destination::Existing(workspace.clone()),

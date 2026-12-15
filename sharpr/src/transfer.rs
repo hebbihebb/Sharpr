@@ -13,6 +13,19 @@ pub(crate) struct Scope {
     pub roots: Vec<PathBuf>,
     pub disabled: Vec<PathBuf>,
     pub work: PathBuf,
+    /// The Work folder from before D66, still read where it is.
+    pub legacy: Option<PathBuf>,
+}
+
+impl Scope {
+    /// Whether `path` is in the Edit Bench folder or the old Work folder.
+    pub fn in_work_folder(&self, path: &Path) -> bool {
+        path.starts_with(&self.work)
+            || self
+                .legacy
+                .as_ref()
+                .is_some_and(|legacy| path.starts_with(legacy))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,10 +141,13 @@ impl Scope {
 impl Snapshot {
     pub fn destination(self, dir: &Path, moving: bool) -> Result<Guard, String> {
         let canonical_dir = self.scope.check(dir)?;
-        let canonical_work = self.scope.work.canonicalize().ok();
+        let canonical_work: Vec<PathBuf> = std::iter::once(&self.scope.work)
+            .chain(self.scope.legacy.as_ref())
+            .filter_map(|work| work.canonicalize().ok())
+            .collect();
         let in_work = |path: &Path, canonical: Option<&Path>| {
-            path.starts_with(&self.scope.work)
-                || canonical_work.as_deref().is_some_and(|work| {
+            self.scope.in_work_folder(path)
+                || canonical_work.iter().any(|work| {
                     canonical.map(|c| c.starts_with(work)).unwrap_or_else(|| {
                         path.canonicalize()
                             .ok()
@@ -183,6 +199,7 @@ fn transfer_rechecks_source_identity_and_rejects_aliases() {
         roots: vec![root.clone()],
         disabled: vec![disabled.clone()],
         work: root.join("Work"),
+        legacy: None,
     };
     let snapshot = scope.snapshot(std::slice::from_ref(&src)).unwrap();
     assert!(snapshot.clone().destination(&root, true).is_err());
@@ -246,6 +263,7 @@ fn transfer_allows_symlinked_root_ancestor_and_rejects_links_below_root() {
         ],
         disabled: vec![logical_disabled.clone()],
         work: logical_root.join("Work"),
+        legacy: None,
     };
 
     // Allowed: file under a symlinked parent of the library root, moving to logical root.
@@ -273,4 +291,35 @@ fn transfer_allows_symlinked_root_ancestor_and_rejects_links_below_root() {
     assert!(snapshot.destination(&real_work, false).is_err());
 
     fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn the_old_work_folder_is_guarded_like_the_edit_bench() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("sharpr-transfer-legacy-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let legacy = root.join("Work");
+    let originals = legacy.join("tower/originals");
+    let dest = root.join("Wallpapers");
+    fs::create_dir_all(&originals).unwrap();
+    fs::create_dir_all(&dest).unwrap();
+    let kept = originals.join("tower.png");
+    fs::write(&kept, b"original").unwrap();
+    let outside = dest.join("other.png");
+    fs::write(&outside, b"other").unwrap();
+    let scope = Scope {
+        library: Some("library".into()),
+        roots: vec![root.clone()],
+        disabled: Vec::new(),
+        work: root.join("Sharpr Edits"),
+        legacy: Some(legacy.clone()),
+    };
+    // Cutting an original out of the old Work folder is refused, and so is
+    // pasting into it.
+    let from_work = scope.snapshot(std::slice::from_ref(&kept)).unwrap();
+    assert!(from_work.clone().destination(&dest, true).is_err());
+    assert!(from_work.destination(&dest, false).is_ok());
+    let into_work = scope.snapshot(std::slice::from_ref(&outside)).unwrap();
+    assert!(into_work.destination(&originals, false).is_err());
+    fs::remove_dir_all(&root).unwrap();
 }
