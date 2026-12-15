@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use super::Folder;
 
-pub const CROSS_DRIVE: &str = "Send to Work can only move images within the same drive";
+pub const CROSS_DRIVE: &str = "Only images on the same drive can move to the Edit Bench";
 
 pub struct Directory {
     file: File,

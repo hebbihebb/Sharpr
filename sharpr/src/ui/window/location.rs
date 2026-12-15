@@ -316,7 +316,7 @@ impl SharprWindow {
             Place::Workbench(id) => {
                 if self.is_edit_bench_id(*id) {
                     let mut crumbs = vec![Crumb {
-                        label: "Edit Bench".into(),
+                        label: crate::workbench::EDIT_BENCH.into(),
                         place: place.clone(),
                     }];
                     if self.current_place().as_ref() == Some(place) {
@@ -465,6 +465,20 @@ impl SharprWindow {
         // for a later, unrelated open.
         location.intent.take();
         true
+    }
+
+    /// Returns to `place`, as it was left if it is the last place visited.
+    pub(super) fn return_to_place(&self, place: &Place) {
+        let last = self.history_target(true).map(|step| {
+            self.imp().location.history.borrow().visits[step]
+                .place
+                .clone()
+        });
+        if last.as_ref() == Some(place) {
+            self.go_in_history(true);
+        } else if self.place_usable(place) {
+            self.open_place(place);
+        }
     }
 
     /// The places visited, the most recent first, without the open one.

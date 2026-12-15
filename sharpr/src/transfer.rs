@@ -142,7 +142,7 @@ impl Snapshot {
         if in_work(dir, Some(&canonical_dir))
             || (moving && self.files.keys().any(|p| in_work(p, None)))
         {
-            return Err("Use Send to Work or Send Home for Workbench moves".into());
+            return Err("Use Send to Edit Bench or Copy Winner Home instead".into());
         }
         if moving && self.files.keys().any(|p| p.parent() == Some(dir)) {
             return Err("An image is already in that folder".into());

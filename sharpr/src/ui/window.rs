@@ -28,6 +28,7 @@ use crate::ui::state::{AppState, CompareReturnTarget, ViewScope};
 use crate::ui::viewer::{ViewerPane, ZoomMode};
 
 mod background_indexing;
+pub(crate) mod bench_edit;
 /// Scripted sessions for `tools/baseline.py`; never in a shipped build.
 #[cfg(feature = "bench-script")]
 pub(crate) mod bench_script;
@@ -36,7 +37,6 @@ mod bucket_sidebar;
 mod bucket_startup;
 pub(crate) mod comfy_controller;
 mod compare_controller;
-mod edit_buckets;
 mod file_jobs_controller;
 mod go_to;
 mod library_root;
@@ -993,15 +993,6 @@ impl SharprWindow {
             };
             operation.complete();
             let Some(win) = weak.upgrade() else { return };
-            win.add_edit_copies(
-                crate::buckets::EditKind::Exported,
-                report
-                    .written_from
-                    .iter()
-                    .cloned()
-                    .zip(report.written.iter().cloned())
-                    .collect(),
-            );
             let written = report.written.len();
             let place = destination
                 .file_name()
@@ -1031,39 +1022,224 @@ impl SharprWindow {
                     });
                 }
             } else {
-                let weak = win.downgrade();
-                let failed = report.failed.clone();
-                summary.add_action("Details", None, move || {
-                    let Some(win) = weak.upgrade() else { return };
-                    let body = failed
-                        .iter()
-                        .take(20)
-                        .map(|(path, error)| {
-                            format!(
-                                "{}: {error}",
-                                path.file_name().unwrap_or_default().to_string_lossy()
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    let more = failed.len().saturating_sub(20);
-                    let body = if more > 0 {
-                        format!("{body}\n…and {more} more")
-                    } else {
-                        body
-                    };
-                    crate::ui::sheets::push_confirm(
-                        &win,
-                        "export-failures",
-                        "Images That Couldn't Be Exported",
-                        &body,
-                        "Close",
-                        None,
-                        || {},
-                    );
-                });
+                win.offer_export_details(&summary, report.failed.clone());
             }
             win.add_receipt(summary);
+        });
+    }
+
+    /// Adds Details to an export's receipt: which images failed, and why.
+    fn offer_export_details(
+        &self,
+        receipt: &crate::ui::receipt::Receipt,
+        failed: Vec<(PathBuf, String)>,
+    ) {
+        let weak = self.downgrade();
+        receipt.add_action("Details", None, move || {
+            let Some(win) = weak.upgrade() else { return };
+            let body = failed
+                .iter()
+                .take(20)
+                .map(|(path, error)| {
+                    format!(
+                        "{}: {error}",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let more = failed.len().saturating_sub(20);
+            let body = if more > 0 {
+                format!("{body}\n…and {more} more")
+            } else {
+                body
+            };
+            crate::ui::sheets::push_confirm(
+                &win,
+                "export-failures",
+                "Images That Couldn't Be Exported",
+                &body,
+                "Close",
+                None,
+                || {},
+            );
+        });
+    }
+
+    /// Exports `sources` to the Edit Bench (D65): each copy goes to
+    /// `subfolder` there, and an original from elsewhere moves beside it. One
+    /// that fails goes straight back.
+    pub fn start_export_to_bench(
+        &self,
+        sources: Vec<PathBuf>,
+        subfolder: String,
+        options: crate::export::batch::ExportOptions,
+    ) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        if !self.allow_file_paths(sources.iter().map(PathBuf::as_path)) {
+            return;
+        }
+        let sources = self.without_pending(sources);
+        if sources.is_empty() {
+            return;
+        }
+        let (index, tags) = {
+            let st = self.imp().state.borrow();
+            (st.library_index.clone(), st.tags.clone())
+        };
+        let (Some(index), Some(tags)) = (index, tags) else {
+            self.add_receipt(crate::ui::receipt::Receipt::new(
+                "The library database is unavailable",
+            ));
+            return;
+        };
+        let disabled = self.write_exclusions();
+        let scope = self.workbench_scope();
+        let from = self.browse_scope();
+        let total = sources.len();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicUsize::new(0));
+        let operation = self.imp().state.borrow().ops.add("Exporting images…");
+        let progress = self.receipt_line().map(|line| {
+            let cancel = cancel.clone();
+            let done = done.clone();
+            line.progress(
+                &format!("Exporting {total} to Edit Bench…"),
+                move || cancel.store(true, Ordering::Relaxed),
+                move || {
+                    let finished = done.load(Ordering::Relaxed);
+                    Some(format!(
+                        "Exporting {} of {total} to Edit Bench…",
+                        (finished + 1).min(total)
+                    ))
+                },
+            )
+        });
+        #[derive(Default)]
+        struct Outcome {
+            bench: Option<crate::workbench::Workbench>,
+            written: Vec<PathBuf>,
+            moved: Vec<crate::workbench::Sent>,
+            failed: Vec<(PathBuf, String)>,
+            canceled: bool,
+        }
+        let (tx, rx) = async_channel::bounded::<Outcome>(1);
+        let stage = subfolder.clone();
+        std::thread::spawn(move || {
+            #[cfg(not(test))]
+            crate::fingerprint::lower_thread_priority();
+            let mut out = Outcome::default();
+            for (position, source) in sources.iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    out.canceled = true;
+                    break;
+                }
+                let staged = disabled.check([source.as_path()]).and_then(|()| {
+                    crate::workbench::stage_for_edit(&index, &tags, &scope, source, &stage)
+                });
+                let staged = match staged {
+                    Ok(staged) => staged,
+                    Err(error) => {
+                        out.failed.push((source.clone(), error));
+                        done.store(position + 1, Ordering::Relaxed);
+                        continue;
+                    }
+                };
+                let options = crate::export::batch::ExportOptions {
+                    destination: staged.stage_dir.clone(),
+                    ..options.clone()
+                };
+                let report = crate::export::batch::export_images_checked(
+                    std::slice::from_ref(&staged.staged_source),
+                    &options,
+                    &|| cancel.load(Ordering::Relaxed),
+                    &|_, _| {},
+                    &|source| {
+                        disabled.check(source.into_iter().chain([options.destination.as_path()]))
+                    },
+                );
+                if let Some(written) = report.written.into_iter().next() {
+                    let _ = index.record_edit_lineage(
+                        &written,
+                        &staged.staged_source,
+                        None,
+                        staged.workbench.id,
+                        "Export",
+                    );
+                    out.bench.get_or_insert(staged.workbench);
+                    out.written.push(written);
+                    out.moved.extend(staged.moved);
+                } else {
+                    let mut error = report.failed.into_iter().next().map(|(_, error)| error);
+                    if let Some(sent) = staged.moved {
+                        let back =
+                            crate::workbench::undo_send_to_work(&index, &tags, &scope, &sent);
+                        if let Err(stuck) = back {
+                            let why = error.unwrap_or_else(|| "Stopped".into());
+                            error = Some(format!("{why}. It stays on the Edit Bench: {stuck}"));
+                            out.bench.get_or_insert(staged.workbench);
+                            out.moved.push(sent);
+                        }
+                    }
+                    out.failed
+                        .extend(error.map(|error| (source.clone(), error)));
+                    if report.canceled {
+                        out.canceled = true;
+                        break;
+                    }
+                }
+                done.store(position + 1, Ordering::Relaxed);
+            }
+            let _ = tx.send_blocking(out);
+        });
+        let weak = self.downgrade();
+        glib::MainContext::default().spawn_local(async move {
+            let outcome = rx.recv().await;
+            drop(progress);
+            let Some(win) = weak.upgrade() else { return };
+            let Ok(outcome) = outcome else {
+                operation.fail("Export worker stopped");
+                win.refresh_workbench_after_job();
+                win.add_receipt(crate::ui::receipt::Receipt::new(
+                    "Export stopped unexpectedly; what it finished is on the Edit Bench",
+                ));
+                return;
+            };
+            operation.complete();
+            let written = outcome.written.len();
+            let place = outcome
+                .bench
+                .as_ref()
+                .map_or(crate::workbench::EDIT_BENCH.into(), |bench| {
+                    win.bench_label(bench)
+                });
+            let mut message = if outcome.canceled {
+                format!("Export stopped: {written} of {total} images exported to {place}")
+            } else {
+                format!(
+                    "Exported {written} {} to {place} › {subfolder}",
+                    if written == 1 { "image" } else { "images" }
+                )
+            };
+            if !outcome.failed.is_empty() {
+                message.push_str(&format!("; {} couldn't be exported", outcome.failed.len()));
+            }
+            let receipt = crate::ui::receipt::Receipt::new(&message);
+            if !outcome.failed.is_empty() {
+                win.offer_export_details(&receipt, outcome.failed);
+            }
+            let Some(bench) = outcome.bench else {
+                win.add_receipt(receipt);
+                return;
+            };
+            let edit = bench_edit::BenchEdit {
+                from,
+                bench,
+                created: outcome.written,
+                moved: outcome.moved,
+                follow: None,
+            };
+            win.finish_bench_edit(edit, receipt);
         });
     }
 
@@ -3852,7 +4028,7 @@ impl SharprWindow {
         } else if let Some(bench) = bench {
             format!(
                 "Open {}'s table · layout saved · Alt+T",
-                workbench_sidebar::workbench_name(&bench)
+                self.bench_label(&bench)
             )
         } else {
             format!(

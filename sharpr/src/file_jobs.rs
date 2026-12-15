@@ -177,6 +177,8 @@ pub struct Report {
     /// Whether Wallslæd took the changed paths; `None` when none were sent.
     pub relinked: Option<bool>,
     pub sent: Vec<Sent>,
+    /// The bench a Duplicate went to.
+    pub bench: Option<workbench::Workbench>,
     pub sent_home: Option<Box<SentHome>>,
 }
 
@@ -380,15 +382,14 @@ pub fn run(
             } else {
                 scope.disabled.extend(ctx.disabled.paths());
                 let outcome = stores().and_then(|(index, tags)| {
-                    let staged = workbench::stage_for_edit(&index, &tags, &scope, &path, "duplicated")?;
+                    let staged =
+                        workbench::stage_for_edit(&index, &tags, &scope, &path, "duplicated")?;
                     let copy_res = crate::file_ops::copy_to_folder_checked(
                         &staged.staged_source,
                         &staged.stage_dir,
                         &|| {
-                            ctx.disabled.check([
-                                staged.staged_source.as_path(),
-                                staged.stage_dir.as_path(),
-                            ])
+                            ctx.disabled
+                                .check([staged.staged_source.as_path(), staged.stage_dir.as_path()])
                         },
                     );
                     match copy_res {
@@ -400,9 +401,8 @@ pub fn run(
                                 staged.workbench.id,
                                 "Duplicate",
                             );
-                            if let Some(sent) = staged.moved {
-                                report.sent.push(sent);
-                            }
+                            report.sent.extend(staged.moved);
+                            report.bench = Some(staged.workbench);
                             Ok(Some(dest))
                         }
                         Err(error) => {
@@ -521,6 +521,10 @@ pub fn run(
                     .and_then(|(index, tags)| workbench::copy_winner_home(&index, &tags, &request));
                 let outcome = outcome.map(|done| {
                     let placed = done.winner.to.clone();
+                    let pairs = workbench::relink_pairs_for_send_home(&done, false);
+                    if let (Some(relink), false) = (&ctx.relink, pairs.is_empty()) {
+                        report.relinked = Some(relink(&pairs));
+                    }
                     report.sent_home = Some(Box::new(done));
                     Some(placed)
                 });
@@ -561,13 +565,9 @@ pub fn run(
                         let outcome = ctx
                             .disabled
                             .check([draft.as_path()])
+                            // Its lineage stays, for a restore from the trash.
                             .and_then(|()| (ctx.trash)(&draft))
-                            .map(|()| {
-                                if let Some(index) = &ctx.index {
-                                    let _ = index.remove_edit_lineage(&draft);
-                                }
-                                None
-                            });
+                            .map(|()| None);
                         step(&mut report, &draft, outcome);
                     }
                 }

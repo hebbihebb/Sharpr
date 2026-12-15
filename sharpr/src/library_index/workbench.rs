@@ -327,35 +327,22 @@ impl LibraryIndex {
         })
     }
 
-    /// Records an advisory origin for a source image run through the ComfyUI
-    /// Workbench Bridge from outside a Workbench, so Send Home knows where to
-    /// return the result and move the original into `originals/`.
-    pub fn record_bridge_origin(
-        &self,
-        workbench_id: i64,
-        original_path: &Path,
-        origin_folder: &Path,
-        fingerprint: &str,
-    ) -> rusqlite::Result<()> {
-        let filename = original_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("original");
-        let relative = format!("originals/{filename}");
-        self.conn()?.execute(
-            "INSERT OR IGNORE INTO workbench_origins
-             (workbench_id, original_path, origin_folder, original_fingerprint, relative_path, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'in_work')",
-            params![
-                workbench_id,
-                path_to_string(original_path),
-                path_to_string(origin_folder),
-                fingerprint,
-                relative,
-            ],
-        )?;
-        Ok(())
+    /// Whether Sharpr holds an origin, link or Table layout for the Workbench
+    /// folder at `path`.
+    pub fn workbench_has_records(&self, path: &Path) -> rusqlite::Result<bool> {
+        let conn = self.conn()?;
+        if version(&conn)? < WORKBENCH_VERSION {
+            return Ok(false);
+        }
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM workbenches w WHERE w.path = ?1 AND (
+                 EXISTS (SELECT 1 FROM workbench_origins WHERE workbench_id = w.id)
+                 OR EXISTS (SELECT 1 FROM workbench_links WHERE workbench_id = w.id)
+                 OR EXISTS (SELECT 1 FROM workbench_boards WHERE workbench_id = w.id)
+                 OR EXISTS (SELECT 1 FROM workbench_layouts WHERE workbench_id = w.id)))",
+            [path_to_string(path)],
+            |row| row.get(0),
+        )
     }
 
     pub fn retains_workbench_origin(&self, id: i64, relative: &Path) -> rusqlite::Result<bool> {
@@ -885,68 +872,6 @@ impl LibraryIndex {
         tx.commit().map_err(text)
     }
 
-    pub fn workbench_by_path(&self, path: &Path) -> rusqlite::Result<Option<Workbench>> {
-        let conn = self.conn()?;
-        if version(&conn)? < WORKBENCH_VERSION {
-            return Ok(None);
-        }
-        conn.query_row(
-            "SELECT id, path, dev, ino, birth FROM workbenches WHERE path = ?1 AND available = 1",
-            [path_to_string(path)],
-            |row| {
-                Ok(Workbench {
-                    id: row.get(0)?,
-                    folder: Folder {
-                        path: PathBuf::from(row.get::<_, String>(1)?),
-                        dev: row.get::<_, i64>(2)? as u64,
-                        ino: row.get::<_, i64>(3)? as u64,
-                        birth: row.get(4)?,
-                    },
-                })
-            },
-        )
-        .optional()
-    }
-
-    /// Returns all `workbench_origins` rows across the unified Edit Bench and
-    /// any legacy Workbenches under `root_path`.
-    pub fn workbench_origins_for_root(&self, root_path: &Path) -> rusqlite::Result<Vec<(Workbench, WorkbenchOrigin)>> {
-        let conn = self.conn()?;
-        if version(&conn)? < WORKBENCH_VERSION {
-            return Ok(Vec::new());
-        }
-        let mut stmt = conn.prepare(
-            "SELECT w.id, w.path, w.dev, w.ino, w.birth,
-                    o.original_path, o.origin_folder, o.original_fingerprint, o.relative_path, o.retired_at, o.status
-             FROM workbench_origins o
-             JOIN workbenches w ON w.id = o.workbench_id
-             WHERE w.root_path = ?1 AND w.available = 1
-             ORDER BY o.relative_path",
-        )?;
-        let rows = stmt.query_map([path_to_string(root_path)], |row| {
-            let wb = Workbench {
-                id: row.get(0)?,
-                folder: Folder {
-                    path: PathBuf::from(row.get::<_, String>(1)?),
-                    dev: row.get::<_, i64>(2)? as u64,
-                    ino: row.get::<_, i64>(3)? as u64,
-                    birth: row.get(4)?,
-                },
-            };
-            let origin = WorkbenchOrigin {
-                workbench_id: wb.id,
-                original_path: PathBuf::from(row.get::<_, String>(5)?),
-                origin_folder: PathBuf::from(row.get::<_, String>(6)?),
-                original_fingerprint: row.get(7)?,
-                relative_path: PathBuf::from(row.get::<_, String>(8)?),
-                retired_at: row.get(9)?,
-                status: row.get(10)?,
-            };
-            Ok((wb, origin))
-        })?;
-        rows.collect()
-    }
-
     /// Records structural parent-pointer lineage for a derived Edit Bench file.
     /// Automatically resolves `root_original_path` by following `parent_path`'s
     /// existing lineage row if present, so chained edits always share one root.
@@ -992,16 +917,28 @@ impl LibraryIndex {
         root_original_path: &Path,
         workbench_id: i64,
     ) -> rusqlite::Result<EditLineage> {
-        self.record_edit_lineage(
+        let lineage = self.record_edit_lineage(
             output_path,
             root_original_path,
             Some(root_original_path),
             workbench_id,
-            "External",
-        )
+            "Assigned",
+        )?;
+        // Versions already made from it follow it.
+        self.conn()?.execute(
+            "UPDATE edit_lineage SET root_original_path = ?1 WHERE root_original_path = ?2",
+            params![
+                path_to_string(root_original_path),
+                path_to_string(output_path)
+            ],
+        )?;
+        Ok(lineage)
     }
 
-    pub fn edit_lineage_for_output(&self, output_path: &Path) -> rusqlite::Result<Option<EditLineage>> {
+    pub fn edit_lineage_for_output(
+        &self,
+        output_path: &Path,
+    ) -> rusqlite::Result<Option<EditLineage>> {
         let conn = self.conn()?;
         conn.query_row(
             "SELECT output_path, parent_path, root_original_path, workbench_id, op_label, created_at
@@ -1012,45 +949,20 @@ impl LibraryIndex {
         .optional()
     }
 
-    pub fn edit_lineage_for_workbench(&self, workbench_id: i64) -> rusqlite::Result<Vec<EditLineage>> {
+    /// The lineage of every derived file below `folder`, oldest first. Rows
+    /// whose file is gone are included; a restored file finds its own again.
+    pub fn edit_lineage_under(&self, folder: &Path) -> rusqlite::Result<Vec<EditLineage>> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
             "SELECT output_path, parent_path, root_original_path, workbench_id, op_label, created_at
-             FROM edit_lineage WHERE workbench_id = ?1
-             ORDER BY created_at ASC, output_path ASC",
+             FROM edit_lineage WHERE substr(output_path, 1, length(?1)) = ?1
+             ORDER BY created_at, rowid",
         )?;
-        let rows = stmt.query_map([workbench_id], read_edit_lineage_row)?;
+        let rows = stmt.query_map(
+            [format!("{}/", path_to_string(folder))],
+            read_edit_lineage_row,
+        )?;
         rows.collect()
-    }
-
-    pub fn edit_lineage_for_root(&self, root_original_path: &Path) -> rusqlite::Result<Vec<EditLineage>> {
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT output_path, parent_path, root_original_path, workbench_id, op_label, created_at
-             FROM edit_lineage WHERE root_original_path = ?1
-             ORDER BY created_at ASC, output_path ASC",
-        )?;
-        let rows = stmt.query_map([path_to_string(root_original_path)], read_edit_lineage_row)?;
-        rows.collect()
-    }
-
-    pub fn all_edit_lineage(&self) -> rusqlite::Result<Vec<EditLineage>> {
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT output_path, parent_path, root_original_path, workbench_id, op_label, created_at
-             FROM edit_lineage
-             ORDER BY created_at ASC, output_path ASC",
-        )?;
-        let rows = stmt.query_map([], read_edit_lineage_row)?;
-        rows.collect()
-    }
-
-    pub fn remove_edit_lineage(&self, output_path: &Path) -> rusqlite::Result<()> {
-        self.conn()?.execute(
-            "DELETE FROM edit_lineage WHERE output_path = ?1",
-            [path_to_string(output_path)],
-        )?;
-        Ok(())
     }
 
     /// Commits a Copy-Winner-Home operation (D65): copies bucket memberships

@@ -6,6 +6,10 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::symlink;
 use std::os::unix::fs::MetadataExt;
 
+fn is_empty_dir(path: &Path) -> bool {
+    fs::read_dir(path).unwrap().next().is_none()
+}
+
 struct Fixture {
     base: PathBuf,
     scope: Scope,
@@ -287,6 +291,7 @@ fn workbench_discovery_tracks_folder_identity_and_skips_unsafe_descendants() {
     let old = f.scope.root.join("Trip");
     let renamed = f.scope.root.join("Renamed");
     fs::create_dir_all(old.join("nested")).unwrap();
+    fs::create_dir(old.join("originals")).unwrap();
     fs::write(old.join("nested/a.png"), b"nested").unwrap();
     symlink(&old, old.join("nested/loop")).unwrap();
     symlink(old.join("nested/a.png"), old.join("link.png")).unwrap();
@@ -298,7 +303,7 @@ fn workbench_discovery_tracks_folder_identity_and_skips_unsafe_descendants() {
         vec![old.join("nested/a.png")]
     );
     fs::rename(&old, &renamed).unwrap();
-    fs::create_dir(&old).unwrap();
+    fs::create_dir_all(old.join("originals")).unwrap();
     let next = discover(&f.index, &f.scope).unwrap();
     assert_eq!(next.len(), 2);
     assert_eq!(next[0].workbench.id, first[0].workbench.id);
@@ -311,7 +316,7 @@ fn workbench_discovery_tracks_folder_identity_and_skips_unsafe_descendants() {
     assert!(f
         .send_to_existing(next[0].workbench.clone(), &renamed.join("nested/a.png"))
         .unwrap_err()
-        .contains("already in Work"));
+        .contains("already on the Edit Bench"));
 }
 
 #[test]
@@ -329,9 +334,9 @@ fn workbench_rejects_invalid_root_and_originals_entries() {
     symlink(&real, &f.scope.root).unwrap();
     assert!(f.scope.validate().is_err());
     fs::remove_file(&f.scope.root).unwrap();
-    fs::create_dir_all(f.scope.root.join("Manual")).unwrap();
+    let workbench = f.make_workbench("Manual");
+    fs::remove_dir(f.scope.root.join("Manual/originals")).unwrap();
     fs::write(f.scope.root.join("Manual/originals"), b"occupied").unwrap();
-    let workbench = discover(&f.index, &f.scope).unwrap().remove(0).workbench;
     assert!(f
         .send_to_existing(workbench.clone(), &source)
         .unwrap_err()
@@ -346,9 +351,7 @@ fn workbench_names_handle_long_unicode_and_originals_and_refuse_hidden_or_lossy_
     let f = Fixture::new();
     let filename = format!("{}x.png", "æ".repeat(125));
     let source = f.source(&format!("Wallpapers/{filename}"), b"long");
-    let name = suggested_name(&source);
-    assert_eq!(name.len(), 180);
-    let sent = f.send(&name, &source).unwrap();
+    let sent = f.send(&"æ".repeat(90), &source).unwrap();
     assert_eq!(
         sent.placed.file_name().unwrap(),
         source.file_name().unwrap()
@@ -773,7 +776,7 @@ impl Fixture {
     }
 
     fn make_workbench(&self, name: &str) -> Workbench {
-        fs::create_dir_all(self.scope.root.join(name)).unwrap();
+        fs::create_dir_all(self.scope.root.join(name).join("originals")).unwrap();
         discover(&self.index, &self.scope)
             .unwrap()
             .into_iter()
@@ -862,7 +865,7 @@ fn a_moved_edit_beside_its_original_is_found_by_name_and_linked_with_undo() {
     assert_eq!(fs::read(&winner).unwrap(), b"edited bytes");
     assert!(!placed.exists());
     assert!(bench.folder.path.is_dir());
-    assert!(!bench.folder.path.join("originals").exists());
+    assert!(is_empty_dir(&bench.folder.path.join("originals")));
     assert_eq!(f.members(bucket), vec![original.clone()]);
     assert!(f.index.workbench_link_for_path(&winner).unwrap().is_none());
     assert_eq!(f.findings().len(), 1, "undone, so it is asked again");
@@ -961,7 +964,7 @@ fn several_possible_workbenches_are_all_offered() {
 }
 
 #[test]
-fn linking_with_no_workbench_makes_one_and_undo_takes_it_away_again() {
+fn linking_with_no_workbench_uses_the_edit_bench_and_undoes() {
     let f = Fixture::new();
     let original = f.source("Wallpapers/glacier.jpg", b"original");
     f.fingerprint(&original);
@@ -975,9 +978,10 @@ fn linking_with_no_workbench_makes_one_and_undo_takes_it_away_again() {
         workbenches: Vec::new(),
         copy_in_work: None,
     };
-    let sent = f.link(&finding, LinkTarget::New).unwrap();
-    let made = f.scope.root.join("glacier");
-    assert!(made.join("originals/glacier.jpg").is_file());
+    let sent = f.link(&finding, LinkTarget::EditBench).unwrap();
+    let made = f.scope.root.join("originals");
+    assert!(made.join("glacier.jpg").is_file());
+    assert_eq!(sent.workbench.folder.path, f.scope.root);
     undo_send_home(&f.index, &f.tags, &f.scope, &sent).unwrap();
     assert!(original.is_file() && winner.is_file());
     assert!(!made.exists());
@@ -1010,7 +1014,7 @@ fn a_changed_or_disabled_pair_is_not_touched() {
         .link(&finding, LinkTarget::Existing(bench.clone()))
         .is_err());
     assert_eq!(fs::read(&original).unwrap(), b"saved over");
-    assert!(!bench.folder.path.join("originals").exists());
+    assert!(is_empty_dir(&bench.folder.path.join("originals")));
 }
 
 #[test]
@@ -1198,11 +1202,7 @@ fn edit_lineage_chains_and_follows_rename() {
         .unwrap()
         .unwrap();
     assert_eq!(after_crop.root_original_path, sent.placed);
-    let after_up = f
-        .index
-        .edit_lineage_for_output(&up_path)
-        .unwrap()
-        .unwrap();
+    let after_up = f.index.edit_lineage_for_output(&up_path).unwrap().unwrap();
     assert_eq!(after_up.parent_path, renamed_crop);
     assert_eq!(after_up.root_original_path, sent.placed);
 }
@@ -1212,7 +1212,8 @@ fn send_home_prefix_collision_and_cross_original_earlier_winner_fixed() {
     let f = Fixture::new();
     let img_1 = f.source("Wallpapers/IMG_1.png", b"img-1-bytes");
     let img_10 = f.source("Wallpapers/IMG_10.png", b"img-10-bytes");
-    let mut batch = SendBatch::new(&f.index, &f.tags, &f.scope, Destination::New("Pair".into())).unwrap();
+    let mut batch =
+        SendBatch::new(&f.index, &f.tags, &f.scope, Destination::New("Pair".into())).unwrap();
     let sent_1 = batch.send_to_work(&img_1).unwrap();
     let sent_10 = batch.send_to_work(&img_10).unwrap();
     let wb = sent_1.workbench.clone();
@@ -1281,21 +1282,32 @@ fn edit_bench_stage_copy_winner_home_return_original_and_undo_preserve_originals
 
     // Staging two same-stem files from different folders gets unique names in
     // EditBench/originals/ with zero collision.
-    let mut batch =
-        SendBatch::new(&f.index, &f.tags, &f.scope, Destination::EditBench).unwrap();
+    let mut batch = SendBatch::new(&f.index, &f.tags, &f.scope, Destination::EditBench).unwrap();
     let sent_a = batch.send_to_work(&orig_a).unwrap();
     let sent_b = batch.send_to_work(&orig_b).unwrap();
     assert_eq!(sent_a.workbench.folder.path, f.scope.root);
     assert_eq!(sent_b.workbench.folder.path, f.scope.root);
     assert_ne!(sent_a.placed, sent_b.placed);
-    assert_eq!(fs::read(&sent_a.placed).unwrap(), b"folder-a-sunset-original");
-    assert_eq!(fs::read(&sent_b.placed).unwrap(), b"folder-b-sunset-original");
+    assert_eq!(
+        fs::read(&sent_a.placed).unwrap(),
+        b"folder-a-sunset-original"
+    );
+    assert_eq!(
+        fs::read(&sent_b.placed).unwrap(),
+        b"folder-b-sunset-original"
+    );
 
     let up_dir = ensure_stage_dir(&f.scope, &sent_a.workbench, "upscaled").unwrap();
     let winner_a = up_dir.join("sunset-4k.png");
     fs::write(&winner_a, b"sunset-4k-winner").unwrap();
     f.index
-        .record_edit_lineage(&winner_a, &sent_a.placed, None, sent_a.workbench.id, "Upscale")
+        .record_edit_lineage(
+            &winner_a,
+            &sent_a.placed,
+            None,
+            sent_a.workbench.id,
+            "Upscale",
+        )
         .unwrap();
 
     // Plan uses exact lineage to route winner_a back to FolderA.
@@ -1330,7 +1342,10 @@ fn edit_bench_stage_copy_winner_home_return_original_and_undo_preserve_originals
     assert!(copied.copied_only);
     assert_eq!(fs::read(&copied.winner.to).unwrap(), b"sunset-4k-winner");
     assert_eq!(fs::read(&winner_a).unwrap(), b"sunset-4k-winner");
-    assert_eq!(fs::read(&sent_a.placed).unwrap(), b"folder-a-sunset-original");
+    assert_eq!(
+        fs::read(&sent_a.placed).unwrap(),
+        b"folder-a-sunset-original"
+    );
     let members = f.members(bucket);
     assert!(members.contains(&copied.winner.to));
     assert!(members.contains(&sent_a.placed));
@@ -1339,13 +1354,21 @@ fn edit_bench_stage_copy_winner_home_return_original_and_undo_preserve_originals
     undo_send_home(&f.index, &f.tags, &f.scope, &copied).unwrap();
     assert!(!copied.winner.to.exists());
     assert_eq!(fs::read(&winner_a).unwrap(), b"sunset-4k-winner");
-    assert_eq!(fs::read(&sent_a.placed).unwrap(), b"folder-a-sunset-original");
+    assert_eq!(
+        fs::read(&sent_a.placed).unwrap(),
+        b"folder-a-sunset-original"
+    );
     assert_eq!(f.members(bucket), vec![sent_a.placed.clone()]);
 
     // Return original from bench restores FolderA/sunset.jpg byte-for-byte.
-    let returned =
-        return_original_from_bench(&f.index, &f.tags, &f.scope, &sent_a.workbench, &sent_a.placed)
-            .unwrap();
+    let returned = return_original_from_bench(
+        &f.index,
+        &f.tags,
+        &f.scope,
+        &sent_a.workbench,
+        &sent_a.placed,
+    )
+    .unwrap();
     assert_eq!(returned.to, orig_a);
     assert_eq!(fs::read(&orig_a).unwrap(), b"folder-a-sunset-original");
     assert!(!sent_a.placed.exists());
@@ -1358,11 +1381,13 @@ fn stage_for_edit_moves_from_browse_and_chains_without_moving_again() {
 
     // 1. Triggering Crop from Browse moves original into EditBench/originals/
     //    and creates EditBench/cropped/.
-    let staged_crop =
-        stage_for_edit(&f.index, &f.tags, &f.scope, &orig, "cropped").unwrap();
+    let staged_crop = stage_for_edit(&f.index, &f.tags, &f.scope, &orig, "cropped").unwrap();
     assert!(staged_crop.moved.is_some());
     assert!(!orig.exists());
-    assert_eq!(fs::read(&staged_crop.staged_source).unwrap(), b"peak-original");
+    assert_eq!(
+        fs::read(&staged_crop.staged_source).unwrap(),
+        b"peak-original"
+    );
     assert!(staged_crop.stage_dir.ends_with("cropped"));
     let crop_out = staged_crop.stage_dir.join("peak-crop.png");
     fs::write(&crop_out, b"peak-crop").unwrap();
@@ -1377,8 +1402,7 @@ fn stage_for_edit_moves_from_browse_and_chains_without_moving_again() {
         .unwrap();
 
     // 2. Chaining Upscale on the crop does NOT move anything; root stays original.
-    let staged_up =
-        stage_for_edit(&f.index, &f.tags, &f.scope, &crop_out, "upscaled").unwrap();
+    let staged_up = stage_for_edit(&f.index, &f.tags, &f.scope, &crop_out, "upscaled").unwrap();
     assert!(staged_up.moved.is_none());
     assert_eq!(staged_up.staged_source, crop_out);
     assert!(staged_up.stage_dir.ends_with("upscaled"));
@@ -1398,6 +1422,158 @@ fn stage_for_edit_moves_from_browse_and_chains_without_moving_again() {
     assert_eq!(lin.root_original_path, staged_crop.staged_source);
 
     // 3. Undoing the first move returns original byte-for-byte.
-    undo_send_to_work(&f.index, &f.tags, &f.scope, staged_crop.moved.as_ref().unwrap()).unwrap();
+    undo_send_to_work(
+        &f.index,
+        &f.tags,
+        &f.scope,
+        staged_crop.moved.as_ref().unwrap(),
+    )
+    .unwrap();
     assert_eq!(fs::read(&orig).unwrap(), b"peak-original");
+}
+
+#[test]
+fn bench_subfolders_stay_on_the_edit_bench_and_old_workbenches_stay_themselves() {
+    let f = Fixture::new();
+    let peak = f.source("Wallpapers/peak.png", b"peak");
+    // A Workbench from before the Edit Bench, by its records and by hand.
+    let old = f
+        .send("Vestrahorn", &f.source("Wallpapers/horn.png", b"horn"))
+        .unwrap();
+    let by_hand = f.make_workbench("By hand");
+
+    let staged = stage_for_edit(&f.index, &f.tags, &f.scope, &peak, "my versions").unwrap();
+    let out = staged.stage_dir.join("peak-a.png");
+    fs::write(&out, b"a").unwrap();
+    let stage =
+        |source: &Path| stage_for_edit(&f.index, &f.tags, &f.scope, source, "upscaled").unwrap();
+    let names = |f: &Fixture| -> Vec<String> {
+        discover(&f.index, &f.scope)
+            .unwrap()
+            .iter()
+            .map(|row| {
+                row.workbench
+                    .folder
+                    .path
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .into()
+            })
+            .collect()
+    };
+    for _ in 0..2 {
+        assert_eq!(names(&f), ["By hand", "Vestrahorn"]);
+        let next = stage(&out);
+        assert_eq!(
+            next.workbench.folder.path, f.scope.root,
+            "a custom subfolder is no bench"
+        );
+        assert_eq!(next.stage_dir, f.scope.root.join("upscaled"));
+    }
+    let (bench, on_bench) = discover_edit_bench(&f.index, &f.scope).unwrap().unwrap();
+    assert_eq!(bench.id, staged.workbench.id);
+    assert_eq!(on_bench.len(), 3);
+
+    // An edit of an image in an old Workbench stays in that Workbench.
+    let next = stage(&old.placed);
+    assert_eq!(next.workbench.id, old.workbench.id);
+    assert_eq!(next.stage_dir, f.scope.root.join("Vestrahorn/upscaled"));
+    assert!(next.moved.is_none());
+    // Its records keep it a Workbench even without an originals/ folder.
+    fs::rename(
+        f.scope.root.join("Vestrahorn/originals"),
+        f.scope.root.join("Vestrahorn/started"),
+    )
+    .unwrap();
+    assert_eq!(names(&f), ["By hand", "Vestrahorn"]);
+    assert_eq!(by_hand.folder.path, f.scope.root.join("By hand"));
+}
+
+#[test]
+fn loose_images_in_work_are_ordinary_and_can_go_on_the_bench_and_back() {
+    let f = Fixture::new();
+    let loose = f.source("Work/20240920.jpg", b"phone photo");
+    let (bench, images) = discover_edit_bench(&f.index, &f.scope).unwrap().unwrap();
+    assert!(images.is_empty(), "not on the bench: {images:?}");
+    assert_eq!(image_count(&f.scope, &bench).unwrap(), 0);
+    assert!(plan_send_home(&f.index, &f.scope, &loose).is_err());
+
+    let staged = stage_for_edit(&f.index, &f.tags, &f.scope, &loose, "cropped").unwrap();
+    assert_eq!(
+        staged.staged_source,
+        f.scope.root.join("originals/20240920.jpg")
+    );
+    assert!(!loose.exists());
+    let crop = staged.stage_dir.join("20240920-crop.png");
+    fs::write(&crop, b"crop").unwrap();
+    f.index
+        .record_edit_lineage(&crop, &staged.staged_source, None, bench.id, "Crop")
+        .unwrap();
+    let plan = plan_send_home(&f.index, &f.scope, &crop).unwrap();
+    assert_eq!(plan.origin_folder.as_deref(), Some(f.scope.root.as_path()));
+    let copied = copy_winner_home(
+        &f.index,
+        &f.tags,
+        &SendHomeRequest {
+            scope: f.scope.clone(),
+            workbench: plan.workbench,
+            winner: crop,
+            destination_folder: plan.origin_folder.unwrap(),
+            filename: plan.suggested_filename,
+            retire_original: None,
+            original_in_work: plan.original_in_work,
+            original_path: plan.original_path,
+            earlier_winner: None,
+            use_original_name: false,
+            original_stamp: None,
+            keep_both: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(copied.winner.to.parent(), Some(f.scope.root.as_path()));
+    undo_send_to_work(&f.index, &f.tags, &f.scope, staged.moved.as_ref().unwrap()).unwrap();
+    assert_eq!(fs::read(&loose).unwrap(), b"phone photo");
+}
+
+#[test]
+fn an_original_on_another_drive_stays_there_and_its_edit_still_goes_home() {
+    let f = Fixture::new();
+    let external = Path::new("/dev/shm").join(f.base.file_name().unwrap());
+    fs::create_dir(&external).unwrap();
+    let source = external.join("sky.png");
+    fs::write(&source, b"other drive").unwrap();
+    let mut scope = f.scope.clone();
+    scope.library_roots.push(external.clone());
+    let staged = stage_for_edit(&f.index, &f.tags, &scope, &source, "cropped").unwrap();
+    assert!(staged.moved.is_none());
+    assert_eq!(staged.staged_source, source);
+    let crop = staged.stage_dir.join("sky-crop.png");
+    fs::write(&crop, b"crop").unwrap();
+    f.index
+        .record_edit_lineage(&crop, &source, None, staged.workbench.id, "Crop")
+        .unwrap();
+    let plan = plan_send_home(&f.index, &scope, &crop).unwrap();
+    let unchanged = fs::read(&source).unwrap();
+    fs::remove_dir_all(&external).unwrap();
+    assert_eq!(unchanged, b"other drive");
+    assert_eq!(plan.origin_folder, Some(external));
+    assert_eq!(plan.original_path, Some(source));
+}
+
+#[test]
+fn the_edit_bench_never_guesses_an_original_from_a_name() {
+    let f = Fixture::new();
+    let lake = f.source("Wallpapers/lake.png", b"lake");
+    let staged = stage_for_edit(&f.index, &f.tags, &f.scope, &lake, "external").unwrap();
+    let stray = staged.stage_dir.join("lake-final.png");
+    fs::write(&stray, b"from another tool").unwrap();
+    let plan = plan_send_home(&f.index, &f.scope, &stray).unwrap();
+    assert!(plan.origin_folder.is_none() && plan.original_path.is_none());
+    f.index
+        .assign_edit_lineage(&stray, &staged.staged_source, staged.workbench.id)
+        .unwrap();
+    let plan = plan_send_home(&f.index, &f.scope, &stray).unwrap();
+    assert_eq!(plan.original_path, Some(lake));
 }

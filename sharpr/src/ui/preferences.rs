@@ -79,9 +79,6 @@ pub fn present(parent: &SharprWindow) {
     // ── Visual Search ────────────────────────────────────────────────────────
     body.append(&build_visual_search_section(parent));
 
-    // ── Edits ────────────────────────────────────────────────────────────────
-    body.append(&build_edit_buckets_section(parent));
-
     // ── ComfyUI Workbench Bridge (D59) ───────────────────────────────────────
     body.append(&build_comfy_bridge_section(parent));
 
@@ -113,37 +110,13 @@ fn build_visual_search_section(parent: &SharprWindow) -> gtk4::Box {
     section.root
 }
 
-fn build_edit_buckets_section(parent: &SharprWindow) -> gtk4::Box {
-    let section = Section::new(Some("Edits"), None, None::<&gtk4::Widget>);
-    let (row, switch) = sheets::switch_row(
-        "Collect Edits in Buckets",
-        Some(
-            "Crop Copy, export and Duplicate add the original and the copy to \
-             Edits › Cropped, Exported or Duplicated, ready to compare",
-        ),
-        parent.app_state().borrow().settings.edit_buckets,
-    );
-    {
-        let parent = parent.clone();
-        switch.connect_active_notify(move |switch| {
-            parent
-                .app_state()
-                .borrow_mut()
-                .settings
-                .set_edit_buckets(switch.is_active());
-        });
-    }
-    section.add(&row);
-    section.root
-}
-
 fn build_comfy_bridge_section(parent: &SharprWindow) -> gtk4::Box {
     let section = Section::new(
-        Some("ComfyUI Workbench Bridge"),
+        Some("ComfyUI Bridge"),
         Some(
             "Opt-in LAN bridge for external workflows (SeedVR2 upscaling, diffusion cleanup). \
              Export API-format JSON workflows from ComfyUI into the presets folder; outputs land \
-             in your Workbench automatically.",
+             on the Edit Bench.",
         ),
         None::<&gtk4::Widget>,
     );

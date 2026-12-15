@@ -1,27 +1,29 @@
 //! Edit Bench sidebar section, unified subfolder/version view, and Send/Copy Home flows (D65).
 use std::collections::{HashMap, HashSet};
 
+use super::bench_edit::{arrange_bench, BenchView};
 use super::*;
 use crate::library_index::{EditLineage, WorkbenchOrigin};
-use crate::model::browse::Cue;
 use crate::workbench::{self, Destination, Listing, Workbench};
 
 #[derive(Default)]
 pub(super) struct Controller {
-    /// Unified Edit Bench (`path == work_root`) if discovered/created.
+    /// The Edit Bench (its folder is the Work folder), once there is one.
     edit_bench: RefCell<Option<Listing>>,
-    /// Active original roots (+ unassigned external files) for `Edit Bench (N)`.
-    active_items_count: Cell<usize>,
-    /// Legacy child Workbenches discovered under `work_root` (kept for links,
-    /// Table Mode board identity, and backward compatibility).
+    /// Originals and unassigned files on it: the sidebar row's number.
+    items: Cell<usize>,
+    /// Named Workbenches from before D65. Each keeps its own origins, links
+    /// and Table layout, and opens from its chip on the Edit Bench.
     rows: RefCell<Vec<Listing>>,
     links: RefCell<HashMap<PathBuf, i64>>,
     opened: RefCell<Option<Workbench>>,
-    /// Currently active subfolder filter chip inside the Edit Bench (`None` = All).
+    /// The Edit Bench subfolder shown alone (`None` = All).
     active_subfolder: RefCell<Option<String>>,
-    /// Available direct subfolders inside the open Edit Bench.
+    /// The subfolder to show when the Edit Bench opens next.
+    wanted_subfolder: RefCell<Option<String>>,
+    /// The Edit Bench's direct subfolders, one chip each.
     subfolders: RefCell<Vec<String>>,
-    /// Full grouped paths of the open Edit Bench before subfolder filtering.
+    /// Every image of the open bench in group order, before its chip filters.
     all_paths: RefCell<Vec<PathBuf>>,
     /// Structural lineage rows for the open Edit Bench (`output_path -> EditLineage`).
     lineage_map: RefCell<HashMap<PathBuf, EditLineage>>,
@@ -67,190 +69,33 @@ fn classify_work_path<'a>(
     path: &Path,
     work_root: &Path,
     edit_bench: Option<&Workbench>,
-    workbenches: impl IntoIterator<Item = &'a Workbench>,
+    named: impl IntoIterator<Item = &'a Workbench>,
 ) -> WorkPathKind {
     let Ok(relative) = path.strip_prefix(work_root) else {
         return WorkPathKind::Ordinary;
     };
-    if relative.as_os_str().is_empty() {
+    if relative.components().count() < 2 {
         return WorkPathKind::LooseInWork;
     }
-    if relative.components().count() >= 2 {
-        for bench in workbenches {
-            if bench.folder.path.parent() == Some(work_root)
-                && path != bench.folder.path
-                && path.starts_with(&bench.folder.path)
-            {
-                return WorkPathKind::InWorkbench(bench.id);
-            }
-        }
-    }
-    if let Some(bench) = edit_bench {
-        if bench.folder.path == work_root && path != work_root {
-            return WorkPathKind::InWorkbench(bench.id);
-        }
-    }
-    WorkPathKind::LooseInWork
-}
-
-/// Orders Edit Bench images into per-original version groups (`Original` first,
-/// followed by its derived versions in creation order, then unassigned
-/// `External` files) and computes the quiet row cue badge for each path.
-pub(super) fn order_and_badge_bench_paths(
-    paths: &[PathBuf],
-    wb_root: &Path,
-    origins: &[WorkbenchOrigin],
-    lineages: &[EditLineage],
-) -> (Vec<PathBuf>, HashMap<PathBuf, Cue>, usize) {
-    let path_set: HashSet<&PathBuf> = paths.iter().collect();
-    let lineage_by_output: HashMap<&Path, &EditLineage> = lineages
-        .iter()
-        .map(|l| (l.output_path.as_path(), l))
-        .collect();
-    let mut root_set: HashSet<PathBuf> = HashSet::new();
-    for origin in origins {
-        let p = wb_root.join(&origin.relative_path);
-        if path_set.contains(&p) {
-            root_set.insert(p);
-        }
-    }
-    for path in paths {
-        if path
-            .strip_prefix(wb_root)
-            .ok()
-            .and_then(|rel| rel.components().next())
-            .and_then(|c| c.as_os_str().to_str())
-            .is_some_and(|first| first.eq_ignore_ascii_case("originals"))
-        {
-            root_set.insert(path.clone());
-        }
-    }
-    for lin in lineages {
-        if path_set.contains(&lin.root_original_path) {
-            root_set.insert(lin.root_original_path.clone());
-        }
-    }
-
-    let mut children_by_root: HashMap<PathBuf, Vec<(&PathBuf, i64)>> = HashMap::new();
-    let mut unassigned: Vec<PathBuf> = Vec::new();
-    let mut cues: HashMap<PathBuf, Cue> = HashMap::new();
-
-    for path in paths {
-        if root_set.contains(path) {
-            cues.insert(
-                path.clone(),
-                Cue {
-                    label: "Original".into(),
-                    detail: "Staged original on the Edit Bench".into(),
-                    warning: false,
-                    linked_workbench: None,
-                },
-            );
-            children_by_root.entry(path.clone()).or_default();
-        } else if let Some(lin) = lineage_by_output.get(path.as_path()) {
-            let label = if lin.parent_path == lin.root_original_path {
-                lin.op_label.clone()
-            } else if let Some(parent_lin) = lineage_by_output.get(lin.parent_path.as_path()) {
-                format!("{} · from {}", lin.op_label, parent_lin.op_label)
-            } else {
-                lin.op_label.clone()
-            };
-            let parent_name = lin
-                .parent_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("original");
-            cues.insert(
-                path.clone(),
-                Cue {
-                    label,
-                    detail: format!("Derived from {parent_name}"),
-                    warning: false,
-                    linked_workbench: None,
-                },
-            );
-            children_by_root
-                .entry(lin.root_original_path.clone())
-                .or_default()
-                .push((path, lin.created_at));
-        } else {
-            let sub = path
-                .strip_prefix(wb_root)
-                .ok()
-                .and_then(|rel| rel.components().next())
-                .and_then(|c| c.as_os_str().to_str())
-                .filter(|s| rel_has_subfolder(wb_root, path) && !workbench::is_stage_subfolder(s));
-            let label = match sub {
-                Some(folder) => format!("{folder} · External"),
-                None => "External".into(),
-            };
-            cues.insert(
-                path.clone(),
-                Cue {
-                    label,
-                    detail: "Unassigned file on the Edit Bench — right-click to Assign to Original"
-                        .into(),
-                    warning: true,
-                    linked_workbench: None,
-                },
-            );
-            unassigned.push(path.clone());
-        }
-    }
-
-    let mut roots: Vec<PathBuf> = children_by_root.keys().cloned().collect();
-    roots.sort_by(|a, b| {
-        let an = a.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_lowercase();
-        let bn = b.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_lowercase();
-        an.cmp(&bn).then_with(|| a.cmp(b))
-    });
-
-    let active_groups = roots.len() + unassigned.len();
-    let mut ordered = Vec::with_capacity(paths.len());
-    for root in roots {
-        if path_set.contains(&root) {
-            ordered.push(root.clone());
-        }
-        if let Some(mut kids) = children_by_root.remove(&root) {
-            kids.sort_by(|(pa, ta), (pb, tb)| ta.cmp(tb).then_with(|| pa.cmp(pb)));
-            for (kid, _) in kids {
-                ordered.push(kid.clone());
-            }
-        }
-    }
-    unassigned.sort();
-    ordered.extend(unassigned);
-    (ordered, cues, active_groups)
-}
-
-fn rel_has_subfolder(wb_root: &Path, path: &Path) -> bool {
-    path.strip_prefix(wb_root)
-        .ok()
-        .is_some_and(|rel| rel.components().count() >= 2)
+    named
+        .into_iter()
+        .find(|bench| {
+            bench.folder.path.parent() == Some(work_root) && path.starts_with(&bench.folder.path)
+        })
+        .or(edit_bench)
+        .map_or(WorkPathKind::LooseInWork, |bench| {
+            WorkPathKind::InWorkbench(bench.id)
+        })
 }
 
 impl SharprWindow {
     pub(crate) fn work_path_kind(&self, path: &Path) -> WorkPathKind {
         let work = &self.imp().workbenches;
         let edit_bench = work.edit_bench.borrow();
-        let edit_ref = edit_bench.as_ref().map(|l| &l.workbench);
-        let work_root = self.imp().state.borrow().work_root.clone();
-        // Prefer the unified Edit Bench if `path` is inside a canonical stage
-        // subfolder (`originals/`, `cropped/`, `upscaled/`, `exported/`, etc.)
-        // or directly at the bench root; otherwise allow legacy child benches.
-        if let Ok(rel) = path.strip_prefix(&work_root) {
-            if let Some(first) = rel.components().next().and_then(|c| c.as_os_str().to_str()) {
-                if rel.components().count() == 1 || workbench::is_stage_subfolder(first) {
-                    if let Some(eb) = edit_ref {
-                        return WorkPathKind::InWorkbench(eb.id);
-                    }
-                }
-            }
-        }
         classify_work_path(
             path,
-            &work_root,
-            edit_ref,
+            &self.imp().state.borrow().work_root,
+            edit_bench.as_ref().map(|row| &row.workbench),
             work.rows
                 .borrow()
                 .iter()
@@ -259,17 +104,41 @@ impl SharprWindow {
         )
     }
 
+    /// Whether `path` is on the Edit Bench itself, not in a named Workbench.
     pub(crate) fn is_path_in_edit_bench(&self, path: &Path) -> bool {
-        let work = &self.imp().workbenches;
-        let work_root = self.imp().state.borrow().work_root.clone();
-        if !path.starts_with(&work_root) || path == work_root {
-            return false;
+        matches!(self.work_path_kind(path), WorkPathKind::InWorkbench(id) if self.is_edit_bench_id(id))
+    }
+
+    /// Whether `path` can go on the Edit Bench: any image not already in it.
+    pub(crate) fn can_send_to_bench(&self, path: &Path) -> bool {
+        !matches!(self.work_path_kind(path), WorkPathKind::InWorkbench(_))
+    }
+
+    /// The menu label that brings `path` home: a copy from the Edit Bench,
+    /// the image itself from a named Workbench.
+    pub(crate) fn home_label(&self, path: &Path) -> &'static str {
+        if self.is_path_in_edit_bench(path) {
+            "Copy Winner Home…"
+        } else {
+            "Send Home…"
         }
-        let edit_id = work.edit_bench.borrow().as_ref().map(|l| l.workbench.id);
-        match self.work_path_kind(path) {
-            WorkPathKind::InWorkbench(id) => edit_id == Some(id),
-            _ => false,
+    }
+
+    /// What `bench` is called: `Edit Bench`, or a named Workbench's folder.
+    pub(crate) fn bench_label(&self, bench: &Workbench) -> String {
+        if bench.folder.path == self.imp().state.borrow().work_root {
+            crate::workbench::EDIT_BENCH.to_string()
+        } else {
+            workbench_name(bench).to_string()
         }
+    }
+
+    /// What the listed or open Workbench `id` is called.
+    pub(crate) fn workbench_label(&self, id: i64) -> String {
+        self.known_workbench(id).map_or_else(
+            || crate::workbench::EDIT_BENCH.to_string(),
+            |bench| self.bench_label(&bench),
+        )
     }
 
     pub(crate) fn edit_bench_workbench(&self) -> Option<Workbench> {
@@ -294,6 +163,160 @@ impl SharprWindow {
         self.imp().workbenches.active_subfolder.borrow().clone()
     }
 
+    /// Shows the Edit Bench, with only `subfolder` unless it is `None`. A
+    /// named Workbench's chip opens that Workbench instead.
+    fn open_bench_chip(&self, subfolder: Option<String>) {
+        let named = subfolder.as_deref().and_then(|name| {
+            let rows = self.imp().workbenches.rows.borrow();
+            rows.iter()
+                .map(|row| &row.workbench)
+                .find(|bench| workbench_name(bench) == name)
+                .cloned()
+        });
+        if let Some(bench) = named {
+            self.open_workbench(bench, false, |_| {});
+            return;
+        }
+        let open = self.selected_workbench();
+        if open.is_some_and(|bench| self.is_edit_bench_id(bench.id)) {
+            self.set_edit_bench_subfolder(subfolder);
+        } else if let Some(bench) = self.edit_bench_workbench() {
+            self.imp().workbenches.wanted_subfolder.replace(subfolder);
+            self.open_workbench(bench, false, |_| {});
+        }
+    }
+
+    /// The bench's chips: All, one per subfolder, and + for another.
+    fn show_bench_chips(&self) {
+        let Some(filmstrip) = self.imp().filmstrip.borrow().clone() else {
+            return;
+        };
+        let Some(open) = self.selected_workbench() else {
+            return;
+        };
+        let work = &self.imp().workbenches;
+        let active = if self.is_edit_bench_id(open.id) {
+            work.active_subfolder.borrow().clone()
+        } else {
+            Some(workbench_name(&open).to_string())
+        };
+        let (choose, add) = (self.downgrade(), self.downgrade());
+        filmstrip.set_bench_subfolders(
+            &work.subfolders.borrow(),
+            active.as_deref(),
+            move |subfolder| {
+                if let Some(win) = choose.upgrade() {
+                    win.open_bench_chip(subfolder);
+                }
+            },
+            move || {
+                if let Some(win) = add.upgrade() {
+                    if let Some(bench) = win.edit_bench_workbench() {
+                        win.present_workbench_subfolder(bench);
+                    }
+                }
+            },
+        );
+    }
+
+    /// The open bench's images its chip lets through.
+    fn visible_bench_paths(&self) -> Vec<PathBuf> {
+        let work = &self.imp().workbenches;
+        work.all_paths
+            .borrow()
+            .iter()
+            .filter(|path| self.bench_chip_shows(path))
+            .cloned()
+            .collect()
+    }
+
+    /// Whether the open bench's chip lets `path` through.
+    pub(super) fn bench_chip_shows(&self, path: &Path) -> bool {
+        let work = &self.imp().workbenches;
+        let active = work.active_subfolder.borrow();
+        active.as_ref().is_none_or(|name| {
+            work.opened
+                .borrow()
+                .as_ref()
+                .is_some_and(|bench| path.starts_with(bench.folder.path.join(name)))
+        })
+    }
+
+    /// Shows the whole bench from the next time it is listed.
+    pub(super) fn clear_bench_chip(&self) {
+        self.imp().workbenches.active_subfolder.replace(None);
+    }
+
+    /// Files that just appeared on the open Edit Bench: each gets its label,
+    /// and a new folder its chip, without listing the bench again.
+    pub(super) fn note_bench_arrivals(&self, paths: &[PathBuf]) {
+        let Some(open) = self
+            .imp()
+            .workbenches
+            .opened
+            .borrow()
+            .clone()
+            .filter(|open| self.is_edit_bench_id(open.id))
+        else {
+            return;
+        };
+        let work = &self.imp().workbenches;
+        let folder = &open.folder.path;
+        let mut new_folder = false;
+        {
+            let mut all = work.all_paths.borrow_mut();
+            let mut subfolders = work.subfolders.borrow_mut();
+            for path in paths {
+                if !all.contains(path) {
+                    all.push(path.clone());
+                }
+                let subfolder = path
+                    .parent()
+                    .and_then(|parent| parent.strip_prefix(folder).ok())
+                    .and_then(|parent| parent.components().next())
+                    .and_then(|part| part.as_os_str().to_str());
+                if let Some(name) = subfolder.filter(|name| !subfolders.iter().any(|s| s == name)) {
+                    subfolders.push(name.to_string());
+                    new_folder = true;
+                }
+            }
+        }
+        let named: Vec<PathBuf> = work
+            .rows
+            .borrow()
+            .iter()
+            .map(|row| row.workbench.folder.path.clone())
+            .collect();
+        let origins: Vec<_> = work.origin_map.borrow().values().cloned().collect();
+        let lineages: Vec<_> = work.lineage_map.borrow().values().cloned().collect();
+        let view = arrange_bench(
+            &work.all_paths.borrow(),
+            folder,
+            &named,
+            &origins,
+            &lineages,
+        );
+        if let Some(filmstrip) = self.imp().filmstrip.borrow().as_ref() {
+            filmstrip.set_bench_cues(view.cues);
+        }
+        if new_folder {
+            self.show_bench_chips();
+        }
+    }
+
+    /// Whether the open bench already knows `path` but its chip hides it.
+    pub(super) fn bench_chip_hides(&self, path: &PathBuf) -> bool {
+        !self.bench_chip_shows(path) && self.imp().workbenches.all_paths.borrow().contains(path)
+    }
+
+    /// `paths` left the view, so no chip brings them back.
+    pub(super) fn forget_bench_paths(&self, paths: &[PathBuf]) {
+        let mut all = self.imp().workbenches.all_paths.borrow_mut();
+        if !all.is_empty() {
+            all.retain(|path| !paths.contains(path));
+        }
+    }
+
     pub(super) fn clear_edit_bench_ui(&self) {
         self.imp().workbenches.active_subfolder.replace(None);
         if let Some(filmstrip) = self.imp().filmstrip.borrow().as_ref() {
@@ -302,16 +325,21 @@ impl SharprWindow {
     }
 
     pub(crate) fn can_assign_bench_original(&self, path: &Path) -> bool {
+        let Some(open) = self.selected_workbench() else {
+            return false;
+        };
         let work = &self.imp().workbenches;
         let origins = work.origin_map.borrow();
-        if origins.is_empty() || origins.contains_key(path) {
-            return false;
-        }
-        !work.lineage_map.borrow().contains_key(path)
+        self.is_path_in_edit_bench(path)
+            && self.is_edit_bench_id(open.id)
+            && !origins.is_empty()
+            && !origins.contains_key(path)
+            && !path.starts_with(open.folder.path.join("originals"))
+            && !work.lineage_map.borrow().contains_key(path)
     }
 
     pub(crate) fn can_return_bench_original(&self, path: &Path) -> bool {
-        self.resolve_bench_origin_for_path(path).is_some()
+        self.selected_workbench().is_some() && self.resolve_bench_origin_for_path(path).is_some()
     }
 
     fn resolve_bench_origin_for_path(&self, path: &Path) -> Option<(PathBuf, WorkbenchOrigin)> {
@@ -352,17 +380,9 @@ impl SharprWindow {
             .or_else(|| self.imp().workbenches.links.borrow().get(path).copied())
     }
 
+    /// The named Workbench whose folder is `path`. The Work folder itself
+    /// opens as a folder: it can hold ordinary images beside the Edit Bench.
     pub(super) fn workbench_at_folder(&self, path: &Path) -> Option<Workbench> {
-        if let Some(eb) = self
-            .imp()
-            .workbenches
-            .edit_bench
-            .borrow()
-            .as_ref()
-            .filter(|row| row.workbench.folder.path == path)
-        {
-            return Some(eb.workbench.clone());
-        }
         self.imp()
             .workbenches
             .rows
@@ -388,18 +408,15 @@ impl SharprWindow {
             .cloned()
     }
 
-    /// The Workbenches available to Go To (the unified Edit Bench first).
+    /// The Edit Bench, then the named Workbenches, for Go To.
     pub(super) fn listed_workbenches(&self) -> Vec<Workbench> {
         let work = &self.imp().workbenches;
-        if let Some(eb) = work.edit_bench.borrow().as_ref() {
-            return vec![eb.workbench.clone()];
-        }
-        let rows = work.rows.borrow();
-        rows.iter().map(|row| row.workbench.clone()).collect()
-    }
-
-    pub(super) fn workbench_folder_for_id(&self, id: i64) -> Option<PathBuf> {
-        self.known_workbench(id).map(|wb| wb.folder.path)
+        let (edit_bench, rows) = (work.edit_bench.borrow(), work.rows.borrow());
+        edit_bench
+            .iter()
+            .chain(rows.iter())
+            .map(|row| row.workbench.clone())
+            .collect()
     }
 
     pub(crate) fn workbench_scope(&self) -> workbench::Scope {
@@ -439,14 +456,12 @@ impl SharprWindow {
         list.add_css_class("navigation-sidebar");
         list.set_activate_on_single_click(true);
         list.set_selection_mode(gtk4::SelectionMode::Single);
-        section.append(&crate::ui::sidebar::section_heading(
-            &gtk4::Label::new(Some("Edit Bench")),
-            None,
-        ));
+        // A single row names itself; a heading over it would only repeat it.
+        section.set_margin_top(8);
+        section.append(list);
         let hint = crate::ui::sidebar::sidebar_hint();
         section.append(&hint);
         self.imp().workbenches.hint.replace(Some(hint));
-        section.append(list);
         let weak = self.downgrade();
         list.connect_row_activated(move |_, row| {
             let Some(win) = weak.upgrade() else { return };
@@ -578,12 +593,15 @@ impl SharprWindow {
     }
 
     fn open_workbench_table(&self, bench: Workbench) {
+        // The whole bench, so its saved layout: not one chip's part of it.
+        self.clear_bench_chip();
         self.open_workbench(bench, false, |win| {
             win.enter_table(Some(Default::default()))
         });
     }
 
     fn compare_workbench(&self, bench: Workbench) {
+        self.clear_bench_chip();
         self.open_workbench(bench, false, |win| {
             let state = win.imp().state.borrow();
             let paths = (0..state.library.image_count())
@@ -645,7 +663,7 @@ impl SharprWindow {
             }
             None => {
                 hint.remove_css_class("error");
-                hint.set_text("Crop, Export, or Upscale stages images here");
+                hint.set_text("Crop, export or upscale an image to start");
                 hint.set_visible(empty);
             }
         }
@@ -680,21 +698,20 @@ impl SharprWindow {
         let weak = self.downgrade();
         workbench_worker(
             move || {
-                let edit_bench = workbench::discover_edit_bench(&index, &scope)?;
+                let found = workbench::discover_edit_bench(&index, &scope)?;
                 let listings = workbench::discover(&index, &scope)?;
-                let active_items = if let Some(ref eb) = edit_bench {
-                    let images = workbench::images(&scope, &eb.workbench).unwrap_or_default();
-                    let origins = index
-                        .workbench_origins(eb.workbench.id)
-                        .unwrap_or_default();
-                    let lineages = index
-                        .edit_lineage_for_workbench(eb.workbench.id)
-                        .unwrap_or_default();
-                    let (_, _, groups) =
-                        order_and_badge_bench_paths(&images, &eb.workbench.folder.path, &origins, &lineages);
-                    groups
-                } else {
-                    0
+                let named: Vec<PathBuf> = listings
+                    .iter()
+                    .map(|row| row.workbench.folder.path.clone())
+                    .collect();
+                let (edit_bench, active_items) = match found {
+                    Some((workbench, images)) => {
+                        let (origins, lineages) = bench_records(&index, &workbench)?;
+                        let view = arrange_bench(&images, &scope.root, &named, &origins, &lineages);
+                        let count = images.len();
+                        (Some(Listing { workbench, count }), view.items)
+                    }
+                    None => (None, 0),
                 };
                 let links = if edit_bench.is_none() && listings.is_empty() {
                     Default::default()
@@ -749,7 +766,7 @@ impl SharprWindow {
         };
         let list = &sidebar.imp().workbench_list;
         let unchanged = *self.imp().workbenches.edit_bench.borrow() == edit_bench
-            && self.imp().workbenches.active_items_count.get() == active_items
+            && self.imp().workbenches.items.get() == active_items
             && *self.imp().workbenches.rows.borrow() == listings
             && list.first_child().is_some();
         if unchanged {
@@ -770,15 +787,14 @@ impl SharprWindow {
             list.remove(&child);
         }
 
-        // Render ONE unified `Edit Bench` row (D65) replacing the multi-item
-        // Work list. Legacy `Work/<name>/` folders remain readable as
-        // subfolders inside the Edit Bench without moving a single file.
+        // One row (D65). Named Workbenches open from their chips on it.
         let label = gtk4::Label::new(Some("Edit Bench"));
         label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         label.set_xalign(0.0);
         label.set_hexpand(true);
         label.set_width_chars(1);
         let count = gtk4::Label::new(Some(&active_items.to_string()));
+        count.set_visible(active_items > 0);
         count.add_css_class("caption");
         count.add_css_class("dim-label");
         count.set_margin_start(4);
@@ -815,7 +831,10 @@ impl SharprWindow {
 
         let row = gtk4::ListBoxRow::builder()
             .child(&content)
-            .tooltip_text("Edit Bench")
+            .tooltip_text(format!(
+                "{active_items} {} on the Edit Bench",
+                if active_items == 1 { "image" } else { "images" }
+            ))
             .build();
         transfer::install_drop(&row, transfer::Target::Work(bench_id.unwrap_or(0)));
         row.set_widget_name(
@@ -875,8 +894,11 @@ impl SharprWindow {
 
         let scope = self.imp().state.borrow().scope.clone();
         let selected = self.selected_workbench();
-        self.imp().workbenches.edit_bench.replace(edit_bench.clone());
-        self.imp().workbenches.active_items_count.set(active_items);
+        self.imp()
+            .workbenches
+            .edit_bench
+            .replace(edit_bench.clone());
+        self.imp().workbenches.items.set(active_items);
         self.imp().workbenches.rows.replace(listings.clone());
 
         if let Some(selected) = selected {
@@ -933,71 +955,30 @@ impl SharprWindow {
 
     pub(super) fn set_edit_bench_subfolder(&self, subfolder: Option<String>) {
         self.imp().workbenches.active_subfolder.replace(subfolder);
-        self.apply_edit_bench_filter(true);
+        self.apply_edit_bench_filter();
     }
 
-    fn apply_edit_bench_filter(&self, preserve_selection: bool) {
-        let Some(wb) = self.selected_workbench() else {
-            return;
+    fn apply_edit_bench_filter(&self) {
+        let state = self.app_state();
+        let (viewed, selected) = {
+            let st = state.borrow();
+            (
+                st.library.selected_entry().map(|entry| entry.path()),
+                st.selection.snapshot(&st.library),
+            )
         };
-        let active = self.imp().workbenches.active_subfolder.borrow().clone();
-        let subfolders = self.imp().workbenches.subfolders.borrow().clone();
-        let all_paths = self.imp().workbenches.all_paths.borrow().clone();
-        let filtered: Vec<PathBuf> = match active.as_deref() {
-            None => all_paths,
-            Some(sub) => {
-                let prefix = wb.folder.path.join(sub);
-                all_paths
-                    .into_iter()
-                    .filter(|p| p.starts_with(&prefix))
-                    .collect()
-            }
-        };
-        let preferred = preserve_selection
-            .then(|| {
-                self.app_state()
-                    .borrow()
-                    .library
-                    .selected_entry()
-                    .map(|entry| entry.path())
-            })
-            .flatten();
-        let saved_selection = preserve_selection.then(|| {
-            let st = self.app_state();
-            let st = st.borrow();
-            st.selection.snapshot(&st.library)
-        });
-        load_virtual_async(&self.app_state(), &filtered);
-        if let Some(snap) = saved_selection {
-            let st = self.app_state();
-            let mut st = st.borrow_mut();
+        load_virtual_async(&state, &self.visible_bench_paths());
+        {
+            let mut st = state.borrow_mut();
             let AppState {
                 ref library,
                 ref mut selection,
                 ..
             } = *st;
-            selection.restore_snapshot(library, &snap);
+            selection.restore_snapshot(library, &selected);
         }
-        if let Some(filmstrip) = self.imp().filmstrip.borrow().as_ref() {
-            let weak_sel = self.downgrade();
-            let weak_add = self.downgrade();
-            let wb_add = wb.clone();
-            filmstrip.set_bench_subfolders(
-                &subfolders,
-                active.as_deref(),
-                move |sub| {
-                    if let Some(win) = weak_sel.upgrade() {
-                        win.set_edit_bench_subfolder(sub);
-                    }
-                },
-                move || {
-                    if let Some(win) = weak_add.upgrade() {
-                        win.present_workbench_subfolder(wb_add.clone());
-                    }
-                },
-            );
-        }
-        self.present_browse_paths(preferred.as_deref());
+        self.show_bench_chips();
+        self.present_browse_paths(viewed.as_deref());
         self.sync_location_bar();
     }
 
@@ -1015,8 +996,9 @@ impl SharprWindow {
         let bench_id = workbench.id;
         let scope = ViewScope::Workbench(workbench.id);
         let switching_bench = self.imp().state.borrow().scope != scope;
+        let wanted = control.wanted_subfolder.take();
         if switching_bench {
-            control.active_subfolder.replace(None);
+            control.active_subfolder.replace(wanted);
         }
         self.retire_other_table_source(&scope);
         self.leaving(&scope);
@@ -1061,25 +1043,17 @@ impl SharprWindow {
         let weak = self.downgrade();
         workbench_worker(
             move || {
-                let raw_images = workbench::images(&work_scope, &wb_for_worker)?;
-                let subfolders =
-                    workbench::edit_bench_subfolders(&work_scope, &wb_for_worker).unwrap_or_default();
-                let (origins, lineages) = if let Some(ref idx) = index {
-                    (
-                        idx.workbench_origins(wb_for_worker.id).unwrap_or_default(),
-                        idx.edit_lineage_for_workbench(wb_for_worker.id)
-                            .unwrap_or_default(),
-                    )
-                } else {
-                    (Vec::new(), Vec::new())
-                };
-                let (ordered, cues, _groups) = order_and_badge_bench_paths(
-                    &raw_images,
-                    &wb_for_worker.folder.path,
-                    &origins,
-                    &lineages,
-                );
-                Ok((ordered, subfolders, origins, lineages, cues))
+                let images = workbench::images(&work_scope, &wb_for_worker)?;
+                let subfolders = workbench::edit_bench_subfolders(&work_scope)?;
+                let index = index.ok_or("The library database is unavailable")?;
+                let named: Vec<PathBuf> = workbench::discover(&index, &work_scope)?
+                    .into_iter()
+                    .map(|row| row.workbench.folder.path)
+                    .collect();
+                let (origins, lineages) = bench_records(&index, &wb_for_worker)?;
+                let bench = &wb_for_worker.folder.path;
+                let view = arrange_bench(&images, bench, &named, &origins, &lineages);
+                Ok((view, subfolders, origins, lineages))
             },
             move |result| {
                 let Some(win) = weak.upgrade() else { return };
@@ -1091,72 +1065,45 @@ impl SharprWindow {
                     return;
                 }
                 let read = result.is_ok();
-                let (ordered, subfolders, origins, lineages, cues) = result.unwrap_or_else(|error| {
-                    win.imp()
-                        .workbenches
-                        .open_error
-                        .replace(Some((bench_id, error.clone())));
+                let (view, subfolders, origins, lineages) = result.unwrap_or_else(|error| {
+                    let control = &win.imp().workbenches;
+                    control.open_error.replace(Some((bench_id, error.clone())));
                     win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
-                        "Could not open Edit Bench. {error}"
+                        "Could not open {}. {error}",
+                        win.bench_label(&workbench)
                     )));
-                    (Vec::new(), Vec::new(), Vec::new(), Vec::new(), HashMap::new())
+                    Default::default()
                 });
-
-                let wb_root = workbench.folder.path.clone();
-                let origin_map: HashMap<PathBuf, WorkbenchOrigin> = origins
-                    .into_iter()
-                    .map(|o| (wb_root.join(&o.relative_path), o))
-                    .collect();
-                let lineage_map: HashMap<PathBuf, EditLineage> = lineages
-                    .into_iter()
-                    .map(|l| (l.output_path.clone(), l))
-                    .collect();
-
-                // Reset active subfolder if it disappeared on disk.
-                let mut active_sub = win.imp().workbenches.active_subfolder.borrow().clone();
-                if active_sub
+                let BenchView { ordered, cues, .. } = view;
+                let control = &win.imp().workbenches;
+                // The shown subfolder may be gone from disk.
+                let gone = control
+                    .active_subfolder
+                    .borrow()
                     .as_ref()
-                    .is_some_and(|sub| !subfolders.iter().any(|s| s == sub))
-                {
-                    active_sub = None;
-                    win.imp().workbenches.active_subfolder.replace(None);
+                    .is_some_and(|active| !subfolders.contains(active));
+                if gone {
+                    control.active_subfolder.replace(None);
                 }
-                win.imp().workbenches.subfolders.replace(subfolders.clone());
-                win.imp().workbenches.all_paths.replace(ordered.clone());
-                win.imp().workbenches.origin_map.replace(origin_map);
-                win.imp().workbenches.lineage_map.replace(lineage_map);
-
-                let visible_paths: Vec<PathBuf> = match active_sub.as_deref() {
-                    None => ordered,
-                    Some(sub) => {
-                        let prefix = wb_root.join(sub);
-                        ordered
-                            .into_iter()
-                            .filter(|p| p.starts_with(&prefix))
-                            .collect()
-                    }
-                };
-
+                control.subfolders.replace(subfolders);
+                control.all_paths.replace(ordered);
+                control.origin_map.replace(
+                    origins
+                        .into_iter()
+                        .map(|origin| (workbench.folder.path.join(&origin.relative_path), origin))
+                        .collect(),
+                );
+                control.lineage_map.replace(
+                    lineages
+                        .into_iter()
+                        .map(|lineage| (lineage.output_path.clone(), lineage))
+                        .collect(),
+                );
+                let visible_paths = win.visible_bench_paths();
                 if let Some(filmstrip) = win.imp().filmstrip.borrow().as_ref() {
                     filmstrip.set_bench_cues(cues);
-                    let weak_sel = win.downgrade();
-                    let weak_add = win.downgrade();
-                    let wb_add = workbench.clone();
-                    filmstrip.set_bench_subfolders(
-                        &subfolders,
-                        active_sub.as_deref(),
-                        move |sub| {
-                            if let Some(win) = weak_sel.upgrade() {
-                                win.set_edit_bench_subfolder(sub);
-                            }
-                        },
-                        move || {
-                            if let Some(win) = weak_add.upgrade() {
-                                win.present_workbench_subfolder(wb_add.clone());
-                            }
-                        },
-                    );
                 }
+                win.show_bench_chips();
 
                 let saved_selection = preserve_selection.then(|| {
                     let st = win.app_state();
@@ -1194,45 +1141,6 @@ impl SharprWindow {
         }
     }
 
-    /// Switches into the Edit Bench (clearing any conflicting subfolder filter)
-    /// and selects `select_path` once the Edit Bench rows finish loading (D65).
-    pub(crate) fn open_edit_bench_selecting(&self, workbench: Workbench, select_path: PathBuf) {
-        {
-            let mut active = self.imp().workbenches.active_subfolder.borrow_mut();
-            if let Some(sub) = active.as_deref() {
-                if !select_path.starts_with(workbench.folder.path.join(sub)) {
-                    *active = None;
-                }
-            }
-        }
-        self.refresh_workbenches();
-        self.open_workbench(workbench, false, move |win| {
-            win.select_path(&select_path);
-        });
-    }
-
-    /// Undoes an Edit Bench edit (Crop, ComfyUI preset, Duplicate, Export):
-    /// moves any newly created draft(s) to system trash and, if the original
-    /// was auto-moved into `originals/` for this edit, returns it to its
-    /// source folder.
-    pub(crate) fn undo_bench_edit(
-        &self,
-        created: Vec<PathBuf>,
-        moved: Vec<crate::workbench::Sent>,
-    ) {
-        if !created.is_empty() {
-            if let Some(index) = self.imp().state.borrow().library_index.clone() {
-                for path in &created {
-                    let _ = index.remove_edit_lineage(path);
-                }
-            }
-            self.trash_paths(created);
-        }
-        if !moved.is_empty() {
-            self.undo_send_to_work(moved);
-        }
-    }
-
     fn request_send_to_work(&self) {
         if !self.browse_shortcut_allowed() {
             return;
@@ -1247,58 +1155,40 @@ impl SharprWindow {
         self.request_send_paths(paths);
     }
 
+    /// Sends `paths` to the Edit Bench, asking for a Work folder first if the
+    /// configured one cannot be used.
     pub(crate) fn request_send_paths(&self, paths: Vec<PathBuf>) {
-        self.request_send_to_bench(paths, None);
+        self.send_to_bench(paths, None);
     }
 
-    pub(super) fn request_send_to_bench(&self, paths: Vec<PathBuf>, preferred: Option<i64>) {
-        if !self.browse_live() {
+    /// Sends `paths` to a named Workbench, or to the Edit Bench.
+    pub(super) fn send_to_bench(&self, paths: Vec<PathBuf>, named: Option<Workbench>) {
+        if !self.browse_live() || paths.is_empty() {
             return;
         }
-        let Ok(index) = self.workbench_index().inspect_err(|error| {
-            self.add_receipt(crate::ui::receipt::Receipt::new(error));
-        }) else {
-            return;
-        };
-        if paths.is_empty() {
+        if let Err(error) = self.workbench_index() {
+            self.add_receipt(crate::ui::receipt::Receipt::new(&error));
             return;
         }
-        let scope = self.workbench_scope();
-        let ticket = self.browse_ticket();
-        if paths
-            .iter()
-            .any(|path| self.work_path_kind(path) != WorkPathKind::Ordinary)
-        {
+        if !paths.iter().all(|path| self.can_send_to_bench(path)) {
             self.add_receipt(crate::ui::receipt::Receipt::new(
-                "Images already in Work cannot be sent to Work",
+                "Some of these images are already on the Edit Bench",
             ));
             return;
         }
-        if self.imp().workbenches.picker_pending.replace(true) {
+        let scope = self.workbench_scope();
+        if let Err(error) = scope.validate() {
+            self.choose_work_folder(paths, error);
             return;
         }
-        let expected = scope.clone();
-        let weak = self.downgrade();
-        workbench_worker(
-            move || workbench::discover(&index, &scope),
-            move |result| {
-                let Some(win) = weak.upgrade() else { return };
-                win.imp().workbenches.picker_pending.set(false);
-                if !win.browse_reply_is_current(&ticket) || win.workbench_scope() != expected {
-                    return;
-                }
-                match result {
-                    Ok(list) => win.present_send_picker(paths, expected, list, preferred),
-                    Err(error) => win.choose_work_folder(paths, error),
-                }
-            },
-        );
+        let destination = named.map_or(Destination::EditBench, Destination::Existing);
+        self.send_to_work(paths, scope, destination);
     }
 
     fn choose_work_folder(&self, paths: Vec<PathBuf>, reason: String) {
-        let (sheet, content, buttons) = sheet(self, "work-folder", "Choose Work Folder");
+        let (sheet, content, buttons) = sheet(self, "work-folder", "Choose Edit Bench Folder");
         let explanation = gtk4::Label::new(Some(
-            "Choose a Work folder inside an enabled local library root.",
+            "The Edit Bench keeps its images in a folder of its own. Choose one inside an enabled local library folder.",
         ));
         explanation.set_wrap(true);
         explanation.set_xalign(0.0);
@@ -1320,7 +1210,7 @@ impl SharprWindow {
             // The native chooser sits over the window; the form stays mapped
             // behind it through Select or Cancel.
             let chooser = gtk4::FileDialog::builder()
-                .title("Choose Work Folder")
+                .title("Choose Edit Bench Folder")
                 .modal(true)
                 .build();
             let choose = choose.clone();
@@ -1337,9 +1227,6 @@ impl SharprWindow {
                 if !sheet.is_open() {
                     return;
                 }
-                let Ok(index) = win.workbench_index() else {
-                    return;
-                };
                 let mut scope = win.workbench_scope();
                 let previous = scope.clone();
                 scope.root = root;
@@ -1348,10 +1235,7 @@ impl SharprWindow {
                 let weak = win.downgrade();
                 let sheet = sheet.clone();
                 workbench_worker(
-                    move || {
-                        scope.choose_root()?;
-                        workbench::discover(&index, &scope)
-                    },
+                    move || scope.choose_root(),
                     move |result| {
                         choose.set_sensitive(true);
                         let Some(win) = weak.upgrade() else {
@@ -1360,16 +1244,20 @@ impl SharprWindow {
                         if win.workbench_scope() != previous || !sheet.is_open() {
                             return;
                         }
-                        match result.and_then(|list| {
+                        match result.and_then(|()| {
                             let mut state = win.imp().state.borrow_mut();
                             state.settings.set_workbench_root(&expected.root)?;
                             state.work_root = expected.root.clone();
-                            Ok(list)
+                            Ok(())
                         }) {
-                            Ok(list) => {
+                            Ok(()) => {
                                 sheet.close();
                                 win.refresh_workbenches();
-                                win.present_send_picker(paths, expected, list, None);
+                                if paths.is_empty() {
+                                    win.ensure_and_open_edit_bench();
+                                } else {
+                                    win.send_to_work(paths, expected, Destination::EditBench);
+                                }
                             }
                             Err(problem) => error.set_text(&problem),
                         }
@@ -1378,97 +1266,6 @@ impl SharprWindow {
             });
         });
         sheet.present(&choose, Some(choose.upcast_ref()));
-    }
-
-    fn present_send_picker(
-        &self,
-        paths: Vec<PathBuf>,
-        scope: workbench::Scope,
-        listings: Vec<Listing>,
-        preferred: Option<i64>,
-    ) {
-        let (sheet, content, buttons) = sheet(self, SEND_TO_WORK, "Send to Work");
-        let count = paths.len();
-        let mut labels = vec!["New Workbench".to_string()];
-        if count > 1 {
-            labels.push("One Workbench per image".into());
-        }
-        let first_existing = labels.len();
-        labels.extend(
-            listings
-                .iter()
-                .map(|row| workbench_name(&row.workbench).to_string()),
-        );
-        let labels: Vec<_> = labels.iter().map(String::as_str).collect();
-        let picker = gtk4::DropDown::from_strings(&labels);
-        picker.set_tooltip_text(Some("Destination Workbench"));
-        content.append(&picker);
-        let entry = name_entry("Workbench name");
-        entry.set_text(&workbench::suggested_name(&paths[0]));
-        content.append(&entry);
-        let send = gtk4::Button::with_label(
-            if count == 1 {
-                "Move Image".into()
-            } else {
-                format!("Move {count} Images")
-            }
-            .as_str(),
-        );
-        send.add_css_class("suggested-action");
-        buttons.append(&send);
-        let error = name_error(&content);
-        let validate = {
-            let picker = picker.clone();
-            let entry = entry.clone();
-            let send = send.clone();
-            move || {
-                entry.set_visible(picker.selected() == 0);
-                validate_entry(&entry, &error, &send, picker.selected() == 0);
-            }
-        };
-        let update = validate.clone();
-        picker.connect_selected_notify(move |_| update());
-        if let Some(id) = preferred {
-            let Some(i) = listings.iter().position(|l| l.workbench.id == id) else {
-                self.add_receipt(crate::ui::receipt::Receipt::new(
-                    "Workbench no longer available",
-                ));
-                return;
-            };
-            picker.set_selected((first_existing + i) as u32);
-        }
-        entry.connect_changed(move |_| validate());
-        let weak = self.downgrade();
-        let form = sheet.clone();
-        let entry_c = entry.clone();
-        send.connect_clicked(move |_| {
-            let Some(win) = weak.upgrade() else {
-                return;
-            };
-            let sheet = &form;
-            if win.workbench_scope() != scope {
-                sheet.close();
-                return;
-            }
-            let position = picker.selected() as usize;
-            let destination = if position == 0 {
-                let name = entry_c.text();
-                let Ok(name) = workbench::folder_name(name.as_str()) else {
-                    return;
-                };
-                Destination::New(name.into())
-            } else if position < first_existing {
-                Destination::OnePerImage
-            } else {
-                let Some(listing) = listings.get(position - first_existing) else {
-                    return;
-                };
-                Destination::Existing(listing.workbench.clone())
-            };
-            sheet.close();
-            win.send_to_work(paths.clone(), scope.clone(), destination);
-        });
-        sheet.present(&send, Some(entry.upcast_ref()));
     }
 
     fn present_workbench_subfolder(&self, workbench: Workbench) {
@@ -1504,15 +1301,7 @@ impl SharprWindow {
         if !self.browse_live() {
             return;
         }
-        if let Some(workbench) = self
-            .imp()
-            .workbenches
-            .rows
-            .borrow()
-            .iter()
-            .find(|listing| listing.workbench.id == id)
-            .map(|listing| listing.workbench.clone())
-        {
+        if let Some(workbench) = self.known_workbench(id) {
             self.open_workbench(workbench, false, |_| {});
             return;
         }
@@ -1566,7 +1355,7 @@ impl SharprWindow {
         if !matches!(paths.as_slice(), [path] if matches!(self.work_path_kind(path), WorkPathKind::InWorkbench(_)))
         {
             self.add_receipt(crate::ui::receipt::Receipt::new(
-                "Select one image inside a Workbench to Send Home",
+                "Select one image on the Edit Bench to copy home",
             ));
             return;
         }
@@ -1742,7 +1531,7 @@ impl SharprWindow {
 
         if is_edit_bench {
             let bench_note = gtk4::Label::builder()
-                .label("Copies the winner to its source folder; original and drafts stay on the Edit Bench.")
+                .label("The original and its other versions stay on the Edit Bench.")
                 .xalign(0.0)
                 .wrap(true)
                 .build();
@@ -1759,28 +1548,40 @@ impl SharprWindow {
         let entry = name_entry("Filename");
         entry.set_text(&plan.suggested_filename);
         content.append(&entry);
-        let original_name =
-            gtk4::CheckButton::with_label("Use the original's name (original kept in originals/)");
-        if !is_edit_bench {
-            if let Some(name) = plan
-                .original_in_origin
-                .as_deref()
-                .filter(|_| plan.original_stamp.is_some())
-                .and_then(|original| workbench::original_filename(original, &plan.winner))
-            {
-                content.append(&original_name);
-                let custom_name = RefCell::new(entry.text());
-                let entry = entry.clone();
-                original_name.connect_toggled(move |check| {
-                    if check.is_active() {
-                        custom_name.replace(entry.text());
-                        entry.set_text(&name);
-                    } else {
-                        entry.set_text(&custom_name.borrow());
-                    }
-                    entry.set_editable(!check.is_active());
-                });
-            }
+        // On the Edit Bench the original has left its folder, so a copy can take
+        // its name there when nothing else has; a named Workbench moves the
+        // original into originals/ first.
+        let free_name = || {
+            let original = plan.original_path.as_deref()?;
+            let name = workbench::original_filename(original, &plan.winner)?;
+            let folder = plan.origin_folder.as_deref()?;
+            (!folder.join(&name).exists()).then_some(name)
+        };
+        let (label, taken_name) = if is_edit_bench {
+            ("Use the original's name", free_name())
+        } else {
+            (
+                "Use the original's name (original kept in originals/)",
+                plan.original_in_origin
+                    .as_deref()
+                    .filter(|_| plan.original_stamp.is_some())
+                    .and_then(|original| workbench::original_filename(original, &plan.winner)),
+            )
+        };
+        let original_name = gtk4::CheckButton::with_label(label);
+        if let Some(name) = taken_name {
+            content.append(&original_name);
+            let custom_name = RefCell::new(entry.text());
+            let entry = entry.clone();
+            original_name.connect_toggled(move |check| {
+                if check.is_active() {
+                    custom_name.replace(entry.text());
+                    entry.set_text(&name);
+                } else {
+                    entry.set_text(&custom_name.borrow());
+                }
+                entry.set_editable(!check.is_active());
+            });
         }
 
         let dest_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
@@ -1968,8 +1769,7 @@ impl SharprWindow {
     }
 }
 
-/// Host names of the two Work sheets, for tests and gates.
-pub(crate) const SEND_TO_WORK: &str = "send-to-work";
+/// Host name of the Copy Winner Home and Send Home sheet.
 pub(crate) const SEND_HOME: &str = "send-home";
 
 pub(super) fn workbench_name(workbench: &Workbench) -> &str {
@@ -2044,6 +1844,18 @@ pub(super) fn sheet(
     (sheet, content, buttons)
 }
 
+/// The origins in `bench`, and the lineage of every version below its folder.
+fn bench_records(
+    index: &LibraryIndex,
+    bench: &Workbench,
+) -> Result<(Vec<WorkbenchOrigin>, Vec<EditLineage>), String> {
+    let text = |error: rusqlite::Error| error.to_string();
+    Ok((
+        index.workbench_origins(bench.id).map_err(text)?,
+        index.edit_lineage_under(&bench.folder.path).map_err(text)?,
+    ))
+}
+
 fn name_entry(placeholder: &str) -> gtk4::Entry {
     let entry = gtk4::Entry::builder()
         .placeholder_text(placeholder)
@@ -2107,9 +1919,8 @@ mod work_path_tests {
                 birth: String::new(),
             },
         };
-        let kind = |path| {
-            classify_work_path(Path::new(path), Path::new("/Images/Work"), None, [&bench])
-        };
+        let kind =
+            |path| classify_work_path(Path::new(path), Path::new("/Images/Work"), None, [&bench]);
         assert_eq!(kind("/Images/WorkOther/image.png"), WorkPathKind::Ordinary);
         assert_eq!(kind("/Images/Work/image.png"), WorkPathKind::LooseInWork);
         assert_eq!(kind("/Images/Work/Bench"), WorkPathKind::LooseInWork);
@@ -2121,54 +1932,34 @@ mod work_path_tests {
             kind("/Images/Work/Bench/nested/picture.png"),
             WorkPathKind::InWorkbench(4)
         );
-    }
-
-    #[test]
-    fn order_and_badge_bench_paths_groups_chains_and_flags_external() {
-        let wb_root = Path::new("/Lib/Work");
-        let orig = PathBuf::from("/Lib/Work/originals/lake.jpg");
-        let crop = PathBuf::from("/Lib/Work/cropped/lake-crop.png");
-        let up = PathBuf::from("/Lib/Work/upscaled/lake-up.png");
-        let ext = PathBuf::from("/Lib/Work/custom/stray.png");
-        let origins = vec![WorkbenchOrigin {
-            workbench_id: 1,
-            original_path: PathBuf::from("/Lib/Wallpapers/lake.jpg"),
-            origin_folder: PathBuf::from("/Lib/Wallpapers"),
-            original_fingerprint: "fp".into(),
-            relative_path: PathBuf::from("originals/lake.jpg"),
-            retired_at: None,
-            status: "in_work".into(),
-        }];
-        let lineages = vec![
-            EditLineage {
-                output_path: crop.clone(),
-                parent_path: orig.clone(),
-                root_original_path: orig.clone(),
-                workbench_id: 1,
-                op_label: "Crop".into(),
-                created_at: 10,
+        // With an Edit Bench, every other subfolder is part of it, but not a
+        // loose image beside them.
+        let edit_bench = Workbench {
+            id: 9,
+            folder: workbench::Folder {
+                path: "/Images/Work".into(),
+                dev: 1,
+                ino: 1,
+                birth: String::new(),
             },
-            EditLineage {
-                output_path: up.clone(),
-                parent_path: crop.clone(),
-                root_original_path: orig.clone(),
-                workbench_id: 1,
-                op_label: "Upscale".into(),
-                created_at: 20,
-            },
-        ];
-        let (ordered, cues, groups) = order_and_badge_bench_paths(
-            &[ext.clone(), up.clone(), orig.clone(), crop.clone()],
-            wb_root,
-            &origins,
-            &lineages,
+        };
+        let kind = |path| {
+            let work = Path::new("/Images/Work");
+            classify_work_path(
+                Path::new(path),
+                work,
+                Some(&edit_bench),
+                [&edit_bench, &bench],
+            )
+        };
+        assert_eq!(kind("/Images/Work/image.png"), WorkPathKind::LooseInWork);
+        assert_eq!(
+            kind("/Images/Work/cropped/image.png"),
+            WorkPathKind::InWorkbench(9)
         );
-        assert_eq!(ordered, vec![orig.clone(), crop.clone(), up.clone(), ext.clone()]);
-        assert_eq!(groups, 2);
-        assert_eq!(cues[&orig].label, "Original");
-        assert_eq!(cues[&crop].label, "Crop");
-        assert_eq!(cues[&up].label, "Upscale · from Crop");
-        assert!(cues[&ext].warning);
-        assert_eq!(cues[&ext].label, "custom · External");
+        assert_eq!(
+            kind("/Images/Work/Bench/picture.png"),
+            WorkPathKind::InWorkbench(4)
+        );
     }
 }

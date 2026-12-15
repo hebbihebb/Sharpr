@@ -342,6 +342,9 @@ impl SharprWindow {
         if loading {
             return;
         }
+        // A bench with a chip on shows part of itself, like a search does.
+        let chip = self.active_edit_bench_subfolder().is_some()
+            && matches!(scope, ViewScope::Workbench(_));
         let searching = self.browse_has_search();
         let whole_scope = targets.as_ref().is_some_and(HashSet::is_empty);
         let workbench = self.selected_workbench();
@@ -360,7 +363,8 @@ impl SharprWindow {
                     (!whole_scope && state.selection.explicit && selected.len() >= 2)
                         .then_some(&selected)
                 });
-            let identity = board_identity(&state.scope, searching, members.is_some(), loading);
+            let identity =
+                board_identity(&state.scope, searching, members.is_some() || chip, loading);
             let folder = match &state.scope {
                 ViewScope::Folder(folder) => Some(folder.as_path()),
                 ViewScope::Workbench(_) => workbench.as_ref().map(|w| w.folder.path.as_path()),
@@ -398,6 +402,7 @@ impl SharprWindow {
                 .collect();
             let members = (members.is_some()
                 || searching
+                || chip
                 || !matches!(
                     state.scope,
                     ViewScope::Folder(_) | ViewScope::Collection(_) | ViewScope::Workbench(_)
@@ -434,6 +439,7 @@ impl SharprWindow {
         let retained = table.retained.take().filter(|(saved, _)| {
             saved == &source
                 || (!searching
+                    && !chip
                     && targets.is_none()
                     && saved.library == source.library
                     && saved.scope == source.scope
@@ -491,11 +497,7 @@ impl SharprWindow {
         let (name, detail) = match &source.scope {
             ViewScope::Workbench(_) => match self.opened_workbench(&source.scope) {
                 Some(bench) => (
-                    if self.is_edit_bench_id(bench.id) {
-                        "Edit Bench".to_string()
-                    } else {
-                        format!("Work/{}", super::workbench_sidebar::workbench_name(&bench))
-                    },
+                    self.bench_label(&bench),
                     format!("Workbench {}", bench.folder.path.display()),
                 ),
                 None => ("Work".to_owned(), "A Workbench".to_owned()),

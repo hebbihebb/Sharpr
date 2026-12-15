@@ -103,8 +103,6 @@ pub struct SentHome {
     pub db_outcome: SendHomeDbOutcome,
     pub made_originals: bool,
     pub made_retired_winners: bool,
-    /// The Workbench folder was made for this move.
-    pub made_workbench: bool,
     /// D65 Edit Bench: the winner was copied home, leaving original + drafts
     /// untouched on the bench. Undo removes only the home copy.
     pub copied_only: bool,
@@ -267,67 +265,19 @@ pub fn plan_send_home(
 ) -> Result<SendHomePlan, String> {
     scope.library_root(winner)?;
     if !winner.starts_with(&scope.root) {
-        return Err("Send Home only works on an image inside Work or Edit Bench".into());
+        return Err("This image is not on the Edit Bench".into());
     }
-    let rel = winner
-        .strip_prefix(&scope.root)
-        .map_err(|_| "Image is not inside the active Edit Bench folder".to_string())?;
-    let first_comp = rel
-        .components()
-        .next()
-        .and_then(|c| c.as_os_str().to_str())
-        .ok_or_else(|| "Image must live inside the Edit Bench".to_string())?;
     if !LibraryManager::is_image(winner) {
         return Err("Choose a single image inside the Edit Bench".into());
     }
     let mounts = Mounts::read().map_err(text)?;
     let lineage = index.edit_lineage_for_output(winner).map_err(text)?;
 
-    // Resolve the owning Workbench:
-    // 1. Exact `edit_lineage` workbench_id if recorded.
-    // 2. Unified Edit Bench (`scope.root`) when the file is directly in
-    //    `scope.root`, inside a canonical stage subfolder (`originals/`,
-    //    `cropped/`, `upscaled/`, `exported/`, etc.) that is not a legacy
-    //    workbench, or recorded in the unified Edit Bench's origins.
-    // 3. Legacy child workbench (`scope.root/<wb_name>`).
-    let workbench = if let Some(ref lin) = lineage {
-        if let Some((wb, true)) = index.workbench_by_id(lin.workbench_id).map_err(text)? {
-            verified_workbench(scope, &wb, &mounts)?;
-            wb
-        } else {
-            super::ensure_edit_bench(index, scope)?
-        }
-    } else {
-        let legacy_path = scope.root.join(first_comp);
-        let is_top_level_file = rel.components().count() == 1;
-        let legacy_registered = !is_top_level_file
-            && index.workbench_by_path(&legacy_path).map_err(text)?.is_some();
-        let has_legacy_originals = !is_top_level_file && legacy_path.join("originals").is_dir();
-        let root_bench = index.workbench_by_path(&scope.root).map_err(text)?;
-        let in_root_origins = root_bench.as_ref().is_some_and(|wb| {
-            index
-                .retains_workbench_origin(wb.id, rel)
-                .unwrap_or(false)
-        });
-        let use_unified_bench = is_top_level_file
-            || in_root_origins
-            || (root_bench.is_some()
-                && super::is_stage_subfolder(first_comp)
-                && !legacy_registered
-                && !has_legacy_originals);
-        if use_unified_bench {
-            super::ensure_edit_bench(index, scope)?
-        } else {
-            if winner == legacy_path {
-                return Err("Choose a single image inside a Workbench".into());
-            }
-            let wb_dir = scope.directory(&legacy_path, &mounts)?;
-            let wb_folder = wb_dir.folder().map_err(text)?;
-            index
-                .register_workbench(&scope.root, &wb_folder)
-                .map_err(text)?
-        }
-    };
+    let workbench =
+        super::owning_bench(index, scope, winner)?.ok_or("This image is not on the Edit Bench")?;
+    // The Edit Bench holds many unrelated images, so it never guesses an
+    // original from a name; a named Workbench still does.
+    let guess = workbench.folder.path != scope.root;
 
     let origins = index.workbench_origins(workbench.id).map_err(text)?;
     let winner_stem = winner
@@ -356,6 +306,7 @@ pub fn plan_send_home(
         .or_else(|| {
             origins
                 .iter()
+                .filter(|_| guess)
                 .filter_map(|origin| {
                     let stem = origin
                         .original_path
@@ -369,7 +320,13 @@ pub fn plan_send_home(
         })
         // 4. Single-origin fallback ONLY: never silently attribute an unknown
         //    file in a multi-image bench to an unrelated first origin.
-        .or_else(|| (origins.len() == 1).then(|| &origins[0]));
+        .or_else(|| (guess && origins.len() == 1).then(|| &origins[0]));
+
+    // An original on another drive was never moved, so it has no origin record.
+    let unmoved = lineage
+        .as_ref()
+        .map(|lin| lin.root_original_path.as_path())
+        .filter(|root| chosen_origin.is_none() && !root.starts_with(&scope.root));
 
     let (origin_folder, origin_note, original_path, original_in_origin, original_in_work) =
         if let Some(origin) = chosen_origin {
@@ -400,9 +357,23 @@ pub fn plan_send_home(
                     in_work,
                 )
             }
+        } else if let Some((root, folder)) = unmoved
+            .and_then(|root| Some((root, root.parent()?)))
+            .filter(|(_, folder)| scope.directory(folder, &mounts).is_ok())
+        {
+            let original = Some(root.to_path_buf());
+            (
+                Some(folder.to_path_buf()),
+                None,
+                original.clone(),
+                original.filter(|path| path.is_file()),
+                None,
+            )
         } else {
-            let note = if origins.len() > 1 {
-                "No linked original for this file. Assign it to an original or choose a destination."
+            let note = if !guess {
+                "No original is linked to this file. Choose a destination, or use Assign to Original first."
+            } else if origins.len() > 1 {
+                "No original is linked to this file. Choose a destination."
             } else {
                 "This Workbench has no recorded origin folder. Choose a destination."
             };
@@ -412,21 +383,23 @@ pub fn plan_send_home(
     // Detect an earlier winner sent home for THIS SAME ORIGINAL still sitting
     // in the usable origin folder (D57, C5; fixed per-original check so sending
     // home image B never proposes retiring image A's winner).
-    let earlier_winner = origin_folder.as_ref().zip(original_path.as_ref()).and_then(
-        |(dest, orig_path)| {
-            index
-                .workbench_links_for_workbench(workbench.id)
-                .ok()?
-                .into_iter()
-                .find(|link| {
-                    link.original_path == *orig_path
-                        && link.sent_home_path.parent() == Some(dest.as_path())
-                        && link.sent_home_path != winner
-                        && link.sent_home_path.is_file()
-                })
-                .map(|link| link.sent_home_path)
-        },
-    );
+    let earlier_winner =
+        origin_folder
+            .as_ref()
+            .zip(original_path.as_ref())
+            .and_then(|(dest, orig_path)| {
+                index
+                    .workbench_links_for_workbench(workbench.id)
+                    .ok()?
+                    .into_iter()
+                    .find(|link| {
+                        link.original_path == *orig_path
+                            && link.sent_home_path.parent() == Some(dest.as_path())
+                            && link.sent_home_path != winner
+                            && link.sent_home_path.is_file()
+                    })
+                    .map(|link| link.sent_home_path)
+            });
 
     let suggested_filename =
         propose_filename(&workbench.folder.path, winner, original_path.as_deref());
@@ -600,7 +573,6 @@ pub(super) fn send_home_with(
             db_outcome,
             made_originals: false,
             made_retired_winners: false,
-            made_workbench: false,
             copied_only: false,
         });
     }
@@ -907,7 +879,6 @@ pub(super) fn send_home_with(
         db_outcome,
         made_originals,
         made_retired_winners,
-        made_workbench: false,
         copied_only: false,
     })
 }
@@ -927,7 +898,8 @@ pub fn copy_winner_home(
     scope.library_root(&request.destination_folder)?;
     let winner_to = request.destination_folder.join(filename);
     scope.library_root(&winner_to)?;
-    if winner_to.starts_with(&scope.root) {
+    // The Work folder itself holds ordinary images beside the Edit Bench.
+    if winner_to.starts_with(&scope.root) && request.destination_folder != scope.root {
         return Err("Choose a destination folder outside the Edit Bench".into());
     }
     if !request.winner.starts_with(&request.workbench.folder.path) {
@@ -995,10 +967,9 @@ pub fn copy_winner_home(
             request.original_path.as_deref(),
             request.original_in_work.as_deref(),
         )
-        .map_err(|error| {
+        .inspect_err(|_| {
             let _ = dest_dir.unlink(dest_name);
             let _ = dest_dir.sync();
-            error
         })?;
 
     Ok(SentHome {
@@ -1014,11 +985,14 @@ pub fn copy_winner_home(
         },
         retired_original: None,
         retired_earlier_winner: None,
-        original_path: request.original_path.clone(),
+        // Wallslæd follows the copy only when it takes the original's place.
+        original_path: request
+            .use_original_name
+            .then(|| request.original_path.clone())
+            .flatten(),
         db_outcome,
         made_originals: false,
         made_retired_winners: false,
-        made_workbench: false,
         copied_only: true,
     })
 }
@@ -1037,7 +1011,10 @@ pub fn undo_send_home(
     if sent.copied_only {
         scope.library_root(&sent.winner.to)?;
         let cur_dir = scope.directory(
-            sent.winner.to.parent().ok_or("Missing destination folder")?,
+            sent.winner
+                .to
+                .parent()
+                .ok_or("Missing destination folder")?,
             &mounts,
         )?;
         if cur_dir.folder().map_err(text)? != sent.winner.to_folder {
@@ -1060,12 +1037,9 @@ pub fn undo_send_home(
             ));
         }
         index.undo_copy_winner_home(&sent.db_outcome)?;
-        cur_dir.unlink(&cur_name).map_err(|error| {
-            format!(
-                "Could not remove {}: {error}",
-                sent.winner.to.display()
-            )
-        })?;
+        cur_dir
+            .unlink(&cur_name)
+            .map_err(|error| format!("Could not remove {}: {error}", sent.winner.to.display()))?;
         let _ = cur_dir.sync();
         return Ok(());
     }
@@ -1195,11 +1169,6 @@ pub fn undo_send_home(
     if sent.made_retired_winners {
         if let Ok(dir) = wb_dir.child(Path::new(RETIRED_WINNERS_DIR)) {
             wb_dir.remove_empty(&dir);
-        }
-    }
-    if sent.made_workbench {
-        if let Some(root) = scope.work_root(&mounts, false)? {
-            root.remove_empty(&wb_dir);
         }
     }
     Ok(())

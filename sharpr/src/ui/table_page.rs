@@ -55,7 +55,7 @@ pub enum Badge {
 
 /// How a session-only board is kept (D57).
 pub const SESSION_NOTE: &str =
-    "Kept until another board opens or Sharpr quits. Only whole Workbenches save their layout.";
+    "Kept until another board opens or Sharpr quits. Only the whole Edit Bench saves its layout.";
 
 impl TablePage {
     pub fn new() -> Self {
@@ -264,16 +264,16 @@ impl TablePage {
         let (text, tooltip) = match &badge {
             Badge::Loading => (
                 "loading…",
-                "Reading this Workbench's saved layout; changes made meanwhile stay in this session"
+                "Reading the saved layout; changes made meanwhile stay in this session"
                     .to_owned(),
             ),
             Badge::Saved => (
                 "saved",
-                "This Workbench's layout is saved and comes back next time".to_owned(),
+                "This layout is saved and comes back next time".to_owned(),
             ),
             Badge::Saving => (
                 "saving…",
-                "Saving the latest changes to this Workbench's layout".to_owned(),
+                "Saving the latest changes to this layout".to_owned(),
             ),
             Badge::Failed(error) => (
                 "save failed",
@@ -612,26 +612,13 @@ impl TablePage {
                         "win.table-similar",
                         "<Control><Shift>s",
                     );
-                    append(&look, "Crop Copy…", "win.table-crop", "<Control><Shift>g");
                 }
                 menu.append_section(None, &look);
-
-                if count > 0 && bucket_ready(canvas) {
-                    let keep = gio::Menu::new();
-                    append(
-                        &keep,
-                        "Add to Bucket…",
-                        "win.table-add-to-bucket",
-                        "<Control>b",
-                    );
-                    menu.append_section(None, &keep);
-                }
+                // What makes a new version, together as in Browse.
                 if count == 1 {
-                    let file = gio::Menu::new();
+                    let edit = gio::Menu::new();
+                    append(&edit, "Crop Copy…", "win.table-crop", "<Control><Shift>g");
                     if let Some(win) = canvas.root().and_downcast::<super::window::SharprWindow>() {
-                        if win.table_can_send_home(&paths) {
-                            append(&file, "Send Home…", "win.send-home", "<Control><Shift>p");
-                        }
                         let comfy_presets = win.comfy_menu_presets();
                         if !comfy_presets.is_empty() {
                             let comfy_menu = gio::Menu::new();
@@ -649,7 +636,32 @@ impl TablePage {
                                 );
                                 comfy_menu.append_item(&item);
                             }
-                            file.append_submenu(Some("ComfyUI Preset"), &comfy_menu);
+                            edit.append_submenu(Some("ComfyUI Preset"), &comfy_menu);
+                        }
+                    }
+                    menu.append_section(None, &edit);
+                }
+
+                if count > 0 && bucket_ready(canvas) {
+                    let keep = gio::Menu::new();
+                    append(
+                        &keep,
+                        "Add to Bucket…",
+                        "win.table-add-to-bucket",
+                        "<Control>b",
+                    );
+                    menu.append_section(None, &keep);
+                }
+                if count == 1 {
+                    let file = gio::Menu::new();
+                    if let Some(win) = canvas.root().and_downcast::<super::window::SharprWindow>() {
+                        if win.table_can_send_home(&paths) {
+                            append(
+                                &file,
+                                win.home_label(&paths[0]),
+                                "win.send-home",
+                                "<Control><Shift>p",
+                            );
                         }
                     }
                     append(&file, "Rename…", "win.table-rename", "F2");

@@ -405,7 +405,7 @@ fn open(window: &SharprWindow, opening: Opening) {
     folder.set_child(Some(&folder_text));
     if use_edit_bench.get() {
         folder.set_tooltip_text(Some(
-            "Saves to Edit Bench (cropped/) and stages the original in originals/; click to choose a direct folder instead",
+            "Saves to the Edit Bench's cropped folder and moves the original beside it. Click to save to a folder instead",
         ));
     } else {
         folder.set_tooltip_text(Some(&format!(
@@ -694,21 +694,18 @@ fn open(window: &SharprWindow, opening: Opening) {
             let stamp = crop.stamp;
             let chosen_format = super::output_format::selected(&format);
             let rect = crop.rect.get();
-            let (index, tags, work_scope) = {
+            let work_scope = window.workbench_scope();
+            let (index, tags) = {
                 let state = window.app_state();
                 let mut st = state.borrow_mut();
                 if !bench_mode {
                     let mut export = st.settings.webp_export.clone();
-                    export.dir =
-                        (folder != crate::config::settings::wallpapers_dir()).then_some(folder.clone());
+                    export.dir = (folder != crate::config::settings::wallpapers_dir())
+                        .then_some(folder.clone());
                     st.settings.set_webp_export(export);
                 }
                 st.settings.set_crop_output_format(chosen_format);
-                (
-                    st.library_index.clone(),
-                    st.tags.clone(),
-                    window.workbench_scope(),
-                )
+                (st.library_index.clone(), st.tags.clone())
             };
             close();
             let operation = window.app_state().borrow().ops.add("Saving cropped copy…");
@@ -716,75 +713,85 @@ fn open(window: &SharprWindow, opening: Opening) {
             let worker_source = source.clone();
             type CropOutcome = (
                 crate::export::ResizeResult,
-                Option<(crate::workbench::Workbench, Option<crate::workbench::Sent>)>,
+                Option<crate::workbench::StagedEdit>,
             );
-            let (tx, rx) = async_channel::bounded::<Result<CropOutcome, crate::export::ResizeError>>(1);
+            let from = window.browse_scope();
+            let (tx, rx) =
+                async_channel::bounded::<Result<CropOutcome, crate::export::ResizeError>>(1);
             std::thread::spawn(move || {
-                if bench_mode {
-                    if let (Some(index), Some(tags)) = (index, tags) {
-                        let outcome = (|| -> Result<CropOutcome, crate::export::ResizeError> {
-                            disabled
-                                .check([worker_source.as_path()])
-                                .map_err(crate::export::ResizeError::Io)?;
-                            if std::fs::metadata(&worker_source)
-                                .ok()
-                                .map(|m| crate::fingerprint::file_stamp(&m))
-                                != Some(stamp)
-                            {
-                                return Err(crate::export::ResizeError::Io(
-                                    "The image changed since cropping started".into(),
-                                ));
-                            }
-                            let staged = crate::workbench::stage_for_edit(
-                                &index,
-                                &tags,
-                                &work_scope,
-                                &worker_source,
-                                "cropped",
-                            )
-                            .map_err(crate::export::ResizeError::Io)?;
-                            let config = CropConfig {
-                                format: chosen_format,
-                                source: staged.staged_source.clone(),
-                                destination_dir: staged.stage_dir.clone(),
-                                rectangle: rect,
-                            };
-                            let check = || {
-                                disabled
-                                    .check([
-                                        config.source.as_path(),
-                                        config.destination_dir.as_path(),
-                                    ])
-                                    .map_err(crate::export::ResizeError::Io)?;
-                                Ok(())
-                            };
-                            match crate::export::crop_copy_checked(&config, &check) {
-                                Ok(res) => {
-                                    let _ = index.record_edit_lineage(
-                                        &res.output,
-                                        &staged.staged_source,
-                                        None,
-                                        staged.workbench.id,
-                                        "Crop",
-                                    );
-                                    Ok((res, Some((staged.workbench, staged.moved))))
-                                }
-                                Err(err) => {
-                                    if let Some(sent) = &staged.moved {
-                                        let _ = crate::workbench::undo_send_to_work(
-                                            &index,
-                                            &tags,
-                                            &work_scope,
-                                            sent,
-                                        );
-                                    }
-                                    Err(err)
-                                }
-                            }
-                        })();
-                        let _ = tx.send_blocking(outcome);
-                        return;
+                use crate::export::ResizeError;
+                let unchanged = move |path: &std::path::Path| {
+                    let now = std::fs::metadata(path).ok();
+                    if now.map(|meta| crate::fingerprint::file_stamp(&meta)) == Some(stamp) {
+                        Ok(())
+                    } else {
+                        Err(ResizeError::Io(
+                            "The image changed since cropping started".into(),
+                        ))
                     }
+                };
+                if bench_mode {
+                    let crop_on_bench = || -> Result<CropOutcome, ResizeError> {
+                        let (Some(index), Some(tags)) = (&index, &tags) else {
+                            return Err(ResizeError::Io(
+                                "The library database is unavailable".into(),
+                            ));
+                        };
+                        disabled
+                            .check([worker_source.as_path()])
+                            .map_err(ResizeError::Io)?;
+                        unchanged(&worker_source)?;
+                        let staged = crate::workbench::stage_for_edit(
+                            index,
+                            tags,
+                            &work_scope,
+                            &worker_source,
+                            "cropped",
+                        )
+                        .map_err(ResizeError::Io)?;
+                        let config = CropConfig {
+                            format: chosen_format,
+                            source: staged.staged_source.clone(),
+                            destination_dir: staged.stage_dir.clone(),
+                            rectangle: rect,
+                        };
+                        let check = || {
+                            disabled
+                                .check([config.source.as_path(), config.destination_dir.as_path()])
+                                .map_err(ResizeError::Io)?;
+                            unchanged(&config.source)
+                        };
+                        match crate::export::crop_copy_checked(&config, &check) {
+                            Ok(result) => {
+                                let _ = index.record_edit_lineage(
+                                    &result.output,
+                                    &staged.staged_source,
+                                    None,
+                                    staged.workbench.id,
+                                    "Crop",
+                                );
+                                Ok((result, Some(staged)))
+                            }
+                            Err(error) => {
+                                let back = staged.moved.as_ref().map(|sent| {
+                                    crate::workbench::undo_send_to_work(
+                                        index,
+                                        tags,
+                                        &work_scope,
+                                        sent,
+                                    )
+                                });
+                                Err(match back {
+                                    Some(Err(stuck)) => ResizeError::Io(format!(
+                                        "{error}. The original stays on the Edit Bench: {stuck}"
+                                    )),
+                                    _ => error,
+                                })
+                            }
+                        }
+                    };
+                    let _ = tx.send_blocking(crop_on_bench());
+                    return;
                 }
                 let config = CropConfig {
                     format: chosen_format,
@@ -795,17 +802,8 @@ fn open(window: &SharprWindow, opening: Opening) {
                 let check = || {
                     disabled
                         .check([config.source.as_path(), config.destination_dir.as_path()])
-                        .map_err(crate::export::ResizeError::Io)?;
-                    if std::fs::metadata(&config.source)
-                        .ok()
-                        .map(|m| crate::fingerprint::file_stamp(&m))
-                        != Some(stamp)
-                    {
-                        return Err(crate::export::ResizeError::Io(
-                            "The image changed since cropping started".into(),
-                        ));
-                    }
-                    Ok(())
+                        .map_err(ResizeError::Io)?;
+                    unchanged(&config.source)
                 };
                 let _ = tx.send_blocking(
                     crate::export::crop_copy_checked(&config, &check).map(|r| (r, None)),
@@ -819,47 +817,42 @@ fn open(window: &SharprWindow, opening: Opening) {
                 };
                 let Some(window) = weak.upgrade() else { return };
                 match result {
-                    Ok((result, staged_info)) => {
+                    Ok((result, staged)) => {
                         operation.complete();
-                        if from_table {
-                            window.table_crop_created(
-                                &source,
-                                result.output.clone(),
-                                (result.width, result.height),
-                            );
-                        }
-                        if let Some((workbench, moved)) = staged_info {
-                            if moved.is_some() {
-                                window.drop_paths_from_view(std::slice::from_ref(&source));
-                            }
-                            if !from_table {
-                                window.open_edit_bench_selecting(workbench, result.output.clone());
-                            } else {
-                                window.refresh_workbenches();
-                            }
+                        if let Some(staged) = staged {
                             let receipt = crate::ui::receipt::Receipt::new(&format!(
-                                "Saved {} in Edit Bench (cropped/)",
+                                "Saved {} on the {}",
                                 result
                                     .output
                                     .file_name()
                                     .unwrap_or_default()
-                                    .to_string_lossy()
+                                    .to_string_lossy(),
+                                window.bench_label(&staged.workbench)
                             ));
-                            receipt.set_timeout(12);
-                            let weak = window.downgrade();
-                            let created = vec![result.output];
-                            let moved_cell = RefCell::new(moved.into_iter().collect::<Vec<_>>());
-                            receipt.add_action(
-                                "Undo",
-                                Some(crate::ui::receipt::ReceiptKey::Undo),
-                                move || {
-                                    if let Some(window) = weak.upgrade() {
-                                        window.undo_bench_edit(created.clone(), moved_cell.take());
-                                    }
-                                },
-                            );
-                            window.add_receipt(receipt);
+                            let edit = crate::ui::window::bench_edit::BenchEdit {
+                                from,
+                                bench: staged.workbench,
+                                created: vec![result.output.clone()],
+                                moved: staged.moved.into_iter().collect(),
+                                follow: None,
+                            };
+                            window.finish_bench_edit(edit, receipt);
+                            // The original's card has its new path by now.
+                            if from_table {
+                                window.table_crop_created(
+                                    &staged.staged_source,
+                                    result.output,
+                                    (result.width, result.height),
+                                );
+                            }
                         } else {
+                            if from_table {
+                                window.table_crop_created(
+                                    &source,
+                                    result.output.clone(),
+                                    (result.width, result.height),
+                                );
+                            }
                             let receipt = crate::ui::receipt::Receipt::new(&format!(
                                 "Saved {}",
                                 result

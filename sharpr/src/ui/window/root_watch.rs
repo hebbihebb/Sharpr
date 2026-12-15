@@ -332,9 +332,13 @@ impl SharprWindow {
         scope: &ViewScope,
         watched: &Watched,
         shown: &[PathBuf],
-        look: Look,
+        mut look: Look,
         listed: bool,
     ) {
+        // Images the bench's chip hides have not just arrived.
+        if matches!(watched, Watched::Workbench(..)) {
+            look.listed.retain(|path| !self.bench_chip_hides(path));
+        }
         let changes =
             self.imp()
                 .root_watch
@@ -379,7 +383,13 @@ impl SharprWindow {
             match watched {
                 Watched::Folder(_) => self.show_new_files(arrived.clone(), |_| {}),
                 Watched::Workbench(_, workbench) => {
-                    self.add_arrived_to_workbench(workbench.id, arrived.clone());
+                    self.note_bench_arrivals(&arrived);
+                    let shown: Vec<PathBuf> = arrived
+                        .iter()
+                        .filter(|path| self.bench_chip_shows(path))
+                        .cloned()
+                        .collect();
+                    self.add_arrived_to_workbench(workbench.id, shown);
                 }
                 Watched::Rows => {}
             }

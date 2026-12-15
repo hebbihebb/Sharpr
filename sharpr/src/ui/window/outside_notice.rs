@@ -1,7 +1,7 @@
 //! The quiet notice for an edit moved home by hand (item 48): after the
 //! fingerprint and visual-search passes, a worker looks for such pairs
 //! (`workbench::outside_moves`), and the one concerning the images shown is
-//! offered under the header, with "Move original to Work & link" or "Keep
+//! offered under the header, with "Move original to Edit Bench & link" or "Keep
 //! both". Nothing moves until a button is pressed.
 use std::sync::Arc;
 
@@ -45,7 +45,7 @@ impl SharprWindow {
         label.set_wrap(true);
         label.set_xalign(0.0);
         label.set_hexpand(true);
-        let link = gtk4::Button::with_label("Move original to Work & link");
+        let link = gtk4::Button::with_label("Move original to Edit Bench & link");
         link.add_css_class("flat");
         link.set_valign(gtk4::Align::Center);
         let keep = gtk4::Button::with_label("Keep both");
@@ -195,13 +195,8 @@ impl SharprWindow {
                     name(&finding.original)
                 );
                 if let Some(copy) = &finding.copy_in_work {
-                    let work = self.app_state().borrow().settings.workbench_root();
-                    let place = copy
-                        .parent()
-                        .and_then(|parent| parent.strip_prefix(&work).ok())
-                        .map(|parent| parent.display().to_string())
-                        .unwrap_or_default();
-                    message.push_str(&format!(" An identical copy is in Work/{place}."));
+                    let folder = copy.parent().map(name).unwrap_or_default();
+                    message.push_str(&format!(" An identical copy is in {folder} in Work."));
                 }
                 banner.label.set_text(&message);
             }
@@ -276,7 +271,7 @@ impl SharprWindow {
             return;
         }
         match finding.workbenches.as_slice() {
-            [] => self.link_original_to(finding, LinkTarget::New),
+            [] => self.link_original_to(finding, LinkTarget::EditBench),
             [only] => {
                 let target = LinkTarget::Existing(only.clone());
                 self.link_original_to(finding, target);
@@ -330,7 +325,7 @@ impl SharprWindow {
 
     fn link_original_to(&self, finding: Finding, target: LinkTarget) {
         self.forget_finding(&finding);
-        let title = format!("Moving “{}” to Work…", name(&finding.original));
+        let title = format!("Moving “{}” to the Edit Bench…", name(&finding.original));
         let request = LinkRequest {
             scope: self.workbench_scope(),
             finding,
@@ -351,8 +346,8 @@ impl SharprWindow {
                 let mut message = match (&report.failed.first(), &sent) {
                     (Some((_, error)), _) => error.clone(),
                     (None, Some(sent)) => format!(
-                        "Original moved to Work/{} and linked",
-                        name(&sent.workbench.folder.path)
+                        "Original moved to {} and linked",
+                        win.bench_label(&sent.workbench)
                     ),
                     (None, None) => "Nothing was moved".to_string(),
                 };

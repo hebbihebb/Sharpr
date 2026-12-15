@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::library_index::WorkbenchRecords;
-use crate::workbench::outside_moves::Finding;
+use crate::workbench::{outside_moves::Finding, EDIT_BENCH};
 
 /// How a search result relates to Work.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,12 +90,14 @@ pub fn work_cues(
             copies.entry(hash).or_default().push(path);
         }
     }
-    let name_of = |id: i64| {
+    let bench = |id: i64| records.workbenches.iter().find(|bench| bench.id == id);
+    // A folder in Work is a named Workbench or part of the Edit Bench (D65).
+    let is_named = |name: &str| {
+        let folder = work.join(name);
         records
             .workbenches
             .iter()
-            .find(|workbench| workbench.id == id)
-            .map(|workbench| file_name(&workbench.folder.path))
+            .any(|bench| bench.folder.path == folder)
     };
     let mut near: HashMap<&Path, String> = HashMap::new();
     for finding in findings {
@@ -124,17 +126,27 @@ pub fn work_cues(
                     linked_workbench: None,
                 }
             } else if let Some(name) = workbench_name(work, path) {
-                context(in_work(&name), "This file is")
-            } else if let Some((id, name)) = records
+                if name.is_empty() || is_named(&name) {
+                    context(in_work(&name), "This file is")
+                } else {
+                    context(format!("On {EDIT_BENCH}"), "This file is")
+                }
+            } else if let Some((id, folder)) = records
                 .links
                 .iter()
                 .find(|link| {
                     link.sent_home_path == *path
                         || hash_of(path) == Some(link.winner_fingerprint.as_str())
                 })
-                .and_then(|link| name_of(link.workbench_id).map(|name| (link.workbench_id, name)))
+                .and_then(|link| bench(link.workbench_id))
+                .map(|bench| (bench.id, &bench.folder.path))
             {
-                let mut cue = context(format!("Work: {name}"), "Its other versions are in");
+                let mut cue = if folder == work {
+                    context(EDIT_BENCH.into(), "Its other versions are on the")
+                } else {
+                    let name = file_name(folder);
+                    context(format!("Work: {name}"), "Its other versions are in")
+                };
                 cue.linked_workbench = Some(id);
                 cue
             } else {
@@ -145,11 +157,13 @@ pub fn work_cues(
                     .min()?;
                 let name = workbench_name(work, copy)?;
                 let place = if name.is_empty() {
-                    "Work".to_string()
+                    "in Work".to_string()
+                } else if is_named(&name) {
+                    format!("in Work/{name}")
                 } else {
-                    format!("Work/{name}")
+                    format!("on {EDIT_BENCH}")
                 };
-                context(format!("Copy in {place}"), "An identical file:")
+                context(format!("Copy {place}"), "An identical file:")
             };
             Some((path.clone(), cue))
         })

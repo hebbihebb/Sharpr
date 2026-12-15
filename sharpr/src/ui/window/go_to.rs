@@ -205,14 +205,20 @@ impl SharprWindow {
                 places.push(place);
             }
         }
-        // A Workbench's own folder opens as the Workbench: listed once.
+        // A named Workbench's own folder opens as the Workbench: listed once.
+        // The Work folder opens as a folder, so it stays beside Edit Bench.
         let mut seen: std::collections::HashSet<PathBuf> = places
             .iter()
             .filter_map(|place| match place {
                 Place::Folder(path) => Some(path.clone()),
                 _ => None,
             })
-            .chain(benches.iter().map(|bench| bench.folder.path.clone()))
+            .chain(
+                benches
+                    .iter()
+                    .map(|bench| bench.folder.path.clone())
+                    .filter(|path| self.workbench_at_folder(path).is_some()),
+            )
             .collect();
         let folders = self
             .imp()

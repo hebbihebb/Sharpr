@@ -34,7 +34,7 @@ impl Group {
         match self {
             Group::Modes => "Modes",
             Group::Browse => "Browse",
-            Group::Work => "Work",
+            Group::Work => "Edit Bench",
             Group::Table => "Table",
             Group::Peek => "Peek",
             Group::Compare => "Compare",
@@ -143,7 +143,7 @@ pub static KEYS: &[Key] = &[
         "table.open",
         "<Alt>t",
         Modes,
-        "Table: the folder, bucket, Workbench, search or selection"
+        "Table: the folder, bucket, Edit Bench, search or selection"
     ),
     key!(
         "compare.open",
@@ -317,20 +317,20 @@ pub static KEYS: &[Key] = &[
         Browse,
         "First / last image in fullscreen"
     ),
-    // Work.
-    key!("work.send", "<Control><Shift>w", Work, "Send to Work…"),
+    // Edit Bench.
+    key!("work.send", "<Control><Shift>w", Work, "Send to Edit Bench"),
     key!(
         "work.home",
         "<Control><Shift>p",
         Work,
-        "Send Home… (one image in a Workbench)"
+        "Copy Winner Home… (one image on the Edit Bench)"
     ),
     key!(
         "work.open",
         "<Control><Shift>o",
         Work,
-        "Open the image's Workbench",
-        "or the Workbench a receipt names"
+        "Open the image on the Edit Bench",
+        "or the bench a receipt names"
     ),
     // Table.
     key!("table.done", "Escape", Table, "Done: back to Browse"),
@@ -402,7 +402,7 @@ pub static KEYS: &[Key] = &[
         "table.home",
         "<Control><Shift>p",
         Table,
-        "Send Home… (one card in a Workbench)"
+        "Copy Winner Home… (one card on the Edit Bench)"
     ),
     key!(
         "table.menu",

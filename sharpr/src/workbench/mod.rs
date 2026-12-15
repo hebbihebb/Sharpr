@@ -22,6 +22,9 @@ pub use send_home::{
     SentHome,
 };
 
+/// What the Work folder is called on screen (D65).
+pub const EDIT_BENCH: &str = "Edit Bench";
+
 /// Canonical stage subfolders inside the unified Edit Bench (D65).
 pub const STAGE_SUBFOLDERS: &[&str] = &[
     "originals",
@@ -33,12 +36,6 @@ pub const STAGE_SUBFOLDERS: &[&str] = &[
     "compressed",
     "retired-winners",
 ];
-
-pub fn is_stage_subfolder(name: &str) -> bool {
-    STAGE_SUBFOLDERS
-        .iter()
-        .any(|stage| stage.eq_ignore_ascii_case(name))
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Folder {
@@ -72,9 +69,11 @@ pub struct Scope {
 pub enum Destination {
     /// Unified Edit Bench (`scope.root` itself, originals in `scope.root/originals/`).
     EditBench,
-    New(String),
-    OnePerImage,
+    /// A named Workbench from before D65.
     Existing(Workbench),
+    /// Makes a named Workbench, as Sharpr did before D65.
+    #[cfg(test)]
+    New(String),
 }
 
 #[derive(Clone, Debug)]
@@ -198,19 +197,6 @@ fn truncate(text: &str, max: usize) -> &str {
     &text[..text.floor_char_boundary(max.min(text.len()))]
 }
 
-pub fn suggested_name(path: &Path) -> String {
-    let stem = path
-        .file_stem()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default();
-    let name = truncate(stem.trim().trim_start_matches('.').trim(), 180).trim_end();
-    if name.is_empty() {
-        "New Workbench".into()
-    } else {
-        name.into()
-    }
-}
-
 fn ensure_child(parent: &Directory, name: &Path) -> io::Result<(Directory, bool)> {
     let created = match parent.mkdir(name) {
         Ok(()) => {
@@ -223,6 +209,58 @@ fn ensure_child(parent: &Directory, name: &Path) -> io::Result<(Directory, bool)
     parent.child(name).map(|dir| (dir, created))
 }
 
+/// Whether `name` in the Work folder is a named Workbench from before D65,
+/// rather than one of the Edit Bench's own subfolders. Such a folder keeps its
+/// originals inside itself, or Sharpr holds origins, links or a Table layout
+/// for it.
+fn is_named_bench(index: &LibraryIndex, root: &Directory, name: &Path) -> Result<bool, String> {
+    if name == Path::new("originals") {
+        return Ok(false);
+    }
+    let keeps_originals = root
+        .child(name)
+        .is_ok_and(|dir| dir.child(Path::new("originals")).is_ok());
+    Ok(keeps_originals
+        || index
+            .workbench_has_records(&root.path.join(name))
+            .map_err(text)?)
+}
+
+/// The bench holding `path`: the named Workbench it is in, else the Edit
+/// Bench. `None` for a loose image directly in the Work folder, which is an
+/// ordinary library image, and for anything outside Work.
+pub fn owning_bench(
+    index: &LibraryIndex,
+    scope: &Scope,
+    path: &Path,
+) -> Result<Option<Workbench>, String> {
+    let Ok(relative) = path.strip_prefix(&scope.root) else {
+        return Ok(None);
+    };
+    let mut parts = relative.components();
+    let (Some(first), Some(_)) = (parts.next(), parts.next()) else {
+        return Ok(None);
+    };
+    let mounts = Mounts::read().map_err(text)?;
+    let root = scope
+        .work_root(&mounts, false)?
+        .ok_or("The Edit Bench folder is unavailable")?;
+    let first = Path::new(first.as_os_str());
+    if !is_named_bench(index, &root, first)? {
+        return ensure_edit_bench(index, scope).map(Some);
+    }
+    let folder = scope
+        .directory(&scope.root.join(first), &mounts)?
+        .folder()
+        .map_err(text)?;
+    index
+        .register_workbench(&scope.root, &folder)
+        .map(Some)
+        .map_err(text)
+}
+
+/// The named Workbenches from before D65 (`is_named_bench`). The Edit Bench's
+/// own subfolders are never listed or recorded as Workbenches.
 pub fn discover(index: &LibraryIndex, scope: &Scope) -> Result<Vec<Listing>, String> {
     let mounts = Mounts::read().map_err(text)?;
     let root = match scope.work_root(&mounts, false) {
@@ -243,6 +281,9 @@ pub fn discover(index: &LibraryIndex, scope: &Scope) -> Result<Vec<Listing>, Str
             || is_hidden(&name)
             || scope.library_root(&path).is_err()
         {
+            continue;
+        }
+        if !is_named_bench(index, &root, Path::new(&name))? {
             continue;
         }
         let Ok(dir) = root.child(Path::new(&name)) else {
@@ -320,6 +361,9 @@ fn walk(
     mut image: impl FnMut(PathBuf),
     mut folder: impl FnMut(&Path),
 ) {
+    // Images directly in the Work folder are ordinary library images that
+    // happen to be there, not something on the Edit Bench (D65).
+    let loose = (dir.path == scope.root).then_some(dir.path.as_path());
     let mut pending = vec![dir.path.clone()];
     while let Some(path) = pending.pop() {
         let relative = path
@@ -354,6 +398,7 @@ fn walk(
                 folder(&path);
                 pending.push(path);
             } else if kind.is_file()
+                && loose != Some(current.path.as_path())
                 && LibraryManager::is_image(&path)
                 && entry.metadata().is_ok_and(|meta| meta.dev() == dev)
             {
@@ -388,38 +433,34 @@ pub fn ensure_edit_bench(index: &LibraryIndex, scope: &Scope) -> Result<Workbenc
         .ok_or_else(|| "Edit Bench folder is unavailable".to_string())?;
     root.verify(&mounts)?;
     let folder = root.folder().map_err(text)?;
-    index
-        .register_workbench(&scope.root, &folder)
-        .map_err(text)
+    index.register_workbench(&scope.root, &folder).map_err(text)
 }
 
-/// Discovers the unified Edit Bench (if `scope.root` exists) and returns its
-/// registered `Workbench` plus total image count across all subfolders
-/// (including stage subfolders and legacy `Work/<name>/` folders).
+/// The Edit Bench, if the Work folder exists, and every image on it: the stage
+/// and custom subfolders, and the named Workbenches from before D65.
 pub fn discover_edit_bench(
     index: &LibraryIndex,
     scope: &Scope,
-) -> Result<Option<Listing>, String> {
+) -> Result<Option<(Workbench, Vec<PathBuf>)>, String> {
     let mounts = Mounts::read().map_err(text)?;
     let Some(root) = scope.work_root(&mounts, false)? else {
         return Ok(None);
     };
     root.verify(&mounts)?;
-    let info = root.folder().map_err(text)?;
-    let mut count = 0;
-    walk(scope, &root, info.dev, |_| count += 1, |_| {});
-    root.verify(&mounts)?;
     let workbench = index
-        .register_workbench(&scope.root, &info)
+        .register_workbench(&scope.root, &root.folder().map_err(text)?)
         .map_err(text)?;
-    Ok(Some(Listing { workbench, count }))
+    let images = images(scope, &workbench)?;
+    Ok(Some((workbench, images)))
 }
 
-/// Lists direct visible non-disabled subfolders inside `workbench`, ordered with
-/// canonical Edit Bench stages first and custom/legacy folders alphabetically.
-pub fn edit_bench_subfolders(scope: &Scope, workbench: &Workbench) -> Result<Vec<String>, String> {
+/// The Edit Bench's direct subfolders to show: stages in use first, then the user's own and
+/// the named Workbenches by name.
+pub fn edit_bench_subfolders(scope: &Scope) -> Result<Vec<String>, String> {
     let mounts = Mounts::read().map_err(text)?;
-    let dir = verified_workbench(scope, workbench, &mounts)?;
+    let Some(dir) = scope.work_root(&mounts, false)? else {
+        return Ok(Vec::new());
+    };
     let mut names = Vec::new();
     for entry in std::fs::read_dir(dir.pinned()).map_err(text)? {
         let entry = entry.map_err(text)?;
@@ -437,6 +478,20 @@ pub fn edit_bench_subfolders(scope: &Scope, workbench: &Workbench) -> Result<Vec
         if scope.disabled.iter().any(|d| full.starts_with(d)) {
             continue;
         }
+        // Undone or trashed edits leave their stage folder behind, empty.
+        let is_stage = STAGE_SUBFOLDERS
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(name));
+        let has_files = || {
+            std::fs::read_dir(entry.path()).is_ok_and(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .any(|entry| !is_hidden(&entry.file_name()))
+            })
+        };
+        if is_stage && !has_files() {
+            continue;
+        }
         names.push(name.to_string());
     }
     dir.verify(&mounts)?;
@@ -447,7 +502,9 @@ pub fn edit_bench_subfolders(scope: &Scope, workbench: &Workbench) -> Result<Vec
                 .position(|stage| stage.eq_ignore_ascii_case(s))
                 .unwrap_or(STAGE_SUBFOLDERS.len())
         };
-        rank(a).cmp(&rank(b)).then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
     });
     Ok(names)
 }
@@ -485,13 +542,12 @@ pub struct StagedEdit {
     pub moved: Option<Sent>,
 }
 
-/// Stages `source` onto the Edit Bench for `stage` (`cropped`, `upscaled`,
-/// `cleaned`, `duplicated`, `exported`, …):
-/// - If `source` is already inside `scope.root`, keeps it in place and ensures
-///   `<owning_workbench>/<stage>`.
-/// - If `source` is outside `scope.root`, moves it into `<scope.root>/originals/`
-///   under a collision-safe unique name (preserving tags, buckets, and origin)
-///   and ensures `<scope.root>/<stage>`.
+/// Stages `source` for an edit whose result goes to `<bench>/<stage>/`:
+/// - An image already on the Edit Bench, or in a named Workbench, stays put.
+/// - Any other image moves into `<scope.root>/originals/` under a free name,
+///   keeping its tags, buckets and origin.
+/// - An image on another drive cannot be moved by renaming, so it stays where
+///   it is and only the result goes to the Edit Bench.
 pub fn stage_for_edit(
     index: &LibraryIndex,
     tags: &crate::tags::TagDatabase,
@@ -500,28 +556,7 @@ pub fn stage_for_edit(
     stage: &str,
 ) -> Result<StagedEdit, String> {
     let stage = folder_name(stage)?;
-    if source.starts_with(&scope.root) {
-        let rel = source
-            .strip_prefix(&scope.root)
-            .map_err(|_| "Image is not inside the Edit Bench".to_string())?;
-        let first = rel
-            .components()
-            .next()
-            .and_then(|c| c.as_os_str().to_str())
-            .unwrap_or_default();
-        let legacy_path = scope.root.join(first);
-        let workbench = if rel.components().count() >= 2
-            && !is_stage_subfolder(first)
-            && (index.workbench_by_path(&legacy_path).map_err(text)?.is_some()
-                || legacy_path.join("originals").is_dir())
-        {
-            let mounts = Mounts::read().map_err(text)?;
-            let dir = scope.directory(&legacy_path, &mounts)?;
-            let folder = dir.folder().map_err(text)?;
-            index.register_workbench(&scope.root, &folder).map_err(text)?
-        } else {
-            ensure_edit_bench(index, scope)?
-        };
+    if let Some(workbench) = owning_bench(index, scope, source)? {
         let stage_dir = ensure_stage_dir(scope, &workbench, stage)?;
         return Ok(StagedEdit {
             workbench,
@@ -530,21 +565,28 @@ pub fn stage_for_edit(
             moved: None,
         });
     }
-
-    let mut batch = SendBatch::new(index, tags, scope, Destination::EditBench)?;
-    let sent = batch.send_to_work(source)?;
-    let stage_dir = match ensure_stage_dir(scope, &sent.workbench, stage) {
-        Ok(dir) => dir,
-        Err(error) => {
-            let _ = undo_send_to_work(index, tags, scope, &sent);
-            return Err(error);
-        }
+    let sent = SendBatch::new(index, tags, scope, Destination::EditBench)?.send_to_work(source);
+    let moved = match sent {
+        Ok(sent) => Some(sent),
+        Err(error) if error == fs::CROSS_DRIVE => None,
+        Err(error) => return Err(error),
     };
+    let workbench = match &moved {
+        Some(sent) => sent.workbench.clone(),
+        None => ensure_edit_bench(index, scope)?,
+    };
+    let stage_dir = ensure_stage_dir(scope, &workbench, stage).inspect_err(|_| {
+        if let Some(sent) = &moved {
+            let _ = undo_send_to_work(index, tags, scope, sent);
+        }
+    })?;
     Ok(StagedEdit {
-        workbench: sent.workbench.clone(),
-        staged_source: sent.placed.clone(),
+        workbench,
+        staged_source: moved
+            .as_ref()
+            .map_or_else(|| source.to_path_buf(), |sent| sent.placed.clone()),
         stage_dir,
-        moved: Some(sent),
+        moved,
     })
 }
 
@@ -564,62 +606,4 @@ pub fn create_subfolder(
     dir.sync().map_err(text)?;
     dir.verify(&mounts)?;
     Ok(path)
-}
-
-/// Validates and creates `<workbench_dir>/<subfolder>` under `scope` using the
-/// full symlink, local-mount, library-root, and disabled-folder checks. When
-/// `source_outside` is given, registers the Workbench and records its advisory
-/// origin so Send Home works cleanly without moving the original up front.
-pub fn ensure_bridge_output_dir(
-    scope: &Scope,
-    index: Option<&LibraryIndex>,
-    workbench_dir: &Path,
-    subfolder: &str,
-    source_outside: Option<&Path>,
-) -> Result<(PathBuf, Option<i64>), String> {
-    let mounts = Mounts::read().map_err(text)?;
-    let work_dir = scope
-        .work_root(&mounts, true)?
-        .ok_or_else(|| "Work folder is unavailable".to_string())?;
-    if workbench_dir.parent() != Some(scope.root.as_path()) {
-        return Err("Target Workbench must live directly inside the Work folder".into());
-    }
-    let wb_name = workbench_dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| "Invalid Workbench folder name".to_string())?;
-    let wb_name = folder_name(wb_name)?;
-    let sub_name = folder_name(subfolder)?;
-
-    scope.library_root(workbench_dir)?;
-    let (wb_dir, _) = ensure_child(&work_dir, Path::new(wb_name)).map_err(text)?;
-    wb_dir.verify(&mounts)?;
-
-    let out_path = workbench_dir.join(sub_name);
-    scope.library_root(&out_path)?;
-    let (sub_dir, _) = ensure_child(&wb_dir, Path::new(sub_name)).map_err(text)?;
-    sub_dir.verify(&mounts)?;
-
-    let folder = wb_dir.folder().map_err(text)?;
-    let workbench_id = if let Some(idx) = index {
-        let wb = idx.register_workbench(&scope.root, &folder).map_err(text)?;
-        if let Some(src) = source_outside {
-            if let Some(origin_folder) = src.parent() {
-                let fp = std::fs::metadata(src)
-                    .ok()
-                    .and_then(|m| {
-                        let (size, mtime) = crate::fingerprint::file_stamp(&m);
-                        idx.fresh_fingerprint(src, size, mtime).ok().flatten()
-                    })
-                    .or_else(|| crate::fingerprint::hash_file(src).ok())
-                    .unwrap_or_default();
-                let _ = idx.record_bridge_origin(wb.id, src, origin_folder, &fp);
-            }
-        }
-        Some(wb.id)
-    } else {
-        None
-    };
-
-    Ok((out_path, workbench_id))
 }

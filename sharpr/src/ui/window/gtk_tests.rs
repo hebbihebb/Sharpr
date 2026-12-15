@@ -1266,6 +1266,35 @@ fn sheet_button(sheet: &gtk4::Widget, label: &str) -> gtk4::Button {
         .unwrap_or_else(|| panic!("sheet button {label:?} not found"))
 }
 
+/// D65: the export sheet opens on the Edit Bench every time; this picks
+/// "Folder only" and returns the confirm button.
+fn export_to_folder_only(sheet: &gtk4::Widget) -> gtk4::Button {
+    let named = |name: &str| {
+        find_widgets::<gtk4::ToggleButton>(sheet)
+            .into_iter()
+            .find(|b| b.widget_name() == name)
+            .unwrap_or_else(|| panic!("export toggle {name:?} not found"))
+    };
+    let confirm = || {
+        find_widgets::<gtk4::Button>(sheet)
+            .into_iter()
+            .find(|b| b.widget_name() == "export-confirm")
+            .expect("export confirm button")
+    };
+    let bench = named("export-dest-bench");
+    if bench.is_sensitive() {
+        assert!(bench.is_active(), "export defaults to the Edit Bench");
+        assert_eq!(confirm().label().as_deref(), Some("Export to Edit Bench"));
+    }
+    named("export-dest-folder").set_active(true);
+    assert!(!bench.is_active());
+    let button = confirm();
+    assert!(button
+        .label()
+        .is_some_and(|l| l.starts_with("Export to ") && l != "Export to Edit Bench"));
+    button
+}
+
 fn find_sharpr_rows(widget: &gtk4::Widget) -> Vec<gtk4::Box> {
     find_widgets::<gtk4::Box>(widget)
         .into_iter()
@@ -1469,6 +1498,7 @@ fn export_formats_run_in_the_background() {
     crate::ui::export_dialog::present(&window, sources.clone());
     pump_until(|| window.has_modal_sheet());
     let dialog = active_sheet(&window).unwrap();
+    let confirm = export_to_folder_only(dialog.upcast_ref());
     let picker = find_widgets::<gtk4::DropDown>(dialog.upcast_ref())
         .into_iter()
         .find(|w| w.widget_name() == "output-format")
@@ -1536,7 +1566,8 @@ fn export_formats_run_in_the_background() {
             row.set_value(48.0);
         }
     }
-    button(&dialog, "Export").emit_clicked();
+    assert_eq!(confirm.label().as_deref(), Some("Export to export-out"));
+    confirm.emit_clicked();
     pump_until(|| !window.has_modal_sheet());
     assert_eq!(
         window
@@ -4138,33 +4169,32 @@ fn small_image_keeps_fitting_when_the_viewer_grows() {
     window.close();
 }
 
-/// D35: Crop Copy, WebP export and Duplicate put the original and the copy
-/// in Edits › Cropped / Exported / Duplicated, once each; the switch stops
-/// it; originals keep their bytes.
+/// D65: Crop Copy, Duplicate and Export from Browse put the result and the
+/// original on the Edit Bench, show it there, and Undo takes all of it back.
+/// Nothing joins the old Edits buckets, and no original changes.
 #[test]
 #[ignore = "requires isolated GSettings/data directories and a graphical session"]
-fn edits_collect_originals_and_copies_in_buckets() {
-    let root = isolated_fixture("edit-buckets");
-    std::fs::create_dir_all(&root).unwrap();
-    let (a, b) = (root.join("a.png"), root.join("b.png"));
-    for (path, colour) in [(&a, [200, 40, 40]), (&b, [40, 40, 200])] {
-        image::RgbImage::from_pixel(160, 90, image::Rgb(colour))
+fn edits_from_browse_go_to_the_edit_bench_and_undo_home() {
+    let root = isolated_fixture("edit-bench");
+    let (photos, work) = (root.join("Photos"), root.join("Work"));
+    std::fs::create_dir_all(&photos).unwrap();
+    let files = ["a.png", "b.png", "c.png"].map(|name| photos.join(name));
+    for (path, shade) in files.iter().zip([60u8, 120, 180]) {
+        image::RgbImage::from_pixel(160, 90, image::Rgb([shade, 60, 40]))
             .save(path)
             .unwrap();
     }
-    let originals = [std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap()];
+    let [a, b, c] = &files;
+    let bytes = files.each_ref().map(|path| std::fs::read(path).unwrap());
     gtk4::init().unwrap();
     crate::register_resources();
     let mut settings = AppSettings::load();
-    let mut export = settings.webp_export.clone();
-    export.dir = Some(root.join("crops"));
-    settings.set_webp_export(export);
     settings.libraries.clear();
     settings
-        .add_library("Edits", root.clone(), FolderMode::TopLevel)
+        .add_library("Bench", root.clone(), FolderMode::DrillDown)
         .unwrap();
-    settings.set_active_library_last_folder(Some(root.clone()));
-    assert!(settings.edit_buckets, "on by default");
+    settings.set_workbench_root(&work).unwrap();
+    settings.set_active_library_last_folder(Some(photos.clone()));
     let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
@@ -4173,39 +4203,57 @@ fn edits_collect_originals_and_copies_in_buckets() {
     let window = SharprWindow::new(&app);
     window.set_default_size(1024, 600);
     window.present();
-    pump_until(|| window.app_state().borrow().library.image_count() == 2 && window.is_mapped());
-    let index = window.app_state().borrow().library_index.clone().unwrap();
-    let members = |name: &str| -> Option<Vec<PathBuf>> {
-        let bucket = index
-            .list_collections()
-            .unwrap()
+    let state = window.app_state();
+    pump_until(|| {
+        let st = state.borrow();
+        window.is_mapped() && st.library.image_count() == 3 && !st.bucket_migration_pending
+    });
+    let line = window.receipt_line().unwrap();
+    let strip = window.imp().filmstrip.borrow().clone().unwrap();
+    let viewer = window.imp_viewer().unwrap();
+    let texts = || line.buttons().iter().map(button_text).collect::<Vec<_>>();
+    let press = |label: &str| {
+        line.buttons()
             .into_iter()
-            .find(|bucket| bucket.name == name)?;
-        let mut paths = crate::buckets::view(&index, bucket.id, std::slice::from_ref(&root), &[])
-            .unwrap()
-            .paths;
-        paths.sort();
-        Some(paths)
+            .find(|button| button_text(button) == label)
+            .unwrap_or_else(|| panic!("no {label} on the receipt"))
+            .emit_clicked();
     };
-    let in_folder = |folder: &str| -> Vec<PathBuf> {
-        let mut paths: Vec<_> = std::fs::read_dir(root.join(folder))
-            .map(|entries| {
-                entries
-                    .filter_map(Result::ok)
-                    .map(|entry| entry.path())
-                    .filter(|path| !path.file_name().unwrap().to_string_lossy().starts_with('.'))
-                    .collect()
-            })
+    let listed = || -> Vec<PathBuf> {
+        let st = state.borrow();
+        (0..st.library.image_count())
+            .filter_map(|i| st.library.entry_at(i))
+            .map(|entry| entry.path())
+            .collect()
+    };
+    let in_stage = |stage: &str| -> Vec<PathBuf> {
+        let mut paths: Vec<_> = std::fs::read_dir(work.join(stage))
+            .map(|entries| entries.filter_map(Result::ok).map(|e| e.path()).collect())
             .unwrap_or_default();
         paths.sort();
         paths
     };
+    let cue = |path: &Path| {
+        strip
+            .imp()
+            .bench_cues
+            .borrow()
+            .get(path)
+            .map(|cue| (cue.label.clone(), cue.warning))
+    };
+    let on_bench = || {
+        window
+            .selected_workbench()
+            .is_some_and(|bench| window.is_edit_bench_id(bench.id))
+    };
+    let shots = root.with_extension("captures");
+    std::fs::create_dir_all(&shots).unwrap();
 
-    // Crop Copy: the original and its crop, saved in another folder.
-    window.present_copy_dialog(crate::ui::filmstrip::CopyKind::Crop, vec![a.clone()]);
+    // Crop the second image: the view follows its crop to the bench.
+    window.select_path(b);
+    pump_until(|| viewer.current_path().as_ref() == Some(b));
+    window.present_copy_dialog(crate::ui::filmstrip::CopyKind::Crop, vec![b.clone()]);
     pump_until(|| window.crop_session().is_some());
-    // A real crop: a whole-image crop is byte-identical to the export below,
-    // and buckets show identical copies together.
     let session = window.crop_session().unwrap();
     session.set_rect(crate::export::CropRect {
         x: 16,
@@ -4214,77 +4262,113 @@ fn edits_collect_originals_and_copies_in_buckets() {
         height: 72,
     });
     session.save();
-    pump_until(|| members("Cropped").is_some_and(|m| m.len() == 2));
-    let crop = in_folder("crops");
-    assert_eq!(
-        members("Cropped").unwrap(),
-        vec![a.clone(), crop[0].clone()]
-    );
-
-    // A batch export: every original and its WebP.
-    window.start_export(
-        vec![a.clone(), b.clone()],
-        crate::export::batch::ExportOptions {
-            format: crate::export::OutputFormat::Webp,
-            destination: root.join("export"),
-            lossless: true,
-            quality: 90,
-            fit: None,
-        },
-    );
-    pump_until(|| members("Exported").is_some_and(|m| m.len() == 4));
-    let mut expected = vec![a.clone(), b.clone()];
-    expected.extend(in_folder("export"));
-    expected.sort();
-    assert_eq!(members("Exported").unwrap(), expected);
-
-    // Duplicate, beside the original.
-    let strip = window.imp().filmstrip.borrow().clone().unwrap();
-    strip.emit_duplicate_requested(b.clone());
-    pump_until(|| members("Duplicated").is_some_and(|m| m.len() == 2));
-
-    let buckets = index.list_collections().unwrap();
-    let edits = buckets
-        .iter()
-        .find(|bucket| bucket.name == crate::buckets::EDITS_BUCKET)
-        .unwrap();
-    for name in ["Cropped", "Exported", "Duplicated"] {
-        let bucket = buckets.iter().find(|bucket| bucket.name == name).unwrap();
-        assert_eq!(bucket.parent_id, Some(edits.id), "{name} sits under Edits");
-    }
-    assert_eq!(
-        buckets
-            .iter()
-            .filter(|bucket| bucket.name == crate::buckets::EDITS_BUCKET)
-            .count(),
-        1
-    );
-
-    // Turned off, a further duplicate joins nothing.
+    let staged = work.join("originals/b.png");
+    pump_until(|| on_bench() && listed().len() == 2 && texts() == ["Undo"]);
+    let crop = in_stage("cropped").remove(0);
+    assert_eq!(listed(), [staged.clone(), crop.clone()]);
+    pump_until(|| viewer.current_path().as_ref() == Some(&crop));
+    assert!(!b.exists());
+    assert_eq!(std::fs::read(&staged).unwrap(), bytes[1]);
+    assert_eq!(cue(&staged), Some(("Original".into(), false)));
+    assert_eq!(cue(&crop), Some(("Crop".into(), false)));
     window
-        .app_state()
-        .borrow_mut()
-        .settings
-        .set_edit_buckets(false);
-    let before = members("Duplicated").unwrap();
-    strip.emit_duplicate_requested(a.clone());
-    let copies = std::fs::read_dir(&root)
+        .imp()
+        .presentation_outer_split
+        .borrow()
+        .as_ref()
         .unwrap()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.path().is_file())
-        .count();
-    pump_until(|| {
-        std::fs::read_dir(&root)
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|entry| entry.path().is_file())
-            .count()
-            >= copies
-    });
-    settle(500);
-    assert_eq!(members("Duplicated").unwrap(), before);
-    assert_eq!(std::fs::read(&a).unwrap(), originals[0]);
-    assert_eq!(std::fs::read(&b).unwrap(), originals[1]);
+        .set_show_sidebar(true);
+    settle(350);
+    screenshot(&window, &shots.join("bench-after-crop-1024.png"));
+
+    // Undo: the crop goes, the original is home, and so is the user.
+    press("Undo");
+    pump_until(|| b.is_file() && !crop.exists() && !staged.exists());
+    pump_until(|| state.borrow().scope == ViewScope::Folder(photos.clone()) && listed().len() == 3);
+    pump_until(|| viewer.current_path().as_ref() == Some(b));
+    assert_eq!(std::fs::read(b).unwrap(), bytes[1]);
+
+    // Duplicate, then export the same original again: one group, and the
+    // original moves only once.
+    window.duplicate_file(a.clone());
+    let staged = work.join("originals/a.png");
+    pump_until(|| on_bench() && listed().len() == 2);
+    let duplicate = in_stage("duplicated").remove(0);
+    assert_eq!(std::fs::read(&duplicate).unwrap(), bytes[0]);
+    let options = crate::export::batch::ExportOptions {
+        format: crate::export::OutputFormat::Png,
+        destination: PathBuf::new(),
+        lossless: true,
+        quality: 90,
+        fit: Some((80, 80)),
+    };
+    window.start_export_to_bench(vec![staged.clone()], "my sizes".into(), options);
+    pump_until(|| listed().len() == 3);
+    let export = in_stage("my sizes").remove(0);
+    assert_eq!(
+        listed(),
+        [staged.clone(), duplicate.clone(), export.clone()]
+    );
+    assert_eq!(cue(&export), Some(("Export".into(), false)));
+    assert_eq!(std::fs::read(&staged).unwrap(), bytes[0]);
+
+    // A chip shows one subfolder; the rest does not "arrive" beside it, and
+    // the whole bench's Table layout is left alone.
+    window.set_edit_bench_subfolder(Some("my sizes".into()));
+    assert_eq!(listed(), std::slice::from_ref(&export));
+    window.roots_changed();
+    settle(1500);
+    assert_eq!(listed(), std::slice::from_ref(&export));
+    window.enter_table(None);
+    pump_until(|| window.table_active());
+    let bench = window.edit_bench_workbench().unwrap();
+    assert!(!window.table_has_whole_workbench(bench.id));
+    window.exit_table();
+    pump_until(|| !window.table_active());
+
+    // Another program saves into a new folder: one External file, wherever
+    // the chip is, and only All shows it.
+    let external = work.join("gimp/stray.png");
+    std::fs::create_dir_all(external.parent().unwrap()).unwrap();
+    std::fs::copy(c, &external).unwrap();
+    window.roots_changed();
+    pump_until(|| cue(&external).is_some());
+    assert_eq!(cue(&external), Some(("gimp · External".into(), true)));
+    assert_eq!(listed(), std::slice::from_ref(&export));
+    window.set_edit_bench_subfolder(None);
+    pump_until(|| listed().contains(&external) && listed().len() == 4);
+    assert!(window.can_assign_bench_original(&external));
+    assert!(!window.can_assign_bench_original(&export));
+    settle(200);
+    screenshot(&window, &shots.join("bench-groups-1024.png"));
+    window.set_default_size(1920, 1080);
+    pump_until(|| window.width() == 1920);
+    settle(350);
+    screenshot(&window, &shots.join("bench-groups-1920.png"));
+    window.set_default_size(1024, 600);
+
+    // The user is typing when an edit ends: they stay, with a way there.
+    window.go_to(&location::Place::Folder(photos.clone()));
+    pump_until(|| state.borrow().scope == ViewScope::Folder(photos.clone()) && listed().len() == 2);
+    line.dismiss_all();
+    window.show_inline_search();
+    let entry = window.imp().inline_search_entry.borrow().clone().unwrap();
+    entry.grab_focus();
+    settle(100);
+    window.duplicate_file(c.clone());
+    pump_until(|| texts() == ["Open", "Undo"]);
+    assert_eq!(state.borrow().scope, ViewScope::Folder(photos.clone()));
+    pump_until(|| listed() == [b.clone()]);
+    window.close_browse_search();
+    press("Open");
+    pump_until(|| on_bench() && listed().len() == 6);
+    press("Undo");
+    pump_until(|| c.is_file() && !work.join("originals/c.png").exists());
+    assert_eq!(std::fs::read(c).unwrap(), bytes[2]);
+
+    // D35's buckets are no longer filled.
+    let index = state.borrow().library_index.clone().unwrap();
+    assert!(index.list_collections().unwrap().is_empty());
     window.close();
 }
 
@@ -6352,10 +6436,7 @@ fn crop_and_export_choices_cover_menus_guide_fullscreen_and_keyboard() {
         }
         format.set_selected(choice);
         let before = outputs().len();
-        let button = find_widgets::<gtk4::Button>(dialog.upcast_ref())
-            .into_iter()
-            .find(|b| b.label().as_deref() == Some("Export"))
-            .unwrap();
+        let button = export_to_folder_only(dialog.upcast_ref());
         if choice == 1 {
             button.grab_focus();
             assert!(button.activate());
@@ -7305,13 +7386,6 @@ fn workbench_send_browse_subfolder_compare_and_undo() {
     pump_until(|| window.is_mapped() && window.app_state().borrow().library.image_count() == 1);
 
     let find_sheet = |name: &str| work_sheet(&window, name).filter(|card| card.is_mapped());
-    let click = |parent: &gtk4::Widget, label: &str| {
-        find_widgets::<gtk4::Button>(parent)
-            .into_iter()
-            .find(|button| button.label().as_deref() == Some(label))
-            .unwrap_or_else(|| panic!("missing button {label}"))
-            .emit_clicked();
-    };
     // With the default outside this fixture, first use explains the choice.
     let viewer = window.imp().viewer.borrow().clone().unwrap();
     viewer.grab_focus();
@@ -7339,25 +7413,10 @@ fn workbench_send_browse_subfolder_compare_and_undo() {
     // Wait for the in-memory Work root to follow the settings change.
     pump_until(|| window.workbench_scope().root == work);
     assert!(window_shortcut(&window, "<Control><Shift>w"));
-    pump_until(|| find_sheet(crate::ui::window::workbench_sidebar::SEND_TO_WORK).is_some());
-    let picker = find_sheet(crate::ui::window::workbench_sidebar::SEND_TO_WORK).unwrap();
-    // Window shortcuts stop at the sheet.
-    assert_eq!(
-        host.handle_key(
-            gdk4::Key::w,
-            gdk4::ModifierType::CONTROL_MASK | gdk4::ModifierType::SHIFT_MASK
-        ),
-        glib::Propagation::Stop
-    );
-    let choices = find_widgets::<gtk4::DropDown>(picker.upcast_ref());
-    choices[0].set_selected(1);
+    // Nothing to choose: there is one Edit Bench.
     let captures = root.with_extension("captures");
     std::fs::create_dir(&captures).unwrap();
-    settle(150);
-    screenshot(&window, &captures.join("send-picker.png"));
-    click(picker.upcast_ref(), "Move Image");
-    assert!(!host.is_open());
-    let placed = work.join("Handmade/originals/Iceland.png");
+    let placed = work.join("originals/Iceland.png");
     pump_until(|| placed.is_file() && !original.exists());
     assert_eq!(std::fs::read(&placed).unwrap(), bytes);
 
@@ -7410,7 +7469,7 @@ fn workbench_send_browse_subfolder_compare_and_undo() {
         matches!(window.app_state().borrow().scope, ViewScope::Workbench(_)),
         "revealing or resizing the sidebar must preserve Workbench navigation"
     );
-    row_menu("Compare Workbench (2)");
+    row_menu("Compare Edit Bench (2)");
     row.activate_action(
         "win.workbench-compare",
         Some(&window.selected_workbench().unwrap().id.to_variant()),
@@ -7437,7 +7496,7 @@ fn workbench_send_browse_subfolder_compare_and_undo() {
     find_widgets::<gtk4::Text>(entry.upcast_ref())
         .remove(0)
         .emit_by_name::<()>("activate", &[]);
-    pump_until(|| work.join("Handmade/upscaled").is_dir());
+    pump_until(|| work.join("upscaled").is_dir());
     assert!(!host.is_open());
     let undo = || {
         find_widgets::<gtk4::Button>(window.upcast_ref())
@@ -7449,25 +7508,11 @@ fn workbench_send_browse_subfolder_compare_and_undo() {
     pump_until(|| original.exists() && !placed.exists());
     assert_eq!(std::fs::read(&original).unwrap(), bytes);
     assert_eq!(std::fs::read(&nested).unwrap(), nested_bytes);
-    assert!(work.join("Handmade/upscaled").is_dir());
+    assert!(work.join("upscaled").is_dir());
 
-    // The same real D35 entry points used outside Work leave the Work
-    // outputs unbucketed. The outside suite remains a separate parity check.
-    let outputs = work.join("Handmade/upscaled");
-    let index = window.app_state().borrow().library_index.clone().unwrap();
-    window.start_export(
-        vec![nested.clone()],
-        crate::export::batch::ExportOptions {
-            format: crate::export::OutputFormat::Png,
-            destination: outputs.clone(),
-            lossless: true,
-            quality: 90,
-            fit: None,
-        },
-    );
-    pump_until(|| std::fs::read_dir(&outputs).unwrap().count() == 1);
+    // Duplicating an image already on the bench leaves it where it is.
     window.duplicate_file(nested.clone());
-    let duplicate = nested.with_file_name("output (copy).png");
+    let duplicate = work.join("duplicated/output.png");
     pump_until(|| {
         window
             .app_state()
@@ -7476,31 +7521,8 @@ fn workbench_send_browse_subfolder_compare_and_undo() {
             .index_of_path(&duplicate)
             .is_some()
     });
-    {
-        let state = window.app_state();
-        let mut state = state.borrow_mut();
-        let mut export = state.settings.webp_export.clone();
-        export.dir = Some(outputs.clone());
-        state.settings.set_webp_export(export);
-    }
-    window.present_copy_dialog(crate::ui::filmstrip::CopyKind::Crop, vec![nested.clone()]);
-    pump_until(|| window.crop_session().is_some());
-    let crop = window.crop_session().unwrap();
-    crop.set_rect(crate::export::CropRect {
-        x: 16,
-        y: 9,
-        width: 128,
-        height: 72,
-    });
-    crop.save();
-    pump_until(|| std::fs::read_dir(&outputs).unwrap().count() == 2);
-    settle(500);
-    assert!(!index
-        .list_collections()
-        .unwrap()
-        .iter()
-        .any(|bucket| bucket.name == crate::buckets::EDITS_BUCKET));
     assert_eq!(std::fs::read(&nested).unwrap(), nested_bytes);
+    assert_eq!(std::fs::read(&duplicate).unwrap(), nested_bytes);
     window.close();
 }
 
@@ -7697,6 +7719,7 @@ fn work_follows_the_disk_and_search_knows_it() {
     let root = isolated_fixture("live-work");
     let walls = root.join("Wallpapers");
     let work = root.join("Work");
+    // A stage subfolder: the Edit Bench (D65).
     let bench = work.join("tower");
     let picture = |path: &Path, shade: u8, size: (u32, u32)| {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -7745,10 +7768,15 @@ fn work_follows_the_disk_and_search_knows_it() {
             .contains_key(path.to_str().unwrap())
     };
 
-    // The open Workbench takes an image made in a subfolder made with it.
+    // The open Edit Bench takes an image made in a subfolder made with it.
     let scope = window.workbench_scope();
-    let listed = crate::workbench::discover(&index, &scope).unwrap();
-    let workbench = listed[0].workbench.clone();
+    assert!(crate::workbench::discover(&index, &scope)
+        .unwrap()
+        .is_empty());
+    let workbench = crate::workbench::discover_edit_bench(&index, &scope)
+        .unwrap()
+        .unwrap()
+        .0;
     window.open_workbench_by_id(workbench.id);
     let shown = || {
         let state = state.borrow();
@@ -7834,7 +7862,7 @@ fn work_follows_the_disk_and_search_knows_it() {
             .map(|label| label.text().to_string())
             .collect::<Vec<_>>()
     };
-    pump_until(|| cues().iter().any(|cue| cue == "In Work/tower"));
+    pump_until(|| cues().iter().any(|cue| cue == "On Edit Bench"));
     assert!(
         cues().iter().any(|cue| cue == "Near-duplicate here"),
         "{:?}",
@@ -7850,9 +7878,14 @@ fn work_follows_the_disk_and_search_knows_it() {
     pump_until(|| shown().len() == 2);
     assert!(shown().iter().all(|path| path.starts_with(&walls)));
     window.close_browse_search();
-    pump_until(|| cues().is_empty());
+    // Back on the Edit Bench, its own cues replace the search's: files
+    // nobody linked to an original are flagged External (D65).
+    pump_until(|| {
+        let cues = cues();
+        !cues.is_empty() && cues.iter().all(|cue| cue.ends_with(" · External"))
+    });
 
-    // Move the original to Work and link it; Undo puts it back.
+    // Move the original to the Edit Bench and link it; Undo puts it back.
     window.open_workbench_by_id(workbench.id);
     window.check_outside_moves();
     pump_until(|| notice().is_visible() && notice().is_mapped());
@@ -7861,11 +7894,11 @@ fn work_follows_the_disk_and_search_knows_it() {
             .into_iter()
             .find(|b| button_text(b) == label && b.is_mapped())
     };
-    pump_until(|| button("Move original to Work & link").is_some());
-    button("Move original to Work & link")
+    pump_until(|| button("Move original to Edit Bench & link").is_some());
+    button("Move original to Edit Bench & link")
         .unwrap()
         .emit_clicked();
-    let moved = bench.join("originals/tower.png");
+    let moved = work.join("originals/tower.png");
     pump_until(|| moved.is_file() && !original.exists() && button("Undo").is_some());
     assert_eq!(std::fs::read(&moved).unwrap(), original_bytes);
     assert!(winner.is_file());
@@ -8294,7 +8327,8 @@ fn d58_scope_targeting_and_filtered_boards() {
     let root = isolated_fixture("d58-targeting");
     let work = root.join("Work");
     let bench = work.join("Bench");
-    std::fs::create_dir_all(&bench).unwrap();
+    // A named Workbench from before D65 keeps an `originals/` folder.
+    std::fs::create_dir_all(bench.join("originals")).unwrap();
     let viewed = root.join("viewed.png");
     let selected = root.join("selected.png");
     let loose = work.join("loose.png");
@@ -8360,9 +8394,30 @@ fn d58_scope_targeting_and_filtered_boards() {
     window.close_sheet();
     pump_until(|| !window.has_modal_sheet());
     viewer.grab_focus();
+    // Ctrl+D duplicates the selection too, onto the Edit Bench (D65); Undo
+    // brings its original home.
     assert!(window_shortcut(&window, "<Control>d"));
-    pump_until(|| root.join("selected (copy).png").is_file());
-    assert!(!root.join("viewed (copy).png").exists());
+    let staged = work.join("originals/selected.png");
+    let duplicated = || {
+        std::fs::read_dir(work.join("duplicated"))
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+    };
+    pump_until(|| staged.is_file() && duplicated() == 1);
+    assert!(viewed.is_file() && !work.join("originals/viewed.png").exists());
+    let line = window.receipt_line().unwrap();
+    let undo = || {
+        line.buttons()
+            .into_iter()
+            .find(|button| button_text(button) == "Undo")
+    };
+    pump_until(|| undo().is_some());
+    undo().unwrap().emit_clicked();
+    pump_until(|| selected.is_file() && !staged.exists() && duplicated() == 0);
+    pump_until(|| {
+        state.borrow().scope == ViewScope::Folder(root.clone())
+            && !state.borrow().library.is_loading_folder()
+    });
 
     load_virtual_async(
         &state,
@@ -8388,11 +8443,16 @@ fn d58_scope_targeting_and_filtered_boards() {
     };
     let has = |labels: &[String], text: &str| labels.iter().any(|label| label == text);
     let labels = menu(&loose);
-    assert!(!has(&labels, "Send to Work…") && !has(&labels, "Send Home…"));
+    assert!(has(&labels, "Send to Edit Bench") && !has(&labels, "Send Home…"));
+    assert!(!has(&labels, "Copy Winner Home…"), "{labels:?}");
     let labels = menu(&winner);
-    assert!(has(&labels, "Send Home…") && has(&labels, "Open Its Workbench ↗"));
+    assert!(
+        has(&labels, "Send Home…") && has(&labels, "Open on Bench ↗"),
+        "{labels:?}"
+    );
+    assert!(!has(&labels, "Send to Edit Bench"));
     let labels = menu(&viewed);
-    assert!(has(&labels, "Send to Work…") && has(&labels, "16:9 Guide"));
+    assert!(has(&labels, "Send to Edit Bench") && has(&labels, "16:9 Guide"));
     assert!(!labels
         .iter()
         .any(|label| label.contains("Replace Originals") || label.contains("Last Bucket")));
@@ -8421,7 +8481,7 @@ fn d58_scope_targeting_and_filtered_boards() {
         "Rename…",
         "Duplicate",
         "Send Home…",
-        "Send to Work…",
+        "Send to Edit Bench",
     ] {
         assert!(!has(&labels, label), "multi-selection hid {label}");
     }
@@ -8974,6 +9034,7 @@ fn d58_table_entry_selection_strip_and_mode_bars() {
 fn d58_workbench_table_entry_and_truthful_badge() {
     let root = isolated_fixture("d58-bench-badge");
     let work = root.join("Work");
+    // A stage subfolder: its images are on the Edit Bench (D65).
     let bench = work.join("Vestrahorn");
     std::fs::create_dir_all(&bench).unwrap();
     let paths: Vec<_> = (0..3)
@@ -9011,9 +9072,13 @@ fn d58_workbench_table_entry_and_truthful_badge() {
         window.is_mapped()
             && !state.bucket_migration_pending
             && !state.library.is_loading_folder()
-            && window.workbench_at_folder(&bench).is_some()
+            && window.edit_bench_workbench().is_some()
     });
-    let id = window.workbench_at_folder(&bench).unwrap().id;
+    assert!(
+        window.workbench_at_folder(&bench).is_none(),
+        "no named bench"
+    );
+    let id = window.edit_bench_workbench().unwrap().id;
     let index = state.borrow().library_index.clone().unwrap();
     let sidebar = window.imp().sidebar.borrow().clone().unwrap();
     let list = &sidebar.imp().workbench_list;
@@ -9024,13 +9089,13 @@ fn d58_workbench_table_entry_and_truthful_badge() {
     assert!(!row_table.is_focusable());
     assert_eq!(
         row_table.tooltip_text().as_deref(),
-        Some("Open Vestrahorn on Table (Alt+T)")
+        Some("Open Edit Bench on Table (Alt+T)")
     );
     row_table.emit_clicked();
     pump_until(|| window.table_active());
     let table = window.table().unwrap();
     let canvas = &table.page.canvas;
-    assert_eq!(table.page.source_text(), "Work/Vestrahorn");
+    assert_eq!(table.page.source_text(), "Edit Bench");
     pump_until(|| table.page.badge_text() == "saved");
     assert!(index.workbench_board(id).unwrap().is_some());
     assert_eq!(canvas.with_board(|b| b.len()), Some(3));
@@ -9064,15 +9129,15 @@ fn d58_workbench_table_entry_and_truthful_badge() {
     );
     window.exit_table();
 
-    // In Browse, the Table entry names the Workbench's saved table.
+    // In Browse, the Table entry names the Edit Bench's saved table.
     let entry = window.imp().table_entry.borrow().clone().unwrap();
     pump_until(|| {
-        entry.tooltip_text().as_deref() == Some("Open Vestrahorn's table · layout saved · Alt+T")
+        entry.tooltip_text().as_deref() == Some("Open Edit Bench's table · layout saved · Alt+T")
     });
     entry.emit_clicked();
     assert!(window.table_active());
     assert_eq!(table.page.badge_text(), "saved");
-    assert_eq!(table.page.source_text(), "Work/Vestrahorn");
+    assert_eq!(table.page.source_text(), "Edit Bench");
     window.exit_table();
 
     // A fresh open starts the load worker. Edit before yielding to GTK so
@@ -9645,7 +9710,7 @@ fn keys_sheet_follows_the_mode_filters_and_gives_focus_back() {
     assert!(window.has_modal_sheet() && !window.browse_live());
     assert_eq!(app.windows().len(), 1);
     let groups = crate::ui::keys_sheet::shown_groups(card.upcast_ref());
-    assert_eq!(&groups[..3], ["MODES", "BROWSE", "WORK"]);
+    assert_eq!(&groups[..3], ["MODES", "BROWSE", "EDIT BENCH"]);
     assert_eq!(groups.len(), crate::ui::keys::Group::ALL.len());
     let all_rows = crate::ui::keys_sheet::shown_rows(card.upcast_ref());
     assert_eq!(all_rows, crate::ui::keys::KEYS.len());
@@ -9936,7 +10001,7 @@ fn user_guide_tables_wrap_at_minimum_size() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(text.contains("for Linux") && !text.contains("GNOME"));
-    for heading in ["Workbenches", "Table Mode", "Peek", "Replace Originals"] {
+    for heading in ["Edit Bench", "Table Mode", "Peek", "Replace Originals"] {
         assert!(text.lines().any(|line| line == heading), "{heading}");
     }
     screenshot(&window, &root.parent().unwrap().join("guide-1024.png"));
@@ -10002,7 +10067,7 @@ fn receipt_line_open_undo_and_browse_ctrl_z() {
     let placed = work.join("Vestrahorn/originals/Vestrahorn.png");
     pump_until(|| placed.is_file() && texts() == ["Open", "Undo"]);
     let shown = line.shown().unwrap();
-    assert_eq!(shown.title(), "Sent 1 file to Work/Vestrahorn");
+    assert_eq!(shown.title(), "Sent 1 file to Vestrahorn");
     assert!(line.countdown().starts_with('·') && line.countdown().ends_with('s'));
     assert!(line.widget().is_mapped());
     let caps: Vec<String> = find_widgets::<gtk4::Label>(line.widget().upcast_ref())
@@ -10062,18 +10127,18 @@ fn receipt_line_open_undo_and_browse_ctrl_z() {
     pump_until(|| a.is_file() && !placed.exists());
     assert!(!shown.is_live());
 
-    // One Workbench per image: Undo only, no ambiguous Open.
+    // The Edit Bench is the usual place.
     pump_until(|| {
         line.shown()
-            .is_some_and(|r| r.title().starts_with("Restored"))
+            .is_some_and(|r| r.title().starts_with("Returned"))
     });
     window.send_to_work(
         vec![a.clone(), b.clone()],
         window.workbench_scope(),
-        crate::workbench::Destination::OnePerImage,
+        crate::workbench::Destination::EditBench,
     );
-    pump_until(|| !a.exists() && !b.exists() && texts() == ["Undo"]);
-    assert_eq!(line.shown().unwrap().title(), "Sent 2 files to Work");
+    pump_until(|| !a.exists() && !b.exists() && texts() == ["Open", "Undo"]);
+    assert_eq!(line.shown().unwrap().title(), "Sent 2 files to Edit Bench");
     // Dismissed is gone: Ctrl+Z does nothing.
     let close = find_widgets::<gtk4::Button>(line.widget().upcast_ref())
         .into_iter()
@@ -10350,24 +10415,27 @@ fn d58_phase5_states_hint_escape_strip_and_dark() {
         "Search An exceptiona…: describe, or 4k png 16:9…"
     );
 
-    // Work: one quiet line while it has no Workbench, an error line when
-    // it can't be read, nothing once a Workbench is listed.
+    // The Edit Bench: one quiet line while it is empty, an error line when
+    // Work can't be read (D65).
     let sends = || window.work_hint();
-    pump_until(|| sends() == Some(("Ctrl+Shift+W sends images here".into(), false)));
+    let quiet = || Some(("Crop, export or upscale an image to start".into(), false));
+    pump_until(|| sends() == quiet());
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o000)).unwrap();
     window.refresh_workbenches();
     pump_until(|| {
-        sends().is_some_and(|(text, error)| error && text.starts_with("Work could not be read · "))
+        sends().is_some_and(|(text, error)| {
+            error && text.starts_with("Edit Bench could not be read · ")
+        })
     });
     std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::create_dir_all(work.join("Vestrahorn")).unwrap();
     window.refresh_workbenches();
     let sidebar = window.imp().sidebar.borrow().clone().unwrap();
     let list = sidebar.imp().workbench_list.clone();
-    pump_until(|| sends().is_none() && list.row_at_index(0).is_some());
-    // Work rows line their names up with folder rows: same triangle slot,
-    // a 16 px glyph, 8 px apart.
+    pump_until(|| sends() == quiet() && list.row_at_index(0).is_some());
+    assert!(list.row_at_index(1).is_none(), "one Edit Bench row");
+    // The Edit Bench row lines its name up with folder rows: same triangle
+    // slot, a 16 px glyph, 8 px apart.
     let work_row = list.row_at_index(0).unwrap();
     assert!(find_widgets::<gtk4::Image>(work_row.upcast_ref())
         .iter()
@@ -10381,9 +10449,9 @@ fn d58_phase5_states_hint_escape_strip_and_dark() {
             label.text().to_string()
         })
         .collect();
-    assert_eq!(headings, ["Folders", "Work", "Buckets"]);
+    assert_eq!(headings, ["Folders", "Buckets"]);
 
-    // An empty Workbench says so, a read failure says that instead.
+    // An empty Edit Bench says so, a read failure says that instead.
     list.emit_by_name::<()>("row-activated", &[&work_row]);
     pump_until(|| {
         matches!(state.borrow().scope, ViewScope::Workbench(_))
@@ -10393,13 +10461,13 @@ fn d58_phase5_states_hint_escape_strip_and_dark() {
     assert_eq!(
         filmstrip.empty_state(),
         EmptyState::Empty {
-            title: "Vestrahorn is empty · files saved into its folders appear here".into(),
+            title: "The Edit Bench is empty · crop, export or upscale an image to start".into(),
             detail: None
         }
     );
     assert_eq!(
         placeholder(),
-        "Search Vestrahorn: describe, or 4k png 16:9…"
+        "Search Edit Bench: describe, or 4k png 16:9…"
     );
     let bench = window.selected_workbench().unwrap().id;
     window
@@ -10411,7 +10479,7 @@ fn d58_phase5_states_hint_escape_strip_and_dark() {
     assert_eq!(
         filmstrip.empty_state(),
         EmptyState::Failed {
-            title: "Could not read Vestrahorn".into(),
+            title: "Could not read Edit Bench".into(),
             detail: "Permission denied".into()
         }
     );
@@ -10879,7 +10947,7 @@ fn mask_mode_keys_and_cancel_leave_the_original_alone() {
     let viewer = window.imp_viewer().unwrap();
     pump_until(|| viewer.current_path().as_ref() == Some(&source));
     assert_eq!(window.keys_mode(), Mode::Browse);
-    window.open_mask_mode_for_comfy(preset, source.clone(), root.join("Work"), None, true);
+    window.open_mask_mode_for_comfy(preset, source.clone());
     pump_until(|| window.mask_session().is_some());
     assert_eq!(window.keys_mode(), Mode::Clean);
 
@@ -11598,6 +11666,8 @@ fn places_window(case: &str) -> (PathBuf, SharprWindow, i64, i64) {
         );
     }
     picture(root.join("Work/Vestrahorn/horn.png"), 40);
+    // A named Workbench from before D65 keeps an `originals/` folder.
+    std::fs::create_dir_all(root.join("Work/Vestrahorn/originals")).unwrap();
 
     gtk4::init().unwrap();
     crate::register_resources();
@@ -12034,8 +12104,21 @@ fn the_breadcrumb_and_history_follow_every_kind_of_place() {
     pump_until(|| window.sheet_host().unwrap().name() == Some("go-to"));
     window.close_sheet();
 
-    // A Workbench opens as itself, also from its folder.
-    let bench = window.listed_workbenches()[0].clone();
+    // The Edit Bench is one place of its own (D65).
+    let benches = window.listed_workbenches();
+    let edit_bench = benches[0].clone();
+    assert_eq!(edit_bench.folder.path, root.join("Work"));
+    window.go_to(&Place::Workbench(edit_bench.id));
+    pump_until(|| scope() == ViewScope::Workbench(edit_bench.id));
+    settle(200);
+    assert_eq!(shown_trail(&window).last().unwrap(), "Edit Bench");
+
+    // A named Workbench opens as itself, also from its folder.
+    let bench = benches
+        .iter()
+        .find(|bench| bench.folder.path.ends_with("Vestrahorn"))
+        .unwrap()
+        .clone();
     window.go_to(&Place::Folder(bench.folder.path.clone()));
     pump_until(|| scope() == ViewScope::Workbench(bench.id) && count() == 1);
     settle(200);

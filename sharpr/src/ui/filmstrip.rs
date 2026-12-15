@@ -74,11 +74,12 @@ struct ImageMenu<'a> {
     last_bucket: Option<&'a str>,
     remove_bucket: Option<&'a str>,
     send_to_work: bool,
-    send_home: bool,
-    copy_winner_home: bool,
+    /// The label of the action that brings the image home, if it can.
+    home: Option<&'a str>,
     assign_original: bool,
     return_original: bool,
-    open_workbench: Option<i64>,
+    /// The bench to open and what it is called.
+    open_workbench: Option<(i64, String)>,
     comfy_presets: Vec<(String, String, bool)>,
 }
 
@@ -87,6 +88,7 @@ fn build_context_menu_model(context: ImageMenu<'_>) -> gio::Menu {
     let n = context.count;
     let single = n == 1;
     let look = gio::Menu::new();
+    // Everything that makes a new version of the image, in one place.
     let make = gio::Menu::new();
     let keep = gio::Menu::new();
     let work = gio::Menu::new();
@@ -115,7 +117,7 @@ fn build_context_menu_model(context: ImageMenu<'_>) -> gio::Menu {
         );
         add(&look, "Show in File Manager", "filmstrip.reveal", None);
         add(
-            &make,
+            &look,
             "Show Similar",
             "filmstrip.show-similar",
             Some("<Control><Shift>s"),
@@ -127,17 +129,17 @@ fn build_context_menu_model(context: ImageMenu<'_>) -> gio::Menu {
             Some("<Control><Shift>g"),
         );
     } else {
-        make.append_item(&menu_item(
+        look.append_item(&menu_item(
             &format!("Compare {n}"),
             "filmstrip.compare",
             Some("<Control><Shift>c"),
         ));
-        make.append_item(&menu_item(
+        look.append_item(&menu_item(
             &format!("Put {n} on the Table"),
             "filmstrip.table",
             Some("<Alt>t"),
         ));
-        make.append_item(&menu_item(
+        look.append_item(&menu_item(
             &format!("Show Similar to {n} Images"),
             "filmstrip.show-similar",
             Some("<Control><Shift>s"),
@@ -149,6 +151,31 @@ fn build_context_menu_model(context: ImageMenu<'_>) -> gio::Menu {
         format!("Export {n}…")
     };
     add(&make, &export, "filmstrip.export", Some("<Control>e"));
+    if single {
+        add(
+            &make,
+            "Duplicate",
+            "filmstrip.duplicate",
+            Some("<Control>d"),
+        );
+    }
+    if single && !context.comfy_presets.is_empty() {
+        let comfy_menu = gio::Menu::new();
+        for (preset_id, label, requires_mask) in &context.comfy_presets {
+            let text = if *requires_mask {
+                format!("{label}…")
+            } else {
+                label.clone()
+            };
+            let item = gio::MenuItem::new(Some(&text), None);
+            item.set_action_and_target_value(
+                Some("filmstrip.run-comfy-preset"),
+                Some(&preset_id.to_variant()),
+            );
+            comfy_menu.append_item(&item);
+        }
+        make.append_submenu(Some("ComfyUI Preset"), &comfy_menu);
+    }
     add(
         &keep,
         "Add to Bucket…",
@@ -177,14 +204,10 @@ fn build_context_menu_model(context: ImageMenu<'_>) -> gio::Menu {
             Some("<Control><Shift>w"),
         );
     }
-    if context.send_home {
+    if let Some(label) = context.home {
         add(
             &work,
-            if context.copy_winner_home {
-                "Copy Winner Home…"
-            } else {
-                "Send Home…"
-            },
+            label,
             "filmstrip.send-home",
             Some("<Control><Shift>p"),
         );
@@ -205,41 +228,18 @@ fn build_context_menu_model(context: ImageMenu<'_>) -> gio::Menu {
             None,
         );
     }
-    if let Some(id) = context.open_workbench {
+    if let Some((id, name)) = context.open_workbench {
         let item = menu_item(
-            "Open in Edit Bench ↗",
+            &format!("Open on {name} ↗"),
             "win.open-linked-workbench",
             Some("<Control><Shift>o"),
         );
         item.set_action_and_target_value(Some("win.open-linked-workbench"), Some(&id.to_variant()));
         work.append_item(&item);
     }
-    if single && !context.comfy_presets.is_empty() {
-        let comfy_menu = gio::Menu::new();
-        for (preset_id, label, requires_mask) in &context.comfy_presets {
-            let text = if *requires_mask {
-                format!("{label}…")
-            } else {
-                label.clone()
-            };
-            let item = gio::MenuItem::new(Some(&text), None);
-            item.set_action_and_target_value(
-                Some("filmstrip.run-comfy-preset"),
-                Some(&preset_id.to_variant()),
-            );
-            comfy_menu.append_item(&item);
-        }
-        work.append_submenu(Some("ComfyUI Preset"), &comfy_menu);
-    }
     let file_actions = gio::Menu::new();
     if single {
         add(&file, "Rename…", "filmstrip.rename", Some("F2"));
-        add(
-            &file_actions,
-            "Duplicate",
-            "filmstrip.duplicate",
-            Some("<Control>d"),
-        );
     }
     let copy = if single {
         "Copy to Folder…".into()
@@ -371,6 +371,7 @@ mod imp {
         /// Edit Bench subfolder filter strip (hidden outside Edit Bench).
         pub bench_bar: gtk4::Box,
         pub bench_chips_box: gtk4::Box,
+        pub bench_scroll: gtk4::ScrolledWindow,
         pub cached_index: RefCell<Option<Arc<crate::library_index::LibraryIndex>>>,
         pub last_scroll_value: Cell<f64>,
         pub last_buffer_scan_time: Cell<Option<std::time::Instant>>,
@@ -449,6 +450,7 @@ mod imp {
                     bar
                 },
                 bench_chips_box: gtk4::Box::new(gtk4::Orientation::Horizontal, 4),
+                bench_scroll: gtk4::ScrolledWindow::new(),
                 cached_index: RefCell::new(None),
                 last_scroll_value: Cell::new(0.0),
                 last_buffer_scan_time: Cell::new(None),
@@ -1259,13 +1261,23 @@ impl FilmstripPane {
             .add_named(&imp.empty_view.root, Some("empty"));
         imp.empty_view.show(&imp.empty_state.borrow());
 
-        let bench_scroll = gtk4::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk4::PolicyType::Automatic)
-            .vscrollbar_policy(gtk4::PolicyType::Never)
-            .hexpand(true)
-            .child(&imp.bench_chips_box)
-            .build();
-        imp.bench_bar.append(&bench_scroll);
+        // One line of chips that the wheel moves sideways, with + in reach.
+        let bench_scroll = &imp.bench_scroll;
+        bench_scroll.set_policy(gtk4::PolicyType::External, gtk4::PolicyType::Never);
+        bench_scroll.set_hexpand(true);
+        bench_scroll.set_child(Some(&imp.bench_chips_box));
+        let wheel = gtk4::EventControllerScroll::new(
+            gtk4::EventControllerScrollFlags::BOTH_AXES
+                | gtk4::EventControllerScrollFlags::DISCRETE,
+        );
+        wheel.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let along = bench_scroll.hadjustment();
+        wheel.connect_scroll(move |_, dx, dy| {
+            along.set_value(along.value() + (dx + dy) * 48.0);
+            glib::Propagation::Stop
+        });
+        bench_scroll.add_controller(wheel);
+        imp.bench_bar.append(bench_scroll);
 
         imp.root_box.set_vexpand(true);
         imp.root_box.append(&imp.bench_bar);
@@ -1876,6 +1888,36 @@ impl FilmstripPane {
     ) {
         let imp = self.imp();
         let chips = &imp.bench_chips_box;
+        let mark = |chip: &gtk4::Button, is_active: bool| {
+            if is_active {
+                chip.add_css_class("active");
+            } else {
+                chip.remove_css_class("active");
+            }
+            chip.update_state(&[gtk4::accessible::State::Pressed(if is_active {
+                gtk4::AccessibleTristate::True
+            } else {
+                gtk4::AccessibleTristate::False
+            })]);
+        };
+        let names = || std::iter::once("All").chain(subfolders.iter().map(String::as_str));
+        let active_name = active.unwrap_or("All");
+        // Choosing a chip only moves the mark: the chip keeps the focus.
+        let shown: Vec<gtk4::Button> = if imp.bench_bar.is_visible() {
+            std::iter::successors(chips.first_child(), |chip| chip.next_sibling())
+                .filter_map(|chip| chip.downcast::<gtk4::Button>().ok())
+                .filter(|chip| chip.label().is_some())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !shown.is_empty() && shown.iter().filter_map(|chip| chip.label()).eq(names()) {
+            for chip in &shown {
+                mark(chip, chip.label().as_deref() == Some(active_name));
+            }
+            self.reveal_active_chip();
+            return;
+        }
         while let Some(child) = chips.first_child() {
             chips.remove(&child);
         }
@@ -1884,9 +1926,14 @@ impl FilmstripPane {
             let btn = gtk4::Button::with_label(label);
             btn.add_css_class("flat");
             btn.add_css_class("sharpr-bench-chip");
-            if is_active {
-                btn.add_css_class("active");
+            if label.chars().count() > 16 {
+                if let Some(text) = btn.child().and_downcast::<gtk4::Label>() {
+                    text.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                    text.set_max_width_chars(16);
+                }
+                btn.set_tooltip_text(Some(label));
             }
+            mark(&btn, is_active);
             let cb = on_select.clone();
             btn.connect_clicked(move |_| cb(value.clone()));
             btn
@@ -1905,8 +1952,30 @@ impl FilmstripPane {
         add_btn.set_tooltip_text(Some("Add Subfolder…"));
         add_btn.update_property(&[gtk4::accessible::Property::Label("Add Subfolder")]);
         add_btn.connect_clicked(move |_| on_add());
-        chips.append(&add_btn);
+        if let Some(old) = imp.bench_bar.last_child().and_downcast::<gtk4::Button>() {
+            imp.bench_bar.remove(&old);
+        }
+        imp.bench_bar.append(&add_btn);
         imp.bench_bar.set_visible(true);
+        self.reveal_active_chip();
+    }
+
+    /// Scrolls the chip that is on into sight, once it has its place.
+    fn reveal_active_chip(&self) {
+        let weak = self.downgrade();
+        glib::idle_add_local_once(move || {
+            let Some(strip) = weak.upgrade() else { return };
+            let imp = strip.imp();
+            let chips = &imp.bench_chips_box;
+            let on = std::iter::successors(chips.first_child(), |chip| chip.next_sibling())
+                .find(|chip| chip.has_css_class("active"));
+            if let Some(place) = on.and_then(|chip| chip.compute_bounds(chips)) {
+                let (left, width) = (f64::from(place.x()), f64::from(place.width()));
+                imp.bench_scroll
+                    .hadjustment()
+                    .clamp_page(left, left + width);
+            }
+        });
     }
 
     /// Runs `change`, which adds rows to the store, without announcing the
@@ -2483,14 +2552,14 @@ impl FilmstripPane {
         };
         let open_workbench = single
             .then(|| win.image_workbench(first, from_viewer))
-            .flatten();
+            .flatten()
+            .map(|id| (id, win.workbench_label(id)));
         let comfy_presets = if single {
             win.comfy_menu_presets()
         } else {
             Vec::new()
         };
         let in_bench = single && matches!(win.work_path_kind(first), WorkPathKind::InWorkbench(_));
-        let copy_winner_home = in_bench && win.is_path_in_edit_bench(first);
         let assign_original = in_bench && win.can_assign_bench_original(first);
         let return_original = in_bench && win.can_return_bench_original(first);
         popover.set_menu_model(Some(&build_context_menu_model(ImageMenu {
@@ -2498,11 +2567,8 @@ impl FilmstripPane {
             guide,
             last_bucket: last_bucket.map(|bucket| bucket.name.as_str()),
             remove_bucket: remove_bucket.map(|bucket| bucket.name.as_str()),
-            send_to_work: action_paths
-                .iter()
-                .all(|path| win.work_path_kind(path) == WorkPathKind::Ordinary),
-            send_home: in_bench,
-            copy_winner_home,
+            send_to_work: action_paths.iter().all(|path| win.can_send_to_bench(path)),
+            home: in_bench.then(|| win.home_label(first)),
             assign_original,
             return_original,
             open_workbench,

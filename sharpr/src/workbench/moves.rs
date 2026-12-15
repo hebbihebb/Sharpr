@@ -5,8 +5,7 @@ use std::path::{Path, PathBuf};
 
 use super::fs::{Directory, Mounts, CROSS_DRIVE};
 use super::{
-    ensure_child, folder_name, suggested_name, text, truncate, verified_workbench, Destination,
-    Folder, PendingMove, Scope, Sent,
+    ensure_child, text, truncate, verified_workbench, Destination, Folder, PendingMove, Scope, Sent,
 };
 use crate::library_index::LibraryIndex;
 use crate::model::walk::is_hidden;
@@ -49,15 +48,15 @@ impl<'a> SendBatch<'a> {
         before_move: impl FnOnce(),
     ) -> Result<Sent, String> {
         self.scope.library_root(path)?;
-        if path.starts_with(&self.scope.root) {
-            return Err("This image is already in Work".into());
+        if path.starts_with(&self.scope.root) && path.parent() != Some(self.scope.root.as_path()) {
+            return Err("This image is already on the Edit Bench".into());
         }
         let source = self
             .scope
             .directory(path.parent().ok_or("Image has no folder")?, &self.mounts)?;
         let name = Path::new(path.file_name().ok_or("Image has no filename")?);
         if is_hidden(name.as_os_str()) || !LibraryManager::is_image(path) {
-            return Err("Only visible image files can be sent to Work".into());
+            return Err("Only visible image files can go on the Edit Bench".into());
         }
         let file = source.open_file(name).map_err(text)?;
         let stamp = FileStamp::read(&file.metadata().map_err(text)?)?;
@@ -83,7 +82,7 @@ impl<'a> SendBatch<'a> {
                 .work_root(&self.mounts, true)?
                 .ok_or("Work folder is unavailable")?,
         };
-        let (workbench_dir, made_workbench) = self.prepare_workbench(path, &root)?;
+        let (workbench_dir, made_workbench) = self.prepare_workbench(&root)?;
         let folder = workbench_dir.folder().map_err(text)?;
         let originals_path = workbench_dir.path.join("originals");
         self.scope.library_root(&originals_path)?;
@@ -146,7 +145,7 @@ impl<'a> SendBatch<'a> {
             })
         })();
 
-        if result.is_ok() && !matches!(self.destination, Destination::OnePerImage) {
+        if result.is_ok() {
             self.shared = Some((folder, made_workbench, made_originals));
         }
         if result.is_err() && self.shared.is_none() {
@@ -160,11 +159,7 @@ impl<'a> SendBatch<'a> {
         result
     }
 
-    fn prepare_workbench(
-        &self,
-        source: &Path,
-        root: &Directory,
-    ) -> Result<(Directory, bool), String> {
+    fn prepare_workbench(&self, root: &Directory) -> Result<(Directory, bool), String> {
         if let Some((folder, made, _)) = &self.shared {
             self.scope.library_root(&folder.path)?;
             let relative = folder.path.strip_prefix(&root.path).map_err(text)?;
@@ -174,46 +169,25 @@ impl<'a> SendBatch<'a> {
             }
             return Ok((dir, *made));
         }
-        if let Destination::EditBench = &self.destination {
-            root.verify(&self.mounts)?;
-            return Ok((root.below(Path::new("")).map_err(text)?, false));
-        }
-        if let Destination::Existing(workbench) = &self.destination {
-            return Ok((
+        match &self.destination {
+            Destination::EditBench => {
+                root.verify(&self.mounts)?;
+                Ok((root.below(Path::new("")).map_err(text)?, false))
+            }
+            Destination::Existing(workbench) => Ok((
                 verified_workbench(self.scope, workbench, &self.mounts)?,
                 false,
-            ));
-        }
-        let name = match &self.destination {
-            Destination::New(name) => folder_name(name)?.into(),
-            Destination::OnePerImage => suggested_name(source),
-            Destination::EditBench | Destination::Existing(_) => unreachable!(),
-        };
-        root.verify(&self.mounts)?;
-        for copy in 1..=10_000 {
-            let candidate = if copy == 1 {
-                name.clone()
-            } else {
-                format!("{name} ({copy})")
-            };
-            self.scope.library_root(&root.path.join(&candidate))?;
-            match root.mkdir(Path::new(&candidate)) {
-                Ok(()) => {
-                    root.sync().map_err(text)?;
-                    return root
-                        .child(Path::new(&candidate))
-                        .map(|dir| (dir, true))
-                        .map_err(text);
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    if !matches!(self.destination, Destination::OnePerImage) {
-                        return Err(format!("“{candidate}” is already in the Work folder. Choose it or use another name."));
-                    }
-                }
-                Err(e) => return Err(e.to_string()),
+            )),
+            #[cfg(test)]
+            Destination::New(name) => {
+                root.verify(&self.mounts)?;
+                self.scope.library_root(&root.path.join(name))?;
+                let name = Path::new(super::folder_name(name)?);
+                root.mkdir(name).map_err(text)?;
+                root.sync().map_err(text)?;
+                root.child(name).map(|dir| (dir, true)).map_err(text)
             }
         }
-        Err("No unused Workbench name is available".into())
     }
 
     fn destination_name(

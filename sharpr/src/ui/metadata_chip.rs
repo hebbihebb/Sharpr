@@ -23,7 +23,7 @@ mod imp {
         pub metadata_label: gtk4::Label,
         pub below_4k_label: gtk4::Label,
         pub buckets_label: gtk4::Label,
-        /// Linked Workbench readout (`↗ Work/<name> · N images`, D52, D58).
+        /// Linked Workbench readout (`↗ Edit Bench · N images`, D52, D58).
         pub work_link_button: gtk4::Button,
         pub work_link_label: gtk4::Label,
         /// Its key, shown while Info is open.
@@ -273,9 +273,9 @@ fn images(count: usize) -> String {
     }
 }
 
-/// The readout's Workbench line (D58): `↗ Work/<name> · N images`.
+/// The readout's Workbench line (D58): `↗ Edit Bench · N images`.
 pub(super) fn work_link_text(name: &str, count: usize) -> String {
-    format!("↗ Work/{name} · {}", images(count))
+    format!("↗ {name} · {}", images(count))
 }
 
 /// True when an image of `(w, h)` reaches 4K in either orientation.
@@ -517,7 +517,7 @@ impl MetadataChip {
         }
     }
 
-    /// Linked Workbench readout (`↗ Work/<name> · N images`, D52, D58);
+    /// Linked Workbench readout (`↗ Edit Bench · N images`, D52, D58);
     /// `None` hides it.
     pub fn update_workbench_link(&self, link: Option<(i64, String, usize)>) {
         let imp = self.imp();
@@ -527,10 +527,10 @@ impl MetadataChip {
                 let text = work_link_text(&name, count);
                 imp.work_link_label.set_text(&text);
                 imp.work_link_button
-                    .set_tooltip_text(Some(&format!("Open Work/{name} (Ctrl+Shift+O)")));
+                    .set_tooltip_text(Some(&format!("Open {name} (Ctrl+Shift+O)")));
                 imp.work_link_button
                     .update_property(&[gtk4::accessible::Property::Label(&format!(
-                        "Open Work/{name}, {}",
+                        "Open {name}, {}",
                         images(count)
                     ))]);
                 imp.work_link_button
@@ -645,12 +645,9 @@ mod tests {
     #[test]
     fn work_link_names_the_bench_and_counts_exactly() {
         assert_eq!(
-            work_link_text("Vestrahorn", 1),
+            work_link_text("Work/Vestrahorn", 1),
             "↗ Work/Vestrahorn · 1 image"
         );
-        assert_eq!(
-            work_link_text("Vestrahorn", 23),
-            "↗ Work/Vestrahorn · 23 images"
-        );
+        assert_eq!(work_link_text("Edit Bench", 23), "↗ Edit Bench · 23 images");
     }
 }

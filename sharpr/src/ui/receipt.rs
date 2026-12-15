@@ -90,6 +90,11 @@ impl Receipt {
         self.changed();
     }
 
+    /// Whether it has an action already; two is the most.
+    pub fn has_action(&self) -> bool {
+        !self.0.actions.borrow().is_empty()
+    }
+
     pub fn set_title(&self, title: &str) {
         *self.0.title.borrow_mut() = title.to_string();
         self.changed();

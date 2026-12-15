@@ -7,7 +7,7 @@
 //! Workbench so `root_watch`, `reconcile`, and the Table Mode Arrived tray
 //! handle review.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -16,10 +16,20 @@ use gtk4::{gio, glib, prelude::*};
 
 use crate::comfy::{self, ComfyError, Preset, ProgressEvent, RunGuard};
 use crate::ui::mask_mode::MaskOp;
-use crate::ui::receipt::{Receipt, ReceiptKey};
+use crate::ui::receipt::Receipt;
 use crate::ui::window::SharprWindow;
 
-use super::WorkPathKind;
+use super::bench_edit::BenchEdit;
+use crate::workbench::{self, StagedEdit};
+
+/// What a running preset reports, in order.
+enum Step {
+    /// The image is on the bench, and the server has work to do.
+    Staged(Box<StagedEdit>),
+    Finished(PathBuf),
+    /// Why it stopped, and whether the original it had moved went back.
+    Failed(ComfyError, Option<Result<(), String>>),
+}
 
 /// Mask specification rasterized on the worker thread (never on GTK main).
 pub(crate) struct PendingMask {
@@ -129,12 +139,11 @@ impl SharprWindow {
         if !self.allow_file_paths([source_path.as_path()]) {
             return;
         }
-        let (enabled, server_url, work_root) = {
+        let (enabled, server_url) = {
             let state = self.imp().state.borrow();
             (
                 state.settings.workbench_bridge_enabled(),
                 state.settings.workbench_bridge_url(),
-                state.work_root.clone(),
             )
         };
         if !enabled {
@@ -157,47 +166,16 @@ impl SharprWindow {
             return;
         };
 
-        let (workbench_dir, workbench_id, outside_workbench) =
-            self.resolve_comfy_workbench_dir(&source_path, &work_root);
-
         if preset.requires_mask {
-            self.open_mask_mode_for_comfy(
-                preset,
-                source_path,
-                workbench_dir,
-                workbench_id,
-                outside_workbench,
-            );
-            return;
+            self.open_mask_mode_for_comfy(preset, source_path);
+        } else {
+            self.dispatch_comfy_job(preset, source_path, None);
         }
-
-        self.dispatch_comfy_job(
-            preset,
-            source_path,
-            None,
-            workbench_dir,
-            workbench_id,
-            outside_workbench,
-        );
     }
 
     /// Opens Mask Mode (PR 3) so the user draws a box/brush mask before dispatch.
-    pub(crate) fn open_mask_mode_for_comfy(
-        &self,
-        preset: Preset,
-        source_path: PathBuf,
-        workbench_dir: PathBuf,
-        workbench_id: Option<i64>,
-        outside_workbench: bool,
-    ) {
-        crate::ui::mask_mode::start(
-            self,
-            preset,
-            source_path,
-            workbench_dir,
-            workbench_id,
-            outside_workbench,
-        );
+    pub(crate) fn open_mask_mode_for_comfy(&self, preset: Preset, source_path: PathBuf) {
+        crate::ui::mask_mode::start(self, preset, source_path);
     }
 
     pub(crate) fn dispatch_comfy_job(
@@ -205,11 +183,10 @@ impl SharprWindow {
         preset: Preset,
         source_path: PathBuf,
         pending_mask: Option<PendingMask>,
-        workbench_dir: PathBuf,
-        workbench_id: Option<i64>,
-        outside_workbench: bool,
     ) {
-        if !self.allow_file_paths([source_path.as_path()]) {
+        if !self.allow_file_paths([source_path.as_path()])
+            || self.without_pending(vec![source_path.clone()]).is_empty()
+        {
             return;
         }
         let (server_url, scope, index, tags, disabled) = {
@@ -222,8 +199,12 @@ impl SharprWindow {
                 st.disabled_folders.clone(),
             )
         };
+        let (Some(index), Some(tags)) = (index, tags) else {
+            self.show_comfy_notice("The library database is unavailable");
+            return;
+        };
         let label = preset.label.clone();
-        let subfolder = preset.output_subfolder.clone();
+        let from = self.browse_scope();
 
         let status = Arc::new(Mutex::new(format!("ComfyUI · {label} · Preparing…")));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -240,200 +221,160 @@ impl SharprWindow {
             )
         });
 
-        type ComfyDone = (
-            PathBuf,
-            Option<crate::workbench::Workbench>,
-            Option<crate::workbench::Sent>,
-        );
-        let (tx, rx) = async_channel::bounded::<Result<ComfyDone, ComfyError>>(1);
+        let (tx, rx) = async_channel::bounded::<Step>(2);
         let status_worker = status.clone();
         let label_worker = label.clone();
-        let original_source = source_path.clone();
-        let _ = (workbench_id, outside_workbench);
         std::thread::spawn(move || {
-            let outcome = (|| -> Result<ComfyDone, ComfyError> {
-                let staged = if let (Some(idx), Some(tag_db)) = (index.as_deref(), tags.as_deref()) {
-                    Some(
-                        crate::workbench::stage_for_edit(
-                            idx,
-                            tag_db,
-                            &scope,
-                            &source_path,
-                            &preset.output_subfolder,
-                        )
-                        .map_err(ComfyError::Io)?,
-                    )
-                } else {
-                    let _ = crate::workbench::ensure_bridge_output_dir(
-                        &scope,
-                        index.as_deref(),
-                        &workbench_dir,
-                        &preset.output_subfolder,
-                        None,
-                    )
-                    .map_err(ComfyError::Io)?;
-                    None
-                };
-
-                let (run_source, run_wb_dir) = match &staged {
-                    Some(s) => (s.staged_source.clone(), s.workbench.folder.path.clone()),
-                    None => (source_path.clone(), workbench_dir.clone()),
-                };
-
-                let (mask_luma, expected_stamp) = if let Some(pm) = pending_mask {
-                    let bytes = crate::ui::mask_mode::rasterize_mask(&pm.ops, pm.dims.0, pm.dims.1);
-                    (Some((bytes, pm.dims.0, pm.dims.1)), Some(pm.source_stamp))
-                } else {
-                    (None, None)
-                };
-                let mask_ref = mask_luma
-                    .as_ref()
-                    .map(|(bytes, w, h)| (bytes.as_slice(), *w, *h));
-                let guard = RunGuard {
-                    disabled_folders: disabled,
-                    expected_stamp,
-                };
-                let run_result = comfy::run_preset_guarded(
-                    &server_url,
-                    &preset,
-                    &run_source,
-                    mask_ref,
-                    &run_wb_dir,
-                    &guard,
-                    &cancel,
-                    |ev| {
-                        let msg = match ev {
-                            ProgressEvent::Uploading => {
-                                format!("ComfyUI · {label_worker} · Uploading…")
-                            }
-                            ProgressEvent::Queued { .. } => {
-                                format!("ComfyUI · {label_worker} · Queued…")
-                            }
-                            ProgressEvent::Executing { .. } => {
-                                format!("ComfyUI · {label_worker} · Running…")
-                            }
-                            ProgressEvent::Step { value, max, .. } => {
-                                let pct =
-                                    ((u64::from(value) * 100) / u64::from(max.max(1))).min(100);
-                                format!("ComfyUI · {label_worker} · {value}/{max} ({pct}%)")
-                            }
-                            ProgressEvent::Downloading => {
-                                format!("ComfyUI · {label_worker} · Downloading…")
-                            }
-                            ProgressEvent::Stitching => {
-                                format!("ComfyUI · {label_worker} · Stitching 4K…")
-                            }
-                            ProgressEvent::Finished { .. } => {
-                                format!("ComfyUI · {label_worker} · Done")
-                            }
-                        };
-                        if let Ok(mut g) = status_worker.lock() {
-                            *g = msg;
-                        }
-                    },
-                );
-                match run_result {
-                    Ok(output) => {
-                        if let (Some(idx), Some(s)) = (index.as_deref(), &staged) {
-                            let _ = idx.record_edit_lineage(
-                                &output,
-                                &s.staged_source,
-                                None,
-                                s.workbench.id,
-                                &preset.label,
-                            );
-                        }
-                        let (wb, moved) = match staged {
-                            Some(s) => (Some(s.workbench), s.moved),
-                            None => (None, None),
-                        };
-                        Ok((output, wb, moved))
-                    }
-                    Err(err) => {
-                        if let (Some(idx), Some(tag_db), Some(s)) =
-                            (index.as_deref(), tags.as_deref(), &staged)
-                        {
-                            if let Some(sent) = &s.moved {
-                                let _ = crate::workbench::undo_send_to_work(
-                                    idx, tag_db, &scope, sent,
-                                );
-                            }
-                        }
-                        Err(err)
-                    }
+            let staged = match workbench::stage_for_edit(
+                &index,
+                &tags,
+                &scope,
+                &source_path,
+                &preset.output_subfolder,
+            ) {
+                Ok(staged) => staged,
+                Err(error) => {
+                    let _ = tx.send_blocking(Step::Failed(ComfyError::Io(error), None));
+                    return;
                 }
-            })();
-            let _ = tx.send_blocking(outcome);
+            };
+            let _ = tx.send_blocking(Step::Staged(Box::new(staged.clone())));
+
+            let (mask_luma, expected_stamp) = if let Some(pm) = pending_mask {
+                let bytes = crate::ui::mask_mode::rasterize_mask(&pm.ops, pm.dims.0, pm.dims.1);
+                (Some((bytes, pm.dims.0, pm.dims.1)), Some(pm.source_stamp))
+            } else {
+                (None, None)
+            };
+            let mask_ref = mask_luma
+                .as_ref()
+                .map(|(bytes, w, h)| (bytes.as_slice(), *w, *h));
+            let guard = RunGuard {
+                disabled_folders: disabled,
+                expected_stamp,
+            };
+            let run_result = comfy::run_preset_guarded(
+                &server_url,
+                &preset,
+                &staged.staged_source,
+                mask_ref,
+                &staged.workbench.folder.path,
+                &guard,
+                &cancel,
+                |ev| {
+                    let msg = match ev {
+                        ProgressEvent::Uploading => {
+                            format!("ComfyUI · {label_worker} · Uploading…")
+                        }
+                        ProgressEvent::Queued { .. } => {
+                            format!("ComfyUI · {label_worker} · Queued…")
+                        }
+                        ProgressEvent::Executing { .. } => {
+                            format!("ComfyUI · {label_worker} · Running…")
+                        }
+                        ProgressEvent::Step { value, max, .. } => {
+                            let pct = ((u64::from(value) * 100) / u64::from(max.max(1))).min(100);
+                            format!("ComfyUI · {label_worker} · {value}/{max} ({pct}%)")
+                        }
+                        ProgressEvent::Downloading => {
+                            format!("ComfyUI · {label_worker} · Downloading…")
+                        }
+                        ProgressEvent::Stitching => {
+                            format!("ComfyUI · {label_worker} · Stitching 4K…")
+                        }
+                        ProgressEvent::Finished { .. } => {
+                            format!("ComfyUI · {label_worker} · Done")
+                        }
+                    };
+                    if let Ok(mut g) = status_worker.lock() {
+                        *g = msg;
+                    }
+                },
+            );
+            let last = match run_result {
+                Ok(output) => {
+                    let _ = index.record_edit_lineage(
+                        &output,
+                        &staged.staged_source,
+                        None,
+                        staged.workbench.id,
+                        &preset.label,
+                    );
+                    Step::Finished(output)
+                }
+                Err(error) => {
+                    let back = staged
+                        .moved
+                        .as_ref()
+                        .map(|sent| workbench::undo_send_to_work(&index, &tags, &scope, sent));
+                    Step::Failed(error, back)
+                }
+            };
+            let _ = tx.send_blocking(last);
         });
 
         let weak = self.downgrade();
         glib::MainContext::default().spawn_local(async move {
-            let outcome = rx.recv().await;
+            let mut staged = None;
+            let last = loop {
+                match rx.recv().await {
+                    Ok(Step::Staged(edit)) => {
+                        let Some(win) = weak.upgrade() else { return };
+                        if let Some(sent) = &edit.moved {
+                            win.begin_bench_edit(&from, &edit.workbench, sent);
+                        }
+                        staged = Some(*edit);
+                    }
+                    last => break last,
+                }
+            };
             drop(progress_guard);
             let Some(win) = weak.upgrade() else { return };
-            match outcome {
-                Ok(Ok((output, resolved_wb, moved))) => {
-                    if moved.is_some() {
-                        win.drop_paths_from_view(std::slice::from_ref(&original_source));
-                    }
-                    if let Some(wb) = resolved_wb {
-                        if !win.table_active() {
-                            win.open_edit_bench_selecting(wb, output.clone());
-                        } else {
-                            win.refresh_workbenches();
-                        }
-                    } else {
-                        win.refresh_workbenches();
-                    }
-                    let name = output
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("output.png");
+            match (last, staged) {
+                (Ok(Step::Finished(output)), Some(staged)) => {
                     let receipt = Receipt::new(&format!(
-                        "Saved {name} in Edit Bench ({subfolder}/)"
+                        "Saved {} on the {}",
+                        output.file_name().unwrap_or_default().to_string_lossy(),
+                        win.bench_label(&staged.workbench)
                     ));
-                    receipt.set_timeout(12);
-                    let weak_undo = win.downgrade();
-                    let created = vec![output];
-                    let moved_cell = std::cell::RefCell::new(moved.into_iter().collect::<Vec<_>>());
-                    receipt.add_action("Undo", Some(ReceiptKey::Undo), move || {
-                        if let Some(w) = weak_undo.upgrade() {
-                            w.undo_bench_edit(created.clone(), moved_cell.take());
+                    let edit = BenchEdit {
+                        from,
+                        bench: staged.workbench,
+                        created: vec![output],
+                        // Its cards and rows have followed it already; Undo
+                        // still takes it home.
+                        moved: staged.moved.into_iter().collect(),
+                        follow: Some(staged.staged_source),
+                    };
+                    win.finish_bench_edit(edit, receipt);
+                }
+                (Ok(Step::Failed(error, back)), staged) => {
+                    let mut message = match error {
+                        ComfyError::Cancelled => format!("ComfyUI · {label} cancelled"),
+                        error => error.to_string(),
+                    };
+                    let moved = staged.and_then(|staged| staged.moved);
+                    if let (Some(back), Some(sent)) = (back, &moved) {
+                        match back {
+                            Ok(()) => {
+                                message.push_str(". The original is back in its folder");
+                                win.abandon_bench_edit(&from, sent);
+                            }
+                            Err(stuck) => message.push_str(&format!(
+                                ". The original stays on the Edit Bench: {stuck}"
+                            )),
                         }
-                    });
-                    if let Some(line) = win.imp().receipt_line.borrow().as_ref() {
-                        line.add_receipt(receipt);
                     }
-                }
-                Ok(Err(ComfyError::Cancelled)) => {
-                    win.show_comfy_notice(&format!("ComfyUI · {label} cancelled"));
-                }
-                Ok(Err(err)) => {
-                    let receipt = Receipt::new(&err.to_string());
+                    let receipt = Receipt::new(&message);
                     receipt.set_timeout(10);
-                    if let Some(line) = win.imp().receipt_line.borrow().as_ref() {
-                        line.add_receipt(receipt);
-                    }
+                    win.add_receipt(receipt);
                 }
-                Err(_) => {
+                _ => {
+                    win.refresh_workbench_after_job();
                     win.show_comfy_notice(&format!("ComfyUI · {label} worker ended unexpectedly"));
                 }
             }
         });
-    }
-
-    fn resolve_comfy_workbench_dir(
-        &self,
-        source_path: &Path,
-        work_root: &Path,
-    ) -> (PathBuf, Option<i64>, bool) {
-        if let WorkPathKind::InWorkbench(id) = self.work_path_kind(source_path) {
-            if let Some(dir) = self.workbench_folder_for_id(id) {
-                return (dir, Some(id), false);
-            }
-        }
-        let id = self.edit_bench_workbench().map(|wb| wb.id);
-        (work_root.to_path_buf(), id, true)
     }
 
     fn show_comfy_notice(&self, message: &str) {

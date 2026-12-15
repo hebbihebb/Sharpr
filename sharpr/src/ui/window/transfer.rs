@@ -242,7 +242,9 @@ impl SharprWindow {
         }
         let scope = self.transfer_scope();
         if cut && paths.iter().any(|p| p.starts_with(&scope.work)) {
-            self.add_receipt(Receipt::new("Use Send Home for Workbench images"));
+            self.add_receipt(Receipt::new(
+                "Use Copy Winner Home for images on the Edit Bench",
+            ));
             return true;
         }
         let serial = self.imp().transfers.advance();
@@ -400,28 +402,13 @@ impl SharprWindow {
                                 .ok_or("Choose Edit Bench or a Workbench")?,
                             Target::Bucket(_) => unreachable!(),
                         };
-                        if paths.iter().any(|p| p.starts_with(&scope.work)) {
-                            return Err("Choose ordinary library images to send to Edit Bench".into());
-                        }
+                        let named = (id != 0 && !win.is_edit_bench_id(id))
+                            .then(|| win.known_workbench(id).ok_or("That Workbench is gone"))
+                            .transpose()?;
                         if cut {
                             win.cancel_cut();
                         }
-                        if id == 0 || win.is_edit_bench_id(id) {
-                            let wb_scope = win.workbench_scope();
-                            if wb_scope.validate().is_ok() {
-                                win.send_to_work(
-                                    paths,
-                                    wb_scope,
-                                    crate::workbench::Destination::EditBench,
-                                );
-                            } else {
-                                win.request_send_paths(paths);
-                            }
-                        } else if win.workbench_folder_for_id(id).is_some() {
-                            win.request_send_to_bench(paths, Some(id));
-                        } else {
-                            return Err("Choose ordinary library images to send to Edit Bench".into());
-                        }
+                        win.send_to_bench(paths, named);
                     }
                 }
                 Ok(())

@@ -10,15 +10,13 @@
 //! passes have not read yet is found after the next one.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use super::fs::{Directory, Mounts, CROSS_DRIVE};
 use super::send_home::free_name_in;
 use super::{
-    ensure_child, folder_name, suggested_name, text, verified_workbench, MovedFile, PendingMove,
-    Scope, SentHome, Workbench,
+    ensure_child, text, verified_workbench, MovedFile, PendingMove, Scope, SentHome, Workbench,
 };
 use crate::copies::{self, Readers};
 use crate::library_index::{LibraryIndex, SendHomeCommit, WorkbenchRecords};
@@ -44,7 +42,7 @@ pub struct Finding {
     pub winner_fingerprint: String,
     pub original_fingerprint: String,
     /// The Workbenches it may have come from: one is used, several are
-    /// offered, none means a new one.
+    /// offered, none means the Edit Bench.
     pub workbenches: Vec<Workbench>,
     /// Work still holds an identical copy of the edit, at this path.
     pub copy_in_work: Option<PathBuf>,
@@ -106,7 +104,12 @@ pub fn detect(
             .iter()
             .map(|origin| origin.original_fingerprint.clone())
             .collect(),
-        names: records.workbenches.iter().map(folder_stem).collect(),
+        names: records
+            .workbenches
+            .iter()
+            .filter(|workbench| workbench.folder.path != scope.root)
+            .map(folder_stem)
+            .collect(),
         ..Evidence::default()
     };
     let mut outside: HashMap<PathBuf, Vec<(PathBuf, Known)>> = HashMap::new();
@@ -116,10 +119,11 @@ pub fn detect(
             continue;
         }
         if let Ok(relative) = path.strip_prefix(&scope.root) {
+            // `originals/` on the Edit Bench, or in a named Workbench.
             let in_originals = relative
                 .components()
-                .nth(1)
-                .is_some_and(|part| part.as_os_str() == "originals");
+                .take(2)
+                .any(|part| part.as_os_str() == "originals");
             if in_originals {
                 evidence.work_originals.entry(hash).or_default().push(path);
             } else {
@@ -370,7 +374,9 @@ fn candidates(
         records
             .workbenches
             .iter()
-            .find(|workbench| path.starts_with(&workbench.folder.path))
+            .filter(|workbench| path.starts_with(&workbench.folder.path))
+            // A named Workbench is inside the Edit Bench's folder.
+            .max_by_key(|workbench| workbench.folder.path.as_os_str().len())
             .map(|workbench| workbench.id)
     };
     let mut ids: BTreeSet<i64> = evidence
@@ -418,8 +424,7 @@ fn candidates(
 #[derive(Clone, Debug)]
 pub enum LinkTarget {
     Existing(Workbench),
-    /// A new one, named after the original.
-    New,
+    EditBench,
 }
 
 #[derive(Clone, Debug)]
@@ -455,28 +460,25 @@ pub fn link_original(
         unchanged(&source, original, &finding.original_fingerprint)?;
     let source_folder = source.folder().map_err(text)?;
 
-    let (root, workbench_dir, made_workbench) = match target {
+    let (root, workbench_dir) = match target {
         LinkTarget::Existing(workbench) => {
             let dir = verified_workbench(scope, workbench, &mounts)?;
             let root = scope
                 .work_root(&mounts, false)?
                 .ok_or("Work folder is unavailable")?;
-            (root, dir, false)
+            (root, dir)
         }
-        LinkTarget::New => {
+        LinkTarget::EditBench => {
             let root = scope
                 .work_root(&mounts, true)?
                 .ok_or("Work folder is unavailable")?;
-            let dir = new_folder(scope, &root, &suggested_name(original))?;
-            (root, dir, true)
+            let dir = root.below(Path::new("")).map_err(text)?;
+            (root, dir)
         }
     };
     let cleanup = |originals: Option<&Directory>| {
         if let Some(originals) = originals {
             workbench_dir.remove_empty(originals);
-        }
-        if made_workbench {
-            root.remove_empty(&workbench_dir);
         }
     };
     let drive = workbench_dir.folder().map_err(text)?.dev;
@@ -578,7 +580,6 @@ pub fn link_original(
             db_outcome,
             made_originals,
             made_retired_winners: false,
-            made_workbench,
             copied_only: false,
         })
     })();
@@ -605,25 +606,4 @@ fn unchanged(
         return Err(changed());
     }
     Ok((name, meta))
-}
-
-fn new_folder(scope: &Scope, root: &Directory, name: &str) -> Result<Directory, String> {
-    let name = folder_name(name)?;
-    for copy in 1..=10_000 {
-        let candidate = if copy == 1 {
-            name.to_string()
-        } else {
-            format!("{name} ({copy})")
-        };
-        scope.library_root(&root.path.join(&candidate))?;
-        match root.mkdir(Path::new(&candidate)) {
-            Ok(()) => {
-                root.sync().map_err(text)?;
-                return root.child(Path::new(&candidate)).map_err(text);
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.to_string()),
-        }
-    }
-    Err("No unused Workbench name is available".into())
 }

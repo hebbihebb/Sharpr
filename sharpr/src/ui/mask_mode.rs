@@ -116,14 +116,7 @@ impl MaskSession {
 }
 
 /// Starts Mask Mode for `source` and dispatches `preset` once the user confirms.
-pub fn start(
-    window: &SharprWindow,
-    preset: Preset,
-    source: PathBuf,
-    workbench_dir: PathBuf,
-    workbench_id: Option<i64>,
-    outside_workbench: bool,
-) {
+pub fn start(window: &SharprWindow, preset: Preset, source: PathBuf) {
     if !window.allow_file_paths([source.as_path()]) {
         return;
     }
@@ -196,17 +189,7 @@ pub fn start(
                 } else {
                     return;
                 };
-                open(
-                    &win,
-                    preset,
-                    source,
-                    stamp,
-                    workbench_dir,
-                    workbench_id,
-                    outside_workbench,
-                    dims,
-                    paintable,
-                );
+                open(&win, preset, source, stamp, dims, paintable);
             }
             Err(err) => {
                 let receipt = crate::ui::receipt::Receipt::new(&format!(
@@ -226,9 +209,6 @@ fn open(
     preset: Preset,
     source: PathBuf,
     source_stamp: (u64, i64),
-    workbench_dir: PathBuf,
-    workbench_id: Option<i64>,
-    outside_workbench: bool,
     dims: (u32, u32),
     paintable: gdk4::Paintable,
 ) {
@@ -628,7 +608,6 @@ fn open(
         let close = close.clone();
         let preset = preset.clone();
         let source = source.clone();
-        let workbench_dir = workbench_dir.clone();
         Rc::new(move || {
             let ops = state.ops.borrow().clone();
             if ops.is_empty() {
@@ -645,9 +624,6 @@ fn open(
                         dims,
                         source_stamp,
                     }),
-                    workbench_dir.clone(),
-                    workbench_id,
-                    outside_workbench,
                 );
             }
         })

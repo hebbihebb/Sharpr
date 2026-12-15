@@ -157,6 +157,7 @@ impl SharprWindow {
         ) else {
             return;
         };
+        self.forget_bench_paths(removed);
         let state = self.imp().state.clone();
         // Release focus from any filmstrip row about to be removed so GTK
         // never walks focus into the sidebar folder list when the row unmaps.
@@ -457,7 +458,11 @@ impl SharprWindow {
 
     /// "Moved … to the trash" with Undo, which restores `trashed` (and
     /// their Table cards); with nothing trashed, just the message.
-    fn trash_receipt(&self, message: &str, trashed: Vec<PathBuf>) -> crate::ui::receipt::Receipt {
+    pub(super) fn trash_receipt(
+        &self,
+        message: &str,
+        trashed: Vec<PathBuf>,
+    ) -> crate::ui::receipt::Receipt {
         let receipt = crate::ui::receipt::Receipt::new(message);
         if !trashed.is_empty() {
             receipt.set_timeout(10);
@@ -640,9 +645,12 @@ impl SharprWindow {
                 scope,
                 destination,
             },
-            "Sending to Work…".into(),
+            "Sending to the Edit Bench…".into(),
             move |win, mut report| {
                 let moved: Vec<_> = report.done.iter().map(|(path, _)| path.clone()).collect();
+                for sent in &report.sent {
+                    win.table_file_renamed(&sent.original, &sent.placed);
+                }
                 win.drop_paths_from_view(&moved);
                 win.refresh_workbench_after_job();
                 // One Workbench: the receipt names it and can open it.
@@ -651,17 +659,10 @@ impl SharprWindow {
                     .first()
                     .map(|sent| sent.workbench.clone())
                     .filter(|first| report.sent.iter().all(|sent| sent.workbench.id == first.id));
-                let work_root = win.imp().state.borrow().work_root.clone();
-                let place = bench
-                    .as_ref()
-                    .map(|bench| {
-                        if bench.folder.path == work_root {
-                            "Edit Bench".to_string()
-                        } else {
-                            format!("Work/{}", file_name(&bench.folder.path))
-                        }
-                    })
-                    .unwrap_or_else(|| "Edit Bench".into());
+                let place = bench.as_ref().map_or_else(
+                    || crate::workbench::EDIT_BENCH.to_string(),
+                    |bench| win.bench_label(bench),
+                );
                 let message = if report.failed.is_empty() && !report.cancelled {
                     format!("Sent {} to {place}", files_text(report.done.len()))
                 } else {
@@ -700,6 +701,15 @@ impl SharprWindow {
     }
 
     pub(super) fn undo_send_to_work(&self, sent: Vec<crate::workbench::Sent>) {
+        self.undo_send_to_work_then(sent, |_| {});
+    }
+
+    /// Takes `sent` home again, then runs `after` if any of it got there.
+    pub(super) fn undo_send_to_work_then(
+        &self,
+        sent: Vec<crate::workbench::Sent>,
+        after: impl FnOnce(&SharprWindow) + 'static,
+    ) {
         if sent.is_empty() {
             return;
         }
@@ -707,19 +717,33 @@ impl SharprWindow {
         let total = sent.len();
         self.queue_file_job(
             Job::UndoSendToWork { scope, sent },
-            "Undoing Send to Work…".into(),
+            "Returning to the source folder…".into(),
             move |win, report| {
                 let removed = report
                     .done
                     .iter()
                     .map(|(old, _)| old.clone())
                     .collect::<Vec<_>>();
+                // A board of a folder or bucket gets its cards back; one of
+                // the bench loses them.
+                if matches!(win.table_browse_scope(), Some(ViewScope::Workbench(_))) {
+                    win.table_file_presence(&removed, false);
+                } else {
+                    for (placed, original) in &report.done {
+                        if let Some(original) = original {
+                            win.table_file_renamed(placed, original);
+                        }
+                    }
+                }
                 win.drop_paths_from_view(&removed);
                 win.show_new_files(new_paths(&report), |_| {});
                 win.refresh_workbench_after_job();
                 win.add_receipt(crate::ui::receipt::Receipt::new(&summary(
-                    "Restored", &report, total,
+                    "Returned", &report, total,
                 )));
+                if !report.done.is_empty() {
+                    after(win);
+                }
             },
         );
     }
@@ -790,7 +814,8 @@ impl SharprWindow {
             },
             title,
             move |win, report| {
-                let removed: Vec<PathBuf> = report.done.iter().map(|(old, _)| old.clone()).collect();
+                let removed: Vec<PathBuf> =
+                    report.done.iter().map(|(old, _)| old.clone()).collect();
                 let trashed_drafts: Vec<PathBuf> = report
                     .done
                     .iter()
@@ -951,6 +976,7 @@ impl SharprWindow {
                         file_name(path)
                     )));
                     win.destination_changed();
+                    win.refresh_open_workbench();
                 }
             },
         );
@@ -1062,9 +1088,8 @@ impl SharprWindow {
         });
     }
 
-    /// Duplicate (D65): when the Edit Bench is available, auto-stages the
-    /// original into `originals/`, copies into `duplicated/`, records lineage,
-    /// switches into Edit Bench, and offers Undo (`Ctrl+Z`).
+    /// Duplicate (D65): the copy goes to the Edit Bench's `duplicated/` and
+    /// the original beside it; with no usable Edit Bench, next to the original.
     pub(super) fn duplicate_file(&self, path: PathBuf) {
         if self.without_pending(vec![path.clone()]).is_empty() {
             return;
@@ -1076,58 +1101,35 @@ impl SharprWindow {
         };
         let title = format!("Duplicating “{}”…", file_name(&path));
         if can_bench {
-            let wb_fallback = self.edit_bench_workbench();
+            let from = self.browse_scope();
             self.queue_file_job(
-                Job::DuplicateToEditBench {
-                    path: path.clone(),
-                    scope,
-                },
+                Job::DuplicateToEditBench { path, scope },
                 title,
-                move |win, mut report| {
-                    match (report.done.first().cloned(), report.failed.first()) {
-                        (Some((source, Some(dest))), _) => {
-                            let moved = std::mem::take(&mut report.sent);
-                            let bench = moved
-                                .first()
-                                .map(|s| s.workbench.clone())
-                                .or_else(|| win.edit_bench_workbench())
-                                .or(wb_fallback);
-                            if !moved.is_empty() {
-                                win.drop_paths_from_view(std::slice::from_ref(&source));
-                            }
-                            if let Some(wb) = bench {
-                                win.open_edit_bench_selecting(wb, dest.clone());
-                            } else {
-                                win.show_new_files(vec![dest.clone()], |_| {});
-                            }
-                            let receipt = crate::ui::receipt::Receipt::new(&format!(
-                                "Duplicated “{}” in Edit Bench (duplicated/)",
-                                file_name(&dest)
-                            ));
-                            receipt.set_timeout(12);
-                            let weak = win.downgrade();
-                            let created = vec![dest];
-                            let moved_cell = RefCell::new(moved);
-                            receipt.add_action(
-                                "Undo",
-                                Some(crate::ui::receipt::ReceiptKey::Undo),
-                                move || {
-                                    if let Some(win) = weak.upgrade() {
-                                        win.undo_bench_edit(created.clone(), moved_cell.take());
-                                    }
-                                },
-                            );
-                            win.add_receipt(receipt);
-                        }
-                        (_, Some((_, error))) => {
-                            win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
-                                "Duplicate failed: {error}"
-                            )));
-                        }
-                        _ => {
-                            win.add_receipt(crate::ui::receipt::Receipt::new("Duplicate stopped"));
-                        }
-                    }
+                move |win, report| {
+                    let created = new_paths(&report);
+                    let (Some(bench), Some(copy)) = (report.bench, created.first()) else {
+                        win.add_receipt(crate::ui::receipt::Receipt::new(&match report
+                            .failed
+                            .first()
+                        {
+                            Some((_, error)) => format!("Duplicate failed: {error}"),
+                            None => "Duplicate stopped".to_string(),
+                        }));
+                        return;
+                    };
+                    let receipt = crate::ui::receipt::Receipt::new(&format!(
+                        "Duplicated as “{}” on the {}",
+                        file_name(copy),
+                        win.bench_label(&bench)
+                    ));
+                    let edit = super::bench_edit::BenchEdit {
+                        from,
+                        bench,
+                        created,
+                        moved: report.sent,
+                        follow: None,
+                    };
+                    win.finish_bench_edit(edit, receipt);
                 },
             );
             return;

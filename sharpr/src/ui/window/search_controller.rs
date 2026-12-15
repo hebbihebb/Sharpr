@@ -536,7 +536,7 @@ impl SharprWindow {
                 .map(|bucket| bucket.name.clone()),
             ViewScope::Workbench(_) => self
                 .selected_workbench()
-                .map(|bench| workbench_sidebar::workbench_name(&bench).to_string()),
+                .map(|bench| self.bench_label(&bench)),
             _ => None,
         }
     }
@@ -617,7 +617,7 @@ impl SharprWindow {
                 }
             }
             ViewScope::Workbench(id) => {
-                let name = name.unwrap_or_else(|| "This Workbench".into());
+                let name = name.unwrap_or_else(|| "This bench".into());
                 let failed = imp
                     .workbenches
                     .open_error
@@ -632,6 +632,13 @@ impl SharprWindow {
                     }
                 } else if imp.workbenches.open_pending.get() {
                     EmptyState::Loading(format!("Opening {name}…"))
+                } else if name == crate::workbench::EDIT_BENCH {
+                    EmptyState::Empty {
+                        title:
+                            "The Edit Bench is empty · crop, export or upscale an image to start"
+                                .into(),
+                        detail: None,
+                    }
                 } else {
                     EmptyState::Empty {
                         title: format!(
