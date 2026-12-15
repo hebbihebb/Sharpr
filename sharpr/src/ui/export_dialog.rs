@@ -61,6 +61,30 @@ pub fn present(window: &SharprWindow, sources: Vec<PathBuf>) {
     let folder = Rc::new(RefCell::new(remembered_folder(window, saved.dir.clone())));
 
     let count = sources.len();
+    // Where the copies go on the Edit Bench (D66).
+    let outside = sources
+        .iter()
+        .filter(|path| window.can_send_to_bench(path))
+        .count();
+    let bench_note = match (outside, count - outside) {
+        (0, _) => "Copies go into each image's own workspace, in this subfolder.".to_string(),
+        (1, 0) => "The image moves into a new workspace on the Edit Bench, its copy beside it. \
+                   Undo takes everything back."
+            .to_string(),
+        (_, 0) => "The images move together into one new workspace on the Edit Bench, with \
+                   their copies. Undo takes everything back."
+            .to_string(),
+        (moving, staying) => format!(
+            "{} go into their own workspace; {} into one new workspace with their copies. \
+             Undo takes everything back.",
+            crate::ui::copies_dialog::images_text(staying),
+            if moving == 1 {
+                "the other moves".to_string()
+            } else {
+                format!("the other {moving} move")
+            }
+        ),
+    };
     let title = if count == 1 {
         "Export Image".to_string()
     } else {
@@ -243,10 +267,7 @@ pub fn present(window: &SharprWindow, sources: Vec<PathBuf>) {
                 if let Err(err) = validation {
                     subfolder_error.set_text(&err);
                 }
-                note.set_text(
-                    "Copies go to this subfolder and the originals move beside them. \
-                     Undo takes everything back.",
-                );
+                note.set_text(&bench_note);
                 export.set_label("Export to Edit Bench");
                 export.set_sensitive(valid);
             } else {

@@ -13,8 +13,8 @@
     </key>
     <key name="workbench-root" type="s">
       <default>''</default>
-      <summary>Work folder</summary>
-      <description>Override for the folder holding Workbenches. Empty uses Pictures/Work.</description>
+      <summary>Edit Bench folder</summary>
+      <description>Override for the folder holding the Edit Bench's workspaces. Empty uses Pictures/Sharpr Edits (D66); a Pictures/Work folder from before stays readable.</description>
     </key>
     <key name="edit-buckets" type="b">
       <default>true</default>

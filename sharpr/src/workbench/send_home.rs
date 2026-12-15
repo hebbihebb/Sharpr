@@ -263,6 +263,7 @@ pub fn plan_send_home(
     scope: &Scope,
     winner: &Path,
 ) -> Result<SendHomePlan, String> {
+    let scope = &scope.at(winner);
     scope.library_root(winner)?;
     if !winner.starts_with(&scope.root) {
         return Err("This image is not on the Edit Bench".into());
@@ -472,7 +473,7 @@ pub(super) fn send_home_with(
     request: &SendHomeRequest,
     after_moves: impl FnOnce() -> Result<(), String>,
 ) -> Result<SentHome, String> {
-    let scope = &request.scope;
+    let scope = &request.scope.at(&request.workbench.folder.path);
     let filename = validate_send_home_filename(&request.filename)?;
     scope.library_root(&request.winner)?;
     scope.library_root(&request.destination_folder)?;
@@ -499,10 +500,21 @@ pub(super) fn send_home_with(
     let dest_dir = scope.directory(&request.destination_folder, &mounts)?;
     let dest_name = Path::new(filename);
     if request.use_original_name {
+        // The original is still in that folder (it moves to the workspace),
+        // or Edit already put it in the workspace and its name is free (D66).
+        let in_folder =
+            |original: &&Path| original.parent() == Some(request.destination_folder.as_path());
         let original = request
             .retire_original
             .as_deref()
-            .filter(|original| original.parent() == Some(request.destination_folder.as_path()))
+            .filter(in_folder)
+            .or_else(|| {
+                request
+                    .original_in_work
+                    .as_ref()
+                    .and(request.original_path.as_deref())
+                    .filter(in_folder)
+            })
             .ok_or("The original must still be in the destination folder")?;
         if original_filename(original, &request.winner).as_deref() != Some(filename) {
             return Err(
@@ -606,7 +618,9 @@ pub(super) fn send_home_with(
         None
     };
 
+    // With the original already in the workspace there is nothing to archive.
     if request.use_original_name
+        && request.retire_original.is_some()
         && (request.original_stamp.is_none()
             || retire_orig_plan.as_ref().map(|(_, _, stamp, _)| *stamp) != request.original_stamp)
     {
@@ -892,7 +906,7 @@ pub fn copy_winner_home(
     tags: &TagDatabase,
     request: &SendHomeRequest,
 ) -> Result<SentHome, String> {
-    let scope = &request.scope;
+    let scope = &request.scope.at(&request.workbench.folder.path);
     let filename = validate_send_home_filename(&request.filename)?;
     scope.library_root(&request.winner)?;
     scope.library_root(&request.destination_folder)?;
@@ -1005,6 +1019,7 @@ pub fn undo_send_home(
     scope: &Scope,
     sent: &SentHome,
 ) -> Result<(), String> {
+    let scope = &scope.at(&sent.workbench.folder.path);
     let mounts = Mounts::read().map_err(text)?;
     let wb_dir = verified_workbench(scope, &sent.workbench, &mounts)?;
 
@@ -1170,6 +1185,13 @@ pub fn undo_send_home(
         if let Ok(dir) = wb_dir.child(Path::new(RETIRED_WINNERS_DIR)) {
             wb_dir.remove_empty(&dir);
         }
+    }
+    // A workspace made for this link is removed once nothing is left in it
+    // (D66); a user's own empty subfolders elsewhere are left alone.
+    let emptied = std::fs::read_dir(&sent.workbench.folder.path)
+        .is_ok_and(|mut entries| entries.next().is_none());
+    if sent.made_originals && emptied {
+        super::prune_workspace(scope, &sent.workbench);
     }
     Ok(())
 }

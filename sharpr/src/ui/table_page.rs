@@ -614,32 +614,49 @@ impl TablePage {
                     );
                 }
                 menu.append_section(None, &look);
-                // What makes a new version, together as in Browse.
-                if count == 1 {
+                // What makes a new version: the same entries as Browse (D66).
+                if let Some(win) = canvas.root().and_downcast::<super::window::SharprWindow>() {
+                    use crate::ui::image_menu::{accel, edit_entries, label, EditEntry};
+                    let in_workspace = paths.iter().all(|path| !win.can_send_to_bench(path));
+                    let can_edit = paths.iter().any(|path| win.can_send_to_bench(path));
+                    let presets = if count == 1 && in_workspace {
+                        win.comfy_menu_presets()
+                    } else {
+                        Vec::new()
+                    };
+                    let entries = edit_entries(count, in_workspace, can_edit, &presets);
                     let edit = gio::Menu::new();
-                    append(&edit, "Crop Copy…", "win.table-crop", "<Control><Shift>g");
-                    if let Some(win) = canvas.root().and_downcast::<super::window::SharprWindow>() {
-                        let comfy_presets = win.comfy_menu_presets();
-                        if !comfy_presets.is_empty() {
-                            let comfy_menu = gio::Menu::new();
-                            for (preset_id, label, requires_mask) in &comfy_presets {
-                                let text = if *requires_mask {
-                                    format!("{label}…")
-                                } else {
-                                    label.clone()
-                                };
-                                let target = format!("{preset_id}\n{}", paths[0].to_string_lossy());
+                    let comfy = gio::Menu::new();
+                    let flat = presets.len() <= crate::ui::image_menu::FLAT_PRESETS;
+                    for entry in &entries {
+                        let text = label(entry, count);
+                        let accel = accel(entry).unwrap_or_default();
+                        match entry {
+                            EditEntry::Edit => append(&edit, &text, "win.table-edit", accel),
+                            EditEntry::Crop => append(&edit, &text, "win.table-crop", accel),
+                            EditEntry::Duplicate => {
+                                append(&edit, &text, "win.table-duplicate", accel)
+                            }
+                            EditEntry::Export => append(&edit, &text, "win.table-export", accel),
+                            EditEntry::Preset { id, .. } => {
+                                let target = format!("{id}\n{}", paths[0].to_string_lossy());
                                 let item = gio::MenuItem::new(Some(&text), None);
                                 item.set_action_and_target_value(
                                     Some("win.table-run-comfy-preset"),
                                     Some(&target.to_variant()),
                                 );
-                                comfy_menu.append_item(&item);
+                                if flat {
+                                    edit.append_item(&item);
+                                } else {
+                                    comfy.append_item(&item);
+                                }
                             }
-                            edit.append_submenu(Some("ComfyUI Preset"), &comfy_menu);
                         }
                     }
                     menu.append_section(None, &edit);
+                    if comfy.n_items() > 0 {
+                        menu.append_section(Some("ComfyUI"), &comfy);
+                    }
                 }
 
                 if count > 0 && bucket_ready(canvas) {
@@ -653,18 +670,57 @@ impl TablePage {
                     menu.append_section(None, &keep);
                 }
                 if count == 1 {
-                    let file = gio::Menu::new();
+                    let work = gio::Menu::new();
                     if let Some(win) = canvas.root().and_downcast::<super::window::SharprWindow>() {
                         if win.table_can_send_home(&paths) {
                             append(
-                                &file,
+                                &work,
                                 win.home_label(&paths[0]),
                                 "win.send-home",
                                 "<Control><Shift>p",
                             );
                         }
+                        if win.can_return_bench_original(&paths[0]) {
+                            append(
+                                &work,
+                                "Return Original & Discard Drafts",
+                                "win.table-return-original",
+                                "",
+                            );
+                        }
                     }
-                    append(&file, "Rename…", "win.table-rename", "F2");
+                    if work.n_items() > 0 {
+                        menu.append_section(None, &work);
+                    }
+                }
+                if count > 0 {
+                    let file = gio::Menu::new();
+                    if count == 1 {
+                        append(&file, "Rename…", "win.table-rename", "F2");
+                        append(&file, "Show in File Manager", "win.table-reveal", "");
+                    }
+                    // Real file transfers stay together in one submenu.
+                    let transfers = gio::Menu::new();
+                    append(
+                        &transfers,
+                        "Copy Files",
+                        "win.table-copy-files",
+                        "<Control><Alt>c",
+                    );
+                    append(&transfers, "Cut Files", "win.table-cut-files", "<Control>x");
+                    append(
+                        &transfers,
+                        "Copy to Folder…",
+                        "win.table-copy-to-folder",
+                        "",
+                    );
+                    append(
+                        &transfers,
+                        "Move to Folder…",
+                        "win.table-move-to-folder",
+                        "",
+                    );
+                    file.append_submenu(Some("File Actions"), &transfers);
                     menu.append_section(None, &file);
                 }
                 if count > 0 {

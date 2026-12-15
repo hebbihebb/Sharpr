@@ -11,6 +11,7 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+pub use self::fs::CROSS_DRIVE;
 use self::fs::{Directory, Mounts};
 use crate::library_index::LibraryIndex;
 use crate::model::walk::{is_hidden, may_descend_into};
@@ -60,20 +61,29 @@ pub struct Listing {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Scope {
+    /// The Edit Bench's folder: one workspace per original inside it (D66).
     pub root: PathBuf,
+    /// The Work folder from before D66 (`settings.legacy_work_root`): what
+    /// is in it keeps working there, as the Edit Bench of D65 did.
+    pub legacy: Option<PathBuf>,
     pub library_roots: Vec<PathBuf>,
     pub disabled: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
 pub enum Destination {
-    /// Unified Edit Bench (`scope.root` itself, originals in `scope.root/originals/`).
-    EditBench,
-    /// A named Workbench from before D65.
-    Existing(Workbench),
-    /// Makes a named Workbench, as Sharpr did before D65.
+    /// The D65 Edit Bench itself (`scope.root`, originals in
+    /// `scope.root/originals/`). Only the Work folder from before D66 is
+    /// still used this way; new edits make workspaces.
     #[cfg(test)]
+    EditBench,
+    /// An existing workspace (a named Workbench).
+    Existing(Workbench),
+    /// A new workspace with this name (numbered if taken) for every image of
+    /// the batch: a batch export (D66).
     New(String),
+    /// A new workspace for each image, named after it (D66 Edit).
+    NewPerImage,
 }
 
 #[derive(Clone, Debug)]
@@ -116,6 +126,29 @@ fn validate_path(path: &Path) -> Result<(), String> {
 }
 
 impl Scope {
+    /// The scope that owns `path`: the old Work folder's when `path` is in
+    /// it (with its own D65 rules), else this one.
+    pub fn at(&self, path: &Path) -> Scope {
+        match &self.legacy {
+            Some(legacy) if legacy != &self.root && path.starts_with(legacy) => Scope {
+                root: legacy.clone(),
+                legacy: None,
+                library_roots: self.library_roots.clone(),
+                disabled: self.disabled.clone(),
+            },
+            _ => self.clone(),
+        }
+    }
+
+    /// The old Work folder's scope, when there is one.
+    pub fn legacy_scope(&self) -> Option<Scope> {
+        let legacy = self
+            .legacy
+            .as_ref()
+            .filter(|legacy| **legacy != self.root)?;
+        Some(self.at(legacy))
+    }
+
     fn library_root(&self, path: &Path) -> Result<&Path, String> {
         validate_path(path)?;
         if self
@@ -203,6 +236,110 @@ pub fn stage_name(name: &str) -> Result<&str, String> {
     Ok(name)
 }
 
+/// A workspace folder name from an image's file stem (D66): one visible
+/// name without slashes or control characters, at most 200 bytes. A stage
+/// name such as `cropped` is never used, so a workspace is never mistaken
+/// for one.
+pub fn workspace_name(stem: &str) -> String {
+    let cleaned: String = stem
+        .chars()
+        .map(|c| if c == '/' || c.is_control() { ' ' } else { c })
+        .collect();
+    let name = truncate(cleaned.trim().trim_start_matches('.').trim(), 200).trim();
+    if name.is_empty() {
+        "Image".into()
+    } else {
+        name.into()
+    }
+}
+
+fn is_stage_name(name: &str) -> bool {
+    STAGE_SUBFOLDERS
+        .iter()
+        .any(|stage| stage.eq_ignore_ascii_case(name))
+}
+
+/// Makes a new folder in `root` for a workspace called `base`: `base`,
+/// else `base 2`, `base 3`… Made exclusively; an existing folder is never
+/// reused.
+fn make_workspace_dir(scope: &Scope, root: &Directory, base: &str) -> Result<Directory, String> {
+    let base = workspace_name(base);
+    for counter in 1..10_000 {
+        let name = if counter == 1 {
+            base.clone()
+        } else {
+            format!("{base} {counter}")
+        };
+        if is_stage_name(&name) {
+            continue;
+        }
+        let path = root.path.join(&name);
+        scope.library_root(&path)?;
+        match root.mkdir(Path::new(&name)) {
+            Ok(()) => {
+                root.sync().map_err(text)?;
+                return root.child(Path::new(&name)).map_err(text);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!("Could not create {}: {error}", path.display()));
+            }
+        }
+    }
+    Err(format!("No free workspace name for “{base}”"))
+}
+
+/// Makes an empty workspace named after `base` in the bench folder and
+/// registers it: for an edit whose original stays where it is (another
+/// drive, D56).
+pub fn make_workspace(
+    index: &LibraryIndex,
+    scope: &Scope,
+    base: &str,
+) -> Result<Workbench, String> {
+    let mounts = Mounts::read().map_err(text)?;
+    let root = scope
+        .work_root(&mounts, true)?
+        .ok_or("The Edit Bench folder is unavailable")?;
+    root.verify(&mounts)?;
+    let dir = make_workspace_dir(scope, &root, base)?;
+    dir.verify(&mounts)?;
+    let folder = dir.folder().map_err(text)?;
+    index
+        .register_workbench(&scope.root, &folder)
+        .map_err(|error| {
+            root.remove_empty(&dir);
+            text(error)
+        })
+}
+
+/// After an Undo, a Return or a failed edit: removes the empty folders
+/// left in the workspace, then the workspace itself if nothing is left
+/// (D66). Only empty folders go; the Edit Bench folder and the Work folder
+/// from before keep theirs.
+pub fn prune_workspace(scope: &Scope, workbench: &Workbench) {
+    let scope = scope.at(&workbench.folder.path);
+    if workbench.folder.path == scope.root || workbench.folder.path.parent() != Some(&scope.root) {
+        return;
+    }
+    let Ok(mounts) = Mounts::read() else { return };
+    let Ok(dir) = verified_workbench(&scope, workbench, &mounts) else {
+        return;
+    };
+    if let Ok(entries) = std::fs::read_dir(dir.pinned()) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                if let Ok(child) = dir.child(Path::new(&entry.file_name())) {
+                    dir.remove_empty(&child);
+                }
+            }
+        }
+    }
+    if let Ok(Some(root)) = scope.work_root(&mounts, false) {
+        root.remove_empty(&dir);
+    }
+}
+
 fn truncate(text: &str, max: usize) -> &str {
     &text[..text.floor_char_boundary(max.min(text.len()))]
 }
@@ -219,13 +356,19 @@ fn ensure_child(parent: &Directory, name: &Path) -> io::Result<(Directory, bool)
     parent.child(name).map(|dir| (dir, created))
 }
 
-/// Whether `name` in the Work folder is a named Workbench from before D65,
-/// rather than one of the Edit Bench's own subfolders. Such a folder keeps its
-/// originals inside itself, or Sharpr holds origins, links or a Table layout
-/// for it.
+/// Whether `name` in the bench folder is a workspace (a named Workbench).
+/// In a folder with no D65 Edit Bench of its own (no `originals/` directly
+/// in it, as in `Sharpr Edits`, D66) every subfolder is one. In a Work
+/// folder from before, the D65 rule holds: a workspace keeps its originals
+/// inside itself, or Sharpr holds origins, links or a Table layout for it;
+/// every other folder there (`cropped/`, a user's `compressed/`) belongs to
+/// that Edit Bench.
 fn is_named_bench(index: &LibraryIndex, root: &Directory, name: &Path) -> Result<bool, String> {
     if name == Path::new("originals") {
         return Ok(false);
+    }
+    if root.child(Path::new("originals")).is_err() {
+        return Ok(true);
     }
     let keeps_originals = root
         .child(name)
@@ -244,6 +387,7 @@ pub fn owning_bench(
     scope: &Scope,
     path: &Path,
 ) -> Result<Option<Workbench>, String> {
+    let scope = &scope.at(path);
     let Ok(relative) = path.strip_prefix(&scope.root) else {
         return Ok(None);
     };
@@ -373,7 +517,8 @@ fn walk(
 ) {
     // Images directly in the Work folder are ordinary library images that
     // happen to be there, not something on the Edit Bench (D65).
-    let loose = (dir.path == scope.root).then_some(dir.path.as_path());
+    let loose = (dir.path == scope.root || scope.legacy.as_ref() == Some(&dir.path))
+        .then_some(dir.path.as_path());
     let mut pending = vec![dir.path.clone()];
     while let Some(path) = pending.pop() {
         let relative = path
@@ -424,6 +569,7 @@ fn verified_workbench(
     mounts: &Mounts,
 ) -> Result<Directory, String> {
     let path = &workbench.folder.path;
+    let scope = &scope.at(path);
     if path != &scope.root && path.parent() != Some(scope.root.as_path()) {
         return Err("The Workbench is outside the active Work folder".into());
     }
@@ -462,6 +608,19 @@ pub fn discover_edit_bench(
         .map_err(text)?;
     let images = images(scope, &workbench)?;
     Ok(Some((workbench, images)))
+}
+
+/// A workspace's own direct subfolders, ordered like the Edit Bench's (D66).
+pub fn bench_subfolders(scope: &Scope, workbench: &Workbench) -> Result<Vec<String>, String> {
+    let path = &workbench.folder.path;
+    if *path == scope.root {
+        return edit_bench_subfolders(scope);
+    }
+    edit_bench_subfolders(&Scope {
+        root: path.clone(),
+        legacy: None,
+        ..scope.at(path)
+    })
 }
 
 /// The Edit Bench's direct subfolders to show: stages in use first, then the user's own and
@@ -537,28 +696,33 @@ pub fn ensure_stage_dir(
     Ok(out_path)
 }
 
-/// Result of staging one image into the Edit Bench before running an edit or
-/// upscale (D65).
+/// Result of staging one image into a workspace before running an edit or
+/// upscale (D65, D66).
 #[derive(Clone, Debug)]
 pub struct StagedEdit {
     pub workbench: Workbench,
     /// Path to read as the edit input (`originals/<file>` if just moved, or
-    /// `source` unchanged if already inside the Edit Bench / Workbench).
+    /// `source` unchanged if already in a workspace or left in place).
     pub staged_source: PathBuf,
-    /// Target stage subfolder (`<workbench>/<stage>`).
+    /// Target stage subfolder (`<workspace>/<stage>`).
     pub stage_dir: PathBuf,
     /// Present only when the original was moved from Browse into `originals/`
     /// for this edit (used for automatic rollback on failure and `Ctrl+Z` Undo).
     pub moved: Option<Sent>,
+    /// The workspace was made for this edit. Undo removes any emptied
+    /// workspace by its folder, so only tests read this.
+    #[cfg(test)]
+    pub made_workspace: bool,
 }
 
-/// Stages `source` for an edit whose result goes to `<bench>/<stage>/`:
-/// - An image already on the Edit Bench, or in a named Workbench, stays put.
-/// - Any other image moves into `<scope.root>/originals/` under a free name,
-///   keeping its tags, buckets and origin.
+/// Stages `source` for an edit whose result goes to `<workspace>/<stage>/`:
+/// - An image already in a workspace (or on the Edit Bench of an old Work
+///   folder) stays put and the result goes beside it.
+/// - Any other image moves into `originals/` of a new workspace named after
+///   it (D66), keeping its tags, buckets and origin.
 /// - An image that cannot move (another drive, a network or nested mount, an
-///   unusual name) stays where it is and only the result goes to the Edit
-///   Bench, so no edit that worked before D65 is refused.
+///   unusual name) stays where it is and only the result goes to a new
+///   workspace, so no edit that worked before is refused (D56).
 pub fn stage_for_edit(
     index: &LibraryIndex,
     tags: &crate::tags::TagDatabase,
@@ -574,33 +738,29 @@ pub fn stage_for_edit(
             staged_source: source.to_path_buf(),
             stage_dir,
             moved: None,
+            #[cfg(test)]
+            made_workspace: false,
         });
     }
-    // A named Workbench's folder is not an Edit Bench stage.
-    let mounts = Mounts::read().map_err(text)?;
-    if let Some(root) = scope.work_root(&mounts, false)? {
-        if is_named_bench(index, &root, Path::new(stage))? {
-            return Err(format!(
-                "“{stage}” is a Workbench in Work; choose another folder name"
-            ));
-        }
-    }
-    let sent = SendBatch::new(index, tags, scope, Destination::EditBench)?.send_to_work(source);
-    let moved = match sent {
-        Ok(sent) => Some(sent),
+    let sent = SendBatch::new(index, tags, scope, Destination::NewPerImage)?.send_to_work(source);
+    let (workbench, moved) = match sent {
+        Ok(sent) => (sent.workbench.clone(), Some(sent)),
         // A refused move leaves the file in place; edit it there.
-        Err(_) if source.is_file() => None,
+        Err(_) if source.is_file() => {
+            let stem = source
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("Image");
+            (make_workspace(index, scope, stem)?, None)
+        }
         Err(error) => return Err(error),
     };
-    let workbench = match &moved {
-        Some(sent) => sent.workbench.clone(),
-        None => ensure_edit_bench(index, scope)?,
-    };
     let stage_dir = ensure_stage_dir(scope, &workbench, stage).map_err(|error| {
-        match moved
+        let stuck = moved
             .as_ref()
-            .map(|sent| undo_send_to_work(index, tags, scope, sent))
-        {
+            .map(|sent| undo_send_to_work(index, tags, scope, sent));
+        prune_workspace(scope, &workbench);
+        match stuck {
             Some(Err(stuck)) => format!(
                 "{error}. The original stays in {}: {stuck}",
                 moved
@@ -617,7 +777,88 @@ pub fn stage_for_edit(
             .map_or_else(|| source.to_path_buf(), |sent| sent.placed.clone()),
         stage_dir,
         moved,
+        #[cfg(test)]
+        made_workspace: true,
     })
+}
+
+/// Stages the images of one export (D66): each image already in a
+/// workspace exports into it; the others move together into one new
+/// workspace called `name` (numbered if taken), and one that cannot move
+/// stays where it is while its copy goes there too.
+pub struct BatchStager<'a> {
+    index: &'a LibraryIndex,
+    tags: &'a crate::tags::TagDatabase,
+    scope: &'a Scope,
+    name: String,
+    workspace: Option<Workbench>,
+}
+
+impl<'a> BatchStager<'a> {
+    pub fn new(
+        index: &'a LibraryIndex,
+        tags: &'a crate::tags::TagDatabase,
+        scope: &'a Scope,
+        name: String,
+    ) -> Self {
+        Self {
+            index,
+            tags,
+            scope,
+            name,
+            workspace: None,
+        }
+    }
+
+    /// The batch's own workspace, once one of its images needed it.
+    pub fn workspace(&self) -> Option<&Workbench> {
+        self.workspace.as_ref()
+    }
+
+    pub fn stage(&mut self, source: &Path, stage: &str) -> Result<StagedEdit, String> {
+        let stage = stage_name(stage)?;
+        if owning_bench(self.index, self.scope, source)?.is_some() {
+            return stage_for_edit(self.index, self.tags, self.scope, source, stage);
+        }
+        let destination = match &self.workspace {
+            Some(workspace) => Destination::Existing(workspace.clone()),
+            None => Destination::New(self.name.clone()),
+        };
+        let sent =
+            SendBatch::new(self.index, self.tags, self.scope, destination)?.send_to_work(source);
+        #[cfg(test)]
+        let made = self.workspace.is_none();
+        let (workspace, moved) = match sent {
+            Ok(sent) => (sent.workbench.clone(), Some(sent)),
+            Err(_) if source.is_file() => match &self.workspace {
+                Some(workspace) => (workspace.clone(), None),
+                None => (make_workspace(self.index, self.scope, &self.name)?, None),
+            },
+            Err(error) => return Err(error),
+        };
+        self.workspace = Some(workspace.clone());
+        let stage_dir = ensure_stage_dir(self.scope, &workspace, stage).map_err(|error| {
+            if let Some(sent) = &moved {
+                if let Err(stuck) = undo_send_to_work(self.index, self.tags, self.scope, sent) {
+                    return format!(
+                        "{error}. The original stays in {}: {stuck}",
+                        sent.placed.display()
+                    );
+                }
+            }
+            error
+        })?;
+        Ok(StagedEdit {
+            workbench: workspace,
+            staged_source: moved
+                .as_ref()
+                .map_or_else(|| source.to_path_buf(), |sent| sent.placed.clone()),
+            stage_dir,
+            moved,
+            #[cfg(test)]
+            made_workspace: made,
+        })
+    }
 }
 
 pub fn create_subfolder(

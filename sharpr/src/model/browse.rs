@@ -57,9 +57,9 @@ pub fn is_rejected(work: &Path, path: &Path) -> bool {
 
 fn in_work(name: &str) -> String {
     if name.is_empty() {
-        "In Work".into()
+        "In the Edit Bench folder".into()
     } else {
-        format!("In Work/{name}")
+        format!("Workspace {name}")
     }
 }
 
@@ -91,7 +91,8 @@ pub fn work_cues(
         }
     }
     let bench = |id: i64| records.workbenches.iter().find(|bench| bench.id == id);
-    // A folder in Work is a named Workbench or part of the Edit Bench (D65).
+    // A folder in Work is a workspace (D66), or part of an old flat Edit
+    // Bench (D65).
     let is_named = |name: &str| {
         let folder = work.join(name);
         records
@@ -127,7 +128,16 @@ pub fn work_cues(
                 }
             } else if let Some(name) = workbench_name(work, path) {
                 if name.is_empty() || is_named(&name) {
-                    context(in_work(&name), "This file is")
+                    Cue {
+                        detail: if name.is_empty() {
+                            "This file is in the Edit Bench folder, in no workspace".into()
+                        } else {
+                            format!("This file is in the workspace {name}")
+                        },
+                        label: in_work(&name),
+                        warning: false,
+                        linked_workbench: None,
+                    }
                 } else {
                     context(format!("On {EDIT_BENCH}"), "This file is")
                 }
@@ -145,7 +155,12 @@ pub fn work_cues(
                     context(EDIT_BENCH.into(), "Its other versions are on the")
                 } else {
                     let name = file_name(folder);
-                    context(format!("Work: {name}"), "Its other versions are in")
+                    Cue {
+                        detail: format!("Its other versions are in the workspace {name}"),
+                        label: format!("Workspace {name}"),
+                        warning: false,
+                        linked_workbench: None,
+                    }
                 };
                 cue.linked_workbench = Some(id);
                 cue
@@ -157,9 +172,9 @@ pub fn work_cues(
                     .min()?;
                 let name = workbench_name(work, copy)?;
                 let place = if name.is_empty() {
-                    "in Work".to_string()
+                    "in the Edit Bench folder".to_string()
                 } else if is_named(&name) {
-                    format!("in Work/{name}")
+                    format!("in workspace {name}")
                 } else {
                     format!("on {EDIT_BENCH}")
                 };
@@ -341,10 +356,10 @@ mod work_tests {
         ];
         let cues = work_cues(&shown, &work, &records, &fingerprints, &findings);
         let label = |path: &Path| cues.get(path).map(|cue| (cue.label.as_str(), cue.warning));
-        assert_eq!(label(&copy), Some(("In Work/sea", false)));
-        assert_eq!(label(&rejected), Some(("In Work/sea", false)));
-        assert_eq!(label(&linked), Some(("Work: sea", false)));
-        assert_eq!(label(&copied), Some(("Copy in Work/sea", false)));
+        assert_eq!(label(&copy), Some(("Workspace sea", false)));
+        assert_eq!(label(&rejected), Some(("Workspace sea", false)));
+        assert_eq!(label(&linked), Some(("Workspace sea", false)));
+        assert_eq!(label(&copied), Some(("Copy in workspace sea", false)));
         assert_eq!(label(&near), Some(("Near-duplicate here", true)));
         assert_eq!(label(&original), Some(("Near-duplicate here", true)));
         assert_eq!(label(&plain), None);

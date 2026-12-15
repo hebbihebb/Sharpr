@@ -452,6 +452,8 @@ pub struct AppState {
     pub compare_return_target: CompareReturnTarget,
     pub disabled_folders: Vec<PathBuf>,
     pub work_root: PathBuf,
+    /// The Work folder from before D66, still readable (`legacy_work_root`).
+    pub legacy_work_root: Option<PathBuf>,
     pub write_exclusions: crate::file_jobs::DisabledPaths,
     pub bucket_members: Option<(i64, HashSet<PathBuf>)>,
     pub collections: Vec<crate::library_index::Collection>,
@@ -480,6 +482,7 @@ impl AppState {
     pub fn new(ops: crate::ops::queue::OpQueue) -> Self {
         let settings = AppSettings::load();
         let work_root = settings.workbench_root();
+        let legacy_work_root = settings.legacy_work_root();
         let mut library = LibraryManager::new();
         library.set_thumbnail_cache_max(settings.thumbnail_cache_max as usize);
         let (library_index, library_index_error) = match LibraryIndex::open() {
@@ -525,6 +528,7 @@ impl AppState {
             compare_return_target: CompareReturnTarget::Viewer,
             disabled_folders,
             work_root,
+            legacy_work_root,
             write_exclusions,
             bucket_members: None,
             collections: Vec::new(),

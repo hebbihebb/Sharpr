@@ -77,7 +77,10 @@ impl SharprWindow {
         if self.imp().file_jobs_pending.borrow().is_empty() {
             then(self);
         } else {
-            self.imp().file_jobs_waiting.borrow_mut().push(Box::new(then));
+            self.imp()
+                .file_jobs_waiting
+                .borrow_mut()
+                .push(Box::new(then));
         }
     }
 
@@ -648,11 +651,25 @@ impl SharprWindow {
         );
     }
 
+    /// `send_to_work_then` without opening anything, for tests.
+    #[cfg(test)]
     pub(super) fn send_to_work(
         &self,
         paths: Vec<PathBuf>,
         scope: crate::workbench::Scope,
         destination: crate::workbench::Destination,
+    ) {
+        self.send_to_work_then(paths, scope, destination, false);
+    }
+
+    /// `send_to_work`, then, when `open`, shows what Edit made: the
+    /// workspace on its Table, or the Edit Bench for several (D66).
+    pub(super) fn send_to_work_then(
+        &self,
+        paths: Vec<PathBuf>,
+        scope: crate::workbench::Scope,
+        destination: crate::workbench::Destination,
+        open: bool,
     ) {
         let paths = self.without_pending(paths);
         if paths.is_empty() {
@@ -665,7 +682,7 @@ impl SharprWindow {
                 scope,
                 destination,
             },
-            "Sending to the Edit Bench…".into(),
+            "Moving to the Edit Bench…".into(),
             move |win, mut report| {
                 let moved: Vec<_> = report.done.iter().map(|(path, _)| path.clone()).collect();
                 for sent in &report.sent {
@@ -673,7 +690,7 @@ impl SharprWindow {
                 }
                 win.drop_paths_from_view(&moved);
                 win.refresh_workbench_after_job();
-                // One Workbench: the receipt names it and can open it.
+                // One workspace: the receipt names it and can open it.
                 let bench = report
                     .sent
                     .first()
@@ -683,11 +700,29 @@ impl SharprWindow {
                     || crate::workbench::EDIT_BENCH.to_string(),
                     |bench| win.bench_label(bench),
                 );
-                let message = if report.failed.is_empty() && !report.cancelled {
-                    format!("Sent {} to {place}", files_text(report.done.len()))
+                let mut message = if report.failed.is_empty() && !report.cancelled {
+                    format!("Moved {} to {place}", files_text(report.done.len()))
                 } else {
-                    summary(&format!("Sent to {place}:"), &report, total)
+                    summary(&format!("Moved to {place}:"), &report, total)
                 };
+                if report
+                    .failed
+                    .iter()
+                    .any(|(_, error)| error == crate::workbench::CROSS_DRIVE)
+                {
+                    message.push_str(
+                        ". An image on another drive stays where it is; Crop, Export and \
+                         presets still put their result in a workspace",
+                    );
+                }
+                // Edit opens what it made: the workspace on its Table, or
+                // the Edit Bench for several (D66).
+                if open && !report.sent.is_empty() && win.browse_live() {
+                    match &bench {
+                        Some(bench) => win.open_workspace_on_table(bench.clone()),
+                        None => win.ensure_and_open_edit_bench(),
+                    }
+                }
                 let receipt = crate::ui::receipt::Receipt::new(&message);
                 if !report.sent.is_empty() {
                     receipt.set_timeout(12);

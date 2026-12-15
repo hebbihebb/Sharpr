@@ -73,7 +73,10 @@ struct ImageMenu<'a> {
     guide: bool,
     last_bucket: Option<&'a str>,
     remove_bucket: Option<&'a str>,
+    /// At least one image can go into a workspace (Edit).
     send_to_work: bool,
+    /// Every image is in a workspace already: the edit tools show (D66).
+    in_workspace: bool,
     /// The label of the action that brings the image home, if it can.
     home: Option<&'a str>,
     assign_original: bool,
@@ -122,12 +125,6 @@ fn build_context_menu_model(context: ImageMenu<'_>) -> gio::Menu {
             "filmstrip.show-similar",
             Some("<Control><Shift>s"),
         );
-        add(
-            &make,
-            "Crop Copy…",
-            "filmstrip.crop-copy",
-            Some("<Control><Shift>g"),
-        );
     } else {
         look.append_item(&menu_item(
             &format!("Compare {n}"),
@@ -145,36 +142,40 @@ fn build_context_menu_model(context: ImageMenu<'_>) -> gio::Menu {
             Some("<Control><Shift>s"),
         ));
     }
-    let export = if single {
-        "Export…".into()
-    } else {
-        format!("Export {n}…")
-    };
-    add(&make, &export, "filmstrip.export", Some("<Control>e"));
-    if single {
-        add(
-            &make,
-            "Duplicate",
-            "filmstrip.duplicate",
-            Some("<Control>d"),
-        );
-    }
-    if single && !context.comfy_presets.is_empty() {
-        let comfy_menu = gio::Menu::new();
-        for (preset_id, label, requires_mask) in &context.comfy_presets {
-            let text = if *requires_mask {
-                format!("{label}…")
-            } else {
-                label.clone()
-            };
-            let item = gio::MenuItem::new(Some(&text), None);
-            item.set_action_and_target_value(
-                Some("filmstrip.run-comfy-preset"),
-                Some(&preset_id.to_variant()),
-            );
-            comfy_menu.append_item(&item);
-        }
-        make.append_submenu(Some("ComfyUI Preset"), &comfy_menu);
+    // D66: outside a workspace, Edit and Export; inside, every tool flat.
+    let entries = crate::ui::image_menu::edit_entries(
+        n,
+        context.in_workspace,
+        context.send_to_work,
+        &context.comfy_presets,
+    );
+    let presets = entries
+        .iter()
+        .filter(|entry| matches!(entry, crate::ui::image_menu::EditEntry::Preset { .. }))
+        .count();
+    let preset_section = gio::Menu::new();
+    for entry in &entries {
+        use crate::ui::image_menu::{accel, label, EditEntry};
+        let text = label(entry, n);
+        let item = match entry {
+            EditEntry::Edit => menu_item(&text, "filmstrip.send-to-work", accel(entry)),
+            EditEntry::Crop => menu_item(&text, "filmstrip.crop-copy", accel(entry)),
+            EditEntry::Duplicate => menu_item(&text, "filmstrip.duplicate", accel(entry)),
+            EditEntry::Export => menu_item(&text, "filmstrip.export", accel(entry)),
+            EditEntry::Preset { id, .. } => {
+                let item = gio::MenuItem::new(Some(&text), None);
+                item.set_action_and_target_value(
+                    Some("filmstrip.run-comfy-preset"),
+                    Some(&id.to_variant()),
+                );
+                if presets > crate::ui::image_menu::FLAT_PRESETS {
+                    preset_section.append_item(&item);
+                    continue;
+                }
+                item
+            }
+        };
+        make.append_item(&item);
     }
     add(
         &keep,
@@ -195,14 +196,6 @@ fn build_context_menu_model(context: ImageMenu<'_>) -> gio::Menu {
             "filmstrip.remove-from-collection",
             None,
         ));
-    }
-    if context.send_to_work {
-        add(
-            &work,
-            "Send to Edit Bench",
-            "filmstrip.send-to-work",
-            Some("<Control><Shift>w"),
-        );
     }
     if let Some(label) = context.home {
         add(
@@ -278,9 +271,17 @@ fn build_context_menu_model(context: ImageMenu<'_>) -> gio::Menu {
         format!("Move {n} to Trash")
     };
     add(&remove, &trash, "filmstrip.trash", Some("Delete"));
-    for section in [look, make, keep, work, file, remove] {
+    for (title, section) in [
+        (None, look),
+        (None, make),
+        (Some("ComfyUI"), preset_section),
+        (None, keep),
+        (None, work),
+        (None, file),
+        (None, remove),
+    ] {
         if section.n_items() != 0 {
-            menu.append_section(None, &section);
+            menu.append_section(title, &section);
         }
     }
     menu
@@ -2579,7 +2580,8 @@ impl FilmstripPane {
             guide,
             last_bucket: last_bucket.map(|bucket| bucket.name.as_str()),
             remove_bucket: remove_bucket.map(|bucket| bucket.name.as_str()),
-            send_to_work: action_paths.iter().all(|path| win.can_send_to_bench(path)),
+            send_to_work: action_paths.iter().any(|path| win.can_send_to_bench(path)),
+            in_workspace: action_paths.iter().all(|path| !win.can_send_to_bench(path)),
             home: in_bench.then(|| win.home_label(first)),
             assign_original,
             return_original,

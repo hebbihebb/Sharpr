@@ -385,6 +385,9 @@ impl SharprWindow {
             self.table_file_presence(&arrived, true);
             match watched {
                 Watched::Folder(_) => self.show_new_files(arrived.clone(), |_| {}),
+                Watched::Workbench(..) if self.edit_bench_overview_open() => {
+                    self.refresh_open_workbench();
+                }
                 Watched::Workbench(_, workbench) => {
                     self.note_bench_arrivals(&arrived);
                     let shown: Vec<PathBuf> = arrived

@@ -408,7 +408,7 @@ impl SharprWindow {
                         if cut {
                             win.cancel_cut();
                         }
-                        win.send_to_bench(paths, named);
+                        win.send_to_bench(paths, named, false);
                     }
                 }
                 Ok(())

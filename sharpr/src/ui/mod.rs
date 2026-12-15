@@ -11,6 +11,7 @@ pub mod filmstrip;
 mod fonts;
 pub mod guide_layer;
 pub mod help_window;
+pub(crate) mod image_menu;
 pub mod keys;
 pub mod keys_sheet;
 pub mod library_overview;

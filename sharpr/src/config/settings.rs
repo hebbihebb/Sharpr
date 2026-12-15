@@ -424,13 +424,22 @@ impl AppSettings {
         let _ = self.settings.set_boolean("visual-search-gpu", enabled);
     }
 
+    /// The Edit Bench's folder: the chosen one, or `Pictures/Sharpr Edits`
+    /// (D66; before it, the default was `Pictures/Work`).
     pub fn workbench_root(&self) -> PathBuf {
-        string_path(&self.settings, "workbench-root").unwrap_or_else(|| {
-            dirs::picture_dir()
-                .or_else(|| dirs::home_dir().map(|home| home.join("Pictures")))
-                .unwrap_or_default()
-                .join("Work")
-        })
+        string_path(&self.settings, "workbench-root")
+            .unwrap_or_else(|| pictures_dir().join(DEFAULT_EDIT_FOLDER))
+    }
+
+    /// The default Work folder from before D66, when the user never chose a
+    /// folder and it exists: its workspaces and Edit Bench keep working
+    /// where they are. Nothing in it is moved.
+    pub fn legacy_work_root(&self) -> Option<PathBuf> {
+        if string_path(&self.settings, "workbench-root").is_some() {
+            return None;
+        }
+        let old = pictures_dir().join("Work");
+        old.is_dir().then_some(old)
     }
 
     pub(crate) fn connect_workbench_root_changed(&self, changed: impl Fn() + 'static) {
@@ -558,12 +567,19 @@ impl Default for WebpExportSettings {
     }
 }
 
-/// `~/Pictures/Wallpapers`, the default home of exports and crop copies.
-pub fn wallpapers_dir() -> PathBuf {
+/// The name of the Edit Bench's default folder in Pictures (D66).
+pub const DEFAULT_EDIT_FOLDER: &str = "Sharpr Edits";
+
+/// The Pictures folder, always a full path.
+fn pictures_dir() -> PathBuf {
     dirs::picture_dir()
         .or_else(|| dirs::home_dir().map(|home| home.join("Pictures")))
-        .unwrap_or_else(|| PathBuf::from("Pictures"))
-        .join("Wallpapers")
+        .unwrap_or_else(|| PathBuf::from("/tmp/Pictures"))
+}
+
+/// `~/Pictures/Wallpapers`, the default home of exports and crop copies.
+pub fn wallpapers_dir() -> PathBuf {
+    pictures_dir().join("Wallpapers")
 }
 
 fn string_path(settings: &gio::Settings, key: &str) -> Option<PathBuf> {

@@ -1,7 +1,7 @@
 //! Edit Bench sidebar section, unified subfolder/version view, and Send/Copy Home flows (D65).
 use std::collections::{HashMap, HashSet};
 
-use super::bench_edit::{arrange_bench, BenchView};
+use super::bench_edit::{arrange_bench, cover_cue, workspace_covers, BenchView};
 use super::*;
 use crate::library_index::{EditLineage, WorkbenchOrigin};
 use crate::workbench::{self, Destination, Listing, Workbench};
@@ -23,8 +23,10 @@ pub(super) struct Controller {
     wanted_subfolder: RefCell<Option<String>>,
     /// The Edit Bench's direct subfolders, one chip each.
     subfolders: RefCell<Vec<String>>,
+    /// The Edit Bench overview's covers, each opening its workspace (D66).
+    pub(super) covers: RefCell<HashMap<PathBuf, Workbench>>,
     /// Every image of the open bench in group order, before its chip filters.
-    all_paths: RefCell<Vec<PathBuf>>,
+    pub(super) all_paths: RefCell<Vec<PathBuf>>,
     /// Structural lineage rows for the open Edit Bench (`output_path -> EditLineage`).
     lineage_map: RefCell<HashMap<PathBuf, EditLineage>>,
     /// Staged origin records (`bench_original_path -> WorkbenchOrigin`).
@@ -91,6 +93,22 @@ fn classify_work_path<'a>(
 impl SharprWindow {
     pub(crate) fn work_path_kind(&self, path: &Path) -> WorkPathKind {
         let work = &self.imp().workbenches;
+        let (legacy, root) = {
+            let state = self.imp().state.borrow();
+            (state.legacy_work_root.clone(), state.work_root.clone())
+        };
+        if let Some(legacy) = legacy.filter(|legacy| *legacy != root && path.starts_with(legacy)) {
+            // The old Work folder (D66): what is in its folders stays on its
+            // benches, read where it is.
+            let kind = classify_work_path(path, &legacy, None, work.opened.borrow().iter());
+            let deep = path
+                .strip_prefix(&legacy)
+                .is_ok_and(|rest| rest.components().count() >= 2);
+            return match kind {
+                WorkPathKind::LooseInWork if deep => WorkPathKind::InWorkbench(0),
+                kind => kind,
+            };
+        }
         let edit_bench = work.edit_bench.borrow();
         classify_work_path(
             path,
@@ -126,8 +144,11 @@ impl SharprWindow {
 
     /// What `bench` is called: `Edit Bench`, or a named Workbench's folder.
     pub(crate) fn bench_label(&self, bench: &Workbench) -> String {
-        if bench.folder.path == self.imp().state.borrow().work_root {
+        let state = self.imp().state.borrow();
+        if bench.folder.path == state.work_root {
             crate::workbench::EDIT_BENCH.to_string()
+        } else if state.legacy_work_root.as_ref() == Some(&bench.folder.path) {
+            LEGACY_BENCH.to_string()
         } else {
             workbench_name(bench).to_string()
         }
@@ -163,22 +184,9 @@ impl SharprWindow {
         self.imp().workbenches.active_subfolder.borrow().clone()
     }
 
-    /// Shows the Edit Bench, with only `subfolder` unless it is `None`. A
-    /// named Workbench's chip opens that Workbench instead.
+    /// Shows the open bench, with only `subfolder` unless it is `None`.
     fn open_bench_chip(&self, subfolder: Option<String>) {
-        let named = subfolder.as_deref().and_then(|name| {
-            let rows = self.imp().workbenches.rows.borrow();
-            rows.iter()
-                .map(|row| &row.workbench)
-                .find(|bench| workbench_name(bench) == name)
-                .cloned()
-        });
-        if let Some(bench) = named {
-            self.open_workbench(bench, false, |_| {});
-            return;
-        }
-        let open = self.selected_workbench();
-        if open.is_some_and(|bench| self.is_edit_bench_id(bench.id)) {
+        if self.selected_workbench().is_some() {
             self.set_edit_bench_subfolder(subfolder);
         } else if let Some(bench) = self.edit_bench_workbench() {
             self.imp().workbenches.wanted_subfolder.replace(subfolder);
@@ -191,15 +199,11 @@ impl SharprWindow {
         let Some(filmstrip) = self.imp().filmstrip.borrow().clone() else {
             return;
         };
-        let Some(open) = self.selected_workbench() else {
+        if self.selected_workbench().is_none() {
             return;
-        };
+        }
         let work = &self.imp().workbenches;
-        let active = if self.is_edit_bench_id(open.id) {
-            work.active_subfolder.borrow().clone()
-        } else {
-            Some(workbench_name(&open).to_string())
-        };
+        let active = work.active_subfolder.borrow().clone();
         let (choose, add) = (self.downgrade(), self.downgrade());
         filmstrip.set_bench_subfolders(
             &work.subfolders.borrow(),
@@ -211,7 +215,7 @@ impl SharprWindow {
             },
             move || {
                 if let Some(win) = add.upgrade() {
-                    if let Some(bench) = win.edit_bench_workbench() {
+                    if let Some(bench) = win.selected_workbench() {
                         win.present_workbench_subfolder(bench);
                     }
                 }
@@ -247,17 +251,16 @@ impl SharprWindow {
         self.imp().workbenches.active_subfolder.replace(None);
     }
 
-    /// Files that just appeared on the open Edit Bench: each gets its label,
-    /// and a new folder its chip, without listing the bench again.
+    /// Whether the Edit Bench's overview of workspaces is open (D66).
+    pub(super) fn edit_bench_overview_open(&self) -> bool {
+        self.selected_workbench()
+            .is_some_and(|bench| self.is_edit_bench_id(bench.id))
+    }
+
+    /// Files that just appeared in the open workspace: each gets its label,
+    /// and a new folder its chip, without listing it again.
     pub(super) fn note_bench_arrivals(&self, paths: &[PathBuf]) {
-        let Some(open) = self
-            .imp()
-            .workbenches
-            .opened
-            .borrow()
-            .clone()
-            .filter(|open| self.is_edit_bench_id(open.id))
-        else {
+        let Some(open) = self.imp().workbenches.opened.borrow().clone() else {
             return;
         };
         let work = &self.imp().workbenches;
@@ -281,12 +284,15 @@ impl SharprWindow {
                 }
             }
         }
-        let named: Vec<PathBuf> = work
+        let mut named: Vec<PathBuf> = work
             .rows
             .borrow()
             .iter()
             .map(|row| row.workbench.folder.path.clone())
             .collect();
+        if !named.contains(folder) {
+            named.push(folder.clone());
+        }
         let origins: Vec<_> = work.origin_map.borrow().values().cloned().collect();
         let lineages: Vec<_> = work.lineage_map.borrow().values().cloned().collect();
         let view = arrange_bench(
@@ -433,6 +439,7 @@ impl SharprWindow {
         let state = self.imp().state.borrow();
         workbench::Scope {
             root: state.work_root.clone(),
+            legacy: state.legacy_work_root.clone(),
             library_roots: state.settings.library_roots(),
             disabled: state.disabled_folders.clone(),
         }
@@ -456,6 +463,7 @@ impl SharprWindow {
                             return;
                         }
                         state.work_root = root;
+                        state.legacy_work_root = state.settings.legacy_work_root();
                     }
                     win.imp().workbenches.links.borrow_mut().clear();
                     win.refresh_workbenches();
@@ -830,9 +838,9 @@ impl SharprWindow {
             table.set_focusable(false);
             table.set_focus_on_click(false);
             table.set_valign(gtk4::Align::Center);
-            table.set_tooltip_text(Some("Open Edit Bench on Table (Alt+T)"));
+            table.set_tooltip_text(Some("Open a workspace on Table (Alt+T)"));
             table.update_property(&[gtk4::accessible::Property::Label(
-                "Open Edit Bench on Table",
+                "Open a workspace on Table",
             )]);
             table.set_action_name(Some("win.workbench-table"));
             table.set_action_target_value(Some(&target));
@@ -934,6 +942,14 @@ impl SharprWindow {
                 row.grab_focus();
             }
         }
+    }
+
+    /// Opens a workspace on its own Table board (D66): where Edit lands, and
+    /// what opening a workspace from the Edit Bench does.
+    pub(crate) fn open_workspace_on_table(&self, workspace: Workbench) {
+        self.open_workbench(workspace, false, |win| {
+            win.enter_table(Some(HashSet::new()));
+        });
     }
 
     pub(super) fn ensure_and_open_edit_bench(&self) {
@@ -1054,16 +1070,29 @@ impl SharprWindow {
         workbench_worker(
             move || {
                 let images = workbench::images(&work_scope, &wb_for_worker)?;
-                let subfolders = workbench::edit_bench_subfolders(&work_scope)?;
                 let index = index.ok_or("The library database is unavailable")?;
-                let named: Vec<PathBuf> = workbench::discover(&index, &work_scope)?
-                    .into_iter()
-                    .map(|row| row.workbench.folder.path)
+                let own_scope = work_scope.at(&wb_for_worker.folder.path);
+                let listed = workbench::discover(&index, &own_scope)?;
+                let named: Vec<PathBuf> = listed
+                    .iter()
+                    .map(|row| row.workbench.folder.path.clone())
                     .collect();
                 let (origins, lineages) = bench_records(&index, &wb_for_worker)?;
                 let bench = &wb_for_worker.folder.path;
+                if *bench == work_scope.root {
+                    let (view, subfolders, covers) = edit_bench_overview(
+                        &index,
+                        &work_scope,
+                        &images,
+                        listed,
+                        &origins,
+                        &lineages,
+                    )?;
+                    return Ok((view, subfolders, origins, lineages, covers));
+                }
+                let subfolders = workbench::bench_subfolders(&work_scope, &wb_for_worker)?;
                 let view = arrange_bench(&images, bench, &named, &origins, &lineages);
-                Ok((view, subfolders, origins, lineages))
+                Ok((view, subfolders, origins, lineages, HashMap::new()))
             },
             move |result| {
                 let Some(win) = weak.upgrade() else { return };
@@ -1075,15 +1104,16 @@ impl SharprWindow {
                     return;
                 }
                 let read = result.is_ok();
-                let (view, subfolders, origins, lineages) = result.unwrap_or_else(|error| {
-                    let control = &win.imp().workbenches;
-                    control.open_error.replace(Some((bench_id, error.clone())));
-                    win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
-                        "Could not open {}. {error}",
-                        win.bench_label(&workbench)
-                    )));
-                    Default::default()
-                });
+                let (view, subfolders, origins, lineages, covers) =
+                    result.unwrap_or_else(|error| {
+                        let control = &win.imp().workbenches;
+                        control.open_error.replace(Some((bench_id, error.clone())));
+                        win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
+                            "Could not open {}. {error}",
+                            win.bench_label(&workbench)
+                        )));
+                        Default::default()
+                    });
                 let BenchView { ordered, cues, .. } = view;
                 let control = &win.imp().workbenches;
                 // The shown subfolder may be gone from disk.
@@ -1096,6 +1126,7 @@ impl SharprWindow {
                     control.active_subfolder.replace(None);
                 }
                 control.subfolders.replace(subfolders);
+                control.covers.replace(covers);
                 control.all_paths.replace(ordered);
                 control.origin_map.replace(
                     origins
@@ -1147,7 +1178,15 @@ impl SharprWindow {
 
     pub(super) fn refresh_open_workbench(&self) {
         if let Some(workbench) = self.selected_workbench() {
-            self.open_workbench(workbench, true, |_| {});
+            // Undo removes a workspace it emptied (D66): show the Edit Bench
+            // instead of an error about a folder that is meant to be gone.
+            let removed = !self.is_edit_bench_id(workbench.id)
+                && workbench.folder.path.parent() == Some(self.workbench_scope().root.as_path())
+                && !workbench.folder.path.exists();
+            match self.edit_bench_workbench().filter(|_| removed) {
+                Some(edit_bench) => self.open_workbench(edit_bench, false, |_| {}),
+                None => self.open_workbench(workbench, true, |_| {}),
+            }
         }
     }
 
@@ -1168,11 +1207,14 @@ impl SharprWindow {
     /// Sends `paths` to the Edit Bench, asking for a Work folder first if the
     /// configured one cannot be used.
     pub(crate) fn request_send_paths(&self, paths: Vec<PathBuf>) {
-        self.send_to_bench(paths, None);
+        self.send_to_bench(paths, None, true);
     }
 
-    /// Sends `paths` to a named Workbench, or to the Edit Bench.
-    pub(super) fn send_to_bench(&self, paths: Vec<PathBuf>, named: Option<Workbench>) {
+    /// Edit (D66): moves each of `paths` into a fresh workspace of its own
+    /// on the Edit Bench (or into the workspace `named`), then, when `open`
+    /// (Edit itself, not a drop), opens it. Images already in a workspace
+    /// stay where they are.
+    pub(super) fn send_to_bench(&self, paths: Vec<PathBuf>, named: Option<Workbench>, open: bool) {
         if !self.browse_live() || paths.is_empty() {
             return;
         }
@@ -1180,19 +1222,32 @@ impl SharprWindow {
             self.add_receipt(crate::ui::receipt::Receipt::new(&error));
             return;
         }
-        if !paths.iter().all(|path| self.can_send_to_bench(path)) {
-            self.add_receipt(crate::ui::receipt::Receipt::new(
-                "Some of these images are already on the Edit Bench",
-            ));
+        let total = paths.len();
+        let paths: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|path| self.can_send_to_bench(path))
+            .collect();
+        if paths.is_empty() {
+            self.add_receipt(crate::ui::receipt::Receipt::new(if total == 1 {
+                "This image is already in a workspace on the Edit Bench"
+            } else {
+                "These images are already in workspaces on the Edit Bench"
+            }));
             return;
+        }
+        if paths.len() < total {
+            self.add_receipt(crate::ui::receipt::Receipt::new(&format!(
+                "{} already in a workspace and stay where they are",
+                crate::ui::copies_dialog::images_text(total - paths.len())
+            )));
         }
         let scope = self.workbench_scope();
         if let Err(error) = scope.validate() {
             self.choose_work_folder(paths, error);
             return;
         }
-        let destination = named.map_or(Destination::EditBench, Destination::Existing);
-        self.send_to_work(paths, scope, destination);
+        let destination = named.map_or(Destination::NewPerImage, Destination::Existing);
+        self.send_to_work_then(paths, scope, destination, open);
     }
 
     fn choose_work_folder(&self, paths: Vec<PathBuf>, reason: String) {
@@ -1266,7 +1321,12 @@ impl SharprWindow {
                                 if paths.is_empty() {
                                     win.ensure_and_open_edit_bench();
                                 } else {
-                                    win.send_to_work(paths, expected, Destination::EditBench);
+                                    win.send_to_work_then(
+                                        paths,
+                                        expected,
+                                        Destination::NewPerImage,
+                                        true,
+                                    );
                                 }
                             }
                             Err(problem) => error.set_text(&problem),
@@ -1529,7 +1589,9 @@ impl SharprWindow {
     }
 
     fn present_send_home_sheet(&self, plan: workbench::SendHomePlan, scope: workbench::Scope) {
-        let is_edit_bench = plan.workbench.folder.path == scope.root;
+        // The Edit Bench of D65 (an old Work folder) copies its winner home.
+        let is_edit_bench = plan.workbench.folder.path == scope.root
+            || scope.legacy.as_ref() == Some(&plan.workbench.folder.path);
         let title = if is_edit_bench {
             "Copy Winner Home"
         } else {
@@ -1569,6 +1631,13 @@ impl SharprWindow {
         };
         let (label, taken_name) = if is_edit_bench {
             ("Use the original's name", free_name())
+        } else if plan.original_in_origin.is_none() && plan.original_in_work.is_some() {
+            // Edit moved the original into the workspace (D66): the winner
+            // can become the new original under its name.
+            (
+                "Make it the new original (use the original's name)",
+                free_name(),
+            )
         } else {
             (
                 "Use the original's name (original kept in originals/)",
@@ -1855,6 +1924,68 @@ pub(super) fn sheet(
 }
 
 /// The origins in `bench`, and the lineage of every version below its folder.
+/// What the old Work folder's own flat bench is called on the overview.
+pub(super) const LEGACY_BENCH: &str = "Edit Bench (before workspaces)";
+
+/// The Edit Bench as its overview lists it (D66): images of an old flat
+/// bench as before, then one cover per workspace, the old Work folder's last.
+#[allow(clippy::type_complexity)]
+fn edit_bench_overview(
+    index: &LibraryIndex,
+    scope: &workbench::Scope,
+    images: &[PathBuf],
+    listed: Vec<Listing>,
+    origins: &[WorkbenchOrigin],
+    lineages: &[EditLineage],
+) -> Result<(BenchView, Vec<String>, HashMap<PathBuf, Workbench>), String> {
+    let mut benches: Vec<Workbench> = listed.into_iter().map(|row| row.workbench).collect();
+    let folders: Vec<PathBuf> = benches.iter().map(|b| b.folder.path.clone()).collect();
+    let (mut covers, flat) = workspace_covers(images, &folders);
+    // Newest first: a workspace's row is registered when it is made.
+    covers.sort_by_key(|cover| std::cmp::Reverse(benches[cover.workspace].id));
+    let mut view = arrange_bench(&flat, &scope.root, &[], origins, lineages);
+    // The old Work folder is read, never moved (D66): its benches, and its
+    // own flat bench as one more cover.
+    if let Some(legacy) = scope.legacy_scope() {
+        let old_benches: Vec<Workbench> = workbench::discover(index, &legacy)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|row| row.workbench)
+            .collect();
+        if let Ok(Some((old, old_images))) = workbench::discover_edit_bench(index, &legacy) {
+            let mut old_folders: Vec<PathBuf> =
+                old_benches.iter().map(|b| b.folder.path.clone()).collect();
+            old_folders.push(old.folder.path.clone());
+            let (old_covers, _) = workspace_covers(&old_images, &old_folders);
+            let base = benches.len();
+            benches.extend(old_benches);
+            benches.push(old);
+            covers.extend(old_covers.into_iter().map(|mut cover| {
+                cover.workspace += base;
+                cover
+            }));
+        }
+    }
+    let mut map = HashMap::new();
+    for cover in covers {
+        let bench = &benches[cover.workspace];
+        let name = if scope.legacy.as_ref() == Some(&bench.folder.path) {
+            LEGACY_BENCH
+        } else {
+            workbench_name(bench)
+        };
+        view.cues
+            .insert(cover.path.clone(), cover_cue(name, cover.count));
+        view.ordered.push(cover.path.clone());
+        map.insert(cover.path, bench.clone());
+    }
+    let subfolders = workbench::edit_bench_subfolders(scope)?
+        .into_iter()
+        .filter(|name| !folders.iter().any(|folder| folder.ends_with(name)))
+        .collect();
+    Ok((view, subfolders, map))
+}
+
 fn bench_records(
     index: &LibraryIndex,
     bench: &Workbench,

@@ -115,6 +115,15 @@ impl SharprWindow {
             ("table-redo", Self::table_redo),
             ("table-compare", Self::table_compare),
             ("table-crop", Self::table_crop),
+            ("table-edit", Self::table_edit),
+            ("table-duplicate", Self::table_duplicate),
+            ("table-export", Self::table_export),
+            ("table-return-original", Self::table_return_original),
+            ("table-reveal", Self::table_reveal),
+            ("table-copy-files", Self::table_copy_files),
+            ("table-cut-files", Self::table_cut_files),
+            ("table-copy-to-folder", Self::table_copy_to_folder),
+            ("table-move-to-folder", Self::table_move_to_folder),
             ("table-rename", Self::table_rename),
             ("table-trash", Self::table_trash),
             ("table-similar", Self::table_similar),
@@ -329,6 +338,47 @@ impl SharprWindow {
         }
     }
 
+    /// On the Edit Bench overview, Table opens a workspace on its own board
+    /// (D66): the selected cover's, else the first one's. An old flat bench's
+    /// own images still open together, as before.
+    fn overview_table_workspace(&self) -> Option<crate::workbench::Workbench> {
+        if !self.edit_bench_overview_open() {
+            return None;
+        }
+        let covers = self.imp().workbenches.covers.borrow();
+        if covers.is_empty() {
+            return None;
+        }
+        let selected = self
+            .imp()
+            .state
+            .borrow()
+            .library
+            .selected_entry()
+            .map(|entry| entry.path());
+        match selected {
+            Some(path) => covers.get(&path).cloned().or_else(|| {
+                let flat = self
+                    .imp()
+                    .workbenches
+                    .all_paths
+                    .borrow()
+                    .iter()
+                    .any(|path| !covers.contains_key(path));
+                (!flat).then(|| self.first_cover(&covers)).flatten()
+            }),
+            None => self.first_cover(&covers),
+        }
+    }
+
+    fn first_cover(
+        &self,
+        covers: &std::collections::HashMap<PathBuf, crate::workbench::Workbench>,
+    ) -> Option<crate::workbench::Workbench> {
+        let all = self.imp().workbenches.all_paths.borrow();
+        all.iter().find_map(|path| covers.get(path).cloned())
+    }
+
     pub(super) fn enter_table(&self, targets: Option<HashSet<PathBuf>>) {
         let Some(table) = self.table() else { return };
         let Some(stack) = self.imp().content_stack.borrow().clone() else {
@@ -340,6 +390,10 @@ impl SharprWindow {
         let scope = self.imp().state.borrow().scope.clone();
         let loading = self.table_source_loading(&scope);
         if loading {
+            return;
+        }
+        if let Some(workspace) = self.overview_table_workspace() {
+            self.open_workspace_on_table(workspace);
             return;
         }
         // A bench with a chip on shows part of itself, like a search does.
@@ -630,6 +684,7 @@ impl SharprWindow {
         let key = key.to_lower();
         let ctrl = modifiers.contains(gdk4::ModifierType::CONTROL_MASK);
         let shift = modifiers.contains(gdk4::ModifierType::SHIFT_MASK);
+        let alt = modifiers.contains(gdk4::ModifierType::ALT_MASK);
         if modifiers.intersects(gdk4::ModifierType::SUPER_MASK | gdk4::ModifierType::ALT_MASK) {
             // Keep the filmstrip's Alt+arrows out of the mode.
             return if matches!(key, gdk4::Key::Left | gdk4::Key::Right) {
@@ -670,6 +725,11 @@ impl SharprWindow {
             gdk4::Key::Escape => self.exit_table(),
             gdk4::Key::c if ctrl && shift => self.table_compare(),
             gdk4::Key::g if ctrl && shift => self.table_crop(),
+            gdk4::Key::w if ctrl && shift => self.table_edit(),
+            gdk4::Key::d if ctrl && !shift => self.table_duplicate(),
+            gdk4::Key::e if ctrl && !shift => self.table_export(),
+            gdk4::Key::x if ctrl && !shift => self.table_cut_files(),
+            gdk4::Key::c if ctrl && alt && !shift => self.table_copy_files(),
             gdk4::Key::p if ctrl && shift => self.request_table_send_home(),
             gdk4::Key::s if ctrl && shift => self.table_similar(),
             gdk4::Key::F2 if !ctrl => self.table_rename(),
@@ -884,6 +944,77 @@ impl SharprWindow {
                 self.exit_table();
                 self.show_similar(path.clone());
             }
+        }
+    }
+
+    /// The selected cards, when no pile has the focus.
+    fn table_cards(&self) -> Vec<PathBuf> {
+        self.table_for_action()
+            .filter(|table| table.page.canvas.focused_pile().is_none())
+            .map(|table| table.page.canvas.selection())
+            .unwrap_or_default()
+    }
+
+    /// Edit (D66) from the Table: Browse comes back, then the images go into
+    /// workspaces of their own and the first opens on its Table.
+    fn table_edit(&self) {
+        let paths = self.table_cards();
+        if !paths.is_empty() {
+            self.exit_table();
+            self.send_to_bench(paths, None, true);
+        }
+    }
+
+    fn table_duplicate(&self) {
+        if let [path] = self.table_cards().as_slice() {
+            self.duplicate_file(path.clone());
+        }
+    }
+
+    fn table_export(&self) {
+        let paths = self.table_cards();
+        if !paths.is_empty() {
+            crate::ui::export_dialog::present(self, paths);
+        }
+    }
+
+    fn table_return_original(&self) {
+        if let [path] = self.table_cards().as_slice() {
+            self.request_return_original_for_path(path.clone());
+        }
+    }
+
+    fn table_reveal(&self) {
+        if let [path] = self.table_cards().as_slice() {
+            crate::ui::filmstrip::reveal_in_file_manager(path);
+        }
+    }
+
+    fn table_copy_files(&self) {
+        let paths = self.table_cards();
+        if !paths.is_empty() {
+            self.copy_files(paths, false);
+        }
+    }
+
+    fn table_cut_files(&self) {
+        let paths = self.table_cards();
+        if !paths.is_empty() {
+            self.copy_files(paths, true);
+        }
+    }
+
+    fn table_copy_to_folder(&self) {
+        let paths = self.table_cards();
+        if !paths.is_empty() {
+            self.prompt_transfer_to_folder(paths, false);
+        }
+    }
+
+    fn table_move_to_folder(&self) {
+        let paths = self.table_cards();
+        if !paths.is_empty() {
+            self.prompt_transfer_to_folder(paths, true);
         }
     }
 

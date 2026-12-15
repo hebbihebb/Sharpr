@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use super::fs::{Directory, Mounts, CROSS_DRIVE};
 use super::{
-    ensure_child, text, truncate, verified_workbench, Destination, Folder, PendingMove, Scope, Sent,
+    ensure_child, make_workspace_dir, text, truncate, verified_workbench, Destination, Folder,
+    PendingMove, Scope, Sent,
 };
 use crate::library_index::LibraryIndex;
 use crate::model::walk::is_hidden;
@@ -48,8 +49,9 @@ impl<'a> SendBatch<'a> {
         before_move: impl FnOnce(),
     ) -> Result<Sent, String> {
         self.scope.library_root(path)?;
-        if path.starts_with(&self.scope.root) && path.parent() != Some(self.scope.root.as_path()) {
-            return Err("This image is already on the Edit Bench".into());
+        let in_bench = |root: &Path| path.starts_with(root) && path.parent() != Some(root);
+        if in_bench(&self.scope.root) || self.scope.legacy.as_deref().is_some_and(in_bench) {
+            return Err("This image is already in a workspace on the Edit Bench".into());
         }
         let source = self
             .scope
@@ -82,7 +84,7 @@ impl<'a> SendBatch<'a> {
                 .work_root(&self.mounts, true)?
                 .ok_or("Work folder is unavailable")?,
         };
-        let (workbench_dir, made_workbench) = self.prepare_workbench(&root)?;
+        let (workbench_dir, made_workbench) = self.prepare_workbench(&root, path)?;
         let folder = workbench_dir.folder().map_err(text)?;
         let originals_path = workbench_dir.path.join("originals");
         self.scope.library_root(&originals_path)?;
@@ -145,10 +147,11 @@ impl<'a> SendBatch<'a> {
             })
         })();
 
-        if result.is_ok() {
+        let per_image = matches!(self.destination, Destination::NewPerImage);
+        if result.is_ok() && !per_image {
             self.shared = Some((folder, made_workbench, made_originals));
         }
-        if result.is_err() && self.shared.is_none() {
+        if result.is_err() && (self.shared.is_none() || per_image) {
             if made_originals {
                 workbench_dir.remove_empty(&originals);
             }
@@ -159,7 +162,11 @@ impl<'a> SendBatch<'a> {
         result
     }
 
-    fn prepare_workbench(&self, root: &Directory) -> Result<(Directory, bool), String> {
+    fn prepare_workbench(
+        &self,
+        root: &Directory,
+        source: &Path,
+    ) -> Result<(Directory, bool), String> {
         if let Some((folder, made, _)) = &self.shared {
             self.scope.library_root(&folder.path)?;
             let relative = folder.path.strip_prefix(&root.path).map_err(text)?;
@@ -170,6 +177,7 @@ impl<'a> SendBatch<'a> {
             return Ok((dir, *made));
         }
         match &self.destination {
+            #[cfg(test)]
             Destination::EditBench => {
                 root.verify(&self.mounts)?;
                 Ok((root.below(Path::new("")).map_err(text)?, false))
@@ -178,14 +186,17 @@ impl<'a> SendBatch<'a> {
                 verified_workbench(self.scope, workbench, &self.mounts)?,
                 false,
             )),
-            #[cfg(test)]
             Destination::New(name) => {
                 root.verify(&self.mounts)?;
-                self.scope.library_root(&root.path.join(name))?;
-                let name = Path::new(super::folder_name(name)?);
-                root.mkdir(name).map_err(text)?;
-                root.sync().map_err(text)?;
-                root.child(name).map(|dir| (dir, true)).map_err(text)
+                make_workspace_dir(self.scope, root, name).map(|dir| (dir, true))
+            }
+            Destination::NewPerImage => {
+                root.verify(&self.mounts)?;
+                let stem = source
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or("Image");
+                make_workspace_dir(self.scope, root, stem).map(|dir| (dir, true))
             }
         }
     }
@@ -237,6 +248,7 @@ pub fn undo_send_to_work(
     scope: &Scope,
     sent: &Sent,
 ) -> Result<(), String> {
+    let scope = &scope.at(&sent.workbench.folder.path);
     let mounts = Mounts::read().map_err(text)?;
     let workbench = verified_workbench(scope, &sent.workbench, &mounts)?;
     scope.library_root(&sent.placed)?;
@@ -296,9 +308,8 @@ pub fn undo_send_to_work(
         workbench.remove_empty(&source);
     }
     if sent.made_workbench {
-        if let Ok(Some(root)) = scope.work_root(&mounts, false) {
-            root.remove_empty(&workbench);
-        }
+        // Stage folders an Undo emptied go with it (D66).
+        super::prune_workspace(scope, &sent.workbench);
     }
     Ok(())
 }
@@ -322,6 +333,7 @@ pub fn return_original_from_bench(
     workbench: &crate::workbench::Workbench,
     bench_original_path: &Path,
 ) -> Result<ReturnedOriginal, String> {
+    let scope = &scope.at(&workbench.folder.path);
     let mounts = Mounts::read().map_err(text)?;
     let wb_dir = verified_workbench(scope, workbench, &mounts)?;
     let relative = bench_original_path
@@ -388,6 +400,7 @@ pub fn return_original_from_bench(
     if let Ok(originals_dir) = wb_dir.child(Path::new("originals")) {
         wb_dir.remove_empty(&originals_dir);
     }
+    super::prune_workspace(scope, workbench);
     Ok(ReturnedOriginal {
         from: bench_original_path.to_path_buf(),
         to: origin.original_path,

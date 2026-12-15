@@ -31,6 +31,7 @@ impl Fixture {
         fs::create_dir_all(&library).unwrap();
         let scope = Scope {
             root: library.join("Work"),
+            legacy: None,
             library_roots: vec![library],
             disabled: vec![],
         };
@@ -316,7 +317,7 @@ fn workbench_discovery_tracks_folder_identity_and_skips_unsafe_descendants() {
     assert!(f
         .send_to_existing(next[0].workbench.clone(), &renamed.join("nested/a.png"))
         .unwrap_err()
-        .contains("already on the Edit Bench"));
+        .contains("already in a workspace"));
 }
 
 #[test]
@@ -362,7 +363,7 @@ fn workbench_names_handle_long_unicode_and_originals_and_refuse_hidden_or_lossy_
         .send("originals", &originals)
         .unwrap()
         .placed
-        .ends_with("originals/originals/originals.png"));
+        .ends_with("originals 2/originals/originals.png"));
     let hidden = f.source("Wallpapers/.secret.png", b"hidden");
     assert!(f.send("Hidden", &hidden).unwrap_err().contains("visible"));
     assert_eq!(fs::read(hidden).unwrap(), b"hidden");
@@ -407,6 +408,7 @@ fn failed_workbench_commit_with_occupied_rollback_path_keeps_both_files() {
 fn workbench_does_not_enter_a_nested_mount() {
     let scope = Scope {
         root: "/dev/shm".into(),
+        legacy: None,
         library_roots: vec!["/dev".into()],
         disabled: vec![],
     };
@@ -964,7 +966,7 @@ fn several_possible_workbenches_are_all_offered() {
 }
 
 #[test]
-fn linking_with_no_workbench_uses_the_edit_bench_and_undoes() {
+fn linking_with_no_workbench_makes_a_workspace_and_undoes() {
     let f = Fixture::new();
     let original = f.source("Wallpapers/glacier.jpg", b"original");
     f.fingerprint(&original);
@@ -978,10 +980,13 @@ fn linking_with_no_workbench_uses_the_edit_bench_and_undoes() {
         workbenches: Vec::new(),
         copy_in_work: None,
     };
+    // A fresh workspace of its own (D66), never originals/ in the Work
+    // folder itself, which would make every workspace one flat bench.
     let sent = f.link(&finding, LinkTarget::EditBench).unwrap();
-    let made = f.scope.root.join("originals");
-    assert!(made.join("glacier.jpg").is_file());
-    assert_eq!(sent.workbench.folder.path, f.scope.root);
+    let made = f.scope.root.join("glacier");
+    assert!(made.join("originals/glacier.jpg").is_file());
+    assert_eq!(sent.workbench.folder.path, made);
+    assert!(!f.scope.root.join("originals").exists());
     undo_send_home(&f.index, &f.tags, &f.scope, &sent).unwrap();
     assert!(original.is_file() && winner.is_file());
     assert!(!made.exists());
@@ -1433,7 +1438,7 @@ fn stage_for_edit_moves_from_browse_and_chains_without_moving_again() {
 }
 
 #[test]
-fn bench_subfolders_stay_on_the_edit_bench_and_old_workbenches_stay_themselves() {
+fn each_original_gets_a_workspace_and_its_edits_stay_in_it() {
     let f = Fixture::new();
     let peak = f.source("Wallpapers/peak.png", b"peak");
     // A Workbench from before the Edit Bench, by its records and by hand.
@@ -1443,6 +1448,13 @@ fn bench_subfolders_stay_on_the_edit_bench_and_old_workbenches_stay_themselves()
     let by_hand = f.make_workbench("By hand");
 
     let staged = stage_for_edit(&f.index, &f.tags, &f.scope, &peak, "my versions").unwrap();
+    assert!(staged.made_workspace);
+    assert_eq!(staged.workbench.folder.path, f.scope.root.join("peak"));
+    assert_eq!(
+        staged.staged_source,
+        f.scope.root.join("peak/originals/peak.png")
+    );
+    assert_eq!(fs::read(&staged.staged_source).unwrap(), b"peak");
     let out = staged.stage_dir.join("peak-a.png");
     fs::write(&out, b"a").unwrap();
     let stage =
@@ -1464,31 +1476,112 @@ fn bench_subfolders_stay_on_the_edit_bench_and_old_workbenches_stay_themselves()
             .collect()
     };
     for _ in 0..2 {
-        assert_eq!(names(&f), ["By hand", "Vestrahorn"]);
+        assert_eq!(names(&f), ["By hand", "Vestrahorn", "peak"]);
+        // An edit of an edit stays in its workspace, nothing moves.
         let next = stage(&out);
-        assert_eq!(
-            next.workbench.folder.path, f.scope.root,
-            "a custom subfolder is no bench"
-        );
-        assert_eq!(next.stage_dir, f.scope.root.join("upscaled"));
+        assert_eq!(next.workbench.id, staged.workbench.id);
+        assert!(!next.made_workspace && next.moved.is_none());
+        assert_eq!(next.stage_dir, f.scope.root.join("peak/upscaled"));
     }
-    let (bench, on_bench) = discover_edit_bench(&f.index, &f.scope).unwrap().unwrap();
-    assert_eq!(bench.id, staged.workbench.id);
-    assert_eq!(on_bench.len(), 3);
 
     // An edit of an image in an old Workbench stays in that Workbench.
     let next = stage(&old.placed);
     assert_eq!(next.workbench.id, old.workbench.id);
     assert_eq!(next.stage_dir, f.scope.root.join("Vestrahorn/upscaled"));
     assert!(next.moved.is_none());
-    // Its records keep it a Workbench even without an originals/ folder.
-    fs::rename(
-        f.scope.root.join("Vestrahorn/originals"),
-        f.scope.root.join("Vestrahorn/started"),
-    )
-    .unwrap();
-    assert_eq!(names(&f), ["By hand", "Vestrahorn"]);
     assert_eq!(by_hand.folder.path, f.scope.root.join("By hand"));
+
+    // A second image of the same name gets its own, numbered workspace.
+    let other = f.source("Downloads/peak.png", b"other peak");
+    let second = stage_for_edit(&f.index, &f.tags, &f.scope, &other, "cropped").unwrap();
+    assert_eq!(second.workbench.folder.path, f.scope.root.join("peak 2"));
+    assert_eq!(fs::read(&second.staged_source).unwrap(), b"other peak");
+
+    // Undo takes the original home and leaves no empty workspace behind.
+    f.undo(second.moved.as_ref().unwrap()).unwrap();
+    assert_eq!(fs::read(&other).unwrap(), b"other peak");
+    assert!(!f.scope.root.join("peak 2").exists());
+}
+
+#[test]
+fn workspace_names_are_clean_and_never_a_stage_name() {
+    assert_eq!(workspace_name("  sky  "), "sky");
+    assert_eq!(workspace_name("..hidden"), "hidden");
+    assert_eq!(workspace_name("a\tb\nc"), "a b c");
+    assert_eq!(workspace_name(""), "Image");
+    assert!(workspace_name(&"æ".repeat(300)).len() <= 200);
+    let f = Fixture::new();
+    for name in ["cropped.png", "Originals.png"] {
+        let source = f.source(&format!("Wallpapers/{name}"), b"x");
+        let staged = stage_for_edit(&f.index, &f.tags, &f.scope, &source, "exported").unwrap();
+        let folder = staged
+            .workbench
+            .folder
+            .path
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(folder.ends_with(" 2"), "{folder}");
+    }
+}
+
+#[test]
+fn an_old_work_folder_keeps_its_edit_bench_while_new_edits_get_workspaces() {
+    let f = Fixture::new();
+    // The D65 Edit Bench in the old Work folder: originals/ and a stage.
+    let old_photo = f.source("Wallpapers/old.png", b"old");
+    let sent = SendBatch::new(&f.index, &f.tags, &f.scope, Destination::EditBench)
+        .unwrap()
+        .send_to_work(&old_photo)
+        .unwrap();
+    let work = f.scope.root.clone();
+    fs::create_dir_all(work.join("compressed")).unwrap();
+    let draft = work.join("compressed/old-small.png");
+    fs::write(&draft, b"small").unwrap();
+    f.index
+        .record_edit_lineage(&draft, &sent.placed, None, sent.workbench.id, "Export")
+        .unwrap();
+    let stray = work.join("compressed/old-final.png");
+    fs::write(&stray, b"from another tool").unwrap();
+
+    // D66: the bench moves to Sharpr Edits; Work stays readable.
+    let scope = Scope {
+        root: f.scope.library_roots[0].join("Sharpr Edits"),
+        legacy: Some(work.clone()),
+        ..f.scope.clone()
+    };
+    let bench = owning_bench(&f.index, &scope, &draft).unwrap().unwrap();
+    assert_eq!(
+        bench.folder.path, work,
+        "a custom folder is part of the old bench"
+    );
+    let next = stage_for_edit(&f.index, &f.tags, &scope, &draft, "upscaled").unwrap();
+    assert_eq!(next.stage_dir, work.join("upscaled"));
+    assert!(next.moved.is_none() && !next.made_workspace);
+    // The old bench never guesses an original from a name.
+    let plan = plan_send_home(&f.index, &scope, &stray).unwrap();
+    assert!(plan.original_path.is_none());
+
+    // A new image gets a workspace in Sharpr Edits.
+    let fresh = f.source("Wallpapers/fresh.png", b"fresh");
+    let staged = stage_for_edit(&f.index, &f.tags, &scope, &fresh, "cropped").unwrap();
+    assert_eq!(staged.workbench.folder.path, scope.root.join("fresh"));
+    assert_eq!(
+        fs::read(scope.root.join("fresh/originals/fresh.png")).unwrap(),
+        b"fresh"
+    );
+    // An image already on the old bench is not sent again.
+    assert!(
+        SendBatch::new(&f.index, &f.tags, &scope, Destination::NewPerImage)
+            .unwrap()
+            .send_to_work(&sent.placed)
+            .unwrap_err()
+            .contains("already in a workspace")
+    );
+    undo_send_to_work(&f.index, &f.tags, &scope, &sent).unwrap();
+    assert_eq!(fs::read(&old_photo).unwrap(), b"old");
 }
 
 #[test]
@@ -1503,13 +1596,19 @@ fn loose_images_in_work_are_ordinary_and_can_go_on_the_bench_and_back() {
     let staged = stage_for_edit(&f.index, &f.tags, &f.scope, &loose, "cropped").unwrap();
     assert_eq!(
         staged.staged_source,
-        f.scope.root.join("originals/20240920.jpg")
+        f.scope.root.join("20240920/originals/20240920.jpg")
     );
     assert!(!loose.exists());
     let crop = staged.stage_dir.join("20240920-crop.png");
     fs::write(&crop, b"crop").unwrap();
     f.index
-        .record_edit_lineage(&crop, &staged.staged_source, None, bench.id, "Crop")
+        .record_edit_lineage(
+            &crop,
+            &staged.staged_source,
+            None,
+            staged.workbench.id,
+            "Crop",
+        )
         .unwrap();
     let plan = plan_send_home(&f.index, &f.scope, &crop).unwrap();
     assert_eq!(plan.origin_folder.as_deref(), Some(f.scope.root.as_path()));
@@ -1563,28 +1662,23 @@ fn an_original_on_another_drive_stays_there_and_its_edit_still_goes_home() {
 }
 
 #[test]
-fn the_edit_bench_never_guesses_an_original_from_a_name() {
+fn a_file_another_program_saved_in_a_workspace_belongs_to_its_original() {
     let f = Fixture::new();
     let lake = f.source("Wallpapers/lake.png", b"lake");
     let staged = stage_for_edit(&f.index, &f.tags, &f.scope, &lake, "external").unwrap();
     let stray = staged.stage_dir.join("lake-final.png");
     fs::write(&stray, b"from another tool").unwrap();
-    let plan = plan_send_home(&f.index, &f.scope, &stray).unwrap();
-    assert!(plan.origin_folder.is_none() && plan.original_path.is_none());
-    f.index
-        .assign_edit_lineage(&stray, &staged.staged_source, staged.workbench.id)
-        .unwrap();
+    // One original per workspace (D66): the stray file is of it.
     let plan = plan_send_home(&f.index, &f.scope, &stray).unwrap();
     assert_eq!(plan.original_path, Some(lake));
+    assert_eq!(plan.original_in_work, Some(staged.staged_source));
 }
 
 #[test]
-fn stage_names_never_reuse_originals_or_a_named_workbench_and_nothing_moves() {
+fn stage_names_never_reuse_originals_and_nothing_moves() {
     let f = Fixture::new();
     let peak = f.source("Wallpapers/peak.png", b"peak");
-    f.send("Vestrahorn", &f.source("Wallpapers/horn.png", b"horn"))
-        .unwrap();
-    for stage in ["originals", "Originals", "Vestrahorn"] {
+    for stage in ["originals", "Originals", " ", ".hidden"] {
         let refused = stage_for_edit(&f.index, &f.tags, &f.scope, &peak, stage);
         assert!(refused.is_err(), "{stage}");
         assert_eq!(fs::read(&peak).unwrap(), b"peak", "{stage}");

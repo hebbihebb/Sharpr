@@ -1739,5 +1739,4 @@ mod tests {
         assert_eq!(b.card(5).pile, None);
         assert!(b.card(5).rect.x > b.card(0).rect.x);
     }
-
 }

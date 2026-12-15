@@ -1114,9 +1114,11 @@ impl SharprWindow {
         });
     }
 
-    /// Exports `sources` to the Edit Bench (D65): each copy goes to
-    /// `subfolder` there, and an original from elsewhere moves beside it. One
-    /// that fails goes straight back.
+    /// Exports `sources` to the Edit Bench (D65, D66): each copy goes to
+    /// `subfolder` of a workspace. An image already in a workspace exports
+    /// into it; one image from elsewhere gets a workspace of its own, several
+    /// move together into one new workspace (`Export <date time>`). One that
+    /// fails goes straight back.
     pub fn start_export_to_bench(
         &self,
         sources: Vec<PathBuf>,
@@ -1178,18 +1180,36 @@ impl SharprWindow {
         }
         let (tx, rx) = async_channel::bounded::<Outcome>(1);
         let stage = subfolder.clone();
+        let outside = sources
+            .iter()
+            .filter(|path| self.can_send_to_bench(path))
+            .count();
+        let batch_name = (outside > 1).then(|| {
+            let now = glib::DateTime::now_local()
+                .and_then(|now| now.format("%Y-%m-%d %H-%M"))
+                .map(|text| text.to_string())
+                .unwrap_or_default();
+            format!("Export {now}").trim().to_string()
+        });
         std::thread::spawn(move || {
             #[cfg(not(test))]
             crate::fingerprint::lower_thread_priority();
             let mut out = Outcome::default();
+            let mut stager = batch_name
+                .map(|name| crate::workbench::BatchStager::new(&index, &tags, &scope, name));
             for (position, source) in sources.iter().enumerate() {
                 if cancel.load(Ordering::Relaxed) {
                     out.canceled = true;
                     break;
                 }
-                let staged = disabled.check([source.as_path()]).and_then(|()| {
-                    crate::workbench::stage_for_edit(&index, &tags, &scope, source, &stage)
-                });
+                let staged = disabled
+                    .check([source.as_path()])
+                    .and_then(|()| match &mut stager {
+                        Some(stager) => stager.stage(source, &stage),
+                        None => {
+                            crate::workbench::stage_for_edit(&index, &tags, &scope, source, &stage)
+                        }
+                    });
                 let staged = match staged {
                     Ok(staged) => staged,
                     Err(error) => {
@@ -1242,6 +1262,15 @@ impl SharprWindow {
                     }
                 }
                 done.store(position + 1, Ordering::Relaxed);
+            }
+            // The batch's own workspace is where the view goes; one that
+            // ended up empty goes (D66).
+            if let Some(workspace) = stager.as_ref().and_then(|stager| stager.workspace()) {
+                if out.written.is_empty() {
+                    crate::workbench::prune_workspace(&scope, workspace);
+                } else {
+                    out.bench = Some(workspace.clone());
+                }
             }
             let _ = tx.send_blocking(out);
         });
@@ -2584,16 +2613,26 @@ impl SharprWindow {
 
         self.setup_transfers();
 
-        // Double-click on filmstrip item → open in default viewer.
+        // Double-click on filmstrip item → open in default viewer; a
+        // workspace's cover on the Edit Bench opens it on its Table (D66).
         {
             let state_c = state.clone();
+            let weak = self.downgrade();
             filmstrip.connect_item_activated(move |position| {
                 let path = state_c
                     .borrow()
                     .library
                     .entry_at(position)
                     .map(|e: ImageEntry| e.path());
-                if let Some(path) = path {
+                let Some(win) = weak.upgrade() else { return };
+                let overview = win.edit_bench_overview_open();
+                let cover = path
+                    .as_ref()
+                    .filter(|_| overview)
+                    .and_then(|path| win.imp().workbenches.covers.borrow().get(path).cloned());
+                if let Some(workspace) = cover {
+                    win.open_workspace_on_table(workspace);
+                } else if let Some(path) = path {
                     let uri = gio::File::for_path(&path).uri();
                     let _ = gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE);
                 }

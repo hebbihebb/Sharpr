@@ -460,6 +460,7 @@ pub fn link_original(
         unchanged(&source, original, &finding.original_fingerprint)?;
     let source_folder = source.folder().map_err(text)?;
 
+    let mut made_workspace = None;
     let (root, workbench_dir) = match target {
         LinkTarget::Existing(workbench) => {
             let dir = verified_workbench(scope, workbench, &mounts)?;
@@ -472,13 +473,33 @@ pub fn link_original(
             let root = scope
                 .work_root(&mounts, true)?
                 .ok_or("Work folder is unavailable")?;
-            let dir = root.below(Path::new("")).map_err(text)?;
-            (root, dir)
+            if root.child(Path::new("originals")).is_ok() {
+                // An Edit Bench from before D66 keeps its flat originals/.
+                let dir = root.below(Path::new("")).map_err(text)?;
+                (root, dir)
+            } else {
+                // A fresh workspace named after the original (D66): an
+                // originals/ in the Work folder itself would make every
+                // workspace part of one flat bench again.
+                let stem = original
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let made = super::make_workspace(index, scope, &super::workspace_name(&stem))?;
+                made_workspace = Some(made.clone());
+                let dir = verified_workbench(scope, &made, &mounts).inspect_err(|_| {
+                    super::prune_workspace(scope, &made);
+                })?;
+                (root, dir)
+            }
         }
     };
     let cleanup = |originals: Option<&Directory>| {
         if let Some(originals) = originals {
             workbench_dir.remove_empty(originals);
+        }
+        if let Some(made) = &made_workspace {
+            super::prune_workspace(scope, made);
         }
     };
     let drive = workbench_dir.folder().map_err(text)?.dev;

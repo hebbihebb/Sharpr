@@ -189,6 +189,63 @@ pub(super) fn arrange_bench(
     }
 }
 
+/// One workspace on the Edit Bench overview (D66).
+#[derive(Debug, PartialEq)]
+pub(super) struct Cover {
+    /// Its first original, else its first image.
+    pub path: PathBuf,
+    /// Which of the given workspaces.
+    pub workspace: usize,
+    pub count: usize,
+}
+
+/// One cover per workspace in `workspaces` that holds any of `images`, in the
+/// order of `workspaces`; images in no workspace come back as they were.
+pub(super) fn workspace_covers(
+    images: &[PathBuf],
+    workspaces: &[PathBuf],
+) -> (Vec<Cover>, Vec<PathBuf>) {
+    let index: HashMap<&Path, usize> = workspaces
+        .iter()
+        .enumerate()
+        .map(|(at, path)| (path.as_path(), at))
+        .collect();
+    let mut found: Vec<Option<Cover>> = workspaces.iter().map(|_| None).collect();
+    let mut rest = Vec::new();
+    for path in images {
+        let Some(at) = path
+            .ancestors()
+            .skip(1)
+            .find_map(|dir| index.get(dir).copied())
+        else {
+            rest.push(path.clone());
+            continue;
+        };
+        let original = path.starts_with(workspaces[at].join("originals"));
+        let cover = found[at].get_or_insert_with(|| Cover {
+            path: path.clone(),
+            workspace: at,
+            count: 0,
+        });
+        cover.count += 1;
+        let cover_original = cover.path.starts_with(workspaces[at].join("originals"));
+        if original && (!cover_original || *path < cover.path) {
+            cover.path = path.clone();
+        }
+    }
+    (found.into_iter().flatten().collect(), rest)
+}
+
+/// What a cover on the overview says.
+pub(super) fn cover_cue(name: &str, count: usize) -> Cue {
+    let images = if count == 1 { "image" } else { "images" };
+    cue(
+        name.to_string(),
+        format!("{count} {images} · Double-click or press Enter to open it on its Table"),
+        false,
+    )
+}
+
 /// What an edit put on the bench.
 pub(crate) struct BenchEdit {
     /// Where it was started from.
@@ -293,6 +350,7 @@ impl SharprWindow {
             moved,
             follow,
         } = edit;
+        let workspace = bench.clone();
         self.originals_moved(&moved);
         receipt.set_timeout(12);
         let result = created
@@ -322,10 +380,12 @@ impl SharprWindow {
         }
         if !created.is_empty() || !moved.is_empty() {
             let weak = self.downgrade();
-            let undo = RefCell::new(Some((from, created, moved)));
+            let undo = RefCell::new(Some((from, created, moved, workspace)));
             receipt.add_action("Undo", Some(ReceiptKey::Undo), move || {
-                if let (Some(win), Some((from, created, moved))) = (weak.upgrade(), undo.take()) {
-                    win.undo_bench_edit(from, created, moved);
+                if let (Some(win), Some((from, created, moved, workspace))) =
+                    (weak.upgrade(), undo.take())
+                {
+                    win.undo_bench_edit(from, created, moved, workspace);
                 }
             });
         }
@@ -334,10 +394,16 @@ impl SharprWindow {
 
     /// Takes an edit back: what it made goes to the trash, the original it
     /// moved goes home, and the user returns to where they started it.
-    fn undo_bench_edit(&self, from: ViewScope, created: Vec<PathBuf>, moved: Vec<Sent>) {
+    fn undo_bench_edit(
+        &self,
+        from: ViewScope,
+        created: Vec<PathBuf>,
+        moved: Vec<Sent>,
+        workspace: Workbench,
+    ) {
         let created = self.without_pending(created);
         if created.is_empty() {
-            self.undo_bench_moves(from, moved);
+            self.undo_bench_moves(from, moved, workspace);
             return;
         }
         let total = created.len();
@@ -364,20 +430,26 @@ impl SharprWindow {
                         trashed,
                     ));
                 }
-                win.undo_bench_moves(from, moved);
+                win.undo_bench_moves(from, moved, workspace);
             },
         );
     }
 
     /// Takes `moved` home again, and the user back to `from` if they are
     /// still on the bench.
-    fn undo_bench_moves(&self, from: ViewScope, moved: Vec<Sent>) {
+    fn undo_bench_moves(&self, from: ViewScope, moved: Vec<Sent>, workspace: Workbench) {
         if moved.is_empty() {
-            // The original never moved (another drive): only the user goes back.
+            // The original never moved (another drive): only the user goes
+            // back, and a workspace the edit left empty goes (D66).
+            crate::workbench::prune_workspace(&self.workbench_scope(), &workspace);
+            self.refresh_workbenches();
             self.return_from_bench(&from);
             return;
         }
-        self.undo_send_to_work_then(moved, move |win| win.return_from_bench(&from));
+        self.undo_send_to_work_then(moved, move |win| {
+            crate::workbench::prune_workspace(&win.workbench_scope(), &workspace);
+            win.return_from_bench(&from);
+        });
     }
 
     /// Back from the bench to `from`, as it was left.
@@ -394,6 +466,37 @@ impl SharprWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn each_workspace_gets_one_cover_its_original_first() {
+        let root = Path::new("/p/Sharpr Edits");
+        let a = root.join("a");
+        let b = root.join("b");
+        let empty = root.join("c");
+        let files = vec![
+            a.join("cropped/a.png"),
+            a.join("originals/a.png"),
+            b.join("upscaled/b.png"),
+            root.join("originals/old.png"),
+        ];
+        let (covers, rest) = workspace_covers(&files, &[a.clone(), b.clone(), empty]);
+        assert_eq!(
+            covers,
+            vec![
+                Cover {
+                    path: a.join("originals/a.png"),
+                    workspace: 0,
+                    count: 2
+                },
+                Cover {
+                    path: b.join("upscaled/b.png"),
+                    workspace: 1,
+                    count: 1
+                },
+            ]
+        );
+        assert_eq!(rest, vec![root.join("originals/old.png")]);
+    }
+
     use super::*;
 
     fn origin(path: &str) -> WorkbenchOrigin {

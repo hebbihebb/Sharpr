@@ -1907,7 +1907,7 @@ impl ViewerPane {
             }
         };
 
-        let (index, library_id, roots, disabled, work_root) = imp
+        let (index, library_id, roots, disabled, (work_root, legacy)) = imp
             .state
             .borrow()
             .as_ref()
@@ -1918,7 +1918,7 @@ impl ViewerPane {
                     st.settings.active_library_id.clone(),
                     st.settings.library_roots(),
                     st.disabled_folders.clone(),
-                    st.settings.workbench_root(),
+                    (st.work_root.clone(), st.legacy_work_root.clone()),
                 )
             })
             .unwrap_or_default();
@@ -1963,6 +1963,7 @@ impl ViewerPane {
                     }
                     let scope = crate::workbench::Scope {
                         root: work_root.clone(),
+                        legacy: legacy.clone(),
                         library_roots: roots.clone(),
                         disabled: disabled.clone(),
                     };
@@ -1971,7 +1972,7 @@ impl ViewerPane {
                     let name = if *folder == work_root {
                         crate::workbench::EDIT_BENCH.to_string()
                     } else {
-                        format!("Work/{}", folder.file_name()?.to_str()?)
+                        folder.file_name()?.to_str()?.to_string()
                     };
                     Some((info.workbench.id, name, count))
                 });
