@@ -1107,7 +1107,9 @@ impl SharprWindow {
                 title,
                 move |win, report| {
                     let created = new_paths(&report);
-                    let (Some(bench), Some(copy)) = (report.bench, created.first()) else {
+                    let (Some(bench), Some(copy)) = (report.bench.clone(), created.first()) else {
+                        // A failed copy whose original could not go back.
+                        win.originals_stuck_on_bench(&report.sent);
                         win.add_receipt(crate::ui::receipt::Receipt::new(&match report
                             .failed
                             .first()

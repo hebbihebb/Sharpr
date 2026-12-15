@@ -405,12 +405,22 @@ pub fn run(
                             report.bench = Some(staged.workbench);
                             Ok(Some(dest))
                         }
-                        Err(error) => {
-                            if let Some(sent) = &staged.moved {
-                                let _ = workbench::undo_send_to_work(&index, &tags, &scope, sent);
+                        Err(error) => match staged.moved {
+                            Some(sent) => {
+                                match workbench::undo_send_to_work(&index, &tags, &scope, &sent) {
+                                    Ok(_) => Err(error),
+                                    Err(stuck) => {
+                                        // Keep it known, so the view follows it.
+                                        report.sent.push(sent);
+                                        report.bench = Some(staged.workbench);
+                                        Err(format!(
+                                            "{error}. The original stays on the Edit Bench: {stuck}"
+                                        ))
+                                    }
+                                }
                             }
-                            Err(error)
-                        }
+                            None => Err(error),
+                        },
                     }
                 });
                 step(&mut report, &path, outcome);

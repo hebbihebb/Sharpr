@@ -193,6 +193,16 @@ pub fn folder_name(name: &str) -> Result<&str, String> {
     Ok(name)
 }
 
+/// A folder name for edits on a bench: never `originals/`, which holds the
+/// originals the edits are grouped under.
+pub fn stage_name(name: &str) -> Result<&str, String> {
+    let name = folder_name(name)?;
+    if name.eq_ignore_ascii_case("originals") {
+        return Err("“originals” holds the originals; choose another name".into());
+    }
+    Ok(name)
+}
+
 fn truncate(text: &str, max: usize) -> &str {
     &text[..text.floor_char_boundary(max.min(text.len()))]
 }
@@ -518,7 +528,7 @@ pub fn ensure_stage_dir(
 ) -> Result<PathBuf, String> {
     let mounts = Mounts::read().map_err(text)?;
     let dir = verified_workbench(scope, workbench, &mounts)?;
-    let name = Path::new(folder_name(stage)?);
+    let name = Path::new(stage_name(stage)?);
     let out_path = dir.path.join(name);
     scope.library_root(&out_path)?;
     dir.verify(&mounts)?;
@@ -546,8 +556,9 @@ pub struct StagedEdit {
 /// - An image already on the Edit Bench, or in a named Workbench, stays put.
 /// - Any other image moves into `<scope.root>/originals/` under a free name,
 ///   keeping its tags, buckets and origin.
-/// - An image on another drive cannot be moved by renaming, so it stays where
-///   it is and only the result goes to the Edit Bench.
+/// - An image that cannot move (another drive, a network or nested mount, an
+///   unusual name) stays where it is and only the result goes to the Edit
+///   Bench, so no edit that worked before D65 is refused.
 pub fn stage_for_edit(
     index: &LibraryIndex,
     tags: &crate::tags::TagDatabase,
@@ -555,7 +566,7 @@ pub fn stage_for_edit(
     source: &Path,
     stage: &str,
 ) -> Result<StagedEdit, String> {
-    let stage = folder_name(stage)?;
+    let stage = stage_name(stage)?;
     if let Some(workbench) = owning_bench(index, scope, source)? {
         let stage_dir = ensure_stage_dir(scope, &workbench, stage)?;
         return Ok(StagedEdit {
@@ -565,19 +576,38 @@ pub fn stage_for_edit(
             moved: None,
         });
     }
+    // A named Workbench's folder is not an Edit Bench stage.
+    let mounts = Mounts::read().map_err(text)?;
+    if let Some(root) = scope.work_root(&mounts, false)? {
+        if is_named_bench(index, &root, Path::new(stage))? {
+            return Err(format!(
+                "“{stage}” is a Workbench in Work; choose another folder name"
+            ));
+        }
+    }
     let sent = SendBatch::new(index, tags, scope, Destination::EditBench)?.send_to_work(source);
     let moved = match sent {
         Ok(sent) => Some(sent),
-        Err(error) if error == fs::CROSS_DRIVE => None,
+        // A refused move leaves the file in place; edit it there.
+        Err(_) if source.is_file() => None,
         Err(error) => return Err(error),
     };
     let workbench = match &moved {
         Some(sent) => sent.workbench.clone(),
         None => ensure_edit_bench(index, scope)?,
     };
-    let stage_dir = ensure_stage_dir(scope, &workbench, stage).inspect_err(|_| {
-        if let Some(sent) = &moved {
-            let _ = undo_send_to_work(index, tags, scope, sent);
+    let stage_dir = ensure_stage_dir(scope, &workbench, stage).map_err(|error| {
+        match moved
+            .as_ref()
+            .map(|sent| undo_send_to_work(index, tags, scope, sent))
+        {
+            Some(Err(stuck)) => format!(
+                "{error}. The original stays in {}: {stuck}",
+                moved
+                    .as_ref()
+                    .map_or_else(Default::default, |s| s.placed.display().to_string())
+            ),
+            _ => error,
         }
     })?;
     Ok(StagedEdit {
@@ -597,7 +627,7 @@ pub fn create_subfolder(
 ) -> Result<PathBuf, String> {
     let mounts = Mounts::read().map_err(text)?;
     let dir = verified_workbench(scope, workbench, &mounts)?;
-    let name = Path::new(folder_name(name)?);
+    let name = Path::new(stage_name(name)?);
     let path = dir.path.join(name);
     scope.library_root(&path)?;
     dir.verify(&mounts)?;

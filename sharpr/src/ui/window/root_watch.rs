@@ -337,7 +337,10 @@ impl SharprWindow {
     ) {
         // Images the bench's chip hides have not just arrived.
         if matches!(watched, Watched::Workbench(..)) {
-            look.listed.retain(|path| !self.bench_chip_hides(path));
+            let hidden = self.bench_chip_hidden_paths();
+            if !hidden.is_empty() {
+                look.listed.retain(|path| !hidden.contains(path));
+            }
         }
         let changes =
             self.imp()

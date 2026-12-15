@@ -227,7 +227,7 @@ pub fn present(window: &SharprWindow, sources: Vec<PathBuf>) {
             folder_row.set_visible(!to_bench);
             if to_bench {
                 let raw = subfolder_entry.text();
-                let validation = crate::workbench::folder_name(raw.as_str());
+                let validation = crate::workbench::stage_name(raw.as_str());
                 let valid = validation.is_ok();
                 subfolder_error.set_visible(!valid);
                 if let Err(err) = validation {
@@ -323,7 +323,7 @@ pub fn present(window: &SharprWindow, sources: Vec<PathBuf>) {
         };
         if to_bench {
             let raw = subfolder_submit.text();
-            let Ok(subfolder) = crate::workbench::folder_name(raw.as_str()) else {
+            let Ok(subfolder) = crate::workbench::stage_name(raw.as_str()) else {
                 return;
             };
             let subfolder = subfolder.to_string();

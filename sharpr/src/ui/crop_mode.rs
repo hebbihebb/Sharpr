@@ -716,8 +716,12 @@ fn open(window: &SharprWindow, opening: Opening) {
                 Option<crate::workbench::StagedEdit>,
             );
             let from = window.browse_scope();
-            let (tx, rx) =
-                async_channel::bounded::<Result<CropOutcome, crate::export::ResizeError>>(1);
+            // The result, and an original that failed to go back home.
+            type CropReply = (
+                Result<CropOutcome, crate::export::ResizeError>,
+                Option<crate::workbench::Sent>,
+            );
+            let (tx, rx) = async_channel::bounded::<CropReply>(1);
             std::thread::spawn(move || {
                 use crate::export::ResizeError;
                 let unchanged = move |path: &std::path::Path| {
@@ -731,6 +735,7 @@ fn open(window: &SharprWindow, opening: Opening) {
                     }
                 };
                 if bench_mode {
+                    let stuck = std::cell::RefCell::new(None);
                     let crop_on_bench = || -> Result<CropOutcome, ResizeError> {
                         let (Some(index), Some(tags)) = (&index, &tags) else {
                             return Err(ResizeError::Io(
@@ -782,15 +787,19 @@ fn open(window: &SharprWindow, opening: Opening) {
                                     )
                                 });
                                 Err(match back {
-                                    Some(Err(stuck)) => ResizeError::Io(format!(
-                                        "{error}. The original stays on the Edit Bench: {stuck}"
-                                    )),
+                                    Some(Err(why)) => {
+                                        stuck.replace(staged.moved.clone());
+                                        ResizeError::Io(format!(
+                                            "{error}. The original stays on the Edit Bench: {why}"
+                                        ))
+                                    }
                                     _ => error,
                                 })
                             }
                         }
                     };
-                    let _ = tx.send_blocking(crop_on_bench());
+                    let result = crop_on_bench();
+                    let _ = tx.send_blocking((result, stuck.into_inner()));
                     return;
                 }
                 let config = CropConfig {
@@ -805,13 +814,14 @@ fn open(window: &SharprWindow, opening: Opening) {
                         .map_err(ResizeError::Io)?;
                     unchanged(&config.source)
                 };
-                let _ = tx.send_blocking(
+                let _ = tx.send_blocking((
                     crate::export::crop_copy_checked(&config, &check).map(|r| (r, None)),
-                );
+                    None,
+                ));
             });
             let weak = window.downgrade();
             glib::MainContext::default().spawn_local(async move {
-                let Ok(result) = rx.recv().await else {
+                let Ok((result, stuck)) = rx.recv().await else {
                     operation.fail("Crop worker stopped");
                     return;
                 };
@@ -881,6 +891,7 @@ fn open(window: &SharprWindow, opening: Opening) {
                     }
                     Err(error) => {
                         operation.fail(error.to_string());
+                        window.originals_stuck_on_bench(&stuck.into_iter().collect::<Vec<_>>());
                         window.add_receipt(crate::ui::receipt::Receipt::new(&format!(
                             "Crop failed: {error}"
                         )));

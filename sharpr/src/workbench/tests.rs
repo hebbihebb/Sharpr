@@ -1577,3 +1577,29 @@ fn the_edit_bench_never_guesses_an_original_from_a_name() {
     let plan = plan_send_home(&f.index, &f.scope, &stray).unwrap();
     assert_eq!(plan.original_path, Some(lake));
 }
+
+#[test]
+fn stage_names_never_reuse_originals_or_a_named_workbench_and_nothing_moves() {
+    let f = Fixture::new();
+    let peak = f.source("Wallpapers/peak.png", b"peak");
+    f.send("Vestrahorn", &f.source("Wallpapers/horn.png", b"horn"))
+        .unwrap();
+    for stage in ["originals", "Originals", "Vestrahorn"] {
+        let refused = stage_for_edit(&f.index, &f.tags, &f.scope, &peak, stage);
+        assert!(refused.is_err(), "{stage}");
+        assert_eq!(fs::read(&peak).unwrap(), b"peak", "{stage}");
+    }
+    assert!(stage_name(" exported ").is_ok_and(|name| name == "exported"));
+}
+
+#[test]
+fn an_image_that_cannot_move_is_edited_in_place() {
+    let f = Fixture::new();
+    // Work refuses hidden files; the edit still goes to the Edit Bench.
+    let hidden = f.source("Wallpapers/.hidden.png", b"hidden");
+    let staged = stage_for_edit(&f.index, &f.tags, &f.scope, &hidden, "cropped").unwrap();
+    assert!(staged.moved.is_none());
+    assert_eq!(staged.staged_source, hidden);
+    assert_eq!(fs::read(&hidden).unwrap(), b"hidden");
+    assert!(staged.stage_dir.starts_with(&f.scope.root));
+}

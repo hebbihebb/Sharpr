@@ -305,8 +305,18 @@ impl SharprWindow {
     }
 
     /// Whether the open bench already knows `path` but its chip hides it.
-    pub(super) fn bench_chip_hides(&self, path: &PathBuf) -> bool {
-        !self.bench_chip_shows(path) && self.imp().workbenches.all_paths.borrow().contains(path)
+    /// The open bench's images its chip hides; empty with no chip.
+    pub(super) fn bench_chip_hidden_paths(&self) -> std::collections::HashSet<PathBuf> {
+        let work = &self.imp().workbenches;
+        if work.active_subfolder.borrow().is_none() {
+            return Default::default();
+        }
+        work.all_paths
+            .borrow()
+            .iter()
+            .filter(|path| !self.bench_chip_shows(path))
+            .cloned()
+            .collect()
     }
 
     /// `paths` left the view, so no chip brings them back.

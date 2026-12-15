@@ -228,6 +228,18 @@ impl SharprWindow {
         }
     }
 
+    /// A failed edit whose originals could not go back: the view and Table
+    /// follow them to the bench.
+    pub(crate) fn originals_stuck_on_bench(&self, moved: &[Sent]) {
+        if moved.is_empty() {
+            return;
+        }
+        self.originals_moved(moved);
+        let gone: Vec<PathBuf> = moved.iter().map(|sent| sent.original.clone()).collect();
+        self.drop_paths_from_view(&gone);
+        self.refresh_workbench_after_job();
+    }
+
     /// Opens `bench` with `path` selected. An open bench that already holds
     /// `path` stays open, so an edit inside one Workbench does not leave the
     /// Edit Bench it was started on.
@@ -361,6 +373,8 @@ impl SharprWindow {
     /// still on the bench.
     fn undo_bench_moves(&self, from: ViewScope, moved: Vec<Sent>) {
         if moved.is_empty() {
+            // The original never moved (another drive): only the user goes back.
+            self.return_from_bench(&from);
             return;
         }
         self.undo_send_to_work_then(moved, move |win| win.return_from_bench(&from));
