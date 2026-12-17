@@ -1,0 +1,6 @@
+{
+  "label": "Upscale 4K (SeedVR2)",
+  "mode": "full_image",
+  "output_subfolder": "upscaled",
+  "randomize_seeds": false
+}

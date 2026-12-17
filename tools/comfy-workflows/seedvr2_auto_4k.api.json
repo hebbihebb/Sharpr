@@ -1,0 +1,125 @@
+{
+  "24": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "PLACEHOLDER.png"
+    },
+    "_meta": {
+      "title": "SHARPR_INPUT"
+    }
+  },
+  "21": {
+    "class_type": "GetImageSize",
+    "inputs": {
+      "image": [
+        "24",
+        0
+      ]
+    }
+  },
+  "55": {
+    "class_type": "SimpleMath+",
+    "inputs": {
+      "a": [
+        "21",
+        0
+      ],
+      "b": [
+        "21",
+        1
+      ],
+      "value": "max(16, min(2160, min(a,b)*3840/max(a,b))//2*2)/min(a,b)"
+    }
+  },
+  "25": {
+    "class_type": "SimpleMath+",
+    "inputs": {
+      "a": [
+        "21",
+        0
+      ],
+      "b": [
+        "21",
+        1
+      ],
+      "c": [
+        "55",
+        1
+      ],
+      "value": "round(min(a,b)*c)"
+    }
+  },
+  "22": {
+    "class_type": "SeedVR2LoadVAEModel",
+    "inputs": {
+      "model": "ema_vae_fp16.safetensors",
+      "device": "cuda:0",
+      "encode_tiled": true,
+      "encode_tile_size": 1024,
+      "encode_tile_overlap": 128,
+      "decode_tiled": true,
+      "decode_tile_size": 1024,
+      "decode_tile_overlap": 128,
+      "tile_debug": "false",
+      "offload_device": "none",
+      "cache_model": false
+    }
+  },
+  "28": {
+    "class_type": "SeedVR2LoadDiTModel",
+    "inputs": {
+      "model": "seedvr2_ema_7b_sharp-Q4_K_M.gguf",
+      "device": "cuda:0",
+      "blocks_to_swap": 0,
+      "swap_io_components": false,
+      "offload_device": "cpu",
+      "cache_model": false,
+      "attention_mode": "sdpa"
+    }
+  },
+  "27": {
+    "class_type": "SeedVR2VideoUpscaler",
+    "inputs": {
+      "image": [
+        "24",
+        0
+      ],
+      "dit": [
+        "28",
+        0
+      ],
+      "vae": [
+        "22",
+        0
+      ],
+      "seed": 42,
+      "resolution": [
+        "25",
+        0
+      ],
+      "max_resolution": 3840,
+      "batch_size": 1,
+      "uniform_batch_size": false,
+      "color_correction": "lab",
+      "temporal_overlap": 0,
+      "prepend_frames": 0,
+      "input_noise_scale": 0.0,
+      "latent_noise_scale": 0.0,
+      "offload_device": "cpu",
+      "enable_debug": false
+    }
+  },
+  "45": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": [
+        "27",
+        0
+      ],
+      "filename_prefix": "sharpr_bridge_seedvr2"
+    },
+    "_meta": {
+      "title": "SHARPR_OUTPUT"
+    }
+  }
+}

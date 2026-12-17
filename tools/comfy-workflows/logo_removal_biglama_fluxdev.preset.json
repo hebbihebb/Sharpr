@@ -1,0 +1,9 @@
+{
+  "label": "Remove Logo (FLUX)",
+  "mode": "roi_inpaint",
+  "output_subfolder": "cleaned",
+  "roi_pad": 256,
+  "roi_max_side": 1280,
+  "feather_px": 14,
+  "randomize_seeds": true
+}

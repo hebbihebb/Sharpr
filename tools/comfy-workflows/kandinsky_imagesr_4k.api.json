@@ -1,0 +1,323 @@
+{
+  "1": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "PLACEHOLDER.png"
+    },
+    "_meta": {
+      "title": "SHARPR_INPUT"
+    }
+  },
+  "2": {
+    "class_type": "GetImageSize",
+    "inputs": {
+      "image": [
+        "1",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Input size"
+    }
+  },
+  "3": {
+    "class_type": "SimpleMath+",
+    "inputs": {
+      "a": [
+        "2",
+        0
+      ],
+      "b": [
+        "2",
+        1
+      ],
+      "value": "max(16, min(2160, min(a,b)*3840/max(a,b))//2*2)"
+    },
+    "_meta": {
+      "title": "Target short edge (SeedVR2 4K rule)"
+    }
+  },
+  "4": {
+    "class_type": "SimpleMath+",
+    "inputs": {
+      "a": [
+        "2",
+        0
+      ],
+      "b": [
+        "2",
+        1
+      ],
+      "c": [
+        "3",
+        0
+      ],
+      "value": "(a*c//min(a,b))//2*2"
+    },
+    "_meta": {
+      "title": "Target width"
+    }
+  },
+  "5": {
+    "class_type": "SimpleMath+",
+    "inputs": {
+      "a": [
+        "2",
+        0
+      ],
+      "b": [
+        "2",
+        1
+      ],
+      "c": [
+        "3",
+        0
+      ],
+      "value": "(b*c//min(a,b))//2*2"
+    },
+    "_meta": {
+      "title": "Target height"
+    }
+  },
+  "7": {
+    "class_type": "SimpleMath+",
+    "inputs": {
+      "a": [
+        "4",
+        0
+      ],
+      "b": [
+        "5",
+        0
+      ],
+      "value": "max(a,b)"
+    },
+    "_meta": {
+      "title": "Target long edge"
+    }
+  },
+  "8": {
+    "class_type": "SimpleMath+",
+    "inputs": {
+      "a": [
+        "2",
+        0
+      ],
+      "b": [
+        "2",
+        1
+      ],
+      "value": "2*max(a,b)"
+    },
+    "_meta": {
+      "title": "Twice the input long edge"
+    }
+  },
+  "9": {
+    "class_type": "SimpleComparison+",
+    "inputs": {
+      "a": [
+        "7",
+        0
+      ],
+      "b": [
+        "8",
+        0
+      ],
+      "comparison": ">"
+    },
+    "_meta": {
+      "title": "Needs more than 2x -> use x4"
+    }
+  },
+  "10": {
+    "class_type": "SimpleMath+",
+    "inputs": {
+      "a": [
+        "7",
+        0
+      ],
+      "b": [
+        "8",
+        0
+      ],
+      "c": [
+        "4",
+        0
+      ],
+      "value": "round(c/(2+2*(a>b)))"
+    },
+    "_meta": {
+      "title": "Model input width"
+    }
+  },
+  "11": {
+    "class_type": "SimpleMath+",
+    "inputs": {
+      "a": [
+        "7",
+        0
+      ],
+      "b": [
+        "8",
+        0
+      ],
+      "c": [
+        "5",
+        0
+      ],
+      "value": "round(c/(2+2*(a>b)))"
+    },
+    "_meta": {
+      "title": "Model input height"
+    }
+  },
+  "12": {
+    "class_type": "ImageResize+",
+    "inputs": {
+      "image": [
+        "1",
+        0
+      ],
+      "width": [
+        "10",
+        0
+      ],
+      "height": [
+        "11",
+        0
+      ],
+      "interpolation": "lanczos",
+      "method": "stretch",
+      "condition": "always",
+      "multiple_of": 0
+    },
+    "_meta": {
+      "title": "Lanczos to target / factor"
+    }
+  },
+  "13": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "ae.safetensors"
+    },
+    "_meta": {
+      "title": "FLUX.1 VAE"
+    }
+  },
+  "14": {
+    "class_type": "KandinskySRModelLoader",
+    "inputs": {
+      "model_name": "kandinsky_imagesr_2.0.safetensors",
+      "weight_dtype": "default"
+    },
+    "_meta": {
+      "title": "Kandinsky ImageSR 2.0 (bf16)"
+    }
+  },
+  "15": {
+    "class_type": "KandinskySRUpscale",
+    "inputs": {
+      "sr_model": [
+        "14",
+        0
+      ],
+      "vae": [
+        "13",
+        0
+      ],
+      "image": [
+        "12",
+        0
+      ],
+      "upscale_factor": "2",
+      "creativity": 4,
+      "overlap": 0.25,
+      "tile_batch_size": 1
+    },
+    "_meta": {
+      "title": "Kandinsky x2"
+    }
+  },
+  "16": {
+    "class_type": "KandinskySRUpscale",
+    "inputs": {
+      "sr_model": [
+        "14",
+        0
+      ],
+      "vae": [
+        "13",
+        0
+      ],
+      "image": [
+        "12",
+        0
+      ],
+      "upscale_factor": "4",
+      "creativity": 4,
+      "overlap": 0.25,
+      "tile_batch_size": 1
+    },
+    "_meta": {
+      "title": "Kandinsky x4"
+    }
+  },
+  "17": {
+    "class_type": "ComfySwitchNode",
+    "inputs": {
+      "switch": [
+        "9",
+        0
+      ],
+      "on_false": [
+        "15",
+        0
+      ],
+      "on_true": [
+        "16",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Run only the chosen factor (lazy)"
+    }
+  },
+  "18": {
+    "class_type": "ImageResize+",
+    "inputs": {
+      "image": [
+        "17",
+        0
+      ],
+      "width": [
+        "4",
+        0
+      ],
+      "height": [
+        "5",
+        0
+      ],
+      "interpolation": "lanczos",
+      "method": "stretch",
+      "condition": "always",
+      "multiple_of": 0
+    },
+    "_meta": {
+      "title": "Exact 4K target"
+    }
+  },
+  "19": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": [
+        "18",
+        0
+      ],
+      "filename_prefix": "sharpr_bridge_kandinsky"
+    },
+    "_meta": {
+      "title": "SHARPR_OUTPUT"
+    }
+  }
+}
