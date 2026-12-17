@@ -99,6 +99,26 @@ SHARPR_GTK_FIXTURE="$GTK_TMP/fixtures" \
 cargo nextest run --run-ignored ignored-only -E 'test(gtk_tests)'
 ```
 
+### Live ComfyUI checks
+
+The bridge presets live in `tools/comfy-workflows/` (see its README for the 4K contract and the server state they need). Three checks run against the LAN server and stay out of the normal suite:
+
+- `tools/comfy-upscale-harness.py` replays Sharpr's request sequence for four input sizes and reports size, aspect, colour shift, tile drift, time and peak VRAM. Run it on gigabyte with ComfyUI's venv.
+- `comfy::tests::live_comfy_presets_end_to_end` runs every preset in `SHARPR_COMFY_TEST_PRESETS` on `SHARPR_COMFY_TEST_IMAGE` through `run_preset`. It holds `upscaled` presets to the 4K contract and checks that a missing model, a missing node and an unreachable server fail with a clear message.
+- `gtk_tests::comfy_upscales_land_on_the_edit_bench_live` runs each upscaler from the window, one after another on the same original, and finds both results in its Edit Bench workspace. It skips unless `SHARPR_COMFY_TEST_URL` is also set.
+
+```bash
+tools/gigabyte.sh -- bash -ec '
+  test_dir=$(mktemp -d); trap '\''rm -rf -- "$test_dir"'\'' EXIT
+  export GSETTINGS_SCHEMA_DIR="$PWD/data" XDG_DATA_HOME="$test_dir/data" XDG_CONFIG_HOME="$test_dir/config"
+  export XDG_CACHE_HOME="$test_dir/cache" SHARPR_GTK_FIXTURE="$test_dir/fixtures"
+  export SHARPR_COMFY_TEST_URL=http://192.168.8.104:8188 SHARPR_COMFY_TEST_PRESETS="$PWD/../tools/comfy-workflows"
+  export SHARPR_COMFY_TEST_IMAGE=/path/on/gigabyte/to/a/photo.png
+  python3 ../tools/gtk-offscreen.py -- cargo nextest run --run-ignored ignored-only --no-capture \
+    -E "test(live_comfy_presets_end_to_end) | test(comfy_upscales_land_on_the_edit_bench_live)"
+'
+```
+
 ## Checkpoint Without Replacing The Launcher
 
 Use the normal development target directory even when deployment is not authorized:

@@ -10,6 +10,10 @@ Review (GPT-6.3 Astra, Medium, read-only): 7 findings, all confirmed and fixed i
 
 Not done (out of scope or left for later): Rename Workspace… on a cover; Alt+drag a card out of the Table; a migration tool for the old `Work` folder (U4: none planned).
 
+## Active: Kandinsky ImageSR 2.0 upscaler (`feature/kandinsky-upscale`)
+
+A second 4K upscaler beside SeedVR2, added as a ComfyUI preset with no per-backend code (`tools/comfy-workflows/`). Server: KSR-Unofficial node pack `d4d6038`, official weights merged and verified on the NVMe, and the broken `big-lama.pt` replaced so Remove Logo runs again. Sharpr: readable `/prompt` rejections and live tests. Harness: 4/4 sizes pass for both upscalers, with no OOM in mixed back-to-back runs. Progress: - [x] server - [x] presets + harness - [x] Sharpr + live tests - [ ] Neon check - [ ] user acceptance
+
 ## Performance
 
 Compare paired builds on gigabyte with `tools/gigabyte-baseline.sh` (`docs/reference/development.md`, Performance Baselines). The last accepted run was December 15, 2026: Edit Bench (D65, Work Order item 53) against `2d042c3`, 5 warm-idle + 5 cold-idle runs — 113 of 114 metrics passed; warm-idle `peak_rss_with_children_mb` (1611 → 2449) exceeded its limit because the visual-search helper's model load is bimodal (`main`'s own cold runs range 1926–2977), while Sharpr's own warm `peak_rss_mb` fell 746 → 679 MB. The run before was December 14, 2026: desktop refinement (`D64`, Work Order item 52) against `d5d4b87`, 5 warm-idle + 5 cold-idle runs — all 57 metrics passed in both variants (`startup_folder_ms` 275 → 273 ms warm, 265 → 270 ms cold; 0 startup stalls; `blank_visible_rows` 0; `fling_stop_to_thumbnails_ms` 16 → 15 ms warm, 15 → 14 ms cold; cold-idle `peak_rss_mb` 1536 → 1423 MiB). The 1,000-bucket sidebar benchmark dropped first fill 1717 → 171 ms, unchanged 1692 → 0.65 ms, count updates 1893 → 0.72 ms, and sidebar RSS 265 → 102 MiB. The study behind performance PRs 1–4 is on `perf/neon-exploration` (`PERF_BASELINE.md`, `PERF_RESULTS.md`).
