@@ -13780,7 +13780,8 @@ fn comfy_upscales_land_on_the_edit_bench_live() {
     let root = isolated_fixture("comfy-live");
     let (photos, work) = (root.join("Photos"), root.join("Work"));
     std::fs::create_dir_all(&photos).unwrap();
-    let source = photos.join("peak.png");
+    let ext = Path::new(&image).extension().unwrap().to_owned();
+    let source = photos.join("peak").with_extension(&ext);
     std::fs::copy(&image, &source).unwrap();
     let original = std::fs::read(&source).unwrap();
     let (w, h) = image::image_dimensions(&source).unwrap();
@@ -13790,6 +13791,9 @@ fn comfy_upscales_land_on_the_edit_bench_live() {
     assert!(dir.starts_with(std::env::var("XDG_CONFIG_HOME").unwrap()));
     std::fs::create_dir_all(&dir).unwrap();
     for entry in std::fs::read_dir(&presets).unwrap().flatten() {
+        if !entry.path().is_file() {
+            continue;
+        }
         std::fs::copy(entry.path(), dir.join(entry.file_name())).unwrap();
     }
     let upscalers: Vec<_> = crate::comfy::discover_presets(&dir)
@@ -13834,7 +13838,7 @@ fn comfy_upscales_land_on_the_edit_bench_live() {
     };
     pump_until(|| upscalers.iter().all(|p| labels().contains(&p.label)));
 
-    let staged = work.join("peak/originals/peak.png");
+    let staged = work.join("peak/originals/peak").with_extension(&ext);
     let outputs = || -> Vec<PathBuf> {
         let mut v: Vec<_> = std::fs::read_dir(work.join("peak/upscaled"))
             .map(|e| {
@@ -13880,11 +13884,9 @@ fn comfy_upscales_land_on_the_edit_bench_live() {
             dims.1,
             started.elapsed().as_secs_f64()
         );
-        let short = (2160 * w.max(h)).min(w.min(h) * 3840) / w.max(h) / 2 * 2;
-        let long = (w.max(h) * short / w.min(h)) / 2 * 2;
         assert_eq!(
             dims,
-            if w >= h { (long, short) } else { (short, long) },
+            crate::comfy::tests::target_4k(w, h),
             "{}",
             preset.label
         );

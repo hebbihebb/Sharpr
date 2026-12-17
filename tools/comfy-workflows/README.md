@@ -13,14 +13,16 @@ has no per-backend code: adding or switching an upscaler is a file copy.
 
 ## The 4K contract
 
-Every `upscaled` preset returns the same geometry for any input: the short edge
-becomes `min(2160, short × 3840 / long)` rounded down to even, and the long edge
-follows the aspect ratio, rounded down to even. So 512×512 → 2160×2160,
-1280×720 → 3840×2160, 900×1600 → 2160×3840 and 3600×2400 → 3240×2160 (a
-downscale). SeedVR2 does this inside its own node. The Kandinsky graph reaches it
-in four steps:
+Every `upscaled` preset returns the same geometry for any input. The short edge
+becomes `min(2160, short × 3840 / long)`, rounded down to even and at least 16.
+The long edge follows the aspect ratio, rounded down to even. If that long edge
+passes 3840, which only strips beyond 240:1 do, both edges scale to fit 3840,
+rounded and then rounded down to even. So 512×512 → 2160×2160, 1280×720 →
+3840×2160, 900×1600 → 2160×3840, 3600×2400 → 3240×2160 (a downscale) and
+4000×16 → 3840×14, all measured on SeedVR2. SeedVR2 does this inside its own
+node. The Kandinsky graph reaches it in four steps:
 
-1. Compute the target size with the same rule (`SimpleMath+`).
+1. Compute the target size with the same rule, including the 3840 cap (`SimpleMath+`).
 2. Choose ×4 when the target long edge is more than twice the input's, otherwise ×2.
 3. Resize the input to exactly target ÷ factor (Lanczos). Small inputs are scaled
    up a little and large ones down, so near-4K inputs never run ×4.

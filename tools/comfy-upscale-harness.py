@@ -66,15 +66,17 @@ DRIFT_LIMIT = 10.0
 
 
 def target_4k(w: int, h: int) -> tuple[int, int]:
-    """Sharpr's 4K contract, taken from the SeedVR2 preset's math nodes: the short
-    edge becomes min(2160, short * 3840 / long) rounded down to even, and the long
-    edge follows the aspect ratio, rounded down to even (measured in the SeedVR2
-    baseline). The result fits inside 3840x2160 (or 2160x3840 for portrait)."""
+    """Sharpr's 4K contract, as SeedVR2 computes it: the short edge becomes
+    min(2160, short * 3840 / long) rounded down to even (at least 16), the long
+    edge follows the aspect ratio rounded down to even, and if that long edge
+    passes 3840 (strips beyond 240:1) both edges scale to fit 3840, rounded,
+    then down to even. The result fits inside 3840x2160 or 2160x3840."""
     short, long_ = min(w, h), max(w, h)
-    s = max(16, min(2160, short * 3840 / long_) // 2 * 2)
+    s = int(max(16, min(2160, short * 3840 / long_) // 2 * 2))
     l = int(long_ * s / short) // 2 * 2
-    s = int(s)
-    return (l, s) if w >= h else (s, l)
+    tw, th = (l, s) if w >= h else (s, l)
+    m = max(tw, th, 3840)
+    return round(tw * 3840 / m) // 2 * 2, round(th * 3840 / m) // 2 * 2
 
 
 # ---------------------------------------------------------------- HTTP / WS
@@ -219,6 +221,7 @@ class VramSampler:
         if self.proc:
             time.sleep(0.25)
             self.proc.terminate()
+            self.proc.wait(timeout=5)
 
 
 def vram_used_now() -> int | None:
@@ -341,7 +344,10 @@ def run_case(c: Comfy, preset: dict, inp: Image.Image, name: str, timeout: float
         pid = q["prompt_id"]
         deadline = time.time() + timeout
         while True:
-            ev = json.loads(ws.recv(max(1.0, deadline - time.time())))
+            left = deadline - time.time()
+            if left <= 0:
+                raise TimeoutError(f"no result after {timeout:.0f} s")
+            ev = json.loads(ws.recv(left))
             d = ev.get("data", {})
             if d.get("prompt_id") != pid:
                 continue

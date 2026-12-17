@@ -260,7 +260,7 @@ pub fn run_preset_guarded(
     ) {
         Err(ComfyError::Http { status: 400, body }) => {
             let reply = serde_json::from_str(&body).unwrap_or(Value::Null);
-            return Err(ComfyError::Execution(describe_rejection(&reply)));
+            return Err(ComfyError::Execution(describe_rejection(&reply, &body)));
         }
         other => other?,
     };
@@ -271,7 +271,7 @@ pub fn run_preset_guarded(
         .and_then(Value::as_object)
         .is_some_and(|errors| !errors.is_empty())
     {
-        return Err(ComfyError::Execution(describe_rejection(&queue_resp)));
+        return Err(ComfyError::Execution(describe_rejection(&queue_resp, "")));
     }
     let prompt_id = queue_resp
         .get("prompt_id")
@@ -463,13 +463,18 @@ pub fn run_preset_guarded(
 }
 
 /// One readable line from ComfyUI's `/prompt` rejection: the top-level message
-/// (a missing node class names itself there), then each failing node's class
-/// and details, such as which model file is not installed.
-fn describe_rejection(reply: &Value) -> String {
+/// (with the class of a missing node), then each failing node's class, message
+/// and details, such as which model file is not installed. `raw` is the reply
+/// as sent, shown when it is not ComfyUI's error JSON.
+fn describe_rejection(reply: &Value, raw: &str) -> String {
     let text = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let clip = |s: &str| s.chars().take(240).collect::<String>();
     let mut parts = Vec::new();
     let top = text(reply.pointer("/error/message"));
-    if !top.is_empty() {
+    let missing_class = text(reply.pointer("/error/extra_info/class_type"));
+    if !missing_class.is_empty() && !top.contains(&missing_class) {
+        parts.push(format!("{top} ({missing_class})"));
+    } else if !top.is_empty() {
         parts.push(top);
     }
     if let Some(nodes) = reply.get("node_errors").and_then(Value::as_object) {
@@ -481,21 +486,21 @@ fn describe_rejection(reply: &Value) -> String {
                 .into_iter()
                 .flatten()
             {
-                let detail = text(err.get("details"));
-                let what = if detail.is_empty() {
-                    text(err.get("message"))
-                } else {
-                    detail
+                // `details` is sometimes the whole story (which model is
+                // missing) and sometimes only the input's name.
+                let what = match (text(err.get("message")), text(err.get("details"))) {
+                    (m, d) if d.is_empty() => m,
+                    (m, d) if m.is_empty() => d,
+                    (m, d) => format!("{m}: {d}"),
                 };
-                let what: String = what.chars().take(200).collect();
-                parts.push(format!("{class} (node {id}): {what}"));
+                parts.push(format!("{class} (node {id}): {}", clip(&what)));
             }
         }
     }
-    if parts.is_empty() {
-        "ComfyUI rejected the workflow".into()
-    } else {
-        format!("ComfyUI rejected the workflow: {}", parts.join("; "))
+    match (parts.is_empty(), raw.trim()) {
+        (false, _) => format!("ComfyUI rejected the workflow: {}", parts.join("; ")),
+        (true, "") => "ComfyUI rejected the workflow".into(),
+        (true, raw) => format!("ComfyUI rejected the workflow: {}", clip(raw)),
     }
 }
 
@@ -570,7 +575,7 @@ fn fetch_output_image(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::preset::load_preset;
     use super::*;
     use std::io::{Read, Write};
@@ -859,19 +864,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The 4K contract every `upscaled` preset meets: short edge
-    /// min(2160, short * 3840 / long) rounded down to even, long edge following
-    /// the aspect ratio, rounded down to even.
-    fn target_4k(w: u32, h: u32) -> (u32, u32) {
+    /// The 4K contract every `upscaled` preset meets, as SeedVR2 computes
+    /// it: short edge min(2160, short * 3840 / long) rounded down to even (at
+    /// least 16), long edge following the aspect ratio rounded down to even,
+    /// and both scaled to fit 3840 (rounded, then down to even) when that long
+    /// edge passes it, which only strips beyond 240:1 do.
+    pub(crate) fn target_4k(w: u32, h: u32) -> (u32, u32) {
         let (short, long) = (u64::from(w.min(h)), u64::from(w.max(h)));
-        let s = (2160 * long).min(short * 3840) / long / 2 * 2;
-        let s = s.max(16);
+        let s = ((2160 * long).min(short * 3840) / long / 2 * 2).max(16);
         let l = (long * s / short) / 2 * 2;
-        if w >= h {
-            (l as u32, s as u32)
-        } else {
-            (s as u32, l as u32)
-        }
+        let (tw, th) = if w >= h { (l, s) } else { (s, l) };
+        let fit = |v: u64| {
+            let scaled = (v as f64 * 3840.0 / tw.max(th).max(3840) as f64).round_ties_even();
+            scaled as u32 / 2 * 2
+        };
+        (fit(tw), fit(th))
     }
 
     #[test]
@@ -884,17 +891,38 @@ mod tests {
                 "details": "model_name: 'kandinsky_imagesr_2.0.safetensors' not in []"}]}}
         });
         assert_eq!(
-            describe_rejection(&missing_model),
+            describe_rejection(&missing_model, ""),
             "ComfyUI rejected the workflow: Prompt outputs failed validation; \
-             KandinskySRModelLoader (node 14): model_name: 'kandinsky_imagesr_2.0.safetensors' not in []"
+             KandinskySRModelLoader (node 14): Value not in list: \
+             model_name: 'kandinsky_imagesr_2.0.safetensors' not in []"
         );
+        // Range errors keep the number in `message` and only the input name in `details`.
+        let too_small = json!({"node_errors": {"27": {"class_type": "SeedVR2VideoUpscaler", "errors": [{
+            "message": "Value 0 smaller than min of 16", "details": "resolution"}]}}});
+        assert_eq!(
+            describe_rejection(&too_small, ""),
+            "ComfyUI rejected the workflow: SeedVR2VideoUpscaler (node 27): \
+             Value 0 smaller than min of 16: resolution"
+        );
+        // A missing node is reported by its title; name its class as well.
         let missing_node = json!({
-            "error": {"type": "missing_node_type", "message": "Node 'KandinskySRUpscale' not found. The custom node may not be installed."},
+            "error": {"type": "missing_node_type",
+                      "message": "Node 'Kandinsky x4' not found. The custom node may not be installed.",
+                      "extra_info": {"class_type": "KandinskySRUpscale"}},
             "node_errors": {}
         });
-        assert!(describe_rejection(&missing_node).contains("'KandinskySRUpscale' not found"));
+        let text = describe_rejection(&missing_node, "");
+        assert!(
+            text.contains("'Kandinsky x4' not found") && text.contains("(KandinskySRUpscale)"),
+            "{text}"
+        );
+        // Anything else is shown as sent.
         assert_eq!(
-            describe_rejection(&Value::Null),
+            describe_rejection(&Value::Null, "Bad Request: invalid JSON"),
+            "ComfyUI rejected the workflow: Bad Request: invalid JSON"
+        );
+        assert_eq!(
+            describe_rejection(&Value::Null, ""),
             "ComfyUI rejected the workflow"
         );
     }
@@ -905,10 +933,15 @@ mod tests {
         assert_eq!(target_4k(1280, 720), (3840, 2160));
         assert_eq!(target_4k(900, 1600), (2160, 3840));
         assert_eq!(target_4k(3600, 2400), (3240, 2160));
+        // Strips past 240:1, measured on SeedVR2 at gigabyte.
+        assert_eq!(target_4k(4000, 16), (3840, 14));
+        assert_eq!(target_4k(4000, 10), (3840, 10));
+        assert_eq!(target_4k(3842, 16), (3840, 16));
+        assert_eq!(target_4k(3000, 200), (3840, 256));
     }
 
-    /// Runs every preset in `SHARPR_COMFY_TEST_PRESETS` (default: the user's
-    /// preset folder) on `SHARPR_COMFY_TEST_IMAGE` through the real bridge, and
+    /// Runs every preset in `SHARPR_COMFY_TEST_PRESETS` (default: the repo's
+    /// `tools/comfy-workflows`) on `SHARPR_COMFY_TEST_IMAGE` through the real bridge, and
     /// checks that a broken preset and an unreachable server fail cleanly.
     #[test]
     #[ignore = "Live LAN test against a ComfyUI server; set SHARPR_COMFY_TEST_IMAGE"]
@@ -920,7 +953,9 @@ mod tests {
         );
         let presets = std::env::var("SHARPR_COMFY_TEST_PRESETS")
             .map(PathBuf::from)
-            .unwrap_or_else(|_| presets_dir().expect("config dir"));
+            .unwrap_or_else(|_| {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools/comfy-workflows")
+            });
         let (w, h) = image::image_dimensions(&image).unwrap();
         let mut mask = vec![0u8; (w * h) as usize];
         let (bw, bh) = ((w / 4).min(400), (h / 6).min(200));
@@ -1008,9 +1043,9 @@ mod tests {
         let started = std::time::Instant::now();
         let preset = discover_presets(&presets)
             .into_iter()
-            .next()
-            .unwrap()
-            .unwrap();
+            .map(Result::unwrap)
+            .find(|p| !p.requires_mask)
+            .expect("a preset without a mask");
         let err = run_preset(
             "http://127.0.0.1:9",
             &preset,

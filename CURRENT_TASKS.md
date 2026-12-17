@@ -12,7 +12,7 @@ Not done (out of scope or left for later): Rename Workspace… on a cover; Alt+d
 
 ## Active: Kandinsky ImageSR 2.0 upscaler (`feature/kandinsky-upscale`)
 
-A second 4K upscaler beside SeedVR2, added as a ComfyUI preset with no per-backend code (`tools/comfy-workflows/`). Server: KSR-Unofficial node pack `d4d6038`, official weights merged and verified on the NVMe, and the broken `big-lama.pt` replaced so Remove Logo runs again. Sharpr: readable `/prompt` rejections and live tests. Harness: 4/4 sizes pass for both upscalers, with no OOM in mixed back-to-back runs. Progress: - [x] server - [x] presets + harness - [x] Sharpr + live tests - [ ] Neon check - [ ] user acceptance
+A second 4K upscaler beside SeedVR2, added as a ComfyUI preset with no per-backend code (`tools/comfy-workflows/`). Server: KSR-Unofficial node pack `d4d6038`, official weights merged and verified on the NVMe, and the broken `big-lama.pt` replaced so Remove Logo runs again. Sharpr: readable `/prompt` rejections and live tests. Harness: 4/4 sizes pass for both upscalers, with no OOM in mixed back-to-back runs. Neon review: 7 findings, 6 fixed (including SeedVR2's 3840 long-edge cap on strips beyond 240:1); the harness ROI finding did not reproduce. Progress: - [x] server - [x] presets + harness - [x] Sharpr + live tests - [x] Neon check - [ ] user acceptance
 
 ## Performance
 

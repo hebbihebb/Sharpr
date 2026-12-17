@@ -55,7 +55,7 @@
       "value": "(a*c//min(a,b))//2*2"
     },
     "_meta": {
-      "title": "Target width"
+      "title": "Width before the 3840 cap"
     }
   },
   "5": {
@@ -76,10 +76,10 @@
       "value": "(b*c//min(a,b))//2*2"
     },
     "_meta": {
-      "title": "Target height"
+      "title": "Height before the 3840 cap"
     }
   },
-  "7": {
+  "20": {
     "class_type": "SimpleMath+",
     "inputs": {
       "a": [
@@ -88,6 +88,40 @@
       ],
       "b": [
         "5",
+        0
+      ],
+      "value": "round(a*3840/max(a,b,3840))//2*2"
+    },
+    "_meta": {
+      "title": "Target width (long edge at most 3840, as SeedVR2)"
+    }
+  },
+  "21": {
+    "class_type": "SimpleMath+",
+    "inputs": {
+      "a": [
+        "4",
+        0
+      ],
+      "b": [
+        "5",
+        0
+      ],
+      "value": "round(b*3840/max(a,b,3840))//2*2"
+    },
+    "_meta": {
+      "title": "Target height (long edge at most 3840, as SeedVR2)"
+    }
+  },
+  "7": {
+    "class_type": "SimpleMath+",
+    "inputs": {
+      "a": [
+        "20",
+        0
+      ],
+      "b": [
+        "21",
         0
       ],
       "value": "max(a,b)"
@@ -142,7 +176,7 @@
         0
       ],
       "c": [
-        "4",
+        "20",
         0
       ],
       "value": "round(c/(2+2*(a>b)))"
@@ -163,7 +197,7 @@
         0
       ],
       "c": [
-        "5",
+        "21",
         0
       ],
       "value": "round(c/(2+2*(a>b)))"
@@ -291,11 +325,11 @@
         0
       ],
       "width": [
-        "4",
+        "20",
         0
       ],
       "height": [
-        "5",
+        "21",
         0
       ],
       "interpolation": "lanczos",
