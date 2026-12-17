@@ -13747,3 +13747,159 @@ fn context_menu_copy_keeps_folder_and_bucket_scope() {
 
     window.close();
 }
+
+/// D59 live: every `upscaled` preset in `SHARPR_COMFY_TEST_PRESETS` shows in
+/// the Work menu, runs from the window against `SHARPR_COMFY_TEST_URL`, and
+/// lands a 4K result beside the original in its Edit Bench workspace, one
+/// after another on the same original. Skips without the server variables.
+#[test]
+#[ignore = "requires isolated GSettings/data directories, a graphical session and a LAN ComfyUI server"]
+fn comfy_upscales_land_on_the_edit_bench_live() {
+    let (Ok(url), Ok(presets), Ok(image)) = (
+        std::env::var("SHARPR_COMFY_TEST_URL"),
+        std::env::var("SHARPR_COMFY_TEST_PRESETS"),
+        std::env::var("SHARPR_COMFY_TEST_IMAGE"),
+    ) else {
+        eprintln!("skipped: set SHARPR_COMFY_TEST_URL, _PRESETS and _IMAGE");
+        return;
+    };
+    let pump_for = |secs: u64, mut done: Box<dyn FnMut() -> bool + '_>| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        while !done() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "ComfyUI run did not finish"
+            );
+            let context = glib::MainContext::default();
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    let root = isolated_fixture("comfy-live");
+    let (photos, work) = (root.join("Photos"), root.join("Work"));
+    std::fs::create_dir_all(&photos).unwrap();
+    let source = photos.join("peak.png");
+    std::fs::copy(&image, &source).unwrap();
+    let original = std::fs::read(&source).unwrap();
+    let (w, h) = image::image_dimensions(&source).unwrap();
+
+    // Presets go to the isolated config dir, never the user's.
+    let dir = crate::comfy::presets_dir().unwrap();
+    assert!(dir.starts_with(std::env::var("XDG_CONFIG_HOME").unwrap()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for entry in std::fs::read_dir(&presets).unwrap().flatten() {
+        std::fs::copy(entry.path(), dir.join(entry.file_name())).unwrap();
+    }
+    let upscalers: Vec<_> = crate::comfy::discover_presets(&dir)
+        .into_iter()
+        .map(Result::unwrap)
+        .filter(|p| p.output_subfolder == "upscaled")
+        .collect();
+    assert!(
+        upscalers.len() >= 2,
+        "need two upscale presets to switch between"
+    );
+
+    gtk4::init().unwrap();
+    crate::register_resources();
+    let mut settings = AppSettings::load();
+    settings.libraries.clear();
+    settings
+        .add_library("Live", root.clone(), FolderMode::DrillDown)
+        .unwrap();
+    settings.set_workbench_root(&work).unwrap();
+    settings.set_workbench_bridge_enabled(true);
+    settings.set_workbench_bridge_url(&url);
+    settings.set_active_library_last_folder(Some(photos.clone()));
+    let app = gtk4::Application::builder()
+        .application_id("io.github.hebbihebb.Sharpr.GtkTest")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = SharprWindow::new(&app);
+    window.set_default_size(1024, 600);
+    window.present();
+    let state = window.app_state();
+    pump_until(|| window.is_mapped() && state.borrow().library.image_count() == 1);
+
+    // Both upscalers are in the menu, by label.
+    let labels = || -> Vec<String> {
+        window
+            .comfy_menu_presets()
+            .into_iter()
+            .map(|(_, label, _)| label)
+            .collect()
+    };
+    pump_until(|| upscalers.iter().all(|p| labels().contains(&p.label)));
+
+    let staged = work.join("peak/originals/peak.png");
+    let outputs = || -> Vec<PathBuf> {
+        let mut v: Vec<_> = std::fs::read_dir(work.join("peak/upscaled"))
+            .map(|e| {
+                e.filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| !p.to_string_lossy().contains(".tmp"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        v
+    };
+    let listed = || -> Vec<PathBuf> {
+        let st = state.borrow();
+        (0..st.library.image_count())
+            .filter_map(|i| st.library.entry_at(i))
+            .map(|entry| entry.path())
+            .collect()
+    };
+    let shots = root.with_extension("captures");
+    std::fs::create_dir_all(&shots).unwrap();
+    for (n, preset) in upscalers.iter().enumerate() {
+        // The first run starts in Browse; later ones re-run the staged original.
+        let target = if n == 0 {
+            source.clone()
+        } else {
+            staged.clone()
+        };
+        let before = outputs();
+        let started = std::time::Instant::now();
+        window.request_run_comfy_preset(&preset.id, target);
+        pump_for(
+            900,
+            Box::new(|| outputs().len() == n + 1 && listed().len() == n + 2),
+        );
+        let out = outputs().into_iter().find(|p| !before.contains(p)).unwrap();
+        let dims = image::image_dimensions(&out).unwrap();
+        eprintln!(
+            "{}: {} {}x{} in {:.1} s",
+            preset.label,
+            out.display(),
+            dims.0,
+            dims.1,
+            started.elapsed().as_secs_f64()
+        );
+        let short = (2160 * w.max(h)).min(w.min(h) * 3840) / w.max(h) / 2 * 2;
+        let long = (w.max(h) * short / w.min(h)) / 2 * 2;
+        assert_eq!(
+            dims,
+            if w >= h { (long, short) } else { (short, long) },
+            "{}",
+            preset.label
+        );
+        assert!(listed().contains(&out) && listed().contains(&staged));
+        assert_eq!(
+            std::fs::read(&staged).unwrap(),
+            original,
+            "original changed"
+        );
+        settle(300);
+        screenshot(
+            &window,
+            &shots.join(format!("bench-after-{}.png", preset.id)),
+        );
+    }
+    assert!(!source.exists(), "the original moved to its workspace");
+    window.close();
+}

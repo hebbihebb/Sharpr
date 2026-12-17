@@ -253,17 +253,25 @@ pub fn run_preset_guarded(
 
     // Connect WebSocket BEFORE POST /prompt to avoid missing completion events.
     let mut socket = ws::MiniWs::connect(&endpoint, &format!("/ws?clientId={client_id}"))?;
-    let queue_resp = client::post_json(
+    let queue_resp = match client::post_json(
         &endpoint,
         "/prompt",
         &json!({ "prompt": patched, "client_id": client_id }),
-    )?;
-    if let Some(node_errs) = queue_resp.get("node_errors").and_then(Value::as_object) {
-        if !node_errs.is_empty() {
-            return Err(ComfyError::Execution(format!(
-                "ComfyUI rejected workflow nodes: {node_errs:?}"
-            )));
+    ) {
+        Err(ComfyError::Http { status: 400, body }) => {
+            let reply = serde_json::from_str(&body).unwrap_or(Value::Null);
+            return Err(ComfyError::Execution(describe_rejection(&reply)));
         }
+        other => other?,
+    };
+    // ComfyUI queues a prompt whose other outputs are valid and skips the
+    // broken ones; a skipped output means no result, so treat it as rejected.
+    if queue_resp
+        .get("node_errors")
+        .and_then(Value::as_object)
+        .is_some_and(|errors| !errors.is_empty())
+    {
+        return Err(ComfyError::Execution(describe_rejection(&queue_resp)));
     }
     let prompt_id = queue_resp
         .get("prompt_id")
@@ -452,6 +460,43 @@ pub fn run_preset_guarded(
         output: output.clone(),
     });
     Ok(output)
+}
+
+/// One readable line from ComfyUI's `/prompt` rejection: the top-level message
+/// (a missing node class names itself there), then each failing node's class
+/// and details, such as which model file is not installed.
+fn describe_rejection(reply: &Value) -> String {
+    let text = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let mut parts = Vec::new();
+    let top = text(reply.pointer("/error/message"));
+    if !top.is_empty() {
+        parts.push(top);
+    }
+    if let Some(nodes) = reply.get("node_errors").and_then(Value::as_object) {
+        for (id, node) in nodes {
+            let class = text(node.get("class_type"));
+            for err in node
+                .get("errors")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let detail = text(err.get("details"));
+                let what = if detail.is_empty() {
+                    text(err.get("message"))
+                } else {
+                    detail
+                };
+                let what: String = what.chars().take(200).collect();
+                parts.push(format!("{class} (node {id}): {what}"));
+            }
+        }
+    }
+    if parts.is_empty() {
+        "ComfyUI rejected the workflow".into()
+    } else {
+        format!("ComfyUI rejected the workflow: {}", parts.join("; "))
+    }
 }
 
 fn prepare_upload_png_bytes(source_path: &Path) -> Result<Vec<u8>, ComfyError> {
@@ -814,12 +859,175 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The 4K contract every `upscaled` preset meets: short edge
+    /// min(2160, short * 3840 / long) rounded down to even, long edge following
+    /// the aspect ratio, rounded down to even.
+    fn target_4k(w: u32, h: u32) -> (u32, u32) {
+        let (short, long) = (u64::from(w.min(h)), u64::from(w.max(h)));
+        let s = (2160 * long).min(short * 3840) / long / 2 * 2;
+        let s = s.max(16);
+        let l = (long * s / short) / 2 * 2;
+        if w >= h {
+            (l as u32, s as u32)
+        } else {
+            (s as u32, l as u32)
+        }
+    }
+
     #[test]
-    #[ignore = "Live LAN test against Gigabyte ComfyUI server (run explicitly with --run-ignored)"]
-    fn live_comfy_seedvr2_test() {
+    fn rejection_names_the_missing_model_or_node() {
+        // Shapes as ComfyUI 0.18 returns them from POST /prompt (HTTP 400).
+        let missing_model = json!({
+            "error": {"type": "prompt_outputs_failed_validation", "message": "Prompt outputs failed validation", "details": ""},
+            "node_errors": {"14": {"class_type": "KandinskySRModelLoader", "errors": [{
+                "type": "value_not_in_list", "message": "Value not in list",
+                "details": "model_name: 'kandinsky_imagesr_2.0.safetensors' not in []"}]}}
+        });
+        assert_eq!(
+            describe_rejection(&missing_model),
+            "ComfyUI rejected the workflow: Prompt outputs failed validation; \
+             KandinskySRModelLoader (node 14): model_name: 'kandinsky_imagesr_2.0.safetensors' not in []"
+        );
+        let missing_node = json!({
+            "error": {"type": "missing_node_type", "message": "Node 'KandinskySRUpscale' not found. The custom node may not be installed."},
+            "node_errors": {}
+        });
+        assert!(describe_rejection(&missing_node).contains("'KandinskySRUpscale' not found"));
+        assert_eq!(
+            describe_rejection(&Value::Null),
+            "ComfyUI rejected the workflow"
+        );
+    }
+
+    #[test]
+    fn target_4k_matches_the_seedvr2_baseline() {
+        assert_eq!(target_4k(512, 512), (2160, 2160));
+        assert_eq!(target_4k(1280, 720), (3840, 2160));
+        assert_eq!(target_4k(900, 1600), (2160, 3840));
+        assert_eq!(target_4k(3600, 2400), (3240, 2160));
+    }
+
+    /// Runs every preset in `SHARPR_COMFY_TEST_PRESETS` (default: the user's
+    /// preset folder) on `SHARPR_COMFY_TEST_IMAGE` through the real bridge, and
+    /// checks that a broken preset and an unreachable server fail cleanly.
+    #[test]
+    #[ignore = "Live LAN test against a ComfyUI server; set SHARPR_COMFY_TEST_IMAGE"]
+    fn live_comfy_presets_end_to_end() {
         let url = std::env::var("SHARPR_COMFY_TEST_URL")
-            .unwrap_or_else(|_| "http://127.0.0.1:8188".into());
-        let info = test_connection(&url).expect("ComfyUI /system_stats");
-        assert!(!info.comfyui_version.is_empty());
+            .unwrap_or_else(|_| "http://192.168.8.104:8188".into());
+        let image = PathBuf::from(
+            std::env::var("SHARPR_COMFY_TEST_IMAGE").expect("set SHARPR_COMFY_TEST_IMAGE"),
+        );
+        let presets = std::env::var("SHARPR_COMFY_TEST_PRESETS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| presets_dir().expect("config dir"));
+        let (w, h) = image::image_dimensions(&image).unwrap();
+        let mut mask = vec![0u8; (w * h) as usize];
+        let (bw, bh) = ((w / 4).min(400), (h / 6).min(200));
+        for y in h / 2 - bh / 2..h / 2 + bh / 2 {
+            for x in w / 2 - bw / 2..w / 2 + bw / 2 {
+                mask[(y * w + x) as usize] = 255;
+            }
+        }
+        let work = std::env::temp_dir().join(format!("sharpr-comfy-live-{}", client::random_u64()));
+        std::fs::create_dir_all(&work).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut ran = 0;
+        for preset in discover_presets(&presets).into_iter().map(Result::unwrap) {
+            let started = std::time::Instant::now();
+            let mask_arg = preset.requires_mask.then_some((mask.as_slice(), w, h));
+            let out = run_preset(&url, &preset, &image, mask_arg, &work, &cancel, |_| {})
+                .unwrap_or_else(|e| panic!("{}: {e}", preset.label));
+            let dims = image::image_dimensions(&out).unwrap();
+            let want = if preset.output_subfolder == "upscaled" {
+                target_4k(w, h)
+            } else {
+                (w, h)
+            };
+            println!(
+                "{}: {w}x{h} -> {}x{} in {:.1} s",
+                preset.label,
+                dims.0,
+                dims.1,
+                started.elapsed().as_secs_f64()
+            );
+            assert_eq!(dims, want, "{}", preset.label);
+            ran += 1;
+        }
+        assert!(ran > 0, "no presets in {}", presets.display());
+
+        // A workflow naming a model the server lacks fails before running, and
+        // says which model it was.
+        let broken = work.join("broken.api.json");
+        std::fs::write(
+            &broken,
+            r#"{"1": {"class_type": "LoadImage", "inputs": {"image": "x.png"}},
+                "2": {"class_type": "VAELoader", "inputs": {"vae_name": "no-such-vae.safetensors"}},
+                "3": {"class_type": "VAEEncode", "inputs": {"pixels": ["1", 0], "vae": ["2", 0]}},
+                "4": {"class_type": "VAEDecode", "inputs": {"samples": ["3", 0], "vae": ["2", 0]}},
+                "5": {"class_type": "SaveImage", "inputs": {"images": ["4", 0], "filename_prefix": "x"}}}"#,
+        )
+        .unwrap();
+        let err = run_preset(
+            &url,
+            &preset::load_preset(&broken).unwrap(),
+            &image,
+            None,
+            &work,
+            &cancel,
+            |_| {},
+        )
+        .unwrap_err()
+        .to_string();
+        println!("broken preset: {err}");
+        assert!(err.contains("no-such-vae.safetensors"), "{err}");
+
+        // A missing node class is named too.
+        std::fs::write(
+            &broken,
+            r#"{"1": {"class_type": "LoadImage", "inputs": {"image": "x.png"}},
+                "2": {"class_type": "NoSuchUpscaler", "inputs": {"image": ["1", 0]}},
+                "3": {"class_type": "SaveImage", "inputs": {"images": ["2", 0], "filename_prefix": "x"}}}"#,
+        )
+        .unwrap();
+        let err = run_preset(
+            &url,
+            &preset::load_preset(&broken).unwrap(),
+            &image,
+            None,
+            &work,
+            &cancel,
+            |_| {},
+        )
+        .unwrap_err()
+        .to_string();
+        println!("missing node: {err}");
+        assert!(err.contains("NoSuchUpscaler"), "{err}");
+
+        // Nothing listening: a quick, clear failure instead of a hang.
+        let started = std::time::Instant::now();
+        let preset = discover_presets(&presets)
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap();
+        let err = run_preset(
+            "http://127.0.0.1:9",
+            &preset,
+            &image,
+            None,
+            &work,
+            &cancel,
+            |_| {},
+        )
+        .unwrap_err();
+        println!(
+            "unreachable: {err} after {:.1} s",
+            started.elapsed().as_secs_f64()
+        );
+        assert!(matches!(err, ComfyError::Unreachable(_)), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        let _ = std::fs::remove_dir_all(&work);
     }
 }
