@@ -1,4 +1,3 @@
-#[cfg(test)]
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -29,146 +28,279 @@ pub enum Side {
     Right,
 }
 
-/// Choosing the best of several (decision D8): two images on screen at a
-/// time; dismissing one brings in the next contender on its side, and
-/// either side can show any image not yet dismissed. Whoever hasn't been
-/// dismissed when Compare closes stays selected.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Knockout {
-    /// Every image, in filmstrip order; positions are their numbers.
-    order: Vec<PathBuf>,
-    left: usize,
-    right: Option<usize>,
-    /// Dismissed images, latest last, with the side each left from.
-    dismissed: Vec<(usize, Side)>,
+use crate::edit::staging::{infer_for_paths, Provenance, StagedCandidate};
+pub const MAX_COMPARE_SLOTS: usize = 4;
+
+#[derive(Clone, Debug)]
+pub enum CompareSource {
+    File(PathBuf),
+    Staged {
+        origin_path: PathBuf,
+        candidate: StagedCandidate,
+    },
 }
-
-impl Knockout {
-    /// `None` for fewer than two images.
-    pub fn new(paths: Vec<PathBuf>) -> Option<Self> {
-        (paths.len() >= 2).then(|| Self {
-            order: paths,
-            left: 0,
-            right: Some(1),
-            dismissed: Vec::new(),
-        })
-    }
-
-    pub fn left(&self) -> &Path {
-        &self.order[self.left]
-    }
-
-    /// `None` once a single image is left.
-    pub fn right(&self) -> Option<&Path> {
-        self.right.map(|i| self.order[i].as_path())
-    }
-
-    /// The number (from 0) of the image on `side`.
-    pub fn shown(&self, side: Side) -> Option<usize> {
-        match side {
-            Side::Left => Some(self.left),
-            Side::Right => self.right,
+impl PartialEq for CompareSource {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::File(a), Self::File(b)) => a == b,
+            (
+                Self::Staged {
+                    origin_path: a,
+                    candidate: x,
+                },
+                Self::Staged {
+                    origin_path: b,
+                    candidate: y,
+                },
+            ) => a == b && x.id == y.id && x.buffer.hash == y.buffer.hash,
+            _ => false,
         }
     }
-
-    fn is_dismissed(&self, i: usize) -> bool {
-        self.dismissed.iter().any(|(d, _)| *d == i)
+}
+impl Eq for CompareSource {}
+impl CompareSource {
+    pub fn file_path(&self) -> Option<&Path> {
+        if let Self::File(p) = self {
+            Some(p)
+        } else {
+            None
+        }
     }
-
-    /// The images not dismissed, with their numbers, in order.
-    pub fn candidates(&self) -> Vec<(usize, &Path)> {
-        self.order
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !self.is_dismissed(*i))
-            .map(|(i, p)| (i, p.as_path()))
+    pub fn origin_path(&self) -> &Path {
+        match self {
+            Self::File(p) => p,
+            Self::Staged { origin_path, .. } => origin_path,
+        }
+    }
+    pub fn staged_candidate(&self) -> Option<&StagedCandidate> {
+        if let Self::Staged { candidate, .. } = self {
+            Some(candidate)
+        } else {
+            None
+        }
+    }
+    pub fn cache_key(&self) -> String {
+        match self {
+            Self::File(p) => format!("file:{p:?}"),
+            Self::Staged {
+                origin_path,
+                candidate,
+            } => format!(
+                "stage:{origin_path:?}:{:?}:{}",
+                candidate.id, candidate.buffer.hash
+            ),
+        }
+    }
+    pub fn display_filename(&self) -> String {
+        self.origin_path()
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    }
+    pub fn format_label(&self) -> String {
+        match self {
+            Self::File(p) => compare_asset_format(p),
+            Self::Staged { candidate, .. } => candidate.buffer.format.clone(),
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompareCandidate {
+    pub source: CompareSource,
+    pub provenance: Provenance,
+    pub filename: String,
+}
+impl CompareCandidate {
+    fn new(source: CompareSource, provenance: Provenance) -> Self {
+        Self {
+            filename: source.display_filename(),
+            source,
+            provenance,
+        }
+    }
+    pub fn from_paths(paths: Vec<PathBuf>) -> Vec<Self> {
+        let badges = infer_for_paths(&paths);
+        paths
+            .into_iter()
+            .zip(badges)
+            .map(|(path, badge)| Self::new(CompareSource::File(path), badge))
             .collect()
     }
-
-    /// The first image neither on screen nor dismissed.
-    fn next_waiting(&self) -> Option<usize> {
-        (0..self.order.len())
-            .find(|i| *i != self.left && Some(*i) != self.right && !self.is_dismissed(*i))
+    pub fn from_staged(origin_path: &Path, candidates: &[StagedCandidate]) -> Vec<Self> {
+        candidates
+            .iter()
+            .map(|c| {
+                Self::new(
+                    CompareSource::Staged {
+                        origin_path: origin_path.to_owned(),
+                        candidate: c.clone(),
+                    },
+                    c.provenance.clone(),
+                )
+            })
+            .collect()
     }
+    pub fn badge(&self) -> String {
+        self.provenance.badge()
+    }
+}
 
-    /// Dismisses one side; the next contender, if any, takes its place.
-    /// Returns false when only one image was left to dismiss.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Round {
+    before: Vec<usize>,
+    removed: Vec<usize>,
+    target: usize,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Knockout {
+    candidates: Vec<CompareCandidate>,
+    slots: Vec<usize>,
+    target_slots: usize,
+    dismissed: HashSet<usize>,
+    history: Vec<Round>,
+}
+impl Knockout {
+    pub fn new(paths: Vec<PathBuf>) -> Option<Self> {
+        Self::with_candidates(CompareCandidate::from_paths(paths), 2)
+    }
+    pub fn with_candidates(candidates: Vec<CompareCandidate>, target_slots: usize) -> Option<Self> {
+        if candidates.len() < 2 {
+            return None;
+        }
+        let target_slots = target_slots.clamp(2, MAX_COMPARE_SLOTS);
+        Some(Self {
+            slots: (0..target_slots.min(candidates.len())).collect(),
+            candidates,
+            target_slots,
+            dismissed: HashSet::new(),
+            history: vec![],
+        })
+    }
+    pub fn set_visible_slots(&mut self, target: usize) {
+        self.target_slots = target.clamp(2, MAX_COMPARE_SLOTS);
+        self.slots.truncate(self.target_slots);
+        while self.slots.len() < self.target_slots {
+            let Some(i) = self.next_waiting() else { break };
+            self.slots.push(i)
+        }
+    }
+    pub fn visible_slots(&self) -> &[usize] {
+        &self.slots
+    }
+    pub fn visible_count(&self) -> usize {
+        self.slots.len()
+    }
+    pub fn slot_candidate(&self, slot: usize) -> Option<&CompareCandidate> {
+        self.candidate(*self.slots.get(slot)?)
+    }
+    pub fn candidate(&self, index: usize) -> Option<&CompareCandidate> {
+        self.candidates.get(index)
+    }
+    pub fn left(&self) -> &Path {
+        self.candidates[self.slots[0]].source.origin_path()
+    }
+    pub fn right(&self) -> Option<&Path> {
+        Some(self.slot_candidate(1)?.source.origin_path())
+    }
+    pub fn shown(&self, side: Side) -> Option<usize> {
+        self.slots.get(side as usize).copied()
+    }
+    pub fn candidates(&self) -> Vec<(usize, &Path)> {
+        self.candidates
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !self.dismissed.contains(i))
+            .map(|(i, c)| (i, c.source.origin_path()))
+            .collect()
+    }
+    fn next_waiting(&self) -> Option<usize> {
+        (0..self.total()).find(|i| !self.dismissed.contains(i) && !self.slots.contains(i))
+    }
     pub fn dismiss(&mut self, side: Side) -> bool {
-        let Some(right) = self.right else {
+        self.dismiss_slot(side as usize)
+    }
+    pub fn dismiss_slot(&mut self, slot: usize) -> bool {
+        self.play(slot, false)
+    }
+    pub fn keep_only_slot(&mut self, slot: usize) -> bool {
+        self.play(slot, true)
+    }
+    fn play(&mut self, slot: usize, keep: bool) -> bool {
+        if slot >= self.slots.len() || self.remaining() <= 1 {
             return false;
-        };
-        match side {
-            Side::Left => {
-                self.dismissed.push((self.left, Side::Left));
-                match self.next_waiting() {
-                    Some(next) => self.left = next,
-                    None => {
-                        self.left = right;
-                        self.right = None;
-                    }
+        }
+        let before = self.slots.clone();
+        let removed: Vec<_> = before
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| (*i == slot) != keep)
+            .map(|(_, i)| *i)
+            .collect();
+        self.dismissed.extend(&removed);
+        self.history.push(Round {
+            before,
+            removed,
+            target: self.target_slots,
+        });
+        for pos in 0..self.slots.len() {
+            if self.dismissed.contains(&self.slots[pos]) {
+                if let Some(next) = self.next_waiting() {
+                    self.slots[pos] = next
                 }
             }
-            Side::Right => {
-                self.dismissed.push((right, Side::Right));
-                self.right = self.next_waiting();
-            }
         }
+        self.slots.retain(|i| !self.dismissed.contains(i));
         true
     }
-
-    /// Shows image `number` on `side`. The image on the other side swaps
-    /// over; a dismissed image can't be chosen.
     pub fn choose(&mut self, side: Side, number: usize) -> bool {
-        if number >= self.order.len() || self.is_dismissed(number) {
+        self.choose_slot(side as usize, number)
+    }
+    pub fn choose_slot(&mut self, slot: usize, number: usize) -> bool {
+        if slot >= self.slots.len()
+            || self.remaining() < 2
+            || number >= self.total()
+            || self.dismissed.contains(&number)
+        {
             return false;
         }
-        let Some(right) = self.right else {
-            return false;
-        };
-        match side {
-            Side::Left if number == right => (self.left, self.right) = (right, Some(self.left)),
-            Side::Left => self.left = number,
-            Side::Right if number == self.left => {
-                (self.left, self.right) = (right, Some(self.left))
-            }
-            Side::Right => self.right = Some(number),
+        if let Some(other) = self.slots.iter().position(|i| *i == number) {
+            self.slots.swap(slot, other)
+        } else {
+            self.slots[slot] = number
         }
         true
     }
-
-    /// Brings back the last dismissed image on the side it left.
     pub fn undo(&mut self) -> bool {
-        let Some((back, side)) = self.dismissed.pop() else {
+        let Some(round) = self.history.pop() else {
             return false;
         };
-        match (side, self.right) {
-            (Side::Left, Some(_)) => self.left = back,
-            (Side::Left, None) => {
-                self.right = Some(self.left);
-                self.left = back;
-            }
-            (Side::Right, _) => self.right = Some(back),
+        for i in round.removed {
+            self.dismissed.remove(&i);
         }
+        self.slots = round.before;
+        self.target_slots = round.target;
         true
     }
-
-    /// Images not dismissed, in order.
     pub fn survivors(&self) -> Vec<PathBuf> {
         self.candidates()
             .into_iter()
-            .map(|(_, p)| p.to_path_buf())
+            .map(|(_, p)| p.to_owned())
             .collect()
     }
-
-    pub fn remaining(&self) -> usize {
-        self.order.len() - self.dismissed.len()
+    pub fn survivor_candidates(&self) -> Vec<CompareCandidate> {
+        self.candidates()
+            .into_iter()
+            .map(|(i, _)| self.candidates[i].clone())
+            .collect()
     }
-
+    pub fn remaining(&self) -> usize {
+        self.total() - self.dismissed.len()
+    }
     pub fn total(&self) -> usize {
-        self.order.len()
+        self.candidates.len()
     }
 }
-
 /// The selected paths in filmstrip order, when there are at least two.
 #[cfg(test)]
 fn ordered_selection(
@@ -262,6 +394,50 @@ mod tests {
         assert_eq!(
             ordered_selection(paths(&["a", "b", "c"]), &selected),
             Some(paths(&["a", "c"]))
+        );
+    }
+
+    #[test]
+    fn rounds_restore_all_tiles() {
+        let mut k = Knockout::new(paths(&["a", "b", "c", "d", "e"])).unwrap();
+        k.set_visible_slots(4);
+        assert!(k.choose_slot(3, 0));
+        assert_eq!(k.visible_slots(), [3, 1, 2, 0]);
+        assert!(k.dismiss_slot(2));
+        assert_eq!(k.visible_slots(), [3, 1, 4, 0]);
+        assert!(k.keep_only_slot(1));
+        assert_eq!(k.visible_slots(), [1]);
+        assert!(k.undo());
+        assert_eq!(k.visible_slots(), [3, 1, 4, 0]);
+        k.set_visible_slots(2);
+        assert_eq!(k.remaining(), 4);
+        k.set_visible_slots(3);
+        assert_eq!(k.visible_slots(), [3, 1, 0]);
+        k.dismiss_slot(0);
+        k.dismiss_slot(1);
+        assert_eq!(k.visible_count(), 2);
+        k.undo();
+        assert_eq!(k.visible_count(), 3);
+    }
+    #[test]
+    fn badges_and_memory_sources() {
+        let c = CompareCandidate::from_paths(paths(&["x.png", "x-logo.png"]));
+        assert_eq!(c[0].badge(), "Original");
+        assert_eq!(c[1].badge(), "Logo Removed");
+        let stack = crate::edit::staging::StagingStack::new(
+            "x.png".into(),
+            crate::edit::staging::StagedBuffer {
+                bytes: Default::default(),
+                dimensions: (1, 1),
+                format: "PNG".into(),
+                hash: "hash".into(),
+            },
+        );
+        let c = CompareCandidate::from_staged(Path::new("x.png"), stack.candidates());
+        assert!(c[0].source.file_path().is_none());
+        assert_eq!(
+            c[0].source.staged_candidate().unwrap().id,
+            stack.original().id
         );
     }
 }

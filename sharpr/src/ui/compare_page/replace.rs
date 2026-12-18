@@ -173,7 +173,7 @@ impl ComparePage {
         let review = imp.review.borrow();
         let review = review.as_ref()?;
         let item = review.items.get(review.decisions.len())?.clone();
-        let shown = imp.shown.borrow().clone();
+        let shown = self.shown_paths();
         let failed = imp.failed.get();
         let original = match (&shown[0], &shown[1]) {
             (Some(a), Some(b)) if *b == item.new && item.candidates.contains(a) && !failed[0] => {
@@ -206,8 +206,8 @@ impl ComparePage {
         };
         imp.counter.set_text(&format!("Image {at} of {total}"));
         imp.undo.set_sensitive(at > 1);
-        let ready = imp.preview_stamps.get().iter().all(Option::is_some)
-            && imp.previews.borrow().iter().all(Option::is_some);
+        let ready = imp.preview_stamps.get()[..2].iter().all(Option::is_some)
+            && imp.previews.borrow()[..2].iter().all(Option::is_some);
         bar.replace.set_sensitive(original.is_some() && ready);
         bar.note.set_text(if item.weak {
             "No strong original was found: these are only the closest weak matches. Replace only if the other image really is this one's original."
@@ -218,7 +218,7 @@ impl ComparePage {
         } else {
             "The upgrade takes the original's place and name; the original goes to the trash after you confirm."
         });
-        let shown = imp.shown.borrow();
+        let shown = self.shown_paths();
         let same_name = shown[0]
             .as_ref()
             .zip(shown[1].as_ref())
@@ -276,13 +276,13 @@ impl ComparePage {
             return;
         };
         let imp = self.imp();
-        let [Some(left), Some(right)] = imp.preview_stamps.get() else {
+        let [Some(left), Some(right), ..] = imp.preview_stamps.get() else {
             return;
         };
-        if !imp.previews.borrow().iter().all(Option::is_some) {
+        if !imp.previews.borrow()[..2].iter().all(Option::is_some) {
             return;
         }
-        let upgrade_left = imp.shown.borrow()[0].as_ref() == Some(&item.new);
+        let upgrade_left = self.shown_paths()[0].as_ref() == Some(&item.new);
         let (new_stamp, original_stamp) = if upgrade_left {
             (left, right)
         } else {

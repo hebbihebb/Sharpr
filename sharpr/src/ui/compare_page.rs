@@ -1,5 +1,5 @@
 //! Compare (`ROADMAP.md` Phase 8, decision D8): choose the best of several
-//! images, two at a time. Dismissing one brings in the next; closing
+//! images in a pair or grid. Dismissing one brings in the next. Closing
 //! returns to browsing with the survivors selected. Compare never changes
 //! files.
 
@@ -10,7 +10,7 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 
-use crate::ui::compare_item::{compare_asset_format, Knockout, Side};
+use crate::ui::compare_item::{CompareCandidate, CompareSource, Knockout, Side, MAX_COMPARE_SLOTS};
 use crate::ui::compare_view::{CompareView, Mode};
 use crate::ui::window::mode_header::ModeControls;
 
@@ -20,14 +20,18 @@ mod decodes;
 use decodes::{Gate, Held, Job, Step, Tier};
 pub mod replace;
 
+const GRID_PREVIEW_EDGE: u32 = 1920;
+
 type CloseCallback = Box<dyn Fn(Vec<PathBuf>)>;
-type WinnerActionCallback = std::rc::Rc<dyn Fn(PathBuf, WinnerAction)>;
+type WinnerActionCallback = std::rc::Rc<dyn Fn(CompareCandidate, WinnerAction)>;
 
 /// Actions offered on the lone survivor when Compare narrows a Browse
 /// selection down to one winner. Each closes Compare first so Compare itself
 /// still never mutates files (D28).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WinnerAction {
+    SaveToFolder,
+    UseAsOriginal(Option<String>),
     CopyFiles,
     CopyToFolder,
     MoveToFolder,
@@ -68,7 +72,10 @@ impl ComparePage {
     }
 
     /// Runs a Browse file action on the lone survivor after closing Compare.
-    pub fn set_winner_action_cb<F: Fn(PathBuf, WinnerAction) + 'static>(&self, callback: F) {
+    pub fn set_winner_action_cb<F: Fn(CompareCandidate, WinnerAction) + 'static>(
+        &self,
+        callback: F,
+    ) {
         *self.imp().winner_action_cb.borrow_mut() = Some(std::rc::Rc::new(callback));
     }
 
@@ -80,8 +87,26 @@ impl ComparePage {
     }
 
     fn trigger_winner_action(&self, action: WinnerAction) {
-        let Some(winner) = self.survivors().into_iter().next() else {
+        if !self.imp().allow_winner_actions.get() || self.has_pair() {
             return;
+        }
+        let Some(winner) = self.imp().shown.borrow()[0].clone() else {
+            return;
+        };
+        let action = if matches!(action, WinnerAction::UseAsOriginal(_)) {
+            let expected = self.imp().knockout.borrow().as_ref().and_then(|k| {
+                (0..k.total()).find_map(|i| {
+                    let source = &k.candidate(i)?.source;
+                    let c = source.staged_candidate()?;
+                    (source.origin_path() == winner.source.origin_path()
+                        && c.is_disk_backed
+                        && c.provenance == crate::edit::staging::Provenance::Original)
+                        .then(|| c.buffer.hash.clone())
+                })
+            });
+            WinnerAction::UseAsOriginal(expected)
+        } else {
+            action
         };
         let cb = self.imp().winner_action_cb.borrow().clone();
         self.close();
@@ -90,26 +115,70 @@ impl ComparePage {
         }
     }
 
-    /// Starts comparing `paths`, two at a time, in this order.
+    /// Starts comparing files in selection order. Replace always uses a pair.
     pub fn start(&self, paths: Vec<PathBuf>) {
-        let Some(knockout) = Knockout::new(paths) else {
+        self.start_candidates(CompareCandidate::from_paths(paths));
+    }
+    pub fn start_candidates(&self, candidates: Vec<CompareCandidate>) {
+        let mode = if self.reviewing() {
+            Mode::SideBySide
+        } else {
+            Mode::for_count(candidates.len())
+        };
+        let grid = mode == Mode::Grid;
+        let Some(knockout) =
+            Knockout::with_candidates(candidates, if grid { MAX_COMPARE_SLOTS } else { 2 })
+        else {
             return;
         };
-        *self.imp().knockout.borrow_mut() = Some(knockout);
-        self.imp().shown.replace([None, None]);
-        self.imp().candidates.start(self);
-        let view = &self.imp().view;
-        view.set_mode(Mode::SideBySide);
+        let imp = self.imp();
+        imp.knockout.replace(Some(knockout));
+        for side in 0..MAX_COMPARE_SLOTS {
+            self.forget(side);
+        }
+        imp.shown.replace(Default::default());
+        imp.candidates.start(self);
+        let view = &imp.view;
+        view.set_slot_count(1);
         view.set_zoom(None);
         view.set_split(0.5);
-        if view.flipped() {
-            view.flip();
-        }
-        self.imp().mode_buttons.borrow()[0].set_active(true);
+        self.select_mode(mode);
         self.refresh();
         view.grab_focus();
     }
 
+    fn select_mode(&self, mode: Mode) {
+        let imp = self.imp();
+        imp.view.set_mode(mode);
+        imp.mode_buttons.borrow()[mode as usize].set_active(true);
+    }
+    pub(crate) fn shown_paths(&self) -> [Option<PathBuf>; 2] {
+        let shown = self.imp().shown.borrow();
+        std::array::from_fn(|i| shown[i].as_ref()?.source.file_path().map(Path::to_owned))
+    }
+    fn numbered_slots(&self) -> bool {
+        self.imp()
+            .knockout
+            .borrow()
+            .as_ref()
+            .is_some_and(|k| k.visible_count() > 2)
+    }
+    fn play_grid(&self, slot: usize, dismiss: bool) {
+        if self.reviewing() || !self.numbered_slots() {
+            return;
+        }
+        let changed = self.imp().knockout.borrow_mut().as_mut().is_some_and(|k| {
+            if dismiss {
+                k.dismiss_slot(slot)
+            } else {
+                !self.imp().failed.get().get(slot).copied().unwrap_or(true)
+                    && k.keep_only_slot(slot)
+            }
+        });
+        if changed {
+            self.refresh()
+        }
+    }
     pub(crate) fn header(&self) -> ModeControls {
         self.imp().header.clone()
     }
@@ -145,8 +214,8 @@ impl ComparePage {
         let imp = self.imp();
         let text = if !self.has_pair() {
             "Actual pixels of the remaining image"
-        } else if imp.view.locked() || imp.view.mode() != Mode::SideBySide {
-            "Actual pixels of the left image; the right follows it"
+        } else if imp.view.locked() || matches!(imp.view.mode(), Mode::Split | Mode::Flip) {
+            "Actual pixels of the first image, with the others aligned"
         } else {
             "Actual pixels of each image"
         };
@@ -175,17 +244,20 @@ impl ComparePage {
         self.imp().view.clone()
     }
 
-    /// Shows image `number` on `side`, as the candidate row does.
-    pub fn choose(&self, side: Side, number: usize) {
+    fn choose_slot(&self, slot: usize, number: usize) {
         let changed = self
             .imp()
             .knockout
             .borrow_mut()
             .as_mut()
-            .is_some_and(|k| k.choose(side, number));
+            .is_some_and(|k| k.choose_slot(slot, number));
         if changed {
             self.refresh();
         }
+    }
+    /// Shows image `number` on `side`, as the candidate row does.
+    pub fn choose(&self, side: Side, number: usize) {
+        self.choose_slot(side as usize, number);
     }
 
     /// Dismisses one side; the next image takes its place.
@@ -213,6 +285,15 @@ impl ComparePage {
             .as_mut()
             .is_some_and(Knockout::undo);
         if changed {
+            if self
+                .imp()
+                .knockout
+                .borrow()
+                .as_ref()
+                .is_some_and(|k| k.visible_count() > 2)
+            {
+                self.select_mode(Mode::Grid)
+            }
             self.refresh();
         }
     }
@@ -234,6 +315,39 @@ impl ComparePage {
                 | gdk4::ModifierType::META_MASK
                 | gdk4::ModifierType::SHIFT_MASK,
         );
+        if !self.reviewing() {
+            let grid = self.view().mode() == Mode::Grid;
+            if plain
+                && key == gdk4::Key::g
+                && self
+                    .imp()
+                    .knockout
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|k| k.remaining() >= 3)
+            {
+                self.imp().mode_buttons.borrow()[if grid { 0 } else { 3 }].set_active(true);
+                return glib::Propagation::Stop;
+            }
+            let shift = modifiers.contains(gdk4::ModifierType::SHIFT_MASK)
+                && !modifiers.intersects(
+                    gdk4::ModifierType::CONTROL_MASK
+                        | gdk4::ModifierType::ALT_MASK
+                        | gdk4::ModifierType::SUPER_MASK
+                        | gdk4::ModifierType::META_MASK,
+                );
+            if self.numbered_slots() && (plain || shift) {
+                let digit = key.to_unicode().and_then(|c| {
+                    "1234"
+                        .find(c)
+                        .or_else(|| shift.then(|| "!@#$".find(c)).flatten())
+                });
+                if let Some(slot) = digit {
+                    self.play_grid(slot, shift);
+                    return glib::Propagation::Stop;
+                }
+            }
+        }
         let candidates = &self.imp().candidates;
         if candidates.has_keyboard_focus() {
             // L and R send the focused thumbnail to that side (D45).
@@ -299,8 +413,8 @@ impl ComparePage {
         imp.replace_bar.root.set_visible(false);
         imp.candidates.clear();
         imp.knockout.replace(None);
-        imp.shown.replace([None, None]);
-        for side in 0..2 {
+        imp.shown.replace(Default::default());
+        for side in 0..MAX_COMPARE_SLOTS {
             self.forget(side);
         }
     }
@@ -327,26 +441,35 @@ impl ComparePage {
         imp.sizes.set(sizes);
         let caption = &imp.captions[side];
         caption.error.set_visible(false);
-        imp.keep[side].set_sensitive(true);
+        if let Some(button) = imp.keep.get(side) {
+            button.set_sensitive(true)
+        }
+        imp.grid_keep[side].set_sensitive(true);
         self.mark_better();
     }
 
-    /// Shows the current pair, decoding whichever image is new.
+    /// Refresh the visible slots without decoding unchanged images.
     fn refresh(&self) {
         let imp = self.imp();
-        let (pair, remaining, total, can_undo) = {
+        let (pair, remaining, total, count) = {
             let knockout = imp.knockout.borrow();
             let Some(k) = knockout.as_ref() else { return };
-            (
-                [
-                    Some(k.left().to_path_buf()),
-                    k.right().map(Path::to_path_buf),
-                ],
-                k.remaining(),
-                k.total(),
-                k.remaining() < k.total(),
-            )
+            let pair: [Option<CompareCandidate>; MAX_COMPARE_SLOTS] =
+                std::array::from_fn(|i| k.slot_candidate(i).cloned());
+            (pair, k.remaining(), k.total(), k.visible_count())
         };
+        let can_undo = remaining < total;
+        imp.view.set_slot_count(count);
+        if count == 1 {
+            self.select_mode(Mode::Flip)
+        } else if count > 2 && !matches!(imp.view.mode(), Mode::Grid | Mode::Flip) {
+            self.select_mode(Mode::Grid)
+        } else if count == 2 && imp.view.mode() == Mode::Grid {
+            self.select_mode(Mode::SideBySide)
+        }
+        let grid = count > 2;
+        imp.mode_buttons.borrow()[3].set_visible(remaining >= 3 && !self.reviewing());
+        imp.grid_bar.set_visible(grid);
         imp.counter.set_text(&format!("{remaining} remaining"));
         imp.counter.set_tooltip_text(Some(&format!(
             "Started with {total} images; choosing a side never changes files"
@@ -354,15 +477,20 @@ impl ComparePage {
         imp.undo.set_sensitive(can_undo);
         // Two images: the Keep bar; the last one: location + optional actions.
         let lone = pair[1].is_none();
-        imp.keep_bar.set_visible(!lone);
+        imp.keep_bar.set_visible(!lone && !grid);
         imp.last_bar.set_visible(lone);
         imp.last_line.set_visible(lone);
         let actions_on = lone && imp.allow_winner_actions.get();
         imp.last_actions.set_visible(actions_on);
         if lone {
-            if let Some(winner) = pair[0].as_deref() {
+            if let Some(candidate) = &pair[0] {
+                let winner = candidate.source.origin_path();
+                let staged = candidate.source.staged_candidate().is_some();
+                imp.disk_actions.set_visible(!staged);
+                imp.staged_actions.set_visible(staged);
                 let place = winner_folder_display(winner);
                 let text = match (place.as_deref(), actions_on) {
+                    _ if staged => format!("Winner · {}", candidate.badge()),
                     (Some(folder), true) => format!("Last image left · {folder}"),
                     (None, true) => "Last image left".to_string(),
                     (Some(folder), false) => {
@@ -377,31 +505,44 @@ impl ComparePage {
         }
         for (side, image) in pair.iter().enumerate() {
             let caption = &imp.captions[side];
-            if let Some(path) = image {
-                if imp.shown.borrow()[side].as_ref() != Some(path) {
+            imp.grid_cells[side].set_visible(image.is_some());
+            if let Some(candidate) = image {
+                if imp.shown.borrow()[side].as_ref() != Some(candidate) {
                     caption.resolution.set_text("…");
                     caption.details.set_text("");
                 }
-                caption
-                    .name
-                    .set_text(&path.file_name().unwrap_or_default().to_string_lossy());
-                let key = if side == 0 { "←" } else { "→" };
-                imp.keep[side].set_tooltip_text(Some(&format!(
-                    "Keep {} and dismiss the other ({key}); no files change",
-                    path.display()
-                )));
+                caption.name.set_text(&candidate.filename);
+                let badge = candidate.badge();
+                caption.badge.set_text(&badge);
+                caption.cap.set_text(slot_label(side, grid));
+                let text = format!("{}  Keep {}", side + 1, badge);
+                imp.grid_labels[side].set_text(&text);
+                imp.grid_keep[side].set_tooltip_text(Some(&text));
+                imp.grid_keep[side].update_property(&[gtk4::accessible::Property::Label(&text)]);
+                if let Some(button) = imp.keep.get(side) {
+                    let key = if side == 0 { "←" } else { "→" };
+                    button.set_tooltip_text(Some(&format!(
+                        "Keep {} and dismiss the other ({key}); no files change",
+                        candidate.filename
+                    )));
+                }
             }
-            if imp.shown.borrow()[side] == *image {
+            // A pair can already be holding a larger preview when G expands it.
+            let oversized = grid
+                && imp.previews.borrow()[side]
+                    .as_ref()
+                    .is_some_and(|p| p.width().max(p.height()) > GRID_PREVIEW_EDGE as i32);
+            if !oversized && imp.shown.borrow()[side] == *image {
                 continue;
             }
             imp.shown.borrow_mut()[side] = image.clone();
             self.forget(side);
-            if let Some(path) = image.clone() {
+            if let Some(candidate) = image {
                 self.submit(
                     side,
                     Job {
                         epoch: imp.epochs.get()[side],
-                        path,
+                        source: candidate.source.clone(),
                         tier: Tier::Preview,
                     },
                 );
@@ -411,12 +552,6 @@ impl ComparePage {
             imp.candidates.sync(self, knockout);
         }
         // A lone survivor fills the canvas; the pair's view controls go.
-        if pair[1].is_none() {
-            if imp.view.flipped() {
-                imp.view.flip();
-            }
-            imp.mode_buttons.borrow()[2].set_active(true);
-        }
         imp.modes.set_visible(pair[1].is_some());
         imp.lock.set_visible(pair[1].is_some());
         imp.mode_word.set_text(if self.reviewing() {
@@ -434,10 +569,35 @@ impl ComparePage {
     fn update_sides(&self) {
         let imp = self.imp();
         let view = &imp.view;
-        let flipped = usize::from(view.flipped());
+        let flipped = view.active_flip();
+        let cols = if view.mode() == Mode::Flip {
+            1
+        } else if view.is_three_column_grid() {
+            3
+        } else {
+            2
+        };
+        let layout = (cols, flipped, view.mode());
+        if imp.layout.replace(Some(layout)) != Some(layout) {
+            for (i, cell) in imp.tiles.iter().enumerate() {
+                if cell.parent().is_some() {
+                    imp.overlay.remove(cell);
+                }
+                if view.mode() != Mode::Flip || i == flipped {
+                    let pos = if view.mode() == Mode::Flip {
+                        0
+                    } else {
+                        i as i32
+                    };
+                    imp.overlay.attach(cell, pos % cols, pos / cols, 1, 1);
+                }
+            }
+        }
+
         let shown = imp.shown.borrow();
         for (side, caption) in imp.captions.iter().enumerate() {
             let on_screen = shown[side].is_some() && (view.mode() != Mode::Flip || side == flipped);
+            imp.tiles[side].set_visible(on_screen);
             caption.root.set_visible(on_screen);
             caption.column.set_visible(on_screen);
         }
@@ -454,13 +614,14 @@ impl ComparePage {
                 .filter(|_| !failed[side])
                 .map(|(w, h)| u64::from(w) * u64::from(h))
         };
-        let better = match (pixels(0), pixels(1)) {
-            (Some(a), Some(b)) if a > b => Some(0),
-            (Some(a), Some(b)) if b > a => Some(1),
-            _ => None,
-        };
+        let counts: Vec<_> = (0..MAX_COMPARE_SLOTS).filter_map(pixels).collect();
+        let better = counts
+            .iter()
+            .max()
+            .copied()
+            .filter(|max| counts.iter().any(|n| n < max));
         for (side, caption) in imp.captions.iter().enumerate() {
-            if better == Some(side) {
+            if better.is_some() && better == pixels(side) {
                 caption.resolution.add_css_class("marked");
             } else {
                 caption.resolution.remove_css_class("marked");
@@ -479,25 +640,30 @@ impl ComparePage {
 
     fn run(&self, side: usize, job: Job) {
         let (tx, rx) = async_channel::bounded(1);
-        let worker_path = job.path.clone();
+        let source = job.source.clone();
+        let edge = if self.numbered_slots() {
+            GRID_PREVIEW_EDGE
+        } else {
+            crate::ui::crop_mode::PREVIEW_EDGE
+        };
         let tier = job.tier;
         let stamp_preview = self.reviewing() && tier == Tier::Preview;
         std::thread::spawn(move || {
             #[cfg(test)]
             let _probe = probe::enter();
             let stamp = || {
-                std::fs::metadata(&worker_path)
+                std::fs::metadata(source.file_path()?)
                     .ok()
                     .map(|m| crate::fingerprint::file_stamp(&m))
             };
             let before = if stamp_preview { stamp() } else { None };
-            let mut decoded = decode_image(&worker_path, tier);
+            let mut decoded = decode_source(&source, tier, edge);
             if stamp_preview && decoded.is_ok() && (before.is_none() || before != stamp()) {
                 decoded = Err("Image changed while its preview was loading".into());
             }
             // The summary reads the header and EXIF: off the GTK thread too.
             let text = (tier == Tier::Preview)
-                .then(|| summary(&worker_path, decoded.as_ref().ok().map(|image| image.image)));
+                .then(|| summary(&source, decoded.as_ref().ok().map(|image| image.image)));
             let _ = tx.send_blocking((text, decoded, before));
         });
         let weak = self.downgrade();
@@ -541,7 +707,10 @@ impl ComparePage {
                     let mut failed = imp.failed.get();
                     failed[side] = true;
                     imp.failed.set(failed);
-                    imp.keep[side].set_sensitive(false);
+                    if let Some(button) = imp.keep.get(side) {
+                        button.set_sensitive(false)
+                    }
+                    imp.grid_keep[side].set_sensitive(false);
                 }
                 // The preview stays, and the full image is not asked for again.
                 (Err(_), Tier::Full) => imp.held.borrow_mut()[side] = Held::Failed,
@@ -571,6 +740,7 @@ impl ComparePage {
             Tier::Full => Held::Full,
         };
         imp.view.set_texture(side, texture, decoded.image);
+        self.update_sides();
         self.check_resolution();
     }
 
@@ -579,17 +749,34 @@ impl ComparePage {
     fn check_resolution(&self) {
         let imp = self.imp();
         let device_scale = f64::from(imp.view.scale_factor());
-        for side in 0..2 {
+        let grid = imp.view.mode() == Mode::Grid;
+        let views = imp.view.views();
+        for side in 0..MAX_COMPARE_SLOTS {
             let (Some(image), Some(scale)) =
                 (imp.view.image_size(side), imp.view.drawn_scale(side))
             else {
                 continue;
             };
             let held = imp.held.borrow()[side];
-            match decodes::next_step(held, image, scale, device_scale) {
+            let Some(width) = imp.previews.borrow()[side]
+                .as_ref()
+                .map(|t| t.width() as u32)
+            else {
+                continue;
+            };
+            let step = if grid && views[side].zoom.is_none() {
+                if held == Held::Full {
+                    Step::DropFull
+                } else {
+                    Step::Nothing
+                }
+            } else {
+                decodes::step_for_preview(held, image, scale, device_scale, width)
+            };
+            match step {
                 Step::Nothing => {}
                 Step::LoadFull => {
-                    let Some(path) = imp.shown.borrow()[side].clone() else {
+                    let Some(candidate) = imp.shown.borrow()[side].clone() else {
                         continue;
                     };
                     imp.held.borrow_mut()[side] = Held::Loading;
@@ -598,7 +785,7 @@ impl ComparePage {
                         side,
                         Job {
                             epoch,
-                            path,
+                            source: candidate.source,
                             tier: Tier::Full,
                         },
                     );
@@ -621,20 +808,32 @@ impl Default for ComparePage {
     }
 }
 
-/// The caption under the filename: the resolution, then format and file
-/// size, and the size to compare. The decoded size stands in when the
-/// header can't be read (AVIF and HEIC).
-fn summary(path: &Path, decoded: Option<(u32, u32)>) -> (String, String, Option<(u32, u32)>) {
-    let size = crate::export::oriented_source_dimensions(path)
-        .ok()
-        .or(decoded);
+fn slot_label(slot: usize, numbered: bool) -> &'static str {
+    if numbered {
+        ["1", "2", "3", "4"][slot]
+    } else if slot == 0 {
+        "L"
+    } else {
+        "R"
+    }
+}
+fn summary(
+    source: &CompareSource,
+    decoded: Option<(u32, u32)>,
+) -> (String, String, Option<(u32, u32)>) {
+    let size =
+        decoded.or_else(|| crate::export::oriented_source_dimensions(source.file_path()?).ok());
     let resolution = size
         .map(|(w, h)| format!("{w} × {h}"))
         .unwrap_or_else(|| "size unknown".into());
-    let mut details = format!(" · {}", compare_asset_format(path));
-    if let Ok(metadata) = std::fs::metadata(path) {
+    let mut details = format!(" · {}", source.format_label());
+    let len = match source {
+        CompareSource::File(path) => std::fs::metadata(path).ok().map(|m| m.len()),
+        CompareSource::Staged { candidate, .. } => Some(candidate.buffer.byte_len() as u64),
+    };
+    if let Some(len) = len {
         details.push_str(" · ");
-        details.push_str(&crate::metadata::exif::file_size_text(metadata.len()));
+        details.push_str(&crate::metadata::exif::file_size_text(len));
     }
     (resolution, details, size)
 }
@@ -650,13 +849,29 @@ struct DecodedImage {
 
 /// Decodes upright, within the export decoder's memory limits. A preview
 /// holds at most `PREVIEW_EDGE` pixels on its long edge.
-fn decode_image(path: &Path, tier: Tier) -> Result<DecodedImage, String> {
-    let image = crate::export::decode_oriented(path)
-        .map_err(|error| format!("Could not load {}: {error}", path.display()))?;
+fn decode_source(
+    source: &CompareSource,
+    tier: Tier,
+    max_preview_edge: u32,
+) -> Result<DecodedImage, String> {
+    let image = match source {
+        CompareSource::File(path) => crate::export::decode_oriented(path)
+            .map_err(|error| format!("Could not load {}: {error}", path.display()))?,
+        CompareSource::Staged { candidate, .. } => {
+            let image = crate::edit::format::decode(&candidate.buffer.bytes)?;
+            if candidate.recipe.is_identity() {
+                image
+            } else {
+                candidate.recipe.render(&image)?
+            }
+        }
+    };
     let whole = (image.width(), image.height());
     let (width, height) = match tier {
         Tier::Full => whole,
-        Tier::Preview => decodes::preview_size(whole),
+        Tier::Preview => {
+            crate::visual_search::prepare::fit_within(whole.0, whole.1, max_preview_edge)
+        }
     };
     let rgba = if (width, height) == whole {
         image.to_rgba8()
@@ -715,6 +930,8 @@ pub(crate) mod probe {
 pub(crate) struct Caption {
     pub root: gtk4::Box,
     pub name: gtk4::Label,
+    pub cap: gtk4::Label,
+    pub badge: gtk4::Label,
     /// Marked on the side with more pixels.
     pub resolution: gtk4::Label,
     pub details: gtk4::Label,
@@ -737,8 +954,19 @@ impl Default for Caption {
         let line = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         line.append(&resolution);
         line.append(&details);
-        root.append(&name);
+        let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let cap = gtk4::Label::new(None);
+        cap.add_css_class("sharpr-compare-slot-cap");
+        let badge = gtk4::Label::new(None);
+        badge.add_css_class("sharpr-provenance-badge");
+        badge.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        badge.set_max_width_chars(30);
+        head.append(&cap);
+        head.append(&badge);
+        name.add_css_class("sharpr-compare-caption-filename");
+        root.append(&head);
         root.append(&line);
+        root.append(&name);
         let error = gtk4::Label::new(None);
         error.add_css_class("sharpr-compare-error");
         error.set_wrap(true);
@@ -754,6 +982,8 @@ impl Default for Caption {
         Self {
             root,
             name,
+            cap,
+            badge,
             resolution,
             details,
             column,
@@ -771,11 +1001,20 @@ mod imp {
         pub view: CompareView,
         pub knockout: RefCell<Option<Knockout>>,
         /// The image each side shows or is loading.
-        pub shown: RefCell<[Option<PathBuf>; 2]>,
+        pub shown: RefCell<[Option<CompareCandidate>; MAX_COMPARE_SLOTS]>,
         /// Per side: the caption in its outer corner, and its error.
-        pub(crate) captions: [Caption; 2],
+        pub(crate) captions: [Caption; MAX_COMPARE_SLOTS],
         pub keep: [gtk4::Button; 2],
         /// Keep Left and Keep Right, mirrored on the centre line.
+        pub overlay: gtk4::Grid,
+        pub layout: Cell<Option<(i32, usize, Mode)>>,
+        pub tiles: [gtk4::Overlay; MAX_COMPARE_SLOTS],
+        pub grid_bar: gtk4::Box,
+        pub grid_keep: [gtk4::Button; MAX_COMPARE_SLOTS],
+        pub grid_labels: [gtk4::Label; MAX_COMPARE_SLOTS],
+        pub grid_cells: [gtk4::Box; MAX_COMPARE_SLOTS],
+        pub disk_actions: gtk4::Box,
+        pub staged_actions: gtk4::Box,
         pub keep_bar: gtk4::Box,
         /// In the Keep bar's place once one image is left: location + actions.
         pub last_bar: gtk4::Box,
@@ -784,9 +1023,9 @@ mod imp {
         pub allow_winner_actions: Cell<bool>,
         pub winner_action_cb: RefCell<Option<WinnerActionCallback>>,
         /// Per side: the image couldn't be shown, so it can't be kept.
-        pub failed: Cell<[bool; 2]>,
+        pub failed: Cell<[bool; MAX_COMPARE_SLOTS]>,
         /// Per side: the image's size, to mark the larger.
-        pub sizes: Cell<[Option<(u32, u32)>; 2]>,
+        pub sizes: Cell<[Option<(u32, u32)>; MAX_COMPARE_SLOTS]>,
         pub counter: gtk4::Label,
         pub undo: gtk4::Button,
         pub done: gtk4::Button,
@@ -802,14 +1041,14 @@ mod imp {
         pub close_cb: RefCell<Option<CloseCallback>>,
         /// Per side: counts what the side has shown, so results for an
         /// earlier image are recognised and dropped.
-        pub epochs: Cell<[u64; 2]>,
+        pub epochs: Cell<[u64; MAX_COMPARE_SLOTS]>,
         /// Per side: one decode at a time, the newest request waiting.
-        pub gates: RefCell<[Gate<Job>; 2]>,
+        pub gates: RefCell<[Gate<Job>; MAX_COMPARE_SLOTS]>,
         /// Per side: what the texture holds.
-        pub held: RefCell<[Held; 2]>,
+        pub held: RefCell<[Held; MAX_COMPARE_SLOTS]>,
         /// Per side: the screen-sized preview, kept to return to.
-        pub previews: RefCell<[Option<gdk4::Texture>; 2]>,
-        pub preview_stamps: Cell<[Option<(u64, i64)>; 2]>,
+        pub previews: RefCell<[Option<gdk4::Texture>; MAX_COMPARE_SLOTS]>,
+        pub preview_stamps: Cell<[Option<(u64, i64)>; MAX_COMPARE_SLOTS]>,
         pub(crate) candidates: CandidateStrip,
         /// Replace mode (D49), while reviewing upgrades.
         pub(crate) review: RefCell<Option<replace::Review>>,
@@ -823,17 +1062,28 @@ mod imp {
                 header: ModeControls::new(),
                 view: CompareView::default(),
                 knockout: RefCell::new(None),
-                shown: RefCell::new([None, None]),
+                shown: RefCell::default(),
                 captions: Default::default(),
                 keep: [gtk4::Button::new(), gtk4::Button::new()],
+                overlay: gtk4::Grid::new(),
+                layout: Cell::default(),
+                tiles: Default::default(),
+                grid_bar: gtk4::Box::new(gtk4::Orientation::Horizontal, 8),
+                grid_keep: Default::default(),
+                grid_labels: Default::default(),
+                grid_cells: std::array::from_fn(|_| {
+                    gtk4::Box::new(gtk4::Orientation::Horizontal, 2)
+                }),
+                disk_actions: gtk4::Box::new(gtk4::Orientation::Horizontal, 6),
+                staged_actions: gtk4::Box::new(gtk4::Orientation::Horizontal, 6),
                 keep_bar: gtk4::Box::new(gtk4::Orientation::Horizontal, 0),
                 last_bar: gtk4::Box::new(gtk4::Orientation::Horizontal, 10),
                 last_line: gtk4::Label::new(Some("Last image left · Done (Esc) keeps it selected")),
                 last_actions: gtk4::Box::new(gtk4::Orientation::Horizontal, 6),
                 allow_winner_actions: Cell::new(false),
                 winner_action_cb: RefCell::new(None),
-                failed: Cell::new([false; 2]),
-                sizes: Cell::new([None; 2]),
+                failed: Cell::new([false; MAX_COMPARE_SLOTS]),
+                sizes: Cell::new([None; MAX_COMPARE_SLOTS]),
                 counter: gtk4::Label::new(None),
                 undo: gtk4::Button::new(),
                 done: gtk4::Button::new(),
@@ -847,10 +1097,10 @@ mod imp {
                 )),
                 mode_buttons: RefCell::new(Vec::new()),
                 close_cb: RefCell::new(None),
-                epochs: Cell::new([0; 2]),
+                epochs: Cell::new([0; MAX_COMPARE_SLOTS]),
                 gates: RefCell::new(Default::default()),
-                held: RefCell::new([Held::Preview; 2]),
-                previews: RefCell::new([None, None]),
+                held: RefCell::new([Held::Preview; MAX_COMPARE_SLOTS]),
+                previews: RefCell::default(),
                 preview_stamps: Cell::default(),
                 candidates: CandidateStrip::default(),
                 review: RefCell::new(None),
@@ -892,12 +1142,15 @@ fn build(page: &ComparePage) {
     // own half, over the canvas but never in the way of pan and zoom.
     let canvas = gtk4::Overlay::new();
     canvas.set_child(Some(&imp.view));
-    let columns = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-    columns.set_homogeneous(true);
+    let columns = &imp.overlay;
+    columns.set_column_homogeneous(true);
+    columns.set_row_homogeneous(true);
     columns.set_can_target(false);
     for (side, caption) in imp.captions.iter().enumerate() {
-        columns.append(&caption.column);
-        let corner = if side == 0 {
+        let cell = &imp.tiles[side];
+        cell.set_child(Some(&caption.column));
+        cell.add_overlay(&caption.root);
+        let corner = if side % 2 == 0 {
             gtk4::Align::Start
         } else {
             gtk4::Align::End
@@ -909,24 +1162,15 @@ fn build(page: &ComparePage) {
         caption.root.set_margin_bottom(12);
         caption.root.set_can_target(false);
         caption.root.set_visible(false);
-        caption.name.set_xalign(if side == 0 { 0.0 } else { 1.0 });
-        if side == 1 {
-            caption
-                .root
-                .last_child()
-                .unwrap()
-                .set_halign(gtk4::Align::End);
-        }
+        caption.name.set_xalign(if side % 2 == 0 { 0. } else { 1. });
     }
-    canvas.add_overlay(&columns);
-    for caption in &imp.captions {
-        canvas.add_overlay(&caption.root);
-    }
+    canvas.add_overlay(columns);
     imp.root.append(&canvas);
     {
         let weak = page.downgrade();
         imp.view.connect_view_changed(move || {
             if let Some(page) = weak.upgrade() {
+                page.update_sides();
                 page.check_resolution();
             }
         });
@@ -953,6 +1197,7 @@ fn build(page: &ComparePage) {
             Mode::Split,
         ),
         ("Flip", "One image at a time; Space switches", Mode::Flip),
+        ("Grid", "Show up to four images together (G)", Mode::Grid),
     ] {
         let button = gtk4::ToggleButton::new();
         if mode == Mode::Flip {
@@ -972,9 +1217,19 @@ fn build(page: &ComparePage) {
         let weak = page.downgrade();
         button.connect_toggled(move |button| {
             if let (true, Some(page)) = (button.is_active(), weak.upgrade()) {
-                page.imp().view.set_mode(mode);
-                page.update_sides();
-                page.update_actual_tooltip();
+                let imp = page.imp();
+                if imp.view.mode() == mode {
+                    return;
+                }
+                imp.view.set_mode(mode);
+                if let Some(k) = imp.knockout.borrow_mut().as_mut() {
+                    match mode {
+                        Mode::Grid => k.set_visible_slots(MAX_COMPARE_SLOTS),
+                        Mode::Flip => {}
+                        _ => k.set_visible_slots(2),
+                    }
+                }
+                page.refresh();
             }
         });
         modes.append(&button);
@@ -985,9 +1240,7 @@ fn build(page: &ComparePage) {
     let toolbar = &imp.header.center;
     let lock = &imp.lock;
     lock.set_active(true);
-    lock.set_tooltip_text(Some(
-        "Zoom lock: both images zoom and pan together, showing the same region",
-    ));
+    lock.set_tooltip_text(Some("Zoom and pan all images together"));
     {
         let weak = page.downgrade();
         lock.connect_toggled(move |button| {
@@ -999,7 +1252,7 @@ fn build(page: &ComparePage) {
     }
     toolbar.append(lock);
     let fit = gtk4::Button::with_label("Fit");
-    fit.set_tooltip_text(Some("Fit both images (or double-click)"));
+    fit.set_tooltip_text(Some("Fit all images (or double-click)"));
     let actual = &imp.actual;
     {
         let weak = page.downgrade();
@@ -1096,6 +1349,31 @@ fn build(page: &ComparePage) {
         bar.append(&cell);
     }
     imp.root.append(bar);
+    let grid = &imp.grid_bar;
+    grid.add_css_class("sharpr-compare-grid-bar");
+    grid.set_homogeneous(true);
+    for (slot, cell) in imp.grid_cells.iter().enumerate() {
+        let keep = &imp.grid_keep[slot];
+        let label = &imp.grid_labels[slot];
+        label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        keep.set_child(Some(label));
+        keep.set_hexpand(true);
+        let dismiss = gtk4::Button::with_label("×");
+        let tip = format!("Dismiss tile {} (Shift+{})", slot + 1, slot + 1);
+        dismiss.set_tooltip_text(Some(&tip));
+        dismiss.update_property(&[gtk4::accessible::Property::Label(&tip)]);
+        for (button, remove) in [(keep, false), (&dismiss, true)] {
+            let weak = page.downgrade();
+            button.connect_clicked(move |_| {
+                if let Some(page) = weak.upgrade() {
+                    page.play_grid(slot, remove)
+                }
+            });
+            cell.append(button);
+        }
+        grid.append(cell);
+    }
+    imp.root.append(grid);
     let last_bar = &imp.last_bar;
     last_bar.set_halign(gtk4::Align::Center);
     last_bar.set_margin_top(8);
@@ -1144,10 +1422,25 @@ fn build(page: &ComparePage) {
         let weak = page.downgrade();
         btn.connect_clicked(move |_| {
             if let Some(page) = weak.upgrade() {
-                page.trigger_winner_action(action);
+                page.trigger_winner_action(action.clone());
             }
         });
-        actions.append(&btn);
+        imp.disk_actions.append(&btn);
+    }
+    actions.append(&imp.disk_actions);
+    actions.append(&imp.staged_actions);
+    for (label, action) in [
+        ("Save Winner to Folder…", WinnerAction::SaveToFolder),
+        ("Use as Original", WinnerAction::UseAsOriginal(None)),
+    ] {
+        let button = gtk4::Button::with_label(label);
+        let weak = page.downgrade();
+        button.connect_clicked(move |_| {
+            if let Some(page) = weak.upgrade() {
+                page.trigger_winner_action(action.clone())
+            }
+        });
+        imp.staged_actions.append(&button);
     }
     last_bar.append(actions);
     imp.root.append(last_bar);
@@ -1172,9 +1465,34 @@ mod tests {
     }
 
     #[test]
+    fn staged_preview_renders_recipe_without_an_origin_file() {
+        use crate::edit::staging::{StagedBuffer, StagingStack};
+        let path = test_path("absent.png");
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(80, 40)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        let stack = StagingStack::new(
+            path.clone(),
+            StagedBuffer::from_bytes(bytes.into_inner(), "PNG").unwrap(),
+        );
+        let mut candidate = stack.original().clone();
+        candidate.recipe.turns = 1;
+        let source = CompareSource::Staged {
+            origin_path: path.clone(),
+            candidate,
+        };
+        let preview = decode_source(&source, Tier::Preview, 20).unwrap();
+        assert_eq!(preview.image, (40, 80));
+        assert_eq!((preview.width, preview.height), (10, 20));
+        assert!(!path.exists());
+    }
+    #[test]
     fn missing_file_returns_visible_error_text() {
         let path = test_path("missing.png");
-        let error = decode_image(&path, Tier::Full).err().unwrap();
+        let error = decode_source(&CompareSource::File(path.clone()), Tier::Full, 2560)
+            .err()
+            .unwrap();
         assert!(error.contains("Could not load"));
         assert!(error.contains("missing.png"));
     }
@@ -1183,7 +1501,9 @@ mod tests {
     fn corrupt_file_returns_visible_error_text() {
         let path = test_path("corrupt.png");
         std::fs::write(&path, b"not an image").unwrap();
-        let error = decode_image(&path, Tier::Full).err().unwrap();
+        let error = decode_source(&CompareSource::File(path.clone()), Tier::Full, 2560)
+            .err()
+            .unwrap();
         assert!(error.contains("Could not load"));
         std::fs::remove_file(path).unwrap();
     }
@@ -1195,16 +1515,18 @@ mod tests {
         for (mime, name) in [("image/avif", "avif"), ("image/heif", "heic")] {
             let path = test_path("green").with_extension(name);
             crate::visual_search::prepare::write_green_heif(mime, &path);
-            let full = decode_image(&path, Tier::Full).unwrap();
+            let full = decode_source(&CompareSource::File(path.clone()), Tier::Full, 2560).unwrap();
             assert_eq!((full.width, full.height), (1600, 900), "{name}");
             let middle = ((450 * 1600 + 800) * 4) as usize;
             let [r, g, b, _] = full.pixels[middle..middle + 4] else {
                 unreachable!()
             };
             assert!(g > 150 && r < 80 && b < 90, "{name}: {r},{g},{b}");
-            let preview = decode_image(&path, Tier::Preview).unwrap();
+            let preview =
+                decode_source(&CompareSource::File(path.clone()), Tier::Preview, 2560).unwrap();
             assert_eq!(preview.image, (1600, 900), "{name}");
-            let (resolution, details, size) = summary(&path, Some(preview.image));
+            let (resolution, details, size) =
+                summary(&CompareSource::File(path.clone()), Some(preview.image));
             assert_eq!(resolution, "1600 × 900", "{name}");
             assert_eq!(size, Some((1600, 900)), "{name}");
             assert!(details.starts_with(" · "), "{name}: {details}");

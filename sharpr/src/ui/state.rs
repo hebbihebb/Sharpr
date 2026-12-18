@@ -473,6 +473,7 @@ pub enum ViewScope {
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum CompareReturnTarget {
+    Edit,
     #[default]
     Viewer,
     Table,

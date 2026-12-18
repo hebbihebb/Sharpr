@@ -174,23 +174,21 @@ pub struct ThumbnailResult {
 
 /// A viewport-fed, serial thumbnail lane for transient review views. Its
 /// generation cancels retired sessions; the existing filmstrip pools stay intact.
-pub(crate) fn visible_requests(
+pub(crate) fn visible_requests<J: Send + 'static, R: Send + 'static>(
+    decode: impl Fn(J) -> R + Send + 'static,
     current: Arc<AtomicU64>,
     generation: u64,
-) -> (
-    Sender<PathBuf>,
-    Receiver<(PathBuf, Option<ThumbnailResult>)>,
-) {
-    let (requests, incoming) = async_channel::unbounded::<PathBuf>();
+) -> (Sender<J>, Receiver<R>) {
+    let (requests, incoming) = async_channel::unbounded::<J>();
     let (results, outgoing) = async_channel::bounded(8);
     std::thread::spawn(move || {
-        while let Ok(path) = incoming.recv_blocking() {
+        while let Ok(job) = incoming.recv_blocking() {
             if current.load(Ordering::Relaxed) != generation {
                 return;
             }
-            let image = generate_thumbnail(&path);
+            let image = decode(job);
             if current.load(Ordering::Relaxed) != generation
-                || results.send_blocking((path, image)).is_err()
+                || results.send_blocking(image).is_err()
             {
                 return;
             }

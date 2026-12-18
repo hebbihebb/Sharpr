@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use crate::edit::queue::{self, Job, Server};
 use crate::edit::vault::Vault;
-use crate::ui::compare_item::Knockout;
+use crate::ui::compare_item::{CompareCandidate, Knockout};
 use crate::ui::compare_view::Mode as CompareMode;
 use crate::ui::image_menu::{edit_entries, EditEntry};
 
@@ -138,18 +138,15 @@ fn workflow_compare_supports_three_up_simultaneous_grid() {
     .into_iter()
     .map(PathBuf::from)
     .collect();
-    let knockout = Knockout::new(paths).unwrap();
-    // Baseline Knockout only exposes `left` + `right` (2 simultaneous tiles).
-    let simultaneous_shown = 1 + usize::from(knockout.right().is_some());
-    // Baseline CompareView::Mode has only SideBySide / Split / Flip.
-    let supports_grid = matches!(
-        CompareMode::SideBySide,
-        CompareMode::SideBySide | CompareMode::Split | CompareMode::Flip
-    ) && false;
-    assert!(
-        simultaneous_shown >= 3 && supports_grid,
-        "Compare baseline only displays {simultaneous_shown} simultaneous tiles and has no 3-up Grid mode"
+    let knockout = Knockout::with_candidates(CompareCandidate::from_paths(paths), 3).unwrap();
+    assert_eq!(knockout.visible_slots(), [0, 1, 2]);
+    assert_eq!(
+        CompareMode::for_count(knockout.visible_count()),
+        CompareMode::Grid
     );
+    let panes = crate::ui::compare_view::grid_panes((1200., 800.), knockout.visible_count(), 1.5);
+    assert_eq!(panes.len(), 3);
+    assert_eq!(panes[2], (0., 400., 600., 400.));
 }
 
 /// Criterion 5b: Scannable provenance labels — near-identical filenames or
@@ -157,30 +154,22 @@ fn workflow_compare_supports_three_up_simultaneous_grid() {
 /// filenames.
 #[test]
 fn workflow_provenance_badges_distinguish_similar_filenames() {
-    // Baseline Compare uses raw `file_name()` everywhere with no provenance badge model.
     let names = [
         PathBuf::from("/lib/wallhaven-9d8x2k.png"),
         PathBuf::from("/lib/wallhaven-9d8x2k_upscaled_kandinsky.png"),
         PathBuf::from("/lib/wallhaven-9d8x2k_upscaled_kandinsky_cleaned.png"),
     ];
-    let baseline_labels: Vec<String> = names
-        .iter()
-        .map(|p| {
-            p.file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .chars()
-                .take(12)
-                .collect()
-        })
-        .collect();
-    assert_ne!(
-        baseline_labels[0], baseline_labels[1],
-        "truncated baseline Compare labels collide identically: {baseline_labels:?}"
+    let candidates = CompareCandidate::from_paths(names.into());
+    assert_eq!(
+        candidates[0].provenance,
+        crate::edit::staging::Provenance::Original
     );
-    assert_ne!(
-        baseline_labels[1], baseline_labels[2],
-        "truncated baseline Compare labels collide identically: {baseline_labels:?}"
+    assert_eq!(
+        candidates
+            .iter()
+            .map(CompareCandidate::badge)
+            .collect::<Vec<_>>(),
+        ["Original", "Upscaled · Kandinsky", "Logo Removed"]
     );
 }
 

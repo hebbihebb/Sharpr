@@ -3,7 +3,7 @@
 //! Fit shows a screen-sized preview that becomes the full image only once
 //! zooming needs its pixels. Pure logic; `compare_page.rs` runs the threads.
 
-use std::path::PathBuf;
+use super::CompareSource;
 
 use crate::ui::crop_view::needs_full_resolution;
 
@@ -21,7 +21,7 @@ pub enum Tier {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Job {
     pub epoch: u64,
-    pub path: PathBuf,
+    pub source: CompareSource,
     pub tier: Tier,
 }
 
@@ -91,6 +91,7 @@ pub enum Step {
 }
 
 /// The preview's size for an image of `image` pixels.
+#[cfg(test)]
 pub fn preview_size(image: (u32, u32)) -> (u32, u32) {
     crate::visual_search::prepare::fit_within(image.0, image.1, crate::ui::crop_mode::PREVIEW_EDGE)
 }
@@ -98,8 +99,17 @@ pub fn preview_size(image: (u32, u32)) -> (u32, u32) {
 /// `scale` is screen pixels per image pixel as drawn. The full image is
 /// wanted once the preview runs out of pixels, and given up only after the
 /// view has zoomed well out again, so crossing the line is no thrashing.
+#[cfg(test)]
 pub fn next_step(held: Held, image: (u32, u32), scale: f64, device_scale: f64) -> Step {
-    let preview = preview_size(image).0;
+    step_for_preview(held, image, scale, device_scale, preview_size(image).0)
+}
+pub fn step_for_preview(
+    held: Held,
+    image: (u32, u32),
+    scale: f64,
+    device_scale: f64,
+    preview: u32,
+) -> Step {
     match held {
         Held::Preview if needs_full_resolution(preview, image.0, scale, device_scale) => {
             Step::LoadFull

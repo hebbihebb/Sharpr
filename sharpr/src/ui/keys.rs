@@ -444,9 +444,17 @@ pub static KEYS: &[Key] = &[
     key!("peek.400", "4", Peek, "400%"),
     key!("peek.step", "Left|Right", Peek, "Previous / next card"),
     // Compare.
+    key!("compare.grid", "g", Compare, "Toggle Grid"),
+    key!("compare.grid-keep", "1|2|3|4", Compare, "Keep this grid tile"),
+    key!(
+        "compare.grid-dismiss",
+        "<Shift>1|<Shift>2|<Shift>3|<Shift>4",
+        Compare,
+        "Dismiss this grid tile"
+    ),
     key!("compare.keep-left", "Left", Compare, "Keep Left"),
     key!("compare.keep-right", "Right", Compare, "Keep Right"),
-    key!("compare.flip", "space", Compare, "Flip between the pair"),
+    key!("compare.flip", "space", Compare, "Flip through visible images"),
     key!(
         "compare.choose",
         "l|r",

@@ -242,6 +242,7 @@ struct Panel {
 }
 
 struct Edit {
+    controls: ModeControls,
     me: std::rc::Weak<Edit>,
     window: glib::WeakRef<SharprWindow>,
     vault: Arc<Vault>,
@@ -336,6 +337,7 @@ pub fn start(window: &SharprWindow, path: PathBuf, from: Start) {
         open_action,
     } = build();
     let edit = Rc::new_cyclic(|me| Edit {
+        controls: controls.clone(),
         me: me.clone(),
         tools,
         tones,
@@ -2479,6 +2481,17 @@ fn copy_receipt(window: &SharprWindow, output: &Path) {
 }
 
 impl EditSession {
+    pub(crate) fn resume_after_compare(&self, window: &SharprWindow) {
+        window.set_mode_header(Some(&self.0.controls));
+        self.0.root.grab_focus();
+    }
+    pub(crate) fn compare_expected_hash(&self, path: &Path) -> Option<String> {
+        if self.path() != path {
+            return None;
+        }
+        Some(self.0.doc()?.opened.borrow().hash.clone())
+    }
+
     /// Answers a key; false leaves it to whatever has the focus.
     pub fn key(&self, key: gdk4::Key, modifiers: gdk4::ModifierType) -> bool {
         let edit = &self.0;

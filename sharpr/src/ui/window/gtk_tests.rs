@@ -1735,6 +1735,8 @@ fn compare_narrows_five_images_to_one() {
     let view = page.view();
     pump_until(|| page.imp().shown.borrow().iter().all(Option::is_some));
 
+    assert_eq!(view.mode(), crate::ui::compare_view::Mode::Grid);
+    page.imp().mode_buttons.borrow()[0].set_active(true);
     // Zoom lock: at 100%, flipping shows the same region.
     view.set_mode(crate::ui::compare_view::Mode::Flip);
     view.set_zoom(Some(1.0));
@@ -1774,7 +1776,7 @@ fn compare_narrows_five_images_to_one() {
     let candidates = &page.imp().candidates;
     assert_eq!(candidates.store.n_items(), 5);
     assert!(candidates.root.is_visible(), "the strip shows with five");
-    let shown = |side: usize| page.imp().shown.borrow()[side].clone();
+    let shown = |side: usize| page.shown_paths()[side].clone();
     pump_until(|| candidates.half(3, Side::Right).is_some());
     candidates.half(3, Side::Right).unwrap().emit_clicked();
     pump_until(|| shown(1).as_ref() == Some(&paths[3]));
@@ -1963,7 +1965,7 @@ fn compare_narrows_five_images_to_one() {
         .candidates
         .list
         .emit_by_name::<()>("activate", &[&499u32]);
-    assert!(page.imp().shown.borrow()[1]
+    assert!(page.shown_paths()[1]
         .as_ref()
         .unwrap()
         .ends_with("candidate-0499.png"));
@@ -2040,6 +2042,7 @@ fn compare_shows_captions_and_errors_in_the_image() {
         "pan and zoom reach the canvas"
     );
 
+    page.imp().mode_buttons.borrow()[0].set_active(true);
     // The broken file on the right: its error shows in its half, and only
     // its Keep stands down.
     page.choose(Side::Right, 2);
@@ -2125,15 +2128,12 @@ fn compare_bounds_decodes_and_previews_at_fit() {
     });
     settle(600);
     let (peak, started) = crate::ui::compare_page::probe::counts();
-    assert!(peak <= 2, "one decode per side at most, saw {peak} at once");
+    assert!(peak <= 4, "one decode per tile at most, saw {peak} at once");
     assert!(
-        started <= 4,
+        started <= 7,
         "superseded decodes are dropped, {started} started"
     );
-    assert!(page.imp().shown.borrow()[1]
-        .as_ref()
-        .unwrap()
-        .ends_with("7.png"));
+    assert!(page.shown_paths()[1].as_ref().unwrap().ends_with("7.png"));
 
     // Fit holds a preview; the full pixels arrive only once zoomed in.
     page.start(vec![big.clone(), paths[0].clone()]);
@@ -2626,12 +2626,12 @@ fn mode_headers_keep_choices_and_restore_search() {
                 window.handle_mode_key(gdk4::Key::Left, none),
                 glib::Propagation::Stop
             );
-            assert_eq!(page.imp().shown.borrow()[0].as_ref(), Some(&paths[0]));
+            assert_eq!(page.shown_paths()[0].as_ref(), Some(&paths[0]));
             assert!(!page.survivors().contains(&paths[1]), "left keeps left");
             window.handle_mode_key(gdk4::Key::z, gdk4::ModifierType::CONTROL_MASK);
             assert_eq!(page.survivors(), paths);
             window.handle_mode_key(gdk4::Key::Right, none);
-            assert_eq!(page.imp().shown.borrow()[1].as_ref(), Some(&paths[1]));
+            assert_eq!(page.shown_paths()[1].as_ref(), Some(&paths[1]));
             assert!(!page.survivors().contains(&paths[0]), "right keeps right");
             page.undo();
             page.imp().keep[0].emit_clicked();
@@ -10977,6 +10977,60 @@ fn compare_lone_survivor_shows_location_and_runs_winner_actions() {
         "exiting Compare must return keyboard focus to the filmstrip"
     );
 
+    // The same window routes Compare keys before Edit and restores Edit's header.
+    use crate::edit::staging::{Provenance, StagedBuffer, StagingStack};
+    use crate::ui::compare_item::CompareCandidate;
+    use crate::ui::compare_view::Mode;
+    keep_originals_in(&window, root.join("Pictures/Sharpr Originals"));
+    crate::ui::edit_mode::start(&window, p1.clone(), Default::default());
+    pump_until(|| window.edit_session().is_some_and(|edit| edit.ready()));
+    let buffer = StagedBuffer::from_bytes(orig_bytes.clone(), "PNG").unwrap();
+    let mut takes = StagingStack::new(p1.clone(), buffer.clone());
+    takes.stage("original", Provenance::ShapeEdit, buffer.clone());
+    takes.stage(
+        "original",
+        Provenance::Inferred {
+            badge: "Logo Removed".into(),
+        },
+        StagedBuffer::from_bytes(std::fs::read(&p2).unwrap(), "PNG").unwrap(),
+    );
+    window.enter_compare_candidates(CompareCandidate::from_staged(&p1, takes.candidates()), true);
+    pump_until(|| page.view().texture_size(2).is_some());
+    assert_eq!(page.view().mode(), Mode::Grid);
+    assert_eq!(page.imp().captions[2].badge.text(), "Logo Removed");
+    let none = gdk4::ModifierType::empty();
+    window.handle_mode_key(gdk4::Key::_2, gdk4::ModifierType::SHIFT_MASK);
+    assert_eq!(page.view().mode(), Mode::SideBySide);
+    window.handle_mode_key(gdk4::Key::z, gdk4::ModifierType::CONTROL_MASK);
+    assert_eq!(page.view().mode(), Mode::Grid);
+    window.handle_mode_key(gdk4::Key::_3, none);
+    assert_eq!(page.survivors().len(), 1);
+    assert!(page.imp().staged_actions.is_visible());
+    assert!(!page.imp().disk_actions.is_visible());
+    window.handle_mode_key(gdk4::Key::z, gdk4::ModifierType::CONTROL_MASK);
+    assert_eq!(page.survivors().len(), 3);
+    window.handle_mode_key(gdk4::Key::Escape, none);
+    assert!(window.edit_session().is_some());
+    assert_ne!(state.borrow().scope, ViewScope::Compare);
+    assert_eq!(std::fs::read(&p1).unwrap(), orig_bytes);
+
+    window.enter_compare_candidates(CompareCandidate::from_staged(&p1, takes.candidates()), true);
+    window.handle_mode_key(gdk4::Key::_3, none);
+    let use_winner = find_widgets::<gtk4::Button>(page.imp().staged_actions.upcast_ref())
+        .into_iter()
+        .find(|b| button_text(b) == "Use as Original")
+        .unwrap();
+    use_winner.emit_clicked();
+    pump_until(|| {
+        std::fs::read(&p1).unwrap() == std::fs::read(&p2).unwrap()
+            && window.edit_session().is_some_and(|edit| edit.ready())
+    });
+    let vault = state.borrow().originals.clone().unwrap();
+    let record = vault.all().remove(0);
+    assert_eq!(
+        std::fs::read(vault.file(&record, &record.original)).unwrap(),
+        orig_bytes
+    );
     window.close();
 }
 

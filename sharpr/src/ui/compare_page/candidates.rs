@@ -17,11 +17,11 @@ pub(crate) struct CandidateStrip {
     pub list: gtk4::ListView,
     pub store: gtk4::gio::ListStore,
     pub scroll: gtk4::ScrolledWindow,
-    entries: RefCell<Vec<(usize, PathBuf)>>,
+    entries: RefCell<Vec<(usize, CompareCandidate)>>,
     rows: RefCell<Vec<glib::WeakRef<gtk4::ListItem>>>,
-    textures: RefCell<HashMap<PathBuf, gdk4::Texture>>,
-    pending: RefCell<HashSet<PathBuf>>,
-    requests: RefCell<Option<async_channel::Sender<PathBuf>>>,
+    textures: RefCell<HashMap<String, gdk4::Texture>>,
+    pending: RefCell<HashSet<String>>,
+    requests: RefCell<Option<async_channel::Sender<CompareSource>>>,
     generation: Arc<AtomicU64>,
     visible_stamp: Cell<Option<(u64, i32, u32)>>,
     visible_dirty: Cell<bool>,
@@ -96,16 +96,12 @@ impl CandidateStrip {
             let halves = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
             halves.set_homogeneous(true);
             halves.add_css_class("compare-halves");
-            for (side, text, tip) in [
-                (Side::Left, "L", "Show on the left (L)"),
-                (Side::Right, "R", "Show on the right (R)"),
-            ] {
-                let half = gtk4::Button::with_label(text);
+            for slot in 0..MAX_COMPARE_SLOTS {
+                let half = gtk4::Button::new();
                 half.add_css_class("flat");
                 half.add_css_class("compare-half");
                 half.set_focusable(false);
-                half.set_tooltip_text(Some(tip));
-                half.update_property(&[gtk4::accessible::Property::Label(tip)]);
+
                 let page = page.downgrade();
                 let row = item.downgrade();
                 half.connect_clicked(move |_| {
@@ -114,7 +110,7 @@ impl CandidateStrip {
                     };
                     let number = page.imp().candidates.number_at(row.position());
                     if let Some(number) = number {
-                        page.choose(side, number);
+                        page.choose_slot(slot, number);
                     }
                 });
                 halves.append(&half);
@@ -122,6 +118,7 @@ impl CandidateStrip {
             overlay.add_overlay(&halves);
             let badge = gtk4::Label::new(None);
             badge.add_css_class("compare-side");
+            badge.set_can_target(false);
             badge.set_halign(gtk4::Align::End);
             badge.set_valign(gtk4::Align::Start);
             overlay.add_overlay(&badge);
@@ -130,7 +127,7 @@ impl CandidateStrip {
             label.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
             label.set_width_chars(12);
             label.set_max_width_chars(12);
-            label.add_css_class("caption");
+            label.add_css_class("sharpr-provenance-badge");
             card.append(&label);
             item.set_child(Some(&card));
             page.imp()
@@ -163,8 +160,22 @@ impl CandidateStrip {
     pub fn start(&self, page: &ComparePage) {
         self.clear();
         let generation = self.generation.load(Ordering::Relaxed);
-        let (request_tx, rx) =
-            crate::thumbnails::worker::visible_requests(self.generation.clone(), generation);
+        let (request_tx, rx) = crate::thumbnails::worker::visible_requests(
+            |source: CompareSource| {
+                let result = match &source {
+                    CompareSource::File(path) => {
+                        crate::thumbnails::worker::generate_thumbnail(path)
+                            .map(|r| (r.width as i32, r.height as i32, r.rgba_bytes))
+                    }
+                    CompareSource::Staged { .. } => decode_source(&source, Tier::Preview, 192)
+                        .ok()
+                        .map(|r| (r.width, r.height, r.pixels)),
+                };
+                (source.cache_key(), result)
+            },
+            self.generation.clone(),
+            generation,
+        );
         *self.requests.borrow_mut() = Some(request_tx);
         let weak = page.downgrade();
         glib::timeout_add_local(std::time::Duration::from_millis(40), move || {
@@ -187,13 +198,13 @@ impl CandidateStrip {
                     return;
                 }
                 strip.pending.borrow_mut().remove(&path);
-                if let Some(result) = result {
+                if let Some((width, height, bytes)) = result {
                     let texture = gdk4::MemoryTexture::new(
-                        result.width as i32,
-                        result.height as i32,
+                        width,
+                        height,
                         gdk4::MemoryFormat::R8g8b8a8,
-                        &glib::Bytes::from_owned(result.rgba_bytes),
-                        result.width as usize * 4,
+                        &glib::Bytes::from_owned(bytes),
+                        width as usize * 4,
                     )
                     .upcast::<gdk4::Texture>();
                     strip.textures.borrow_mut().insert(path, texture);
@@ -218,7 +229,7 @@ impl CandidateStrip {
         let entries: Vec<_> = knockout
             .candidates()
             .into_iter()
-            .map(|(i, p)| (i, p.to_path_buf()))
+            .filter_map(|(i, _)| Some((i, knockout.candidate(i)?.clone())))
             .collect();
         if *self.entries.borrow() != entries {
             // Never remove a focused row (ui-gtk.md): let go first, and give
@@ -237,7 +248,7 @@ impl CandidateStrip {
             }
             let rows: Vec<_> = entries
                 .iter()
-                .map(|(_, path)| ImageEntry::new(path.clone()))
+                .map(|(_, path)| ImageEntry::new(path.source.origin_path().to_owned()))
                 .collect();
             // A list view asks for far more width than its rows; as wide as
             // the thumbnails, the strip centres, and wider it scrolls.
@@ -321,7 +332,7 @@ impl CandidateStrip {
             let halves = overlay.child()?.next_sibling()?;
             let half = match side {
                 Side::Left => halves.first_child(),
-                Side::Right => halves.last_child(),
+                Side::Right => halves.first_child()?.next_sibling(),
             };
             half.and_downcast()
         })
@@ -335,7 +346,8 @@ impl CandidateStrip {
             .is_some_and(|focus| focus == self.list || focus.is_ancestor(&self.list))
     }
 
-    fn request(&self, path: PathBuf) {
+    fn request(&self, source: &CompareSource) {
+        let path = source.cache_key();
         if self.textures.borrow().contains_key(&path)
             || !self.pending.borrow_mut().insert(path.clone())
         {
@@ -345,7 +357,7 @@ impl CandidateStrip {
             .requests
             .borrow()
             .as_ref()
-            .is_none_or(|tx| tx.try_send(path.clone()).is_err())
+            .is_none_or(|tx| tx.try_send(source.clone()).is_err())
         {
             self.pending.borrow_mut().remove(&path);
         }
@@ -371,8 +383,8 @@ impl CandidateStrip {
                 && bounds.x() + bounds.width() > 0.0
                 && bounds.x() < self.scroll.width() as f32
             {
-                if let Some(entry) = item.item().and_downcast::<ImageEntry>() {
-                    self.request(entry.path());
+                if let Some((_, candidate)) = self.entries.borrow().get(item.position() as usize) {
+                    self.request(&candidate.source);
                 }
             }
         }
@@ -390,7 +402,8 @@ impl CandidateStrip {
     }
 
     fn update_row(&self, page: &ComparePage, item: &gtk4::ListItem) {
-        let Some(entry) = item.item().and_downcast::<ImageEntry>() else {
+        let entries = self.entries.borrow();
+        let Some((_, candidate)) = entries.get(item.position() as usize) else {
             return;
         };
         let Some(card) = item.child() else { return };
@@ -398,15 +411,33 @@ impl CandidateStrip {
         let picture = overlay.child().and_downcast::<gtk4::Picture>().unwrap();
         let badge = overlay.last_child().and_downcast::<gtk4::Label>().unwrap();
         let label = card.last_child().and_downcast::<gtk4::Label>().unwrap();
-        let path = entry.path();
+        let path = candidate.source.cache_key();
         let shown = page.imp().shown.borrow();
-        let side = if shown[0].as_ref() == Some(&path) {
-            "L"
-        } else if shown[1].as_ref() == Some(&path) {
-            "R"
-        } else {
-            ""
-        };
+        let side = shown
+            .iter()
+            .position(|c| c.as_ref() == Some(candidate))
+            .map_or("", |i| slot_label(i, shown[2].is_some()));
+        if let Some(choices) = picture.next_sibling() {
+            let mut child = choices.first_child();
+            for (slot, visible) in shown.iter().enumerate() {
+                let Some(button) = child.and_downcast::<gtk4::Button>() else {
+                    break;
+                };
+                child = button.next_sibling();
+                button.set_visible(visible.is_some());
+                if visible.is_some() {
+                    let key = slot_label(slot, shown[2].is_some());
+                    let tip = match key {
+                        "L" => "Show on the left (L)".into(),
+                        "R" => "Show on the right (R)".into(),
+                        _ => format!("Show in tile {key}"),
+                    };
+                    button.set_label(key);
+                    button.set_tooltip_text(Some(&tip));
+                    button.update_property(&[gtk4::accessible::Property::Label(&tip)]);
+                }
+            }
+        }
         badge.set_text(side);
         badge.set_visible(!side.is_empty());
         if side.is_empty() {
@@ -415,12 +446,14 @@ impl CandidateStrip {
             card.add_css_class("compare-current");
         }
         picture.set_paintable(self.textures.borrow().get(&path));
-        label.set_text(&entry.filename());
-        card.set_tooltip_text(Some(&path.display().to_string()));
+        let title = format!("{} · {}", candidate.badge(), candidate.filename);
+        label.set_text(&candidate.badge());
+        card.set_tooltip_text(Some(&format!(
+            "{title}\n{}",
+            candidate.source.origin_path().display()
+        )));
         card.update_property(&[gtk4::accessible::Property::Label(&format!(
-            "{} {}",
-            side,
-            entry.filename()
+            "{side} {title}"
         ))]);
     }
 }

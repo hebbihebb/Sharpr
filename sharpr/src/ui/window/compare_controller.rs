@@ -1,6 +1,7 @@
-//! Compare (Phase 8, decision D8): the selection, two at a time, and back
+//! Compare (Phase 8, decision D8): the selection, up to four at a time, and back
 //! to browsing with the survivors selected.
 use super::*;
+use crate::ui::compare_item::{CompareCandidate, CompareSource};
 
 #[derive(PartialEq)]
 pub(super) struct BrowseTicket {
@@ -114,15 +115,37 @@ impl SharprWindow {
         self.show_compare(move |page| page.start(paths));
     }
 
+    pub fn enter_compare_candidates(
+        &self,
+        candidates: Vec<CompareCandidate>,
+        return_to_edit: bool,
+    ) {
+        if candidates.len() < 2 {
+            return;
+        }
+        self.open_compare(
+            return_to_edit && self.edit_session().is_some(),
+            move |page| page.start_candidates(candidates),
+        );
+    }
     /// Switches to Compare, letting `begin` start the page (a comparison,
     /// or the replace review of D49).
     pub(super) fn show_compare(&self, begin: impl FnOnce(&crate::ui::compare_page::ComparePage)) {
+        self.open_compare(false, begin);
+    }
+    fn open_compare(
+        &self,
+        return_to_edit: bool,
+        begin: impl FnOnce(&crate::ui::compare_page::ComparePage),
+    ) {
         let target = {
             let state_rc = self.app_state();
             let mut state = state_rc.borrow_mut();
             if state.scope != ViewScope::Compare {
                 state.previous_scope = Some(state.scope.clone());
-                state.compare_return_target = if state.scope == ViewScope::Table {
+                state.compare_return_target = if return_to_edit {
+                    CompareReturnTarget::Edit
+                } else if state.scope == ViewScope::Table {
                     CompareReturnTarget::Table
                 } else {
                     CompareReturnTarget::Viewer
@@ -145,6 +168,8 @@ impl SharprWindow {
                     "Back to Find Copies with the remaining images (Esc)",
                     "Bring back the last dismissed image (Ctrl+Z)",
                 )
+            } else if target == CompareReturnTarget::Edit {
+                ("Back to Edit (Esc)", "Undo the last choice (Ctrl+Z)")
             } else if target == CompareReturnTarget::Table {
                 (
                     "Back to Table, survivors selected (Esc)",
@@ -160,7 +185,7 @@ impl SharprWindow {
             page.set_winner_actions_enabled(
                 !page.reviewing()
                     && self.imp().compare_done.borrow().is_none()
-                    && target == CompareReturnTarget::Viewer,
+                    && target != CompareReturnTarget::Table,
             );
             self.set_mode_header(Some(&page.header()));
         }
@@ -172,7 +197,9 @@ impl SharprWindow {
         if let Some(stack) = self.imp().content_stack.borrow().as_ref() {
             stack.set_transition_type(match target {
                 CompareReturnTarget::Viewer => gtk4::StackTransitionType::SlideLeft,
-                CompareReturnTarget::Table => gtk4::StackTransitionType::None,
+                CompareReturnTarget::Edit | CompareReturnTarget::Table => {
+                    gtk4::StackTransitionType::None
+                }
             });
             stack.set_visible_child_name("compare");
         }
@@ -200,6 +227,15 @@ impl SharprWindow {
             }
             target
         };
+        if target == CompareReturnTarget::Edit {
+            if let Some(stack) = self.imp().content_stack.borrow().as_ref() {
+                stack.set_visible_child_name("viewer");
+            }
+            if let Some(edit) = self.edit_session() {
+                edit.resume_after_compare(self);
+            }
+            return;
+        }
         let done = self.imp().compare_done.take();
         if target == CompareReturnTarget::Table {
             if done.is_some() {
@@ -247,11 +283,59 @@ impl SharprWindow {
 
     pub(super) fn run_compare_winner_action(
         &self,
-        path: PathBuf,
+        winner: CompareCandidate,
         action: crate::ui::compare_page::WinnerAction,
     ) {
         use crate::ui::compare_page::WinnerAction;
+        let path = winner.source.origin_path().to_owned();
+        if let CompareSource::Staged { candidate, .. } = winner.source {
+            match action {
+                WinnerAction::SaveToFolder => {
+                    self.route_staged_to_folder_prompt(path, candidate, "Save Winner to Folder")
+                }
+                WinnerAction::UseAsOriginal(expected) => {
+                    let Some(hash) = self
+                        .edit_session()
+                        .and_then(|edit| edit.compare_expected_hash(&path))
+                        .or(expected)
+                    else {
+                        self.add_receipt(crate::ui::receipt::Receipt::new(
+                            "Cannot verify the original. Reopen it in Edit before saving.",
+                        ));
+                        return;
+                    };
+                    self.write_picture(
+                        path.clone(),
+                        move |vault, path| {
+                            vault.save_staged_bytes(
+                                path,
+                                &hash,
+                                &candidate.buffer.bytes,
+                                Some(&candidate.recipe),
+                                &candidate.provenance.badge(),
+                            )
+                        },
+                        move |window, result| match result {
+                            Ok(saved) => {
+                                window.saved_receipt("Winner saved. Original kept", &path, &saved);
+                                if let Some(edit) = window.edit_session() {
+                                    edit.reload(&path)
+                                }
+                            }
+                            Err(err) => {
+                                window.add_receipt(crate::ui::receipt::Receipt::new(&format!(
+                                    "Save failed: {err}"
+                                )));
+                            }
+                        },
+                    );
+                }
+                _ => {}
+            }
+            return;
+        }
         match action {
+            WinnerAction::SaveToFolder | WinnerAction::UseAsOriginal(_) => {}
             WinnerAction::CopyFiles => {
                 let _ = self.copy_files(vec![path], false);
             }

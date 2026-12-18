@@ -1,6 +1,4 @@
-//! The two-image canvas of Compare (`ROADMAP.md` Phase 8, decision D8):
-//! side by side, a draggable split, or A/B flip, with zoom and pan that can
-//! be locked so both images show the same region.
+//! Compare canvas with linked pan and zoom across a pair or adaptive grid.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -15,8 +13,18 @@ pub enum Mode {
     SideBySide,
     Split,
     Flip,
+    Grid,
 }
 
+impl Mode {
+    pub fn for_count(count: usize) -> Self {
+        if count >= 3 {
+            Self::Grid
+        } else {
+            Self::SideBySide
+        }
+    }
+}
 /// Zoom and pan of one image. `zoom` is screen pixels per image pixel of
 /// the reference image (`None` fits the pane); `center` is the point of the
 /// picture, from 0 to 1 in each direction, at the middle of the pane.
@@ -110,20 +118,36 @@ pub fn panned(view: View, dx: f64, dy: f64, drawn: (f64, f64)) -> View {
     }
 }
 
+use super::compare_item::MAX_COMPARE_SLOTS;
+type Pane = (f64, f64, f64, f64);
+pub fn grid_panes((w, h): (f64, f64), count: usize, sample_aspect: f64) -> Vec<Pane> {
+    let area = |width: f64, height: f64| width.min(height * sample_aspect).powi(2);
+    let (cols, rows) = match count {
+        0 | 1 => (1, 1),
+        2 => (2, 1),
+        3 if sample_aspect < 1.0 || area(w / 3., h) > area(w / 2., h / 2.) => (3, 1),
+        _ => (2, 2),
+    };
+    let (x, y) = (w / cols as f64, h / rows as f64);
+    (0..count.clamp(1, MAX_COMPARE_SLOTS))
+        .map(|i| ((i % cols) as f64 * x, (i / cols) as f64 * y, x, y))
+        .collect()
+}
 mod imp {
     use super::*;
 
     #[derive(Default)]
     pub struct CompareView {
-        pub pictures: RefCell<[Option<Picture>; 2]>,
+        pub pictures: RefCell<[Option<Picture>; MAX_COMPARE_SLOTS]>,
         pub mode: Cell<Mode>,
         pub locked: Cell<bool>,
         /// One view when locked; one per image otherwise.
-        pub views: Cell<[View; 2]>,
+        pub views: Cell<[View; MAX_COMPARE_SLOTS]>,
         /// Where the split divides, from 0 to 1 across the width.
         pub split: Cell<f64>,
         /// In flip mode, whether the right image is the one shown.
-        pub flipped: Cell<bool>,
+        pub active_flip: Cell<usize>,
+        pub slot_count: Cell<usize>,
         pub drag: Cell<Option<DragStart>>,
         pub on_view_changed: RefCell<Option<Rc<dyn Fn()>>>,
         pub view_change_queued: Cell<bool>,
@@ -138,7 +162,7 @@ mod imp {
 
     #[derive(Clone, Copy)]
     pub enum DragStart {
-        Pan([View; 2], usize),
+        Pan([View; MAX_COMPARE_SLOTS], usize),
         Divider(f64),
     }
 
@@ -153,6 +177,7 @@ mod imp {
         fn constructed(&self) {
             self.parent_constructed();
             self.split.set(0.5);
+            self.slot_count.set(2);
             self.locked.set(true);
             self.obj().set_hexpand(true);
             self.obj().set_vexpand(true);
@@ -189,6 +214,9 @@ impl CompareView {
     /// Shows `texture` for `side`, standing for an image of `image` pixels
     /// (the texture may be a smaller preview of it).
     pub fn set_texture(&self, side: usize, texture: gdk4::Texture, image: (u32, u32)) {
+        if side >= MAX_COMPARE_SLOTS {
+            return;
+        }
         self.imp().pictures.borrow_mut()[side] = Some(imp::Picture {
             texture,
             size: (f64::from(image.0), f64::from(image.1)),
@@ -197,20 +225,29 @@ impl CompareView {
     }
 
     pub fn clear_texture(&self, side: usize) {
+        if side >= MAX_COMPARE_SLOTS {
+            return;
+        }
         self.imp().pictures.borrow_mut()[side] = None;
         self.queue_draw();
     }
 
     /// Pixel size of the texture held for `side`.
     pub fn texture_size(&self, side: usize) -> Option<(i32, i32)> {
-        self.imp().pictures.borrow()[side]
+        self.imp()
+            .pictures
+            .borrow()
+            .get(side)?
             .as_ref()
             .map(|p| (p.texture.width(), p.texture.height()))
     }
 
     /// Pixel size of the image `side` stands for.
     pub fn image_size(&self, side: usize) -> Option<(u32, u32)> {
-        self.imp().pictures.borrow()[side]
+        self.imp()
+            .pictures
+            .borrow()
+            .get(side)?
             .as_ref()
             .map(|p| (p.size.0 as u32, p.size.1 as u32))
     }
@@ -219,14 +256,15 @@ impl CompareView {
     /// the canvas has a size, with no image, or when the side is out of sight
     /// (the other image in Flip mode).
     pub fn drawn_scale(&self, side: usize) -> Option<f64> {
-        let size = self.imp().pictures.borrow()[side].as_ref()?.size;
-        if self.width() <= 0
+        let size = self.imp().pictures.borrow().get(side)?.as_ref()?.size;
+        if side >= self.imp().slot_count.get()
+            || self.width() <= 0
             || self.height() <= 0
-            || (self.mode() == Mode::Flip && side != usize::from(self.flipped()))
+            || (self.mode() == Mode::Flip && side != self.active_flip())
         {
             return None;
         }
-        let pane = self.panes()[side];
+        let pane = *self.panes().get(side)?;
         let drawn = placement(
             (pane.2, pane.3),
             size,
@@ -259,6 +297,7 @@ impl CompareView {
     }
 
     pub fn set_mode(&self, mode: Mode) {
+        self.imp().drag.set(None);
         self.imp().mode.set(mode);
         self.queue_draw();
         self.queue_view_changed();
@@ -274,7 +313,7 @@ impl CompareView {
         imp.locked.set(locked);
         if locked {
             let views = imp.views.get();
-            imp.views.set([views[0], views[0]]);
+            imp.views.set([views[0]; MAX_COMPARE_SLOTS]);
         }
         self.queue_draw();
         self.queue_view_changed();
@@ -284,16 +323,30 @@ impl CompareView {
         self.imp().locked.get()
     }
 
-    /// Shows the other image in flip mode.
+    /// Advance through the visible slots in Flip mode.
     pub fn flip(&self) {
         let imp = self.imp();
-        imp.flipped.set(!imp.flipped.get());
+        imp.active_flip
+            .set((imp.active_flip.get() + 1) % imp.slot_count.get());
         self.queue_draw();
         self.queue_view_changed();
     }
 
     pub fn flipped(&self) -> bool {
-        self.imp().flipped.get()
+        self.active_flip() == 1
+    }
+    pub fn active_flip(&self) -> usize {
+        self.imp().active_flip.get()
+    }
+    pub fn set_slot_count(&self, count: usize) {
+        let count = count.clamp(1, MAX_COMPARE_SLOTS);
+        self.imp().slot_count.set(count);
+        if self.active_flip() >= count {
+            self.imp().active_flip.set(0)
+        }
+        self.imp().drag.set(None);
+        self.queue_draw();
+        self.queue_view_changed();
     }
 
     /// `None` fits; otherwise screen pixels per pixel of the left image.
@@ -305,7 +358,7 @@ impl CompareView {
         self.queue_view_changed();
     }
 
-    pub fn views(&self) -> [View; 2] {
+    pub fn views(&self) -> [View; MAX_COMPARE_SLOTS] {
         self.imp().views.get()
     }
 
@@ -320,21 +373,28 @@ impl CompareView {
 
     /// The panes: side by side has two halves; split and flip draw both
     /// images in the same pane.
-    fn panes(&self) -> [(f64, f64, f64, f64); 2] {
-        let (w, h) = (f64::from(self.width()), f64::from(self.height()));
+    fn panes(&self) -> Vec<Pane> {
+        let canvas = (self.width() as f64, self.height() as f64);
         match self.mode() {
-            Mode::SideBySide => [(0.0, 0.0, w / 2.0, h), (w / 2.0, 0.0, w / 2.0, h)],
-            Mode::Split | Mode::Flip => [(0.0, 0.0, w, h); 2],
+            Mode::Grid => grid_panes(
+                canvas,
+                self.imp().slot_count.get(),
+                self.image_size(0).map_or(1., |(w, h)| w as f64 / h as f64),
+            ),
+            Mode::SideBySide => grid_panes(canvas, 2, 1.),
+            Mode::Flip | Mode::Split => vec![(0., 0., canvas.0, canvas.1); MAX_COMPARE_SLOTS],
         }
     }
-
-    /// The width that defines zoom for `side`: the left image's when the
-    /// views are locked or the images share a pane, so both show the same
-    /// region; otherwise the image's own.
+    pub fn is_three_column_grid(&self) -> bool {
+        self.mode() == Mode::Grid && self.imp().slot_count.get() == 3 && self.panes()[2].0 > 0.
+    }
+    fn linked(&self) -> bool {
+        self.locked() || matches!(self.mode(), Mode::Split | Mode::Flip)
+    }
     fn reference_width(&self, side: usize) -> f64 {
         let pictures = self.imp().pictures.borrow();
         let own = pictures[side].as_ref().map(|p| p.size.0).unwrap_or(1.0);
-        if self.locked() || self.mode() != Mode::SideBySide {
+        if self.linked() {
             pictures[0].as_ref().map(|p| p.size.0).unwrap_or(own)
         } else {
             own
@@ -343,7 +403,7 @@ impl CompareView {
 
     fn view_for(&self, side: usize) -> View {
         let views = self.imp().views.get();
-        if self.locked() || self.mode() != Mode::SideBySide {
+        if self.linked() {
             views[0]
         } else {
             views[side]
@@ -351,19 +411,24 @@ impl CompareView {
     }
 
     /// Which image a pane point belongs to.
-    fn side_at(&self, x: f64) -> usize {
+    fn side_at(&self, x: f64, y: f64) -> usize {
         match self.mode() {
             Mode::SideBySide => usize::from(x >= f64::from(self.width()) / 2.0),
             Mode::Split => usize::from(x >= self.split() * f64::from(self.width())),
-            Mode::Flip => usize::from(self.flipped()),
+            Mode::Flip => self.active_flip(),
+            Mode::Grid => self
+                .panes()
+                .iter()
+                .position(|&(a, b, w, h)| x >= a && x < a + w && y >= b && y < b + h)
+                .unwrap_or(0),
         }
     }
 
     fn set_view_for(&self, side: usize, view: View) {
         let imp = self.imp();
         let mut views = imp.views.get();
-        if self.locked() || self.mode() != Mode::SideBySide {
-            views = [view, view];
+        if self.linked() {
+            views = [view; MAX_COMPARE_SLOTS];
         } else {
             views[side] = view;
         }
@@ -373,7 +438,7 @@ impl CompareView {
     }
 
     fn zoom_at(&self, factor: f64, x: f64, y: f64) {
-        let side = self.side_at(x);
+        let side = self.side_at(x, y);
         let Some(size) = self.imp().pictures.borrow()[side].as_ref().map(|p| p.size) else {
             return;
         };
@@ -432,6 +497,26 @@ fn draw(view: &CompareView, snapshot: &gtk4::Snapshot) {
         snapshot.pop();
     };
     match view.mode() {
+        Mode::Grid => {
+            let color = super::look::gdk_color(crate::palette::SCRIM);
+            for (side, &pane) in panes.iter().enumerate() {
+                draw_side(side, pane);
+            }
+            for &(x, y, width, height) in &panes {
+                if x > 0. {
+                    snapshot.append_color(
+                        &color,
+                        &graphene::Rect::new((x.round() - 1.) as f32, y as f32, 2., height as f32),
+                    );
+                }
+                if y > 0. {
+                    snapshot.append_color(
+                        &color,
+                        &graphene::Rect::new(x as f32, (y.round() - 1.) as f32, width as f32, 2.),
+                    );
+                }
+            }
+        }
         Mode::SideBySide => {
             draw_side(0, panes[0]);
             draw_side(1, panes[1]);
@@ -454,7 +539,7 @@ fn draw(view: &CompareView, snapshot: &gtk4::Snapshot) {
                 &graphene::Rect::new((at - 6.0) as f32, (h / 2.0 - 20.0) as f32, 12.0, 40.0),
             );
         }
-        Mode::Flip => draw_side(usize::from(view.flipped()), (0.0, 0.0, w, h)),
+        Mode::Flip => draw_side(view.active_flip(), (0.0, 0.0, w, h)),
     }
 }
 
@@ -483,14 +568,14 @@ fn install_controllers(view: &CompareView) {
     let drag = gtk4::GestureDrag::new();
     {
         let weak = view.downgrade();
-        drag.connect_drag_begin(move |_, x, _| {
+        drag.connect_drag_begin(move |_, x, y| {
             let Some(view) = weak.upgrade() else { return };
             view.grab_focus();
             let divider = view.split() * f64::from(view.width());
             let start = if view.mode() == Mode::Split && (x - divider).abs() <= 16.0 {
                 imp::DragStart::Divider(view.split())
             } else {
-                imp::DragStart::Pan(view.imp().views.get(), view.side_at(x))
+                imp::DragStart::Pan(view.imp().views.get(), view.side_at(x, y))
             };
             view.imp().drag.set(Some(start));
         });
@@ -509,11 +594,7 @@ fn install_controllers(view: &CompareView) {
                         return;
                     };
                     let pane = view.panes()[side];
-                    let start = if view.locked() || view.mode() != Mode::SideBySide {
-                        views[0]
-                    } else {
-                        views[side]
-                    };
+                    let start = if view.linked() { views[0] } else { views[side] };
                     let (_, _, dw, dh) =
                         placement((pane.2, pane.3), size, start, view.reference_width(side));
                     view.set_view_for(side, panned(start, dx, dy, (dw, dh)));
@@ -541,10 +622,10 @@ fn install_controllers(view: &CompareView) {
                 return;
             }
             let Some(view) = weak.upgrade() else { return };
-            let side = view.side_at(x);
+            let side = view.side_at(x, y);
             if view.view_for(side).zoom.is_some() {
                 view.set_zoom(None);
-                view.imp().views.set([View::default(); 2]);
+                view.imp().views.set([View::default(); MAX_COMPARE_SLOTS]);
                 view.queue_draw();
                 view.queue_view_changed();
             } else {
@@ -650,5 +731,31 @@ mod tests {
         let moved = panned(view, -100.0, 0.0, (1000.0, 500.0));
         assert!((moved.center.0 - 0.6).abs() < 1e-9);
         assert_eq!(panned(view, -99_999.0, 0.0, (1000.0, 500.0)).center.0, 1.0);
+    }
+
+    #[test]
+    fn grid_layout_and_linked_detail() {
+        let canvas = (1200., 800.);
+        assert_eq!(grid_panes(canvas, 3, 1.5)[2], (0., 400., 600., 400.));
+        assert_eq!(grid_panes(canvas, 3, 0.7)[2], (800., 0., 400., 800.));
+        assert_eq!(grid_panes((3000., 500.), 3, 1.2)[2].0, 2000.);
+        for aspect in [0.7, 1.5] {
+            assert_eq!(grid_panes(canvas, 4, aspect)[3], (600., 400., 600., 400.));
+        }
+        let pane = (600., 400.);
+        let view = zoomed(
+            View::default(),
+            4.,
+            (250., 210.),
+            pane,
+            (3840., 2160.),
+            1920.,
+        );
+        let (_, _, w, h) = placement(pane, (3840., 2160.), view, 1920.);
+        let moved = panned(view, 40., 30., (w, h));
+        let original = placement(pane, (1920., 1080.), moved, 1920.);
+        for size in [(3840., 2160.), (7680., 4320.)] {
+            assert_eq!(placement(pane, size, moved, 1920.), original);
+        }
     }
 }
