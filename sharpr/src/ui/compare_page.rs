@@ -21,7 +21,6 @@ use decodes::{Gate, Held, Job, Step, Tier};
 pub mod replace;
 
 type CloseCallback = Box<dyn Fn(Vec<PathBuf>)>;
-type UseEditCheck = std::rc::Rc<dyn Fn(&Path) -> bool>;
 type WinnerActionCallback = std::rc::Rc<dyn Fn(PathBuf, WinnerAction)>;
 
 /// Actions offered on the lone survivor when Compare narrows a Browse
@@ -29,12 +28,10 @@ type WinnerActionCallback = std::rc::Rc<dyn Fn(PathBuf, WinnerAction)>;
 /// still never mutates files (D28).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WinnerAction {
-    /// Send Home under the original's name (D67), from a workspace.
-    UseEdit,
     CopyFiles,
     CopyToFolder,
     MoveToFolder,
-    AddToBucket,
+    AddToBench,
     Reveal,
 }
 
@@ -80,29 +77,6 @@ impl ComparePage {
         self.imp().allow_winner_actions.set(enabled);
         let lone = !self.has_pair() && !self.survivors().is_empty();
         self.imp().last_actions.set_visible(enabled && lone);
-    }
-
-    /// Whether an image can be used in its original's place.
-    pub fn set_use_edit_check<F: Fn(&Path) -> bool + 'static>(&self, check: F) {
-        *self.imp().use_edit_check.borrow_mut() = Some(std::rc::Rc::new(check));
-    }
-
-    /// Whether "Use This Edit…" may show: also when Done goes to the Table.
-    pub(crate) fn set_use_edit_enabled(&self, enabled: bool) {
-        self.imp().allow_use_edit.set(enabled);
-        self.update_use_edit();
-    }
-
-    fn update_use_edit(&self) {
-        let imp = self.imp();
-        let check = imp.use_edit_check.borrow().clone();
-        let usable = imp.allow_use_edit.get()
-            && !self.has_pair()
-            && match (self.survivors().as_slice(), check) {
-                ([winner], Some(check)) => check(winner),
-                _ => false,
-            };
-        imp.use_edit.set_visible(usable);
     }
 
     fn trigger_winner_action(&self, action: WinnerAction) {
@@ -385,7 +359,6 @@ impl ComparePage {
         imp.last_line.set_visible(lone);
         let actions_on = lone && imp.allow_winner_actions.get();
         imp.last_actions.set_visible(actions_on);
-        self.update_use_edit();
         if lone {
             if let Some(winner) = pair[0].as_deref() {
                 let place = winner_folder_display(winner);
@@ -809,9 +782,6 @@ mod imp {
         pub last_line: gtk4::Label,
         pub last_actions: gtk4::Box,
         pub allow_winner_actions: Cell<bool>,
-        pub use_edit: gtk4::Button,
-        pub allow_use_edit: Cell<bool>,
-        pub use_edit_check: RefCell<Option<UseEditCheck>>,
         pub winner_action_cb: RefCell<Option<WinnerActionCallback>>,
         /// Per side: the image couldn't be shown, so it can't be kept.
         pub failed: Cell<[bool; 2]>,
@@ -861,9 +831,6 @@ mod imp {
                 last_line: gtk4::Label::new(Some("Last image left · Done (Esc) keeps it selected")),
                 last_actions: gtk4::Box::new(gtk4::Orientation::Horizontal, 6),
                 allow_winner_actions: Cell::new(false),
-                use_edit: gtk4::Button::with_label("Use This Edit…"),
-                allow_use_edit: Cell::new(false),
-                use_edit_check: RefCell::new(None),
                 winner_action_cb: RefCell::new(None),
                 failed: Cell::new([false; 2]),
                 sizes: Cell::new([None; 2]),
@@ -1142,20 +1109,6 @@ fn build(page: &ComparePage) {
     last.set_max_width_chars(44);
     last.set_visible(false);
     last_bar.append(last);
-    let use_edit = &imp.use_edit;
-    use_edit.add_css_class("suggested-action");
-    use_edit.set_margin_start(8);
-    use_edit.set_visible(false);
-    use_edit.set_tooltip_text(Some(
-        "Close Compare and send this edit to its original's folder; you confirm the name first",
-    ));
-    let weak = page.downgrade();
-    use_edit.connect_clicked(move |_| {
-        if let Some(page) = weak.upgrade() {
-            page.trigger_winner_action(WinnerAction::UseEdit);
-        }
-    });
-    last_bar.append(use_edit);
     let actions = &imp.last_actions;
     actions.set_visible(false);
     for (label, tooltip, action) in [
@@ -1175,9 +1128,9 @@ fn build(page: &ComparePage) {
             WinnerAction::MoveToFolder,
         ),
         (
-            "Add to Bucket…",
-            "Close Compare and add this image to a bucket",
-            WinnerAction::AddToBucket,
+            "Add to Bench…",
+            "Close Compare and add this image to a bench",
+            WinnerAction::AddToBench,
         ),
         (
             "Reveal",

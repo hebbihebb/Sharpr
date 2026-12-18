@@ -12,20 +12,6 @@ pub(crate) struct Scope {
     pub library: Option<String>,
     pub roots: Vec<PathBuf>,
     pub disabled: Vec<PathBuf>,
-    pub work: PathBuf,
-    /// The Work folder from before D66, still read where it is.
-    pub legacy: Option<PathBuf>,
-}
-
-impl Scope {
-    /// Whether `path` is in the Edit Bench folder or the old Work folder.
-    pub fn in_work_folder(&self, path: &Path) -> bool {
-        path.starts_with(&self.work)
-            || self
-                .legacy
-                .as_ref()
-                .is_some_and(|legacy| path.starts_with(legacy))
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,26 +126,7 @@ impl Scope {
 
 impl Snapshot {
     pub fn destination(self, dir: &Path, moving: bool) -> Result<Guard, String> {
-        let canonical_dir = self.scope.check(dir)?;
-        let canonical_work: Vec<PathBuf> = std::iter::once(&self.scope.work)
-            .chain(self.scope.legacy.as_ref())
-            .filter_map(|work| work.canonicalize().ok())
-            .collect();
-        let in_work = |path: &Path, canonical: Option<&Path>| {
-            self.scope.in_work_folder(path)
-                || canonical_work.iter().any(|work| {
-                    canonical.map(|c| c.starts_with(work)).unwrap_or_else(|| {
-                        path.canonicalize()
-                            .ok()
-                            .is_some_and(|c| c.starts_with(work))
-                    })
-                })
-        };
-        if in_work(dir, Some(&canonical_dir))
-            || (moving && self.files.keys().any(|p| in_work(p, None)))
-        {
-            return Err("Use Send to Edit Bench or Copy Winner Home instead".into());
-        }
+        self.scope.check(dir)?;
         if moving && self.files.keys().any(|p| p.parent() == Some(dir)) {
             return Err("An image is already in that folder".into());
         }
@@ -198,8 +165,6 @@ fn transfer_rechecks_source_identity_and_rejects_aliases() {
         library: Some("library".into()),
         roots: vec![root.clone()],
         disabled: vec![disabled.clone()],
-        work: root.join("Work"),
-        legacy: None,
     };
     let snapshot = scope.snapshot(std::slice::from_ref(&src)).unwrap();
     assert!(snapshot.clone().destination(&root, true).is_err());
@@ -231,10 +196,8 @@ fn transfer_allows_symlinked_root_ancestor_and_rejects_links_below_root() {
     let real_root = real_parent.join("Walls");
     let real_sub = real_root.join("Sub");
     let real_disabled = real_root.join("Private");
-    let real_work = real_root.join("Work");
     fs::create_dir_all(&real_sub).unwrap();
     fs::create_dir_all(&real_disabled).unwrap();
-    fs::create_dir_all(&real_work).unwrap();
     let real_src = real_sub.join("peak.png");
     fs::write(&real_src, b"peak-bytes").unwrap();
 
@@ -262,8 +225,6 @@ fn transfer_allows_symlinked_root_ancestor_and_rejects_links_below_root() {
             real_root.clone(),
         ],
         disabled: vec![logical_disabled.clone()],
-        work: logical_root.join("Work"),
-        legacy: None,
     };
 
     // Allowed: file under a symlinked parent of the library root, moving to logical root.
@@ -285,41 +246,7 @@ fn transfer_allows_symlinked_root_ancestor_and_rejects_links_below_root() {
     assert!(scope.snapshot(&[logical_root.join("alias.png")]).is_err());
 
     // Rejected: canonical path into a folder disabled via logical symlink path.
-    assert!(snapshot.clone().destination(&real_disabled, false).is_err());
-
-    // Rejected: canonical path into Work configured via logical symlink path.
-    assert!(snapshot.destination(&real_work, false).is_err());
+    assert!(snapshot.destination(&real_disabled, false).is_err());
 
     fs::remove_dir_all(base).unwrap();
-}
-
-#[test]
-fn the_old_work_folder_is_guarded_like_the_edit_bench() {
-    use std::fs;
-    let root = std::env::temp_dir().join(format!("sharpr-transfer-legacy-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    let legacy = root.join("Work");
-    let originals = legacy.join("tower/originals");
-    let dest = root.join("Wallpapers");
-    fs::create_dir_all(&originals).unwrap();
-    fs::create_dir_all(&dest).unwrap();
-    let kept = originals.join("tower.png");
-    fs::write(&kept, b"original").unwrap();
-    let outside = dest.join("other.png");
-    fs::write(&outside, b"other").unwrap();
-    let scope = Scope {
-        library: Some("library".into()),
-        roots: vec![root.clone()],
-        disabled: Vec::new(),
-        work: root.join("Sharpr Edits"),
-        legacy: Some(legacy.clone()),
-    };
-    // Cutting an original out of the old Work folder is refused, and so is
-    // pasting into it.
-    let from_work = scope.snapshot(std::slice::from_ref(&kept)).unwrap();
-    assert!(from_work.clone().destination(&dest, true).is_err());
-    assert!(from_work.destination(&dest, false).is_ok());
-    let into_work = scope.snapshot(std::slice::from_ref(&outside)).unwrap();
-    assert!(into_work.destination(&originals, false).is_err());
-    fs::remove_dir_all(&root).unwrap();
 }

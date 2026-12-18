@@ -1,7 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::time::Instant;
-
-use image::imageops::FilterType;
 
 use crate::metadata::orientation::apply_exif_orientation;
 
@@ -12,15 +9,6 @@ mod output_format;
 pub use output_format::OutputFormat;
 
 pub const WEBP_MAX_DIMENSION: u32 = 16_383;
-
-/// One copy to write: the source, its folder, and the output size.
-#[derive(Debug, Clone)]
-struct CopyTarget {
-    source: PathBuf,
-    destination_dir: PathBuf,
-    target_width: u32,
-    target_height: u32,
-}
 
 fn gcd(mut a: u32, mut b: u32) -> u32 {
     while b != 0 {
@@ -51,9 +39,6 @@ impl CropRect {
             && self.height > 0
             && self.x.checked_add(self.width).is_some_and(|v| v <= width)
             && self.y.checked_add(self.height).is_some_and(|v| v <= height)
-    }
-    pub fn centered_widescreen(bounds: (u32, u32)) -> Self {
-        Self::centered(bounds, Some((16, 9)))
     }
 }
 
@@ -280,42 +265,6 @@ impl CropRect {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct CropConfig {
-    pub format: OutputFormat,
-    pub source: PathBuf,
-    pub destination_dir: PathBuf,
-    pub rectangle: CropRect,
-}
-
-/// Writes the displayed crop as a new copy in the selected format (D47).
-#[cfg(test)]
-pub fn crop_copy(config: &CropConfig) -> Result<ResizeResult, ResizeError> {
-    crop_copy_checked(config, &|| Ok(()))
-}
-
-pub(crate) fn crop_copy_checked(
-    config: &CropConfig,
-    check: &dyn Fn() -> Result<(), ResizeError>,
-) -> Result<ResizeResult, ResizeError> {
-    let format = config.format.resolve(&config.source)?;
-    let extension = format.extension(&config.source);
-    let target = CopyTarget {
-        source: config.source.clone(),
-        destination_dir: config.destination_dir.clone(),
-        target_width: config.rectangle.width,
-        target_height: config.rectangle.height,
-    };
-    copy_with_encoder(
-        &target,
-        Some(config.rectangle),
-        "cropped",
-        &extension,
-        check,
-        |image| config.format.encode(&config.source, image, true, 100),
-    )
-}
-
 /// `image` as WebP: lossless, or lossy at `quality` (1–100). Images without
 /// transparency are encoded without an alpha channel.
 pub(crate) fn webp_bytes(
@@ -488,16 +437,8 @@ impl Drop for Pending {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResizeResult {
-    pub output: PathBuf,
-    pub width: u32,
-    pub height: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResizeError {
     Decode(String),
-    InvalidDimensions,
     Encode(String),
     Io(String),
 }
@@ -506,9 +447,6 @@ impl std::fmt::Display for ResizeError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Decode(message) => write!(formatter, "decode failed: {message}"),
-            Self::InvalidDimensions => {
-                write!(formatter, "width and height must be greater than zero")
-            }
             Self::Encode(message) => write!(formatter, "encoding failed: {message}"),
             Self::Io(message) => write!(formatter, "file operation failed: {message}"),
         }
@@ -537,106 +475,6 @@ pub fn oriented_dimensions((width, height): (u32, u32), orientation: u32) -> (u3
     } else {
         (width, height)
     }
-}
-
-fn copy_with_encoder<F>(
-    config: &CopyTarget,
-    crop: Option<CropRect>,
-    label: &str,
-    extension: &str,
-    check: &dyn Fn() -> Result<(), ResizeError>,
-    encoder: F,
-) -> Result<ResizeResult, ResizeError>
-where
-    F: FnOnce(&image::DynamicImage) -> Result<Vec<u8>, ResizeError>,
-{
-    if config.target_width == 0 || config.target_height == 0 {
-        return Err(ResizeError::InvalidDimensions);
-    }
-    if extension == "webp"
-        && (config.target_width > WEBP_MAX_DIMENSION || config.target_height > WEBP_MAX_DIMENSION)
-    {
-        return Err(ResizeError::Encode(format!(
-            "WebP supports at most {WEBP_MAX_DIMENSION} pixels per side; choose smaller dimensions"
-        )));
-    }
-
-    let started = Instant::now();
-    crate::bench_event!(
-        "resize.copy.start",
-        serde_json::json!({
-            "source": config.source.display().to_string(),
-            "destination": config.destination_dir.display().to_string(),
-            "width": config.target_width,
-            "height": config.target_height,
-        }),
-    );
-
-    check()?;
-    std::fs::create_dir_all(&config.destination_dir).map_err(|error| {
-        ResizeError::Io(format!(
-            "create {}: {error}",
-            config.destination_dir.display()
-        ))
-    })?;
-
-    let source = decode_oriented(&config.source)?;
-    let source = if let Some(rect) = crop {
-        if !rect.fits((source.width(), source.height())) {
-            return Err(ResizeError::InvalidDimensions);
-        }
-        source.crop_imm(rect.x, rect.y, rect.width, rect.height)
-    } else {
-        source
-    };
-    let resized =
-        if (source.width(), source.height()) == (config.target_width, config.target_height) {
-            source
-        } else {
-            source.resize_exact(
-                config.target_width,
-                config.target_height,
-                FilterType::Lanczos3,
-            )
-        };
-    let target = config.clone();
-    let label = label.to_string();
-    let extension = extension.to_string();
-    check()?;
-    let mut pending =
-        Pending::reserve(move |suffix| copy_candidate(&target, &label, &extension, suffix))?;
-    let result = encoder(&resized).and_then(|bytes| {
-        pending.write(&bytes)?;
-        check()?;
-        pending.publish()
-    });
-    let output = match result {
-        Ok(output) => output,
-        Err(error) => {
-            crate::bench_error!(
-                "resize.copy.fail",
-                serde_json::json!({
-                    "source": config.source.display().to_string(),
-                    "error": error.to_string(),
-                }),
-            );
-            return Err(error);
-        }
-    };
-
-    crate::bench_event!(
-        "resize.copy.done",
-        serde_json::json!({
-            "source": config.source.display().to_string(),
-            "output": output.display().to_string(),
-            "duration_ms": crate::bench::duration_ms(started),
-        }),
-    );
-    Ok(ResizeResult {
-        output,
-        width: config.target_width,
-        height: config.target_height,
-    })
 }
 
 /// The most memory one decode may take; the library has images of 270
@@ -670,24 +508,6 @@ pub fn decode_oriented(source: &Path) -> Result<image::DynamicImage, ResizeError
     Ok(apply_exif_orientation(image, source))
 }
 
-fn copy_candidate(config: &CopyTarget, label: &str, extension: &str, suffix: u32) -> PathBuf {
-    let stem = config
-        .source
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("image");
-    let base = format!(
-        "{stem}-{label}-{}x{}",
-        config.target_width, config.target_height
-    );
-    let filename = if suffix == 0 {
-        format!("{base}.{extension}")
-    } else {
-        format!("{base}-{suffix}.{extension}")
-    };
-    config.destination_dir.join(filename)
-}
 pub(crate) fn partial_path(output: &Path) -> PathBuf {
     let stem = output
         .file_stem()
@@ -709,6 +529,49 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_TEST: AtomicU64 = AtomicU64::new(1);
+
+    #[derive(Clone)]
+    pub(super) struct CropConfig {
+        pub format: OutputFormat,
+        pub source: PathBuf,
+        pub destination_dir: PathBuf,
+        pub rectangle: CropRect,
+    }
+
+    pub(super) struct Cropped {
+        pub output: PathBuf,
+    }
+
+    /// Part of the displayed picture, encoded as every copy is and written
+    /// beside nothing it could replace.
+    pub(super) fn crop_copy(config: &CropConfig) -> Result<Cropped, ResizeError> {
+        let extension = config
+            .format
+            .resolve(&config.source)?
+            .extension(&config.source);
+        let rect = config.rectangle;
+        let image =
+            decode_oriented(&config.source)?.crop_imm(rect.x, rect.y, rect.width, rect.height);
+        let bytes = config.format.encode(&config.source, &image, true, 100)?;
+        std::fs::create_dir_all(&config.destination_dir).unwrap();
+        let dir = config.destination_dir.clone();
+        let stem = config.source.file_stem().unwrap().to_owned();
+        let mut pending = Pending::reserve(move |suffix| {
+            let number = match suffix {
+                0 => String::new(),
+                n => format!("-{n}"),
+            };
+            let stem = stem.to_string_lossy();
+            dir.join(format!(
+                "{stem}-cropped-{}x{}{number}.{extension}",
+                rect.width, rect.height
+            ))
+        })?;
+        pending.write(&bytes)?;
+        Ok(Cropped {
+            output: pending.publish()?,
+        })
+    }
 
     fn test_dir(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -1089,65 +952,6 @@ mod tests {
     };
 
     #[test]
-    fn preexisting_partial_image_is_never_overwritten() {
-        let dir = test_dir("partial-collision");
-        let config = crop(&dir, SIX_BY_FOUR);
-        std::fs::create_dir_all(&config.destination_dir).unwrap();
-        let target = CopyTarget {
-            source: config.source.clone(),
-            destination_dir: config.destination_dir.clone(),
-            target_width: 6,
-            target_height: 4,
-        };
-        let output = copy_candidate(&target, "cropped", "png", 0);
-        let partial = partial_path(&output);
-        std::fs::write(&partial, b"existing image bytes").unwrap();
-        let result = crop_copy(&config).unwrap();
-        assert!(result.output.ends_with("source-cropped-6x4-1.png"));
-        assert_eq!(std::fs::read(&partial).unwrap(), b"existing image bytes");
-        assert!(!output.exists());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn oversized_webp_fails_without_touching_source_or_creating_outputs() {
-        let dir = test_dir("oversized-webp");
-        let source = source_image(&dir, (WEBP_MAX_DIMENSION + 1, 1));
-        let before = std::fs::read(&source).unwrap();
-        let config = CropConfig {
-            format: OutputFormat::Original,
-            source: source.clone(),
-            destination_dir: dir.join("out"),
-            rectangle: CropRect {
-                x: 0,
-                y: 0,
-                width: WEBP_MAX_DIMENSION + 1,
-                height: 1,
-            },
-        };
-        let target = CopyTarget {
-            source: config.source.clone(),
-            destination_dir: config.destination_dir.clone(),
-            target_width: config.rectangle.width,
-            target_height: config.rectangle.height,
-        };
-        assert!(matches!(
-            copy_with_encoder(
-                &target,
-                Some(config.rectangle),
-                "cropped",
-                "webp",
-                &|| Ok(()),
-                |_| unreachable!()
-            ),
-            Err(ResizeError::Encode(_))
-        ));
-        assert_eq!(std::fs::read(&source).unwrap(), before);
-        assert!(!config.destination_dir.exists());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
     fn concurrent_copy_reservations_never_overwrite_each_other() {
         let dir = test_dir("concurrent");
         let config = crop(&dir, SIX_BY_FOUR);
@@ -1441,16 +1245,6 @@ mod tests {
     }
 
     #[test]
-    fn unique_names_do_not_overwrite() {
-        let dir = test_dir("unique");
-        let config = crop(&dir, SIX_BY_FOUR);
-        let first = crop_copy(&config).unwrap();
-        let second = crop_copy(&config).unwrap();
-        assert_ne!(first.output, second.output);
-        assert!(second.output.ends_with("source-cropped-6x4-1.png"));
-    }
-
-    #[test]
     fn publishing_never_replaces_a_file_that_appeared_meanwhile() {
         let dir = test_dir("no-replace");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1476,29 +1270,5 @@ mod tests {
         assert_eq!(std::fs::read(&partial).unwrap(), b"replacement");
         assert!(!name(2).exists());
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn removes_partial_output_when_encoding_fails() {
-        let dir = test_dir("partial");
-        let config = crop(&dir, SIX_BY_FOUR);
-        let target = CopyTarget {
-            source: config.source.clone(),
-            destination_dir: config.destination_dir.clone(),
-            target_width: 6,
-            target_height: 4,
-        };
-        let output = copy_candidate(&target, "cropped", "png", 0);
-        let result = copy_with_encoder(
-            &target,
-            Some(SIX_BY_FOUR),
-            "cropped",
-            "png",
-            &|| Ok(()),
-            |_| Err(ResizeError::Encode("forced failure".into())),
-        );
-        assert!(result.is_err());
-        assert!(!partial_path(&output).exists());
-        assert!(!output.exists(), "the reserved name is released");
     }
 }

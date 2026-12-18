@@ -34,14 +34,14 @@ fn collection(index: &LibraryIndex, id: i64) -> Result<Collection, String> {
     index
         .collection(id)
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| "Bucket no longer exists".to_string())
+        .ok_or_else(|| "Bench no longer exists".to_string())
 }
 
 fn require_migrated(index: &LibraryIndex) -> Result<(), String> {
     if index.is_membership_migrated().map_err(|e| e.to_string())? {
         Ok(())
     } else {
-        Err("buckets have not been upgraded yet; restart Sharpr and try again".into())
+        Err("benches have not been upgraded yet; restart Sharpr and try again".into())
     }
 }
 
@@ -113,6 +113,22 @@ pub fn current_fingerprint(index: &LibraryIndex, path: &Path) -> Option<String> 
 pub(crate) fn visible(path: &Path, roots: &[PathBuf], disabled: &[PathBuf]) -> bool {
     (roots.is_empty() || roots.iter().any(|root| path.starts_with(root)))
         && !disabled.iter().any(|d| path.starts_with(d))
+}
+
+/// What bench `id` shows, `UNDECIDED` included.
+pub fn bench(
+    index: &LibraryIndex,
+    vault: Option<&crate::edit::vault::Vault>,
+    id: i64,
+    roots: &[PathBuf],
+    disabled: &[PathBuf],
+) -> Result<BucketView, String> {
+    if id != UNDECIDED {
+        return view(index, id, roots, disabled);
+    }
+    let mut paths = vault.map(|vault| vault.undecided()).unwrap_or_default();
+    paths.retain(|path| visible(path, roots, disabled));
+    Ok(BucketView { paths, missing: 0 })
 }
 
 /// Resolves stored member rows to the files they mean now.
@@ -310,20 +326,41 @@ pub fn rename_bucket(index: &LibraryIndex, id: i64, new_name: &str) -> Result<()
         .map_err(|e| e.to_string())
 }
 
-/// Moves bucket `id` (with its sub-buckets) under `parent`. Its members go
-/// with it: old ancestors stop showing them unless they are their own
-/// members too. Returns the bucket's name.
-pub fn reparent_bucket(
-    index: &LibraryIndex,
-    id: i64,
-    parent: Option<i64>,
-) -> Result<String, String> {
-    require_migrated(index)?;
-    let name = collection(index, id)?.name;
+/// Stands for the bench of pictures with versions the user hasn't decided
+/// about. It has no row: what is on it is read from the vault.
+pub const UNDECIDED: i64 = -1;
+pub const UNDECIDED_NAME: &str = "Undecided";
+
+/// Benches are a flat list (D70). Buckets could be inside each other, and a
+/// bucket showed what its sub-buckets held: each keeps showing exactly that,
+/// and its colour, on its own. Backs up the index to a new folder under
+/// `backups` first. Returns how many came out.
+pub fn flatten(index: &LibraryIndex, backups: &Path) -> Result<usize, String> {
+    let collections = index.list_collections().map_err(|e| e.to_string())?;
+    let nested: Vec<Nested> = collections
+        .iter()
+        .filter(|c| c.parent_id.is_some())
+        .map(|c| Nested {
+            id: c.id,
+            color: bucket_color(&collections, c.id),
+            shown_by: ancestors(&collections, c.id),
+        })
+        .collect();
+    if nested.is_empty() {
+        return Ok(0);
+    }
+    back_up_members(index, backups, "before-flat-benches")?;
     index
-        .reparent_collection(id, parent)
+        .flatten_collections(&nested)
         .map_err(|e| e.to_string())?;
-    Ok(name)
+    Ok(nested.len())
+}
+
+/// A bucket inside others, which show its members too.
+pub struct Nested {
+    pub id: i64,
+    pub color: String,
+    pub shown_by: Vec<i64>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -632,7 +669,7 @@ pub fn dropped_message(collections: &[Collection], dropped: &BTreeMap<i64, usize
     let from = match names.as_slice() {
         [one] if dropped.len() == 1 => (*one).to_string(),
         [a, b] if dropped.len() == 2 => format!("{a} and {b}"),
-        _ => format!("{} buckets", dropped.len()),
+        _ => format!("{} benches", dropped.len()),
     };
     format!(
         "Removed {total} image{} that can’t be found from {from}",
@@ -660,7 +697,7 @@ fn back_up_members(index: &LibraryIndex, backups: &Path, prefix: &str) -> Result
             .map_err(|e| format!("backup unreadable: {e}"))?;
     if stored as usize != members {
         return Err(format!(
-            "backup has {stored} bucket members instead of {members}"
+            "backup has {stored} bench members instead of {members}"
         ));
     }
     crate::bench_event!(
@@ -766,7 +803,7 @@ fn verify_backup(
         .map_err(|e| e.to_string())?;
     if stored as usize != collections {
         return Err(format!(
-            "backup has {stored} buckets instead of {collections}"
+            "backup has {stored} benches instead of {collections}"
         ));
     }
     for (id, paths) in legacy {
@@ -779,7 +816,7 @@ fn verify_backup(
             .map_err(|e| format!("backup legacy members unreadable: {e}"))?;
         if stored as usize != paths.len() {
             return Err(format!(
-                "backup has {stored} legacy members for bucket {id} instead of {}",
+                "backup has {stored} legacy members for bench {id} instead of {}",
                 paths.len()
             ));
         }
@@ -1109,33 +1146,18 @@ mod tests {
     }
 
     #[test]
-    fn rename_reparent_and_delete_handle_members() {
+    fn rename_and_delete_handle_members() {
         let f = Fixture::migrated("edits");
         let trips = f.bucket("Trips", None);
         let iceland = f.bucket("Iceland", Some(trips));
-        let other = f.bucket("Other", None);
         let photo = f.image("fjord.jpg");
         add_to_bucket(&f.index, iceland, std::slice::from_ref(&photo)).unwrap();
 
         rename_bucket(&f.index, iceland, "Iceland 2026").unwrap();
         assert_eq!(f.shows(iceland), vec![photo.clone()]);
 
-        assert_eq!(
-            reparent_bucket(&f.index, iceland, Some(other)).unwrap(),
-            "Iceland 2026"
-        );
-        assert!(
-            f.shows(trips).is_empty(),
-            "the old parent no longer shows it"
-        );
-        assert_eq!(f.shows(other), vec![photo.clone()]);
-
-        f.index.delete_collection(other).unwrap();
-        assert!(f
-            .index
-            .bucket_members(&[other, iceland])
-            .unwrap()
-            .is_empty());
+        f.index.delete_collection(iceland).unwrap();
+        assert!(f.index.bucket_members(&[iceland]).unwrap().is_empty());
     }
 
     #[test]
@@ -1159,7 +1181,7 @@ mod tests {
                 .collect();
             chip.sort();
             opened.sort();
-            assert_eq!(chip, opened, "chip and bucket view disagree");
+            assert_eq!(chip, opened, "chip and bench view disagree");
             assert_eq!(chip, expected);
         };
         add_to_bucket(&f.index, diffusion, std::slice::from_ref(&image)).unwrap();
@@ -1506,7 +1528,7 @@ mod tests {
                     images: 1
                 },
             ],
-            "bucket tags, automatic rows, and images outside the library are left out"
+            "bench tags, automatic rows, and images outside the library are left out"
         );
 
         let (bucket, members) = bucket_from_tag(
@@ -1542,7 +1564,7 @@ mod tests {
                 "Nature"
             )
             .is_err(),
-            "no second bucket with the same name"
+            "no second bench with the same name"
         );
 
         // The conversion takes exactly what the offer counted: the JPEG's
@@ -1942,7 +1964,7 @@ mod tests {
         );
         assert_eq!(
             dropped_message(&collections, &BTreeMap::from([(a, 1), (b, 1), (c, 1)])),
-            "Removed 3 images that can’t be found from 3 buckets"
+            "Removed 3 images that can’t be found from 3 benches"
         );
     }
 }

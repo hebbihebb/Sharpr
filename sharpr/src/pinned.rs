@@ -1,4 +1,5 @@
-//! Descriptor-relative Linux filesystem operations for Workbench folders.
+//! Descriptor-relative Linux filesystem operations: a folder opened once stays
+//! the same folder, whatever is renamed or mounted over its path meanwhile.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, Metadata, OpenOptions};
@@ -9,9 +10,15 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use super::Folder;
-
-pub const CROSS_DRIVE: &str = "Only images on the same drive can move to the Edit Bench";
+/// What tells one folder from another at the same path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Folder {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    /// Birth time guards against inode reuse on filesystems that expose it.
+    birth: String,
+}
 
 pub struct Directory {
     file: File,
@@ -116,7 +123,9 @@ impl Mounts {
 impl Directory {
     fn open(path: PathBuf, pinned: &Path, mounts: &Mounts) -> io::Result<Self> {
         if mounts.points.get(&path) == Some(&true) {
-            return Err(io::Error::other("Workbenches need a local drive"));
+            return Err(io::Error::other(
+                "pictures on a network drive can't be changed in place",
+            ));
         }
         let file = OpenOptions::new()
             .read(true)
@@ -124,7 +133,9 @@ impl Directory {
             .open(pinned)?;
         let mount = fd_mount(&file)?;
         if mounts.remote_ids.contains(&mount) {
-            return Err(io::Error::other("Workbenches need a local drive"));
+            return Err(io::Error::other(
+                "pictures on a network drive can't be changed in place",
+            ));
         }
         Ok(Self {
             mount,
@@ -151,34 +162,14 @@ impl Directory {
         Ok(dir)
     }
 
-    pub fn below(&self, relative: &Path) -> io::Result<Self> {
-        let mut current = Self {
-            file: self.file.try_clone()?,
-            path: self.path.clone(),
-            mount: self.mount,
-            mounts: self.mounts.clone(),
-        };
-        for part in relative.components() {
-            let Component::Normal(name) = part else {
-                return Err(io::Error::other("use a folder within the library"));
-            };
-            current = current.child(Path::new(name))?;
-        }
-        Ok(current)
-    }
-
     pub fn child(&self, name: &Path) -> io::Result<Self> {
         let path = self.path.join(name);
         if self.mounts.points.contains_key(&path) {
-            return Err(io::Error::other(
-                "nested mounts are unavailable in Workbenches",
-            ));
+            return Err(io::Error::other("another drive is mounted there"));
         }
         let dir = Self::open(path, &self.pinned().join(name), &self.mounts)?;
         if dir.mount != self.mount {
-            return Err(io::Error::other(
-                "nested mounts are unavailable in Workbenches",
-            ));
+            return Err(io::Error::other("another drive is mounted there"));
         }
         Ok(dir)
     }
@@ -203,13 +194,7 @@ impl Directory {
         PathBuf::from(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
     }
 
-    pub fn current_path(&self) -> PathBuf {
-        self.pinned()
-            .read_link()
-            .unwrap_or_else(|_| self.path.clone())
-    }
-
-    pub fn folder(&self) -> io::Result<Folder> {
+    fn folder(&self) -> io::Result<Folder> {
         let meta = self.file.metadata()?;
         let birth = meta
             .created()
@@ -257,9 +242,7 @@ impl Directory {
 
     pub fn open_file(&self, name: &Path) -> io::Result<File> {
         if self.is_mountpoint(name) {
-            return Err(io::Error::other(
-                "nested mounts are unavailable in Workbenches",
-            ));
+            return Err(io::Error::other("another drive is mounted there"));
         }
         OpenOptions::new()
             .read(true)
@@ -269,9 +252,7 @@ impl Directory {
 
     pub fn create_file_exclusive(&self, name: &Path) -> io::Result<File> {
         if self.is_mountpoint(name) {
-            return Err(io::Error::other(
-                "nested mounts are unavailable in Workbenches",
-            ));
+            return Err(io::Error::other("another drive is mounted there"));
         }
         OpenOptions::new()
             .write(true)

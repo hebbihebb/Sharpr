@@ -84,7 +84,7 @@ pub fn present(window: &SharprWindow) {
 
     let identity = Section::new(
         Some("File Identity"),
-        Some("Fingerprints let buckets follow images that are moved or renamed outside Sharpr."),
+        Some("Fingerprints let benches follow images that are moved or renamed outside Sharpr."),
         None::<&gtk4::Widget>,
     );
     let (fp_box, fp_val) = sheets::property_row("Fingerprinted", None::<&gtk4::Widget>);
@@ -170,8 +170,8 @@ pub fn present(window: &SharprWindow) {
         });
     }
 
-    let buckets = Section::new(Some("Buckets"), None, None::<&gtk4::Widget>);
-    let (buckets_box, buckets_val) = sheets::property_row("Buckets", None::<&gtk4::Widget>);
+    let buckets = Section::new(Some("Benches"), None, None::<&gtk4::Widget>);
+    let (buckets_box, buckets_val) = sheets::property_row("Benches", None::<&gtk4::Widget>);
     let (missing_box, missing_val) = sheets::property_row("Can't Be Found", None::<&gtk4::Widget>);
     buckets.add(&buckets_box);
     buckets.add(&missing_box);

@@ -83,9 +83,9 @@ pub(super) fn show_new_collection_dialog<F>(
     let Ok(win) = window.downcast::<SharprWindow>() else {
         return;
     };
-    let (root, body) = sheets::card(&win, "New Bucket", 380);
+    let (root, body) = sheets::card(&win, "New Bench", 380);
     let name_entry = gtk4::Entry::builder()
-        .placeholder_text("Bucket name")
+        .placeholder_text("Bench name")
         .text(&initial_name)
         .activates_default(true)
         .build();
@@ -129,18 +129,18 @@ pub(super) fn show_new_collection_dialog<F>(
                     );
                     refresh();
                     receipt.add_receipt(crate::ui::receipt::Receipt::new(&format!(
-                        "Created bucket {}",
+                        "Created the bench {}",
                         collection.name
                     )));
                 }
                 Err(error) => receipt.add_receipt(crate::ui::receipt::Receipt::new(&format!(
-                    "Could not create bucket: {error}"
+                    "Could not create the bench: {error}"
                 ))),
             },
         );
     });
 
-    let mut sheet = Sheet::new("new-bucket", "New Bucket", &root);
+    let mut sheet = Sheet::new("new-bench", "New Bench", &root);
     sheet.initial_focus = Some(name_entry.upcast());
     sheet.default_button = Some(create);
     win.present_sheet(sheet);
@@ -165,7 +165,7 @@ pub(super) fn show_rename_collection_dialog<F>(
         return;
     };
 
-    let (root, body) = sheets::card(&win, "Rename Bucket", 380);
+    let (root, body) = sheets::card(&win, "Rename Bench", 380);
     let name_entry = gtk4::Entry::builder()
         .text(&collection.name)
         .activates_default(true)
@@ -216,13 +216,13 @@ pub(super) fn show_rename_collection_dialog<F>(
                     }
                 }
                 Err(error) => receipt.add_receipt(crate::ui::receipt::Receipt::new(&format!(
-                    "Could not rename bucket: {error}"
+                    "Could not rename the bench: {error}"
                 ))),
             },
         );
     });
 
-    let mut sheet = Sheet::new("rename-bucket", "Rename Bucket", &root);
+    let mut sheet = Sheet::new("rename-bench", "Rename Bench", &root);
     sheet.initial_focus = Some(name_entry.clone().upcast());
     sheet.default_button = Some(save);
     win.present_sheet(sheet);
@@ -248,7 +248,7 @@ pub(super) fn show_change_color_dialog<F>(
         return;
     };
 
-    let (root, body) = sheets::card(&win, "Change Bucket Color", 360);
+    let (root, body) = sheets::card(&win, "Change Bench Color", 360);
     let (swatches, selected_color) = build_color_swatch_row(collection.color.as_deref());
     body.append(&swatches);
 
@@ -272,7 +272,7 @@ pub(super) fn show_change_color_dialog<F>(
                 let before = idx
                     .collection(id)
                     .map_err(|e| e.to_string())?
-                    .ok_or("Bucket no longer exists")?;
+                    .ok_or("The bench no longer exists")?;
                 idx.update_collection(
                     id,
                     &before.name,
@@ -288,13 +288,13 @@ pub(super) fn show_change_color_dialog<F>(
                     refresh();
                 }
                 Err(error) => receipt.add_receipt(crate::ui::receipt::Receipt::new(&format!(
-                    "Could not change bucket color: {error}"
+                    "Could not change bench color: {error}"
                 ))),
             },
         );
     });
 
-    let mut sheet = Sheet::new("bucket-color", "Change Bucket Color", &root);
+    let mut sheet = Sheet::new("bench-color", "Change Bench Color", &root);
     sheet.initial_focus = Some(save.clone().upcast());
     sheet.default_button = Some(save);
     win.present_sheet(sheet);

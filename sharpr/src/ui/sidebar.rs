@@ -10,15 +10,12 @@ use gtk4::gio;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 
+use crate::buckets::UNDECIDED;
 use crate::config::settings::LibraryConfig;
 use crate::library_index::Collection;
 use crate::model::walk;
 use crate::ui::state::AppState;
 use crate::ui::window::transfer::{install_drop, Target};
-
-#[derive(Clone, glib::Boxed)]
-#[boxed_type(name = "SharprBucketDrag")]
-struct BucketDrag(i64);
 
 type FolderSelectedCallback = Box<dyn Fn(PathBuf) + 'static>;
 type FolderIgnoredChangedCallback = Box<dyn Fn(PathBuf, bool) + 'static>;
@@ -26,9 +23,6 @@ type CollectionSelectedCallback = Box<dyn Fn(i64) + 'static>;
 type CollectionAddRequestedCallback = Box<dyn Fn() + 'static>;
 type CollectionRenameRequestedCallback = Box<dyn Fn(i64) + 'static>;
 type CollectionColorRequestedCallback = Box<dyn Fn(i64) + 'static>;
-type CollectionPromoteRequestedCallback = Box<dyn Fn(i64) + 'static>;
-type CollectionMoveRequestedCallback = Box<dyn Fn(i64) + 'static>;
-type CollectionReparentRequestedCallback = Box<dyn Fn(i64, i64) + 'static>;
 type CollectionDeleteRequestedCallback = Box<dyn Fn(i64) + 'static>;
 
 /// How often a running folder scan hands what it found to the sidebar.
@@ -62,8 +56,8 @@ mod imp {
         pub list_box: gtk4::ListBox,
         pub collection_list: gtk4::ListBox,
         pub bucket_box: gtk4::Box,
-        pub workbench_box: gtk4::Box,
-        pub workbench_list: gtk4::ListBox,
+        pub search_box: gtk4::Box,
+        pub search_list: gtk4::ListBox,
         pub active_library_label: gtk4::Label,
         pub folder_selected_cb: RefCell<Option<FolderSelectedCallback>>,
         pub folder_ignored_changed_cb: RefCell<Option<FolderIgnoredChangedCallback>>,
@@ -71,9 +65,6 @@ mod imp {
         pub collection_add_requested_cb: RefCell<Option<CollectionAddRequestedCallback>>,
         pub collection_rename_requested_cb: RefCell<Option<CollectionRenameRequestedCallback>>,
         pub collection_color_requested_cb: RefCell<Option<CollectionColorRequestedCallback>>,
-        pub collection_promote_requested_cb: RefCell<Option<CollectionPromoteRequestedCallback>>,
-        pub collection_move_requested_cb: RefCell<Option<CollectionMoveRequestedCallback>>,
-        pub collection_reparent_requested_cb: RefCell<Option<CollectionReparentRequestedCallback>>,
         pub collection_delete_requested_cb: RefCell<Option<CollectionDeleteRequestedCallback>>,
         pub suppress_folder_signal: Cell<bool>,
         pub suppress_collection_signal: Cell<bool>,
@@ -92,7 +83,8 @@ mod imp {
         /// The library's roots, first first, as of the last scan (D41).
         pub(super) library_roots: RefCell<Vec<PathBuf>>,
         pub ignored_folders: RefCell<Vec<PathBuf>>,
-        pub collapsed_collection_ids: RefCell<HashSet<i64>>,
+        /// Pictures with a version still to choose or drop.
+        pub undecided: Cell<usize>,
         pub collections: RefCell<Vec<Collection>>,
     }
 
@@ -105,8 +97,8 @@ mod imp {
                 list_box: gtk4::ListBox::new(),
                 collection_list: gtk4::ListBox::new(),
                 bucket_box: gtk4::Box::new(gtk4::Orientation::Vertical, 0),
-                workbench_box: gtk4::Box::new(gtk4::Orientation::Vertical, 0),
-                workbench_list: gtk4::ListBox::new(),
+                search_box: gtk4::Box::new(gtk4::Orientation::Vertical, 0),
+                search_list: gtk4::ListBox::new(),
                 active_library_label: gtk4::Label::new(None),
                 folder_selected_cb: RefCell::new(None),
                 folder_ignored_changed_cb: RefCell::new(None),
@@ -114,9 +106,6 @@ mod imp {
                 collection_add_requested_cb: RefCell::new(None),
                 collection_rename_requested_cb: RefCell::new(None),
                 collection_color_requested_cb: RefCell::new(None),
-                collection_promote_requested_cb: RefCell::new(None),
-                collection_move_requested_cb: RefCell::new(None),
-                collection_reparent_requested_cb: RefCell::new(None),
                 collection_delete_requested_cb: RefCell::new(None),
                 suppress_folder_signal: Cell::new(false),
                 suppress_collection_signal: Cell::new(false),
@@ -130,7 +119,7 @@ mod imp {
                 rescan_wanted: Cell::new(false),
                 folders_scanned_cb: RefCell::new(None),
                 ignored_folders: RefCell::new(Vec::new()),
-                collapsed_collection_ids: RefCell::new(HashSet::new()),
+                undecided: Cell::new(0),
                 collections: RefCell::new(Vec::new()),
             }
         }
@@ -149,7 +138,7 @@ mod imp {
 
     impl ObjectImpl for SidebarPane {
         fn dispose(&self) {
-            for list in [&self.list_box, &self.collection_list, &self.workbench_list] {
+            for list in [&self.list_box, &self.collection_list, &self.search_list] {
                 let mut child = list.first_child();
                 while let Some(row) = child {
                     child = row.next_sibling();
@@ -169,7 +158,7 @@ mod imp {
                 .is_none_or(|focus| !focus.is_ancestor(&*sidebar));
             // Entering the sidebar must not let GtkListBox's default focus walk
             // select the first folder and open it (for example when browsing a
-            // bucket, Edit Bench, or search).
+            // bench or search).
             if entering && sidebar.focus_current_row() {
                 return true;
             }
@@ -261,13 +250,13 @@ impl SidebarPane {
 
         self.populate_default_folders(state.clone());
 
-        // Collections section header: label + "New Bucket" + button
+        // Collections section header: label + "New Bench" + button
         let new_collection_btn = gtk4::Button::from_icon_name("list-add-symbolic");
         new_collection_btn.add_css_class("flat");
-        new_collection_btn.set_tooltip_text(Some("New Bucket"));
-        new_collection_btn.update_property(&[gtk4::accessible::Property::Label("New Bucket")]);
+        new_collection_btn.set_tooltip_text(Some("New Bench"));
+        new_collection_btn.update_property(&[gtk4::accessible::Property::Label("New Bench")]);
         let collections_header = section_heading(
-            &gtk4::Label::new(Some("Buckets")),
+            &gtk4::Label::new(Some("Benches")),
             Some(new_collection_btn.upcast_ref()),
         );
 
@@ -307,7 +296,7 @@ impl SidebarPane {
         vbox.append(&imp.list_box);
         imp.bucket_box.append(&collections_header);
         imp.bucket_box.append(&imp.collection_list);
-        vbox.append(&imp.workbench_box);
+        vbox.append(&imp.search_box);
         vbox.append(&imp.bucket_box);
 
         let unified_scroll = gtk4::ScrolledWindow::builder()
@@ -402,10 +391,7 @@ impl SidebarPane {
             if widget.imp().folder_generation.get() != generation {
                 return;
             }
-            let browsing = matches!(
-                state.borrow().scope,
-                crate::ui::state::ViewScope::Folder(_) | crate::ui::state::ViewScope::Workbench(_)
-            );
+            let browsing = matches!(state.borrow().scope, crate::ui::state::ViewScope::Folder(_));
             if !browsing && widget.imp().list_box.selected_row().is_none() {
                 if let Some(path) = widget.preferred_initial_folder_path() {
                     widget.select_folder(&path);
@@ -675,7 +661,7 @@ impl SidebarPane {
     /// opening anything.
     pub fn focus_current_row(&self) -> bool {
         let imp = self.imp();
-        if let Some(row) = [&imp.list_box, &imp.workbench_list, &imp.collection_list]
+        if let Some(row) = [&imp.list_box, &imp.search_list, &imp.collection_list]
             .into_iter()
             .find_map(|list| list.selected_row())
         {
@@ -816,18 +802,6 @@ impl SidebarPane {
         *self.imp().collection_color_requested_cb.borrow_mut() = Some(Box::new(f));
     }
 
-    pub fn connect_collection_promote_requested<F: Fn(i64) + 'static>(&self, f: F) {
-        *self.imp().collection_promote_requested_cb.borrow_mut() = Some(Box::new(f));
-    }
-
-    pub fn connect_collection_move_requested<F: Fn(i64) + 'static>(&self, f: F) {
-        *self.imp().collection_move_requested_cb.borrow_mut() = Some(Box::new(f));
-    }
-
-    pub fn connect_collection_reparent_requested<F: Fn(i64, i64) + 'static>(&self, f: F) {
-        *self.imp().collection_reparent_requested_cb.borrow_mut() = Some(Box::new(f));
-    }
-
     pub fn connect_collection_delete_requested<F: Fn(i64) + 'static>(&self, f: F) {
         *self.imp().collection_delete_requested_cb.borrow_mut() = Some(Box::new(f));
     }
@@ -839,22 +813,6 @@ impl SidebarPane {
     }
 
     pub fn set_collection_selected(&self, id: i64) {
-        let opened = {
-            let collections = self.imp().collections.borrow();
-            let parents: HashMap<i64, Option<i64>> =
-                collections.iter().map(|c| (c.id, c.parent_id)).collect();
-            let mut collapsed = self.imp().collapsed_collection_ids.borrow_mut();
-            let mut opened = false;
-            let mut current = parents.get(&id).copied().flatten();
-            while let Some(parent_id) = current {
-                opened |= collapsed.remove(&parent_id);
-                current = parents.get(&parent_id).copied().flatten();
-            }
-            opened
-        };
-        if opened {
-            self.show_collections();
-        }
         self.imp().suppress_collection_signal.set(true);
         let mut child = self.imp().collection_list.first_child();
         while let Some(widget) = child {
@@ -877,18 +835,29 @@ impl SidebarPane {
         self.show_collections()
     }
 
+    /// How many pictures have a version still to choose or drop. The Undecided
+    /// bench shows while there are any, and while it is the one open.
+    pub fn set_undecided(&self, count: usize) {
+        if self.imp().undecided.replace(count) != count {
+            self.show_collections();
+        }
+    }
+
     fn show_collections(&self) -> BucketRefresh {
         let started = Instant::now();
         let imp = self.imp();
-        let tree = BucketTree::new(&imp.collections.borrow());
-        let (buckets, visited) = tree.visible(
-            &imp.collections.borrow(),
-            &imp.collapsed_collection_ids.borrow(),
-        );
+        let mut buckets = bench_rows(&imp.collections.borrow());
+        let open = imp
+            .collection_list
+            .selected_row()
+            .and_downcast::<CollectionRow>()
+            .is_some_and(|row| row.collection_id() == UNDECIDED);
+        if imp.undecided.get() > 0 || open {
+            buckets.insert(0, BucketRow::undecided(imp.undecided.get()));
+        }
         let styles = super::look::style_loads();
         let mut refresh = super::look::batch_colors(|| self.sync_collection_rows(&buckets));
         let loaded = super::look::style_loads();
-        refresh.visited = visited;
         refresh.style_loads = super::look::StyleLoads {
             base: loaded.base - styles.base,
             colors: loaded.colors - styles.colors,
@@ -897,7 +866,6 @@ impl SidebarPane {
             "sidebar.buckets_refresh",
             serde_json::json!({
                 "buckets": imp.collections.borrow().len(),
-                "visited": refresh.visited,
                 "shown": buckets.len(),
                 "created": refresh.created,
                 "removed": refresh.removed,
@@ -962,15 +930,10 @@ impl SidebarPane {
                 }
             });
         let focus_lost = focused_row.as_ref().is_some_and(|row| {
-            match place
+            place
                 .get(&row.collection_id())
-                .and_then(|index| Some((kept.get(index)?, buckets.get(*index)?)))
-            {
-                Some(((_, stays), bucket)) => {
-                    !stays || (row.has_children() && !bucket.has_children)
-                }
-                None => true,
-            }
+                .and_then(|index| kept.get(index))
+                .is_none_or(|(_, stays)| !stays)
         });
         if focus_lost {
             if let Some(root) = &root {
@@ -1031,44 +994,12 @@ impl SidebarPane {
     }
 
     fn attach_collection_row_menu(&self, row: &CollectionRow) {
-        let row_weak = row.downgrade();
-        let widget_weak = self.downgrade();
-        row.disclosure_button().connect_clicked(move |_| {
-            if let (Some(widget), Some(row)) = (widget_weak.upgrade(), row_weak.upgrade()) {
-                widget.toggle_collection_collapsed(row.collection_id());
-            }
-        });
-
-        // Only a bucket without children can be dragged into another.
-        let drag_source = gtk4::DragSource::new();
-        drag_source.set_actions(gdk4::DragAction::MOVE);
-        let collection_id = row.collection_id();
-        drag_source.connect_prepare(move |_, _, _| {
-            Some(gdk4::ContentProvider::for_value(
-                &BucketDrag(collection_id).to_value(),
-            ))
-        });
-        row.set_drag_source(drag_source);
-
         let id = row.collection_id();
-        install_drop(row, Target::Bucket(id));
-        let widget_weak = self.downgrade();
-        let drop_target = gtk4::DropTarget::new(BucketDrag::static_type(), gdk4::DragAction::MOVE);
-        drop_target.connect_drop(move |_, value, _, _| {
-            let (Some(sidebar), Ok(BucketDrag(source))) =
-                (widget_weak.upgrade(), value.get::<BucketDrag>())
-            else {
-                return false;
-            };
-            if !valid_bucket_parent(&sidebar.imp().collections.borrow(), source, id) {
-                return false;
-            }
-            sidebar.emit_collection_reparent_requested(source, id);
-            true
-        });
-        row.add_controller(drop_target);
+        if id != UNDECIDED {
+            install_drop(row, Target::Bench(id));
+        }
 
-        // The menu's entries depend on the other buckets, so they are read
+        // The menu's entries depend on what the bench holds, so they are read
         // when it opens.
         let popover = gtk4::PopoverMenu::from_model(None::<&gio::Menu>);
         popover.set_has_arrow(false);
@@ -1110,34 +1041,6 @@ impl SidebarPane {
 
         let widget_weak = self.downgrade();
         let row_weak = row.downgrade();
-        let promote = gio::SimpleAction::new("promote", None);
-        promote.connect_activate(move |_, _| {
-            let Some(widget) = widget_weak.upgrade() else {
-                return;
-            };
-            let Some(row) = row_weak.upgrade() else {
-                return;
-            };
-            widget.emit_collection_promote_requested(row.collection_id());
-        });
-        group.add_action(&promote);
-
-        let widget_weak = self.downgrade();
-        let row_weak = row.downgrade();
-        let move_into = gio::SimpleAction::new("move-into", None);
-        move_into.connect_activate(move |_, _| {
-            let Some(widget) = widget_weak.upgrade() else {
-                return;
-            };
-            let Some(row) = row_weak.upgrade() else {
-                return;
-            };
-            widget.emit_collection_move_requested(row.collection_id());
-        });
-        group.add_action(&move_into);
-
-        let widget_weak = self.downgrade();
-        let row_weak = row.downgrade();
         let delete = gio::SimpleAction::new("delete", None);
         delete.connect_activate(move |_, _| {
             let Some(widget) = widget_weak.upgrade() else {
@@ -1149,7 +1052,7 @@ impl SidebarPane {
             let id = row.collection_id();
             let name = row.collection_name();
             let body = format!(
-                "\u{201c}{name}\u{201d} and any child buckets will be removed from the sidebar. The images themselves are not touched."
+                "\u{201c}{name}\u{201d} will be removed from the sidebar. The pictures on it stay where they are."
             );
             let widget_weak2 = widget.downgrade();
             if let Some(window) = row
@@ -1158,8 +1061,8 @@ impl SidebarPane {
             {
                 crate::ui::sheets::push_confirm(
                     &window,
-                    "delete-bucket",
-                    "Delete Bucket?",
+                    "delete-bench",
+                    "Delete Bench?",
                     &body,
                     "Cancel",
                     Some(("Delete", crate::ui::sheets::Tone::Destructive)),
@@ -1201,13 +1104,20 @@ impl SidebarPane {
         let id = row.collection_id();
         let menu = gio::Menu::new();
         let collections = self.imp().collections.borrow();
-        let nonempty = collections
-            .iter()
-            .any(|bucket| bucket.id == id && bucket.item_count > 0);
+        let nonempty = if id == UNDECIDED {
+            self.imp().undecided.get() > 0
+        } else {
+            collections
+                .iter()
+                .any(|bucket| bucket.id == id && bucket.item_count > 0)
+        };
         if nonempty {
             let open = gio::Menu::new();
-            append_target(&open, "Open on Table", "win.table-bucket", &id.to_variant());
+            append_target(&open, "Open on Table", "win.table-bench", &id.to_variant());
             menu.append_section(None, &open);
+        }
+        if id == UNDECIDED {
+            return menu;
         }
         let edit_section = gio::Menu::new();
         edit_section.append(Some("Rename\u{2026}"), Some("collection.rename"));
@@ -1215,29 +1125,19 @@ impl SidebarPane {
             Some("Change Color\u{2026}"),
             Some("collection.change-color"),
         );
-        if row.has_parent() {
-            edit_section.append(Some("Promote to Top Level"), Some("collection.promote"));
-        }
-        if row.has_parent()
-            || collections
-                .iter()
-                .any(|bucket| bucket.id != id && bucket.parent_id.is_none())
-        {
-            edit_section.append(Some("Move Bucket Into…"), Some("collection.move-into"));
-        }
         menu.append_section(None, &edit_section);
 
         if nonempty {
             let replace = gio::Menu::new();
             append_target(
                 &replace,
-                "Find More Like This Bucket…",
+                "Find More Like This Bench…",
                 "win.similar-to-bucket",
                 &id.to_variant(),
             );
             append_target(
                 &replace,
-                "Replace Originals From This Bucket…",
+                "Replace Originals From This Bench…",
                 "win.replace-originals-in-bucket",
                 &id.to_variant(),
             );
@@ -1245,7 +1145,7 @@ impl SidebarPane {
         }
 
         let delete_section = gio::Menu::new();
-        delete_section.append(Some("Delete Bucket"), Some("collection.delete"));
+        delete_section.append(Some("Delete Bench"), Some("collection.delete"));
         menu.append_section(None, &delete_section);
         menu
     }
@@ -1274,44 +1174,10 @@ impl SidebarPane {
         }
     }
 
-    fn emit_collection_promote_requested(&self, id: i64) {
-        if let Some(cb) = self.imp().collection_promote_requested_cb.borrow().as_ref() {
-            cb(id);
-        }
-    }
-
-    fn emit_collection_move_requested(&self, id: i64) {
-        if let Some(cb) = self.imp().collection_move_requested_cb.borrow().as_ref() {
-            cb(id);
-        }
-    }
-
-    fn emit_collection_reparent_requested(&self, source_id: i64, target_parent_id: i64) {
-        if let Some(cb) = self
-            .imp()
-            .collection_reparent_requested_cb
-            .borrow()
-            .as_ref()
-        {
-            cb(source_id, target_parent_id);
-        }
-    }
-
     fn emit_collection_delete_requested(&self, id: i64) {
         if let Some(cb) = self.imp().collection_delete_requested_cb.borrow().as_ref() {
             cb(id);
         }
-    }
-
-    fn toggle_collection_collapsed(&self, id: i64) {
-        let imp = self.imp();
-        {
-            let mut collapsed = imp.collapsed_collection_ids.borrow_mut();
-            if !collapsed.insert(id) {
-                collapsed.remove(&id);
-            }
-        }
-        self.show_collections();
     }
 
     fn attach_folder_row_menu(&self, row: &FolderRow) {
@@ -1403,7 +1269,7 @@ impl SidebarPane {
 }
 
 /// The one sidebar section heading (D58): an 11 px dim tracked label and
-/// at most one 20 px icon button at its end. Folders, Work and Buckets
+/// at most one 20 px icon button at its end. Folders, Searches and Benches
 /// all use it, so their headings line up.
 pub(crate) fn section_heading(label: &gtk4::Label, end: Option<&gtk4::Widget>) -> gtk4::Box {
     let heading = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
@@ -1420,20 +1286,8 @@ pub(crate) fn section_heading(label: &gtk4::Label, end: Option<&gtk4::Widget>) -
     heading
 }
 
-/// A quiet dim line under a sidebar heading: what an empty list is for,
-/// or (with `.error`) why it could not be read.
-pub(crate) fn sidebar_hint() -> gtk4::Label {
-    let hint = gtk4::Label::new(None);
-    hint.add_css_class("sharpr-sidebar-hint");
-    hint.set_xalign(0.0);
-    hint.set_wrap(true);
-    hint.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-    hint.set_visible(false);
-    hint
-}
-
 /// The flat, empty slot a folder row's disclosure triangle takes, so a row
-/// without one (a Workbench) lines its icon and name up with folders.
+/// without one (a bench, a search) lines its icon and name up with folders.
 pub(crate) fn disclosure_slot() -> gtk4::Button {
     // The same widget as the triangle, so the widths match exactly; a
     // screen reader passes over it.
@@ -1450,11 +1304,9 @@ pub(crate) fn disclosure_slot() -> gtk4::Button {
     slot
 }
 
-/// What one refresh of the bucket list did.
+/// What one refresh of the bench list did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BucketRefresh {
-    /// Buckets looked at, each at most once.
-    pub visited: usize,
     pub created: usize,
     pub removed: usize,
     pub moved: usize,
@@ -1463,86 +1315,45 @@ pub struct BucketRefresh {
     pub style_loads: super::look::StyleLoads,
 }
 
-/// What a bucket's row shows.
+/// What a bench's row shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BucketRow {
     id: i64,
     name: String,
-    /// The bucket's own colour, or its top-level bucket's.
-    color: String,
+    /// `None` for the Undecided bench, which keeps the sidebar's own tone.
+    color: Option<String>,
     item_count: usize,
-    depth: u32,
-    has_children: bool,
-    collapsed: bool,
 }
 
-#[cfg(test)]
-thread_local! { pub(crate) static BUCKET_TREES_BUILT: Cell<u32> = const { Cell::new(0) }; }
-
-/// The buckets under each parent, by name: the one index a refresh needs.
-/// Values are positions in the slice it was built from.
-struct BucketTree(HashMap<Option<i64>, Vec<usize>>);
-
-impl BucketTree {
-    fn new(collections: &[Collection]) -> Self {
-        #[cfg(test)]
-        BUCKET_TREES_BUILT.with(|built| built.set(built.get() + 1));
-        let mut children: HashMap<Option<i64>, Vec<usize>> = HashMap::new();
-        for (index, collection) in collections.iter().enumerate() {
-            children
-                .entry(collection.parent_id)
-                .or_default()
-                .push(index);
+impl BucketRow {
+    fn undecided(item_count: usize) -> Self {
+        Self {
+            id: UNDECIDED,
+            name: crate::buckets::UNDECIDED_NAME.to_string(),
+            color: None,
+            item_count,
         }
-        for siblings in children.values_mut() {
-            siblings.sort_by_cached_key(|&index| collections[index].name.to_lowercase());
-        }
-        Self(children)
     }
+}
 
-    /// The rows to show, top to bottom, and how many buckets were visited.
-    fn visible(
-        &self,
-        collections: &[Collection],
-        collapsed_ids: &HashSet<i64>,
-    ) -> (Vec<BucketRow>, usize) {
-        let (mut rows, mut visited) = (Vec::new(), 0);
-        let children = |id| self.0.get(&id).map(Vec::as_slice).unwrap_or_default();
-        // Each entry carries its depth and its top-level bucket's colour.
-        let mut pending: Vec<(usize, u32, Option<&str>)> = children(None)
-            .iter()
-            .rev()
-            .map(|&index| (index, 0, None))
-            .collect();
-        while let Some((index, depth, inherited)) = pending.pop() {
-            visited += 1;
-            let collection = &collections[index];
-            let own = collection.color.as_deref();
-            let root_color = inherited
-                .or(own)
-                .unwrap_or_else(|| fallback_collection_color(collection.id));
-            let below = children(Some(collection.id));
-            let collapsed = collapsed_ids.contains(&collection.id);
-            rows.push(BucketRow {
-                id: collection.id,
-                name: collection.name.clone(),
-                color: own.unwrap_or(root_color).to_string(),
-                item_count: collection.item_count,
-                depth,
-                has_children: !below.is_empty(),
-                collapsed,
-            });
-            if !collapsed {
-                pending.extend(
-                    below
-                        .iter()
-                        .rev()
-                        .map(|&child| (child, depth + 1, Some(root_color))),
-                );
-            }
-        }
-        (rows, visited)
-    }
+/// The named benches, by name.
+fn bench_rows(collections: &[Collection]) -> Vec<BucketRow> {
+    let mut rows: Vec<BucketRow> = collections
+        .iter()
+        .map(|collection| BucketRow {
+            id: collection.id,
+            name: collection.name.clone(),
+            color: Some(
+                collection
+                    .color
+                    .clone()
+                    .unwrap_or_else(|| fallback_collection_color(collection.id).to_string()),
+            ),
+            item_count: collection.item_count,
+        })
+        .collect();
+    rows.sort_by_cached_key(|row| row.name.to_lowercase());
+    rows
 }
 
 /// Marks the longest run of `values` (not necessarily adjacent) already in
@@ -1998,13 +1809,10 @@ mod collection_row_imp {
         /// What the row shows now; `None` until it is first filled.
         pub(super) shown: RefCell<Option<BucketRow>>,
         pub content_box: gtk4::Box,
-        pub tree_guide: gtk4::Box,
-        pub disclosure: gtk4::Button,
         pub badge: gtk4::Image,
         pub badge_class: RefCell<String>,
         pub name_label: gtk4::Label,
         pub count_label: gtk4::Label,
-        pub drag_source: RefCell<Option<gtk4::DragSource>>,
     }
 
     #[glib::object_subclass]
@@ -2030,13 +1838,9 @@ impl CollectionRow {
         let row: Self = glib::Object::new();
         let imp = row.imp();
 
-        imp.disclosure.add_css_class("flat");
-        imp.disclosure.add_css_class("collection-disclosure");
-        imp.disclosure.set_tooltip_text(Some("Expand or collapse"));
-
-        // Keep collections on the same symbolic icon coloring path as folders.
+        // Keep benches on the same symbolic icon coloring path as folders.
         // The previous background-painted badge could regress into a broken icon.
-        imp.badge.set_icon_name(Some("sharpr-bucket-symbolic"));
+        imp.badge.set_icon_name(Some("sharpr-workbench-symbolic"));
         imp.badge.set_pixel_size(14);
         imp.badge.set_halign(gtk4::Align::Center);
         imp.badge.set_valign(gtk4::Align::Center);
@@ -2052,21 +1856,17 @@ impl CollectionRow {
         imp.count_label.add_css_class("caption");
         imp.count_label.set_margin_start(4);
 
-        imp.tree_guide.set_orientation(gtk4::Orientation::Vertical);
-        imp.tree_guide.add_css_class("sharpr-tree-guide");
-        imp.tree_guide.set_vexpand(true);
-        imp.tree_guide.set_margin_end(14);
-
         imp.content_box.set_spacing(5);
+        imp.content_box.set_margin_start(2);
         imp.content_box.set_margin_end(6);
         imp.content_box.set_margin_top(2);
         imp.content_box.set_margin_bottom(2);
-        imp.content_box.append(&imp.tree_guide);
-        imp.content_box.append(&imp.disclosure);
+        imp.content_box.append(&disclosure_slot());
         imp.content_box.append(&imp.badge);
         imp.content_box.append(&imp.name_label);
         imp.content_box.append(&imp.count_label);
 
+        row.add_css_class("collection-root-row");
         row.fill(bucket);
         row.set_child(Some(&imp.content_box));
         row
@@ -2094,59 +1894,17 @@ impl CollectionRow {
             )));
         }
         if old.is_none_or(|old| old.color != bucket.color) {
-            let class = apply_icon_color(&imp.badge, &bucket.color);
+            let class = bucket
+                .color
+                .as_deref()
+                .map(|color| apply_icon_color(&imp.badge, color))
+                .unwrap_or_default();
             let before = imp.badge_class.replace(class.clone());
             if !before.is_empty() && before != class {
                 imp.badge.remove_css_class(&before);
             }
         }
-        if old.is_none_or(|old| old.collapsed != bucket.collapsed) {
-            imp.disclosure
-                .set_icon_name(folder_disclosure_icon_name(bucket.collapsed));
-        }
-        if old
-            .is_none_or(|old| old.depth != bucket.depth || old.has_children != bucket.has_children)
-        {
-            let top = bucket.depth == 0;
-            imp.disclosure.set_sensitive(bucket.has_children);
-            imp.disclosure
-                .set_opacity(if bucket.has_children { 1.0 } else { 0.0 });
-            // Root rows keep the disclosure rail so top-level icons align;
-            // leaf children sit beside a tree guide instead.
-            imp.disclosure.set_visible(top || bucket.has_children);
-            imp.tree_guide.set_visible(!top && !bucket.has_children);
-            imp.content_box.set_margin_start(if top {
-                2
-            } else {
-                (if bucket.has_children { 10 } else { 9 }) + (bucket.depth.min(8) as i32 - 1) * 8
-            });
-            imp.badge.set_opacity(if top { 1.0 } else { 0.78 });
-            let (add, remove) = if top {
-                ("collection-root-row", "collection-child-row")
-            } else {
-                ("collection-child-row", "collection-root-row")
-            };
-            self.add_css_class(add);
-            self.remove_css_class(remove);
-            self.sync_drag_source();
-        }
         true
-    }
-
-    fn set_drag_source(&self, source: gtk4::DragSource) {
-        self.add_controller(source.clone());
-        self.imp().drag_source.replace(Some(source));
-        self.sync_drag_source();
-    }
-
-    fn sync_drag_source(&self) {
-        if let Some(source) = self.imp().drag_source.borrow().as_ref() {
-            source.set_propagation_phase(if self.has_children() {
-                gtk4::PropagationPhase::None
-            } else {
-                gtk4::PropagationPhase::Bubble
-            });
-        }
     }
 
     fn with_shown<T: Default>(&self, read: impl FnOnce(&BucketRow) -> T) -> T {
@@ -2165,44 +1923,12 @@ impl CollectionRow {
     pub fn collection_name(&self) -> String {
         self.with_shown(|bucket| bucket.name.clone())
     }
-
-    pub fn disclosure_button(&self) -> gtk4::Button {
-        self.imp().disclosure.clone()
-    }
-
-    pub fn has_children(&self) -> bool {
-        self.with_shown(|bucket| bucket.has_children)
-    }
-
-    pub fn has_parent(&self) -> bool {
-        self.with_shown(|bucket| bucket.depth > 0)
-    }
 }
 
 pub(crate) fn append_target(menu: &gio::Menu, label: &str, action: &str, target: &glib::Variant) {
     let item = gio::MenuItem::new(Some(label), None);
     item.set_action_and_target_value(Some(action), Some(target));
     menu.append_item(&item);
-}
-
-pub(crate) fn valid_bucket_parent(
-    buckets: &[crate::library_index::Collection],
-    source: i64,
-    mut target: i64,
-) -> bool {
-    for _ in 0..=buckets.len() {
-        if target == source {
-            return false;
-        }
-        let Some(parent) = buckets.iter().find(|bucket| bucket.id == target) else {
-            return false;
-        };
-        let Some(id) = parent.parent_id else {
-            return true;
-        };
-        target = id;
-    }
-    false
 }
 
 pub(crate) fn detach_row_menu(row: &gtk4::Widget) {
@@ -2236,16 +1962,14 @@ pub(crate) fn popup_row_menu(row: &gtk4::ListBoxRow, x: f64, y: f64) -> bool {
             append_target(&open, "Open on Table", "win.table-folder", &target);
             append_target(&open, "Show in File Manager", "win.reveal-folder", &target);
             menu.append_section(None, &open);
-            if win.work_path_kind(&path) == super::window::WorkPathKind::Ordinary {
-                let replace = gio::Menu::new();
-                append_target(
-                    &replace,
-                    "Replace Originals From This Folder…",
-                    "win.replace-originals-in-folder",
-                    &target,
-                );
-                menu.append_section(None, &replace);
-            }
+            let replace = gio::Menu::new();
+            append_target(
+                &replace,
+                "Replace Originals From This Folder…",
+                "win.replace-originals-in-folder",
+                &target,
+            );
+            menu.append_section(None, &replace);
             let library = gio::Menu::new();
             library.append(Some("Disable Folder"), Some("folder.toggle-ignore"));
             let roots = state.settings.library_roots();
@@ -2465,36 +2189,23 @@ mod tests {
     }
 
     #[test]
-    fn bucket_rows_carry_depth_disclosure_and_top_level_colour() {
-        let buckets = [
-            bucket(4, Some(3), "Leaf", None),
-            bucket(3, Some(1), "Middle", Some("#112233")),
+    fn benches_are_one_list_by_name() {
+        let benches = [
             bucket(1, None, "zebra", Some("#445566")),
             bucket(2, None, "Apple", None),
-            bucket(9, Some(8), "Orphan", None),
+            bucket(4, None, "Leaf", None),
         ];
-        let tree = BucketTree::new(&buckets);
-        let shown = |collapsed: &[i64]| {
-            let (rows, visited) = tree.visible(&buckets, &collapsed.iter().copied().collect());
-            assert_eq!(visited, rows.len());
-            rows.into_iter()
-                .map(|row| (row.id, row.depth, row.has_children, row.color))
-                .collect::<Vec<_>>()
-        };
-        let plain = fallback_collection_color(2).to_string();
+        let rows: Vec<_> = bench_rows(&benches)
+            .into_iter()
+            .map(|row| (row.id, row.color.unwrap()))
+            .collect();
         assert_eq!(
-            shown(&[]),
+            rows,
             [
-                (2, 0, false, plain.clone()),
-                (1, 0, true, "#445566".into()),
-                (3, 1, true, "#112233".into()),
-                // The top-level colour, not the nearest parent's.
-                (4, 2, false, "#445566".into()),
+                (2, fallback_collection_color(2).to_string()),
+                (4, fallback_collection_color(4).to_string()),
+                (1, "#445566".to_string()),
             ]
-        );
-        assert_eq!(
-            shown(&[1]),
-            [(2, 0, false, plain), (1, 0, true, "#445566".into())]
         );
     }
 

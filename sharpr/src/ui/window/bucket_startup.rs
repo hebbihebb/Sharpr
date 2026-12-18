@@ -1,4 +1,4 @@
-//! Present the window before the backed-up bucket membership upgrade runs.
+//! Presents the window before the backed-up bench upgrades run.
 use super::*;
 
 impl SharprWindow {
@@ -45,7 +45,7 @@ impl SharprWindow {
         spinner.set_size_request(24, 24);
         let (status, _, _) = crate::ui::sheets::status_panel(
             "Preparing library…",
-            Some("Checking buckets and Workbenches. Your images stay unchanged."),
+            Some("Checking your benches. Your pictures stay unchanged."),
             Some(&spinner),
         );
         stack.add_named(&status, Some("initializing"));
@@ -60,13 +60,7 @@ impl SharprWindow {
         let weak = self.downgrade();
         glib::idle_add_local_once(move || {
             let Some(window) = weak.upgrade() else { return };
-            let operation = window.app_state().borrow().ops.add("Preparing buckets…");
-            let scope = window.workbench_scope();
-            let offer_home = !window
-                .app_state()
-                .borrow()
-                .settings
-                .parked_originals_settled();
+            let operation = window.app_state().borrow().ops.add("Preparing benches…");
             let (tx, rx) = async_channel::bounded(1);
             std::thread::spawn(move || {
                 let backups = dirs::data_local_dir()
@@ -77,25 +71,17 @@ impl SharprWindow {
                     None => match index.is_membership_migrated() {
                         Ok(true) => Ok(()),
                         Ok(false) => {
-                            Err("The tag database is needed to upgrade bucket membership".into())
+                            Err("The tag database is needed to upgrade bench membership".into())
                         }
                         Err(error) => Err(error.to_string()),
                     },
                 }
-                .and_then(|()| index.migrate_workbenches());
-                let mut notices = if result.is_ok() {
-                    if let Some(library) = library {
-                        let _ = index.assign_orphan_collections(&library);
-                    }
-                    crate::workbench::interrupted_moves(&index, &scope, tags.as_deref())
-                        .unwrap_or_else(|error| {
-                            vec![format!(
-                                "Could not check interrupted Workbench moves: {error}"
-                            )]
-                        })
-                } else {
-                    Vec::new()
-                };
+                .and_then(|()| index.migrate_workbenches())
+                .and_then(|()| crate::buckets::flatten(&index, &backups).map(|_| ()));
+                if let (true, Some(library)) = (result.is_ok(), library) {
+                    let _ = index.assign_orphan_collections(&library);
+                }
+                let mut notices = Vec::new();
                 // A save that was cut off is finished or undone first.
                 if let Some(vault) = originals {
                     notices.extend(vault.recover());
@@ -104,17 +90,12 @@ impl SharprWindow {
                         crate::edit::update_index(&vault, &index);
                     }
                 }
-                let parked = if result.is_ok() && offer_home {
-                    crate::workbench::parked_originals(&index, &scope).unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                let _ = tx.send_blocking((result, notices, parked));
+                let _ = tx.send_blocking((result, notices));
             });
             let weak = window.downgrade();
             glib::MainContext::default().spawn_local(async move {
-                let (result, notices, parked) = rx.recv().await.unwrap_or_else(|_| {
-                    (Err("Library upgrade worker stopped".into()), Vec::new(), Vec::new())
+                let (result, notices) = rx.recv().await.unwrap_or_else(|_| {
+                    (Err("Library upgrade worker stopped".into()), Vec::new())
                 });
                 let Some(window) = weak.upgrade() else { return };
                 let error = result.err();
@@ -132,7 +113,7 @@ impl SharprWindow {
                 if let Some(error) = error {
                     operation.fail(error.clone());
                     crate::bench_error!("buckets.migrate.fail", serde_json::json!({"error":error}));
-                    let receipt = crate::ui::receipt::Receipt::new(&format!("Buckets could not be upgraded, so they can’t be changed yet. Nothing was lost: {error}"));
+                    let receipt = crate::ui::receipt::Receipt::new(&format!("Benches could not be upgraded, so they can’t be changed yet. Nothing was lost: {error}"));
                     receipt.set_timeout(0);
                     window.add_receipt(receipt);
                 } else {
@@ -151,11 +132,7 @@ impl SharprWindow {
                     receipt.set_timeout(0);
                     window.add_receipt(receipt);
                 }
-                if !parked.is_empty() {
-                    window.offer_parked_home(parked);
-                }
                 window.library_scope_changed();
-                window.refresh_workbenches();
                 window.start_versions();
             });
         });

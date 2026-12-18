@@ -12,7 +12,6 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::{Scope, Workbench};
 use crate::model::walk::is_hidden;
 use crate::model::LibraryManager;
 
@@ -76,8 +75,6 @@ pub enum Watched {
     Rows,
     /// One folder, not its subfolders.
     Folder(PathBuf),
-    /// A Workbench and every subfolder.
-    Workbench(Scope, Workbench),
 }
 
 /// What a worker found on disk.
@@ -87,8 +84,6 @@ pub struct Look {
     pub stamps: HashMap<PathBuf, Option<Stamp>>,
     /// Finished-looking images in the watched folders.
     pub listed: Vec<PathBuf>,
-    /// The watched Workbench's subfolders, to put monitors on.
-    pub folders: Vec<PathBuf>,
     /// Whether the folders were listed. `false` when only the shown rows
     /// were looked at, or the folder could not be read.
     pub listed_ok: bool,
@@ -105,12 +100,6 @@ pub fn look(shown: &[PathBuf], watched: &Watched, list: bool) -> Look {
         let listing = match watched {
             Watched::Rows => None,
             Watched::Folder(folder) => Some(list_folder(folder)),
-            Watched::Workbench(scope, workbench) => {
-                Some(super::tree(scope, workbench).map(|(images, folders)| {
-                    look.folders = folders;
-                    images
-                }))
-            }
         };
         match listing {
             Some(Ok(images)) => {

@@ -424,38 +424,6 @@ impl AppSettings {
         let _ = self.settings.set_boolean("visual-search-gpu", enabled);
     }
 
-    /// The Edit Bench's folder: the chosen one, or `Pictures/Sharpr Edits`
-    /// (D66; before it, the default was `Pictures/Work`).
-    pub fn workbench_root(&self) -> PathBuf {
-        string_path(&self.settings, "workbench-root")
-            .unwrap_or_else(|| pictures_dir().join(DEFAULT_EDIT_FOLDER))
-    }
-
-    /// The default Work folder from before D66, when the user never chose a
-    /// folder and it exists: its workspaces and Edit Bench keep working
-    /// where they are. Nothing in it is moved.
-    pub fn legacy_work_root(&self) -> Option<PathBuf> {
-        if string_path(&self.settings, "workbench-root").is_some() {
-            return None;
-        }
-        let old = pictures_dir().join("Work");
-        old.is_dir().then_some(old)
-    }
-
-    pub(crate) fn connect_workbench_root_changed(&self, changed: impl Fn() + 'static) {
-        self.settings
-            .connect_changed(Some("workbench-root"), move |_, _| changed());
-    }
-
-    pub fn set_workbench_root(&self, root: &Path) -> Result<(), String> {
-        let root = root
-            .to_str()
-            .ok_or("Use a folder with a valid UTF-8 name")?;
-        self.settings
-            .set_string("workbench-root", root)
-            .map_err(|error| error.to_string())
-    }
-
     pub fn workbench_bridge_enabled(&self) -> bool {
         self.settings.boolean("workbench-bridge-enabled")
     }
@@ -502,16 +470,6 @@ impl AppSettings {
         let _ = self
             .settings
             .set_string("phone-copy-dir", &dir.to_string_lossy());
-    }
-
-    /// Whether the originals parked on the Edit Bench before Edit mode have
-    /// been brought home; what is put there since is there on purpose.
-    pub fn parked_originals_settled(&self) -> bool {
-        self.settings.boolean("parked-originals-settled")
-    }
-
-    pub fn set_parked_originals_settled(&self) {
-        let _ = self.settings.set_boolean("parked-originals-settled", true);
     }
 
     /// `~/Pictures/Sharpr Originals`: in plain sight, so the originals can be
@@ -595,9 +553,6 @@ impl Default for WebpExportSettings {
         }
     }
 }
-
-/// The name of the Edit Bench's default folder in Pictures (D66).
-pub const DEFAULT_EDIT_FOLDER: &str = "Sharpr Edits";
 
 /// The Pictures folder, always a full path.
 fn pictures_dir() -> PathBuf {

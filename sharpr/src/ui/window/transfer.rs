@@ -12,8 +12,7 @@ const MAX_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Clone)]
 pub(crate) enum Target {
     Folder(PathBuf),
-    Bucket(i64),
-    Work(i64),
+    Bench(i64),
 }
 
 #[derive(Clone)]
@@ -163,8 +162,6 @@ impl SharprWindow {
             library: state.settings.active_library_id.clone(),
             roots: state.settings.library_roots(),
             disabled: state.disabled_folders.clone(),
-            work: state.work_root.clone(),
-            legacy: state.legacy_work_root.clone(),
         }
     }
 
@@ -243,12 +240,6 @@ impl SharprWindow {
             strip.cancel_pixel_copy();
         }
         let scope = self.transfer_scope();
-        if cut && paths.iter().any(|p| scope.in_work_folder(p)) {
-            self.add_receipt(Receipt::new(
-                "Use Copy Winner Home for images on the Edit Bench",
-            ));
-            return true;
-        }
         let serial = self.imp().transfers.advance();
         self.imp().transfers.preparing.set(Some(cut));
         let weak = self.downgrade();
@@ -305,10 +296,9 @@ impl SharprWindow {
         let scope = self.imp().state.borrow().scope.clone();
         let target = match scope {
             ViewScope::Folder(p) if !self.browse_has_search() => Target::Folder(p),
-            ViewScope::Collection(id) if !self.browse_has_search() => Target::Bucket(id),
-            ViewScope::Workbench(id) if !self.browse_has_search() => Target::Work(id),
+            ViewScope::Collection(id) if !self.browse_has_search() => Target::Bench(id),
             _ => {
-                self.add_receipt(Receipt::new("Open a folder or bucket before pasting"));
+                self.add_receipt(Receipt::new("Open a folder or a bench before pasting"));
                 return true;
             }
         };
@@ -339,11 +329,11 @@ impl SharprWindow {
                 };
                 let cut = local.as_ref().is_some_and(|o| o.cut);
                 let dir = match &target {
-                    Target::Folder(p) if !scope.in_work_folder(p) => Some(p.clone()),
-                    Target::Bucket(_) if cut => {
-                        return Err("Use Add to Bucket instead of Cut".to_string())
+                    Target::Folder(p) => Some(p.clone()),
+                    Target::Bench(_) if cut => {
+                        return Err("Cut moves files. Use Add to Bench instead".to_string())
                     }
-                    _ => None,
+                    Target::Bench(_) => None,
                 };
                 let check = paths.clone();
                 let expected = scope.clone();
@@ -371,14 +361,14 @@ impl SharprWindow {
                     return Err("Some files are busy".into());
                 }
                 match target {
-                    Target::Folder(dir) if guard.is_some() => {
+                    Target::Folder(dir) => {
                         if cut {
                             win.move_to_folder_checked(paths, dir, guard, Some(serial));
                         } else {
                             win.copy_to_folder_checked(paths, dir, guard);
                         }
                     }
-                    Target::Bucket(id) => {
+                    Target::Bench(id) => {
                         {
                             let st = win.imp().state.borrow();
                             if st.bucket_migration_pending
@@ -386,39 +376,10 @@ impl SharprWindow {
                                 || st.library_index.is_none()
                                 || !st.collections.iter().any(|c| c.id == id)
                             {
-                                return Err("Bucket is unavailable".into());
+                                return Err("That bench is unavailable".into());
                             }
                         }
                         win.change_collection_tags(id, paths, false);
-                    }
-                    dest => {
-                        let id = match dest {
-                            Target::Work(id) => id,
-                            Target::Folder(p) => win
-                                .workbench_at_folder(&p)
-                                .map(|w| w.id)
-                                .or_else(|| match win.work_path_kind(&p) {
-                                    WorkPathKind::InWorkbench(id) => Some(id),
-                                    _ => None,
-                                })
-                                .ok_or("Choose Edit Bench or a Workbench")?,
-                            Target::Bucket(_) => unreachable!(),
-                        };
-                        let named = (id != 0 && !win.is_edit_bench_id(id))
-                            .then(|| win.known_workbench(id).ok_or("That Workbench is gone"))
-                            .transpose()?;
-                        if cut {
-                            win.cancel_cut();
-                        } else if matches!(input, Input::Clipboard(_)) {
-                            // A copy leaves its source alone: only Cut, Edit
-                            // and a drop on the Edit Bench move files (D67).
-                            let bench = named.ok_or(
-                                "Open a workspace to paste a copy, or use Edit to move images here",
-                            )?;
-                            win.add_edits(paths, crate::workbench::EditTarget::Workspace(bench));
-                            return Ok(());
-                        }
-                        win.send_to_bench(paths, named, false);
                     }
                 }
                 Ok(())
@@ -457,18 +418,13 @@ pub(crate) fn install_drop(widget: &impl IsA<gtk4::Widget>, target: Target) {
             return DragAction::empty();
         }
         let verb = match &hint {
-            Target::Bucket(_) => "Add to bucket",
-            Target::Work(_) => "Send to Edit Bench",
+            Target::Bench(_) => "Add to bench",
             Target::Folder(p) => {
                 let st = win.imp().state.borrow();
                 if !crate::buckets::visible(p, &st.settings.library_roots(), &st.disabled_folders) {
                     return DragAction::empty();
                 }
-                if p.starts_with(&st.work_root) {
-                    "Send to Edit Bench"
-                } else {
-                    "Copy here"
-                }
+                "Copy here"
             }
         };
         if let Some(label) = d

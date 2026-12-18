@@ -399,10 +399,10 @@ pub fn replace(
                 }
             }
             return Err(if rollback_errors.is_empty() {
-                format!("couldn't move bucket membership: {error}")
+                format!("couldn't move bench membership: {error}")
             } else {
                 format!(
-                    "couldn't move bucket membership: {error}; putting things back failed: {}",
+                    "couldn't move bench membership: {error}; putting things back failed: {}",
                     rollback_errors.join("; ")
                 )
             });
@@ -463,7 +463,7 @@ pub fn undo(index: &LibraryIndex, done: &Replaced, fs: &FileSystem) -> Result<()
             &done.removed_links,
             done.added_link.as_ref(),
         )
-        .map_err(|e| format!("files restored, but bucket membership couldn't be put back: {e}"))?;
+        .map_err(|e| format!("files restored, but bench membership couldn't be put back: {e}"))?;
     if failed.is_empty() {
         Ok(())
     } else {
@@ -1037,7 +1037,7 @@ mod tests {
                 (kept, crop.clone(), Some("crop".into())),
                 (kept, done.placed.clone(), Some("new".into())),
             ],
-            "failed extra copy kept its bucket membership"
+            "failed extra copy kept its bench membership"
         );
     }
 

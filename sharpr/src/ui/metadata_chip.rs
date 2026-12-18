@@ -23,12 +23,6 @@ mod imp {
         pub metadata_label: gtk4::Label,
         pub below_4k_label: gtk4::Label,
         pub buckets_label: gtk4::Label,
-        /// Linked Workbench readout (`↗ Edit Bench · N images`, D52, D58).
-        pub work_link_button: gtk4::Button,
-        pub work_link_label: gtk4::Label,
-        /// Its key, shown while Info is open.
-        pub work_link_key: gtk4::Label,
-        pub linked_workbench_id: std::cell::Cell<Option<i64>>,
         pub details: gtk4::Box,
         pub pinned: std::cell::Cell<bool>,
         pub hover_token: std::cell::Cell<u64>,
@@ -103,27 +97,8 @@ mod imp {
             buckets_label.set_max_width_chars(36);
             buckets_label.set_visible(false);
 
-            let work_link_label = gtk4::Label::new(None);
-            work_link_label.set_xalign(0.0);
-            work_link_label.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
-            // As wide as the resolution line, never wider.
-            work_link_label.set_max_width_chars(32);
-            let work_link_key = crate::ui::look::keycap(&crate::ui::keys::cap_of("work.open"));
-            work_link_key.set_visible(false);
-            let work_link_content = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-            work_link_content.append(&work_link_label);
-            work_link_content.append(&work_link_key);
-            let work_link_button = gtk4::Button::new();
-            work_link_button.add_css_class("flat");
-            work_link_button.add_css_class("sharpr-work-link");
-            work_link_button.set_child(Some(&work_link_content));
-            work_link_button.set_halign(gtk4::Align::Start);
-            work_link_button.set_focus_on_click(false);
-            work_link_button.set_visible(false);
-
             card.append(&first_line);
             card.append(&buckets_label);
-            card.append(&work_link_button);
 
             // Details expand within this same card.
             let quality_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
@@ -165,7 +140,7 @@ mod imp {
             let info_camera = info_label(Some("dim-label"));
             info_camera.set_visible(false);
             let popover_collections_label = info_label(None);
-            popover_collections_label.set_text("In no buckets");
+            popover_collections_label.set_text("On no bench");
             let popover_duplicates_label = info_label(None);
             popover_duplicates_label.set_visible(false);
             let close_button = gtk4::Button::new();
@@ -202,19 +177,11 @@ mod imp {
             details.set_margin_bottom(0);
             details.set_visible(false);
             card.append(&details);
-            // The link's key shows while Info is open (D58).
-            let key = work_link_key.clone();
-            details.connect_visible_notify(move |details| key.set_visible(details.is_visible()));
-
             Self {
                 card,
                 metadata_label,
                 below_4k_label,
                 buckets_label,
-                work_link_button,
-                work_link_label,
-                work_link_key,
-                linked_workbench_id: std::cell::Cell::new(None),
                 details,
                 pinned: std::cell::Cell::new(false),
                 hover_token: std::cell::Cell::new(0),
@@ -262,20 +229,6 @@ glib::wrapper! {
     pub struct MetadataChip(ObjectSubclass<imp::MetadataChip>)
         @extends gtk4::Widget,
                  @implements gtk4::Accessible, gtk4::Buildable, gtk4::ConstraintTarget;
-}
-
-/// "1 image", "12 images".
-fn images(count: usize) -> String {
-    if count == 1 {
-        "1 image".into()
-    } else {
-        format!("{count} images")
-    }
-}
-
-/// The readout's Workbench line (D58): `↗ Edit Bench · N images`.
-pub(super) fn work_link_text(name: &str, count: usize) -> String {
-    format!("↗ {name} · {}", images(count))
 }
 
 /// True when an image of `(w, h)` reaches 4K in either orientation.
@@ -475,13 +428,13 @@ impl MetadataChip {
     pub fn update_collections(&self, names: &[String]) {
         let imp = self.imp();
         if names.is_empty() {
-            imp.popover_collections_label.set_text("In no buckets");
+            imp.popover_collections_label.set_text("On no bench");
             imp.buckets_label.set_text("");
             imp.buckets_label.set_visible(false);
         } else {
             let list = names.join(", ");
             imp.popover_collections_label
-                .set_text(&format!("Buckets: {list}"));
+                .set_text(&format!("Benches: {list}"));
             imp.buckets_label.set_text(&format!("In {list}"));
             imp.buckets_label.set_visible(true);
         }
@@ -515,57 +468,6 @@ impl MetadataChip {
             }
             _ => self.clear_close_count(),
         }
-    }
-
-    /// Linked Workbench readout (`↗ Edit Bench · N images`, D52, D58);
-    /// `None` hides it.
-    pub fn update_workbench_link(&self, link: Option<(i64, String, usize)>) {
-        let imp = self.imp();
-        match link {
-            Some((id, name, count)) => {
-                imp.linked_workbench_id.set(Some(id));
-                let text = work_link_text(&name, count);
-                imp.work_link_label.set_text(&text);
-                imp.work_link_button
-                    .set_tooltip_text(Some(&format!("Open {name} (Ctrl+Shift+O)")));
-                imp.work_link_button
-                    .update_property(&[gtk4::accessible::Property::Label(&format!(
-                        "Open {name}, {}",
-                        images(count)
-                    ))]);
-                imp.work_link_button
-                    .set_action_target_value(Some(&id.to_variant()));
-                imp.work_link_button
-                    .set_action_name(Some("win.open-linked-workbench"));
-                imp.work_link_button.set_visible(true);
-            }
-            None => {
-                imp.linked_workbench_id.set(None);
-                imp.work_link_button.set_action_name(None);
-                imp.work_link_label.set_text("");
-                imp.work_link_button.set_tooltip_text(None);
-                imp.work_link_button.set_visible(false);
-            }
-        }
-    }
-
-    /// The link line as shown, for tests.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn work_link_text(&self) -> Option<String> {
-        let imp = self.imp();
-        imp.work_link_button
-            .is_visible()
-            .then(|| imp.work_link_label.text().to_string())
-    }
-
-    /// Whether the link's key cap shows, for tests.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn work_link_key_shown(&self) -> bool {
-        self.imp().work_link_key.is_visible()
-    }
-
-    pub fn linked_workbench_id(&self) -> Option<i64> {
-        self.imp().linked_workbench_id.get()
     }
 
     /// The real-detail line (D48); `None` hides it.
@@ -611,7 +513,6 @@ impl MetadataChip {
         self.update_collections(&[]);
         self.update_duplicate_count(0);
         self.clear_close_count();
-        self.update_workbench_link(None);
         self.update_detail(None);
         self.update_look(None);
         imp.card.set_visible(false);
@@ -640,14 +541,5 @@ mod tests {
         assert!(reaches_4k((2160, 3840)));
         assert!(!reaches_4k((3840, 1600)));
         assert!(!reaches_4k((2560, 1440)));
-    }
-
-    #[test]
-    fn work_link_names_the_bench_and_counts_exactly() {
-        assert_eq!(
-            work_link_text("Work/Vestrahorn", 1),
-            "↗ Work/Vestrahorn · 1 image"
-        );
-        assert_eq!(work_link_text("Edit Bench", 23), "↗ Edit Bench · 23 images");
     }
 }

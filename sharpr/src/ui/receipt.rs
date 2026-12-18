@@ -34,7 +34,7 @@ impl ReceiptKey {
     pub fn cap(self) -> String {
         keys::cap_of(match self {
             ReceiptKey::Undo => "receipt.undo",
-            ReceiptKey::Open => "work.open",
+            ReceiptKey::Open => "receipt.open",
         })
     }
 }

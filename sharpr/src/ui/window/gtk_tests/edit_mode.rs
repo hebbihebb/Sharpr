@@ -7,14 +7,14 @@ use crate::ui::crop_mode::CropPreset;
 use crate::ui::edit_mode::{EditSession, Primary};
 use std::sync::Arc;
 
-struct Fixture {
-    window: SharprWindow,
-    root: PathBuf,
-    paths: Vec<PathBuf>,
+pub(super) struct Fixture {
+    pub(super) window: SharprWindow,
+    pub(super) root: PathBuf,
+    pub(super) paths: Vec<PathBuf>,
 }
 
 /// Three pictures in a library, with originals kept inside the fixture.
-fn fixture(name: &str) -> Fixture {
+pub(super) fn fixture(name: &str) -> Fixture {
     let root = isolated_fixture(name);
     let library = root.join("library");
     std::fs::create_dir_all(&library).unwrap();
@@ -49,9 +49,6 @@ fn fixture(name: &str) -> Fixture {
     settings.libraries.clear();
     settings
         .add_library("Test", library.clone(), FolderMode::TopLevel)
-        .unwrap();
-    settings
-        .set_workbench_root(&library.join("Sharpr Edits"))
         .unwrap();
     settings.set_phone_copy_dir(&root.join("Wallpapers for Phone"));
     settings.set_active_library_last_folder(Some(library));
@@ -119,7 +116,7 @@ impl Fixture {
         state.library.entry_at(index).unwrap().path()
     }
 
-    fn receipt(&self) -> String {
+    pub(super) fn receipt(&self) -> String {
         let line = self.window.receipt_line().unwrap();
         line.shown().map(|r| r.title()).unwrap_or_default()
     }
@@ -137,7 +134,7 @@ impl Fixture {
         );
     }
 
-    fn shot(&self, name: &str) {
+    pub(super) fn shot(&self, name: &str) {
         settle(350);
         screenshot(
             &self.window,
@@ -453,50 +450,6 @@ fn edit_shapes_phone_copies_and_unsupported_pictures() {
     edit.choose(CropPreset::Phone);
     f.press(gdk4::Key::Escape);
     drop(edit);
-    f.window.close();
-}
-
-#[test]
-#[ignore = "requires isolated GSettings/data directories and a graphical session"]
-fn parked_originals_are_put_back_from_the_startup_offer() {
-    let f = fixture("edit-parked");
-    let a = &f.paths[0];
-    let original = std::fs::read(a).unwrap();
-    f.window.select_path(a);
-    assert!(window_shortcut(&f.window, "<Control><Shift>w"));
-    pump_until(|| !a.exists());
-    let index = {
-        let state = f.window.app_state();
-        let index = state.borrow().library_index.clone();
-        index.unwrap()
-    };
-    let scope = f.window.workbench_scope();
-    let parked = || crate::workbench::parked_originals(&index, &scope).unwrap();
-    pump_until(|| parked().len() == 1);
-    pump_until(|| f.window.imp().file_jobs_pending.borrow().is_empty());
-    let settled = || {
-        let state = f.window.app_state();
-        let settled = state.borrow().settings.parked_originals_settled();
-        settled
-    };
-    assert!(!settled());
-
-    f.window.offer_parked_home(parked());
-    let line = f.window.receipt_line().unwrap();
-    assert!(f.receipt().starts_with("1 original is still"));
-    line.buttons()
-        .into_iter()
-        .find(|b| button_text(b) == "Put back")
-        .unwrap()
-        .emit_clicked();
-    pump_until(|| f.window.imp().file_jobs_pending.borrow().is_empty());
-    let said = f.receipt();
-    assert!(
-        said.starts_with("1 original is back in its folder"),
-        "{said}"
-    );
-    assert_eq!(std::fs::read(a).unwrap(), original);
-    assert!(parked().is_empty() && settled());
     f.window.close();
 }
 

@@ -27,10 +27,8 @@ use crate::ui::split_view::SplitView;
 use crate::ui::state::{AppState, CompareReturnTarget, ViewScope};
 use crate::ui::viewer::{ViewerPane, ZoomMode};
 
-mod add_edit;
 mod ai_queue;
 mod background_indexing;
-pub(crate) mod bench_edit;
 /// Scripted sessions for `tools/baseline.py`; never in a shipped build.
 #[cfg(feature = "bench-script")]
 pub(crate) mod bench_script;
@@ -42,25 +40,24 @@ mod compare_controller;
 mod file_jobs_controller;
 mod go_to;
 mod library_root;
+mod link_version;
 mod location;
 pub(crate) mod mode_header;
-mod outside_notice;
 mod picture_edit;
 mod rename_sheet;
 mod root_watch;
-mod workbench_sidebar;
 /// Gets Compare's survivors when someone else opened it (Find Copies).
 type CompareDone = Box<dyn FnOnce(Vec<PathBuf>)>;
 pub(crate) use compare_controller::file_actions_blocked;
 use compare_controller::is_comparing;
-pub(crate) use workbench_sidebar::WorkPathKind;
 #[cfg(test)]
 mod gtk_tests;
 mod replace_controller;
+mod saved_searches;
 mod search_controller;
 mod similar_controller;
+mod table_bench;
 mod table_controller;
-mod table_workbench;
 mod tag_controller;
 pub(crate) mod transfer;
 mod versions;
@@ -85,12 +82,7 @@ pub type OpenFolderCallback = Rc<dyn Fn(PathBuf)>;
 pub type RefreshCollectionsCallback = Rc<dyn Fn()>;
 
 pub(super) fn apply_scope_to_sidebar(scope: &ViewScope, sidebar: &SidebarPane) {
-    workbench_sidebar::select_scope(&sidebar.imp().workbench_list, scope);
     match scope {
-        ViewScope::Workbench(_) => {
-            sidebar.clear_folder_selection();
-            sidebar.clear_collection_selection();
-        }
         ViewScope::Folder(path) => {
             // A folder can open without its row: neither the last bucket's
             // row nor another folder's may look open, or ignore a click.
@@ -192,52 +184,6 @@ fn collections_for_sidebar(state: &AppState) -> Vec<Collection> {
     state.collections.clone()
 }
 
-fn flatten_collection_paths(collections: &[Collection]) -> Vec<(i64, String)> {
-    let mut out = Vec::with_capacity(collections.len());
-    visit_collection_paths(collections, " > ", |bucket, _, label| {
-        out.push((bucket.id, label.to_owned()))
-    });
-    out
-}
-
-/// Visit each bucket once in display order. Keep the parent path separate so
-/// the finder never needs to parse a name or rescan the tree for each row.
-fn visit_collection_paths(
-    collections: &[Collection],
-    separator: &str,
-    mut visit: impl FnMut(&Collection, &str, &str),
-) {
-    let mut by_parent: HashMap<Option<i64>, Vec<&Collection>> = HashMap::new();
-    for collection in collections {
-        by_parent
-            .entry(collection.parent_id)
-            .or_default()
-            .push(collection);
-    }
-    for children in by_parent.values_mut() {
-        children.sort_by_cached_key(|c| c.name.to_lowercase());
-    }
-    let mut stack = vec![(
-        by_parent.remove(&None).unwrap_or_default().into_iter(),
-        String::new(),
-    )];
-    while let Some((siblings, prefix)) = stack.last_mut() {
-        let Some(child) = siblings.next() else {
-            stack.pop();
-            continue;
-        };
-        let label = if prefix.is_empty() {
-            child.name.clone()
-        } else {
-            format!("{prefix}{separator}{}", child.name)
-        };
-        visit(child, prefix, &label);
-        if let Some(children) = by_parent.remove(&Some(child.id)) {
-            stack.push((children.into_iter(), label));
-        }
-    }
-}
-
 struct MetadataIndexResult {
     path: PathBuf,
     width: u32,
@@ -266,9 +212,6 @@ enum FolderOpenResult {
         index_error: Option<String>,
     },
 }
-
-/// Work waiting for the running file jobs to end.
-pub(crate) type AfterFileJobs = Box<dyn FnOnce(&SharprWindow)>;
 
 pub(crate) fn path_is_disabled(path: &std::path::Path, disabled_folders: &[PathBuf]) -> bool {
     disabled_folders
@@ -424,7 +367,7 @@ pub(crate) static EXPORT_WORKER_VANISHES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// The line under the search box: coverage and strength, the selection
-/// count, "Add to Bucket…", and "Show More".
+/// count, "Add to Bench…", and "Show More".
 #[derive(Clone)]
 pub struct SearchStatus {
     pub bar: gtk4::Box,
@@ -533,6 +476,7 @@ mod imp {
         pub search_restore_focus: RefCell<Option<glib::WeakRef<gtk4::Widget>>>,
         pub outside_bar: RefCell<Option<gtk4::Revealer>>,
         pub search_whole_library: RefCell<Option<gtk4::CheckButton>>,
+        pub(super) saved_searches: saved_searches::SavedSearches,
         pub search_chips: RefCell<Option<gtk4::FlowBox>>,
         pub search_suggestions: RefCell<Option<gtk4::FlowBox>>,
         pub search_chip_bar: RefCell<Option<gtk4::Revealer>>,
@@ -590,10 +534,8 @@ mod imp {
         pub visual_limit: Cell<usize>,
         /// Coverage and match strength of the current search, with "Show More".
         pub search_status: RefCell<Option<SearchStatus>>,
-        /// The shown search results that match strongly, for "Add to Bucket…".
+        /// The shown search results that match strongly, for "Add to Bench…".
         pub search_strong: RefCell<Vec<PathBuf>>,
-        /// The crop in progress in the viewer, if any (Phase 6).
-        pub crop_session: RefCell<Option<crate::ui::crop_mode::CropSession>>,
         /// Edit mode, while it is open.
         pub edit_session: RefCell<Option<crate::ui::edit_mode::EditSession>>,
         /// A picture changed during an edit; the library passes it asks for
@@ -604,21 +546,12 @@ mod imp {
         pub(super) ai: ai_queue::AiQueue,
         /// Cached LAN ComfyUI presets loaded off the GTK main thread (D59).
         pub comfy_presets: RefCell<Vec<crate::comfy::Preset>>,
-        /// Counts crop requests; a preview that arrives after another
-        /// request, or after the image changed, is dropped.
-        pub crop_request: Cell<u64>,
-        /// A crop's preview is being prepared.
-        pub crop_preparing: Cell<bool>,
         /// The file-operations worker, started by the first file action.
         pub(super) file_jobs: RefCell<Option<crate::file_jobs::Worker>>,
-        pub(super) workbenches: workbench_sidebar::Controller,
         /// The open place, the breadcrumb and the way back.
         pub(super) location: location::Controller,
-        pub(super) outside_moves: outside_notice::Controller,
         /// Files in a queued or running file job.
         pub(super) file_jobs_pending: RefCell<std::collections::HashSet<PathBuf>>,
-        /// Work waiting for the file jobs on its paths to end.
-        pub(super) file_jobs_waiting: RefCell<Vec<super::AfterFileJobs>>,
         /// Which side panels Compare hid, to show them again.
         pub(super) review_panels: Cell<Option<SidePanels>>,
         /// Who opened Compare and gets the survivors back instead of the
@@ -657,6 +590,7 @@ mod imp {
                 search_restore_focus: RefCell::new(None),
                 outside_bar: RefCell::new(None),
                 search_whole_library: RefCell::new(None),
+                saved_searches: Default::default(),
                 search_chips: RefCell::new(None),
                 search_suggestions: RefCell::new(None),
                 search_chip_bar: RefCell::new(None),
@@ -695,21 +629,15 @@ mod imp {
                 visual_limit: Cell::new(crate::visual_search::search::PAGE),
                 search_status: RefCell::new(None),
                 search_strong: RefCell::new(Vec::new()),
-                crop_session: RefCell::new(None),
                 edit_session: RefCell::new(None),
                 scope_pass_waits: Cell::new(false),
                 review_session: RefCell::new(None),
                 version_notes: Default::default(),
                 ai: Default::default(),
                 comfy_presets: RefCell::new(Vec::new()),
-                crop_request: Cell::new(0),
-                crop_preparing: Cell::new(false),
                 file_jobs: RefCell::new(None),
-                workbenches: Default::default(),
                 location: Default::default(),
-                outside_moves: Default::default(),
                 file_jobs_pending: RefCell::new(Default::default()),
-                file_jobs_waiting: RefCell::new(Vec::new()),
                 review_panels: Cell::new(None),
                 compare_done: RefCell::new(None),
                 last_replaced: RefCell::new(Vec::new()),
@@ -858,20 +786,20 @@ impl SharprWindow {
         }
     }
 
-    pub(crate) fn set_crop_session(&self, session: Option<crate::ui::crop_mode::CropSession>) {
-        *self.imp().crop_session.borrow_mut() = session;
-    }
-
-    /// The crop in progress, if any.
-    pub fn crop_session(&self) -> Option<crate::ui::crop_mode::CropSession> {
-        self.imp().crop_session.borrow().clone()
-    }
-
     pub(crate) fn set_edit_session(&self, session: Option<crate::ui::edit_mode::EditSession>) {
         let closed = session.is_none();
         *self.imp().edit_session.borrow_mut() = session;
         if closed && self.imp().scope_pass_waits.take() {
             self.roots_changed();
+        }
+        if closed {
+            // Edit still puts Browse back after this.
+            let weak = self.downgrade();
+            glib::idle_add_local_once(move || {
+                if let Some(window) = weak.upgrade() {
+                    window.back_to_table_after_edit();
+                }
+            });
         }
     }
 
@@ -942,7 +870,7 @@ impl SharprWindow {
         }
     }
 
-    fn popover_at(
+    pub(crate) fn popover_at(
         &self,
         child: &impl IsA<gtk4::Widget>,
         host: &impl IsA<gtk4::Widget>,
@@ -1144,261 +1072,6 @@ impl SharprWindow {
                 || {},
             );
         });
-    }
-
-    /// Exports `sources` to the Edit Bench (D65, D66): each copy goes to
-    /// `subfolder` of a workspace. An image already in a workspace exports
-    /// into it; one image from elsewhere gets a workspace of its own, several
-    /// move together into one new workspace (`Export <date time>`). One that
-    /// fails goes straight back.
-    pub fn start_export_to_bench(
-        &self,
-        sources: Vec<PathBuf>,
-        subfolder: String,
-        options: crate::export::batch::ExportOptions,
-    ) {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        if !self.allow_file_paths(sources.iter().map(PathBuf::as_path)) {
-            return;
-        }
-        // An image still being moved (a crop or move that just ran) is
-        // exported when the move ends, instead of being skipped silently.
-        if self.without_pending(sources.clone()).len() != sources.len() {
-            self.add_receipt(crate::ui::receipt::Receipt::new(
-                "The export starts when the current file move finishes",
-            ));
-            self.after_file_jobs(move |win| win.start_export_to_bench(sources, subfolder, options));
-            return;
-        }
-        let (index, tags) = {
-            let st = self.imp().state.borrow();
-            (st.library_index.clone(), st.tags.clone())
-        };
-        let (Some(index), Some(tags)) = (index, tags) else {
-            self.add_receipt(crate::ui::receipt::Receipt::new(
-                "The library database is unavailable",
-            ));
-            return;
-        };
-        let disabled = self.write_exclusions();
-        let scope = self.workbench_scope();
-        let from = self.browse_scope();
-        let total = sources.len();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let done = Arc::new(AtomicUsize::new(0));
-        let operation = self.imp().state.borrow().ops.add("Exporting images…");
-        let progress = self.receipt_line().map(|line| {
-            let cancel = cancel.clone();
-            let done = done.clone();
-            line.progress(
-                &format!("Exporting {total} to Edit Bench…"),
-                move || cancel.store(true, Ordering::Relaxed),
-                move || {
-                    let finished = done.load(Ordering::Relaxed);
-                    Some(format!(
-                        "Exporting {} of {total} to Edit Bench…",
-                        (finished + 1).min(total)
-                    ))
-                },
-            )
-        });
-        #[derive(Default)]
-        struct Outcome {
-            bench: Option<crate::workbench::Workbench>,
-            written: Vec<PathBuf>,
-            moved: Vec<crate::workbench::Sent>,
-            failed: Vec<(PathBuf, String)>,
-            canceled: bool,
-        }
-        let (tx, rx) = async_channel::bounded::<Outcome>(1);
-        let stage = subfolder.clone();
-        let outside = sources
-            .iter()
-            .filter(|path| self.can_send_to_bench(path))
-            .count();
-        let batch_name = (outside > 1).then(|| {
-            let now = glib::DateTime::now_local()
-                .and_then(|now| now.format("%Y-%m-%d %H-%M"))
-                .map(|text| text.to_string())
-                .unwrap_or_default();
-            format!("Export {now}").trim().to_string()
-        });
-        std::thread::spawn(move || {
-            #[cfg(not(test))]
-            crate::fingerprint::lower_thread_priority();
-            let mut out = Outcome::default();
-            let mut stager = batch_name
-                .map(|name| crate::workbench::BatchStager::new(&index, &tags, &scope, name));
-            for (position, source) in sources.iter().enumerate() {
-                if cancel.load(Ordering::Relaxed) {
-                    out.canceled = true;
-                    break;
-                }
-                let staged = disabled
-                    .check([source.as_path()])
-                    .and_then(|()| match &mut stager {
-                        Some(stager) => stager.stage(source, &stage),
-                        None => {
-                            crate::workbench::stage_for_edit(&index, &tags, &scope, source, &stage)
-                        }
-                    });
-                let staged = match staged {
-                    Ok(staged) => staged,
-                    Err(error) => {
-                        out.failed.push((source.clone(), error));
-                        done.store(position + 1, Ordering::Relaxed);
-                        continue;
-                    }
-                };
-                let options = crate::export::batch::ExportOptions {
-                    destination: staged.stage_dir.clone(),
-                    ..options.clone()
-                };
-                let report = crate::export::batch::export_images_checked(
-                    std::slice::from_ref(&staged.staged_source),
-                    &options,
-                    &|| cancel.load(Ordering::Relaxed),
-                    &|_, _| {},
-                    &|source| {
-                        disabled.check(source.into_iter().chain([options.destination.as_path()]))
-                    },
-                );
-                if let Some(written) = report.written.into_iter().next() {
-                    let _ = index.record_edit_lineage(
-                        &written,
-                        &staged.staged_source,
-                        None,
-                        staged.workbench.id,
-                        "Export",
-                    );
-                    out.bench.get_or_insert(staged.workbench);
-                    out.written.push(written);
-                    out.moved.extend(staged.moved);
-                } else {
-                    let mut error = report.failed.into_iter().next().map(|(_, error)| error);
-                    if let Some(sent) = staged.moved {
-                        let back =
-                            crate::workbench::undo_send_to_work(&index, &tags, &scope, &sent);
-                        if let Err(stuck) = back {
-                            let why = error.unwrap_or_else(|| "Stopped".into());
-                            error = Some(format!("{why}. It stays on the Edit Bench: {stuck}"));
-                            out.bench.get_or_insert(staged.workbench);
-                            out.moved.push(sent);
-                        }
-                    }
-                    out.failed
-                        .extend(error.map(|error| (source.clone(), error)));
-                    if report.canceled {
-                        out.canceled = true;
-                        break;
-                    }
-                }
-                done.store(position + 1, Ordering::Relaxed);
-            }
-            // The batch's own workspace is where the view goes; one that
-            // ended up empty goes (D66).
-            if let Some(workspace) = stager.as_ref().and_then(|stager| stager.workspace()) {
-                if out.written.is_empty() {
-                    crate::workbench::prune_workspace(&scope, workspace);
-                } else {
-                    out.bench = Some(workspace.clone());
-                }
-            }
-            let _ = tx.send_blocking(out);
-        });
-        let weak = self.downgrade();
-        glib::MainContext::default().spawn_local(async move {
-            let outcome = rx.recv().await;
-            drop(progress);
-            let Some(win) = weak.upgrade() else { return };
-            let Ok(outcome) = outcome else {
-                operation.fail("Export worker stopped");
-                win.refresh_workbench_after_job();
-                win.add_receipt(crate::ui::receipt::Receipt::new(
-                    "Export stopped unexpectedly; what it finished is on the Edit Bench",
-                ));
-                return;
-            };
-            operation.complete();
-            let written = outcome.written.len();
-            let place = outcome
-                .bench
-                .as_ref()
-                .map_or(crate::workbench::EDIT_BENCH.into(), |bench| {
-                    win.bench_label(bench)
-                });
-            let mut message = if outcome.canceled {
-                format!("Export stopped: {written} of {total} images exported to {place}")
-            } else {
-                format!(
-                    "Exported {written} {} to {place} › {subfolder}",
-                    if written == 1 { "image" } else { "images" }
-                )
-            };
-            if !outcome.failed.is_empty() {
-                message.push_str(&format!("; {} couldn't be exported", outcome.failed.len()));
-            }
-            let receipt = crate::ui::receipt::Receipt::new(&message);
-            if !outcome.failed.is_empty() {
-                win.offer_export_details(&receipt, outcome.failed);
-            }
-            let Some(bench) = outcome.bench else {
-                win.add_receipt(receipt);
-                return;
-            };
-            let edit = bench_edit::BenchEdit {
-                from,
-                bench,
-                created: outcome.written,
-                moved: outcome.moved,
-                follow: None,
-                compare: None,
-            };
-            win.finish_bench_edit(edit, receipt);
-        });
-    }
-
-    /// Opens a crop of the image the user right-clicked, or export for the
-    /// images the action covers (decision D21). Cropping the viewed image
-    /// while the 16:9 guide is shown starts on the guide (D38).
-    pub fn present_copy_dialog(&self, kind: crate::ui::filmstrip::CopyKind, sources: Vec<PathBuf>) {
-        use crate::ui::filmstrip::CopyKind;
-        match kind {
-            CopyKind::Crop | CopyKind::CropPhone => {
-                use crate::ui::crop_mode::CropPreset;
-                let Some(source) = sources.into_iter().next() else {
-                    return;
-                };
-                let phone = kind == CopyKind::CropPhone;
-                // A picture in its own folder is edited where it is; one on
-                // the Edit Bench still gets a new copy beside it.
-                if self.is_in_workspace(&source) {
-                    self.crop_copy(source, phone);
-                } else {
-                    let preset = if phone {
-                        CropPreset::Phone
-                    } else {
-                        CropPreset::Wide
-                    };
-                    self.edit_picture(source, Some(preset));
-                }
-            }
-            CopyKind::Export => crate::ui::export_dialog::present(self, sources),
-        }
-    }
-
-    pub(crate) fn crop_copy(&self, source: PathBuf, phone: bool) {
-        use crate::ui::crop_mode::CropStart;
-        let start = if phone {
-            CropStart::Phone
-        } else {
-            let frame = self
-                .imp_viewer()
-                .filter(|viewer| viewer.current_path().as_ref() == Some(&source))
-                .and_then(|viewer| viewer.guide_frame());
-            CropStart::Copy { frame }
-        };
-        crate::ui::crop_mode::start(self, source, start);
     }
 
     /// Opens Edit mode on `path`, which the strip moves to first. A 16:9
@@ -1782,8 +1455,6 @@ impl SharprWindow {
             Mode::Table
         } else if self.edit_session().is_some() {
             Mode::Edit
-        } else if self.crop_session().is_some() {
-            Mode::Crop
         } else if is_comparing(self.upcast_ref()) {
             let reviewing = self
                 .imp()
@@ -1963,7 +1634,7 @@ impl SharprWindow {
         *self.imp().receipt_line.borrow_mut() = Some(receipt_line.clone());
         if let Some(error) = self.imp().state.borrow().tags_error.clone() {
             let receipt = crate::ui::receipt::Receipt::new(&format!(
-                "Tags and buckets are unavailable: {error}"
+                "Tags and benches are unavailable: {error}"
             ));
             receipt.set_timeout(0);
             receipt_line.add_receipt(receipt);
@@ -2557,6 +2228,9 @@ impl SharprWindow {
                 if state_c.borrow().bucket_migration_pending {
                     return;
                 }
+                if let Some(win) = window_weak.upgrade() {
+                    win.load_saved_searches();
+                }
                 let next = generation.get().wrapping_add(1);
                 generation.set(next);
                 let (index, library, roots, disabled) = {
@@ -2629,11 +2303,7 @@ impl SharprWindow {
                 if !window.browse_live() {
                     return;
                 }
-                if let Some(bench) = window.workbench_at_folder(&path) {
-                    window.open_workbench(bench, false, |_| {});
-                } else {
-                    open_folder_c(path);
-                }
+                open_folder_c(path);
             });
         }
 
@@ -2718,30 +2388,21 @@ impl SharprWindow {
             refresh_sidebar_collections.clone(),
         );
 
-        self.setup_workbench_sidebar(&sidebar);
+        self.setup_saved_searches(&sidebar);
+        self.setup_comfy_actions();
 
         self.setup_transfers();
 
-        // Double-click on filmstrip item → open in default viewer; a
-        // workspace's cover on the Edit Bench opens it on its Table (D66).
+        // Double-click on filmstrip item → open in default viewer.
         {
             let state_c = state.clone();
-            let weak = self.downgrade();
             filmstrip.connect_item_activated(move |position| {
                 let path = state_c
                     .borrow()
                     .library
                     .entry_at(position)
                     .map(|e: ImageEntry| e.path());
-                let Some(win) = weak.upgrade() else { return };
-                let overview = win.edit_bench_overview_open();
-                let cover = path
-                    .as_ref()
-                    .filter(|_| overview)
-                    .and_then(|path| win.imp().workbenches.covers.borrow().get(path).cloned());
-                if let Some(workspace) = cover {
-                    win.open_workspace_on_table(workspace);
-                } else if let Some(path) = path {
+                if let Some(path) = path {
                     let uri = gio::File::for_path(&path).uri();
                     let _ = gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE);
                 }
@@ -2906,12 +2567,6 @@ impl SharprWindow {
                 if let Some(window) = window_weak.upgrade() {
                     window.exit_compare_mode(survivors);
                 }
-            });
-            let window_weak = self.downgrade();
-            compare_page.set_use_edit_check(move |path| {
-                window_weak
-                    .upgrade()
-                    .is_some_and(|window| window.can_use_edit(path))
             });
             let window_weak = self.downgrade();
             compare_page.set_winner_action_cb(move |path, action| {
@@ -3291,27 +2946,25 @@ impl SharprWindow {
             });
         }
 
-        // Crop, WebP and Resize Copy from the right-click menu.
         {
             let window_weak = self.downgrade();
-            filmstrip.connect_copy_requested(move |kind, sources| {
+            filmstrip.connect_export_requested(move |sources| {
                 if let Some(window) = window_weak.upgrade() {
-                    window.present_copy_dialog(kind, sources);
+                    crate::ui::export_dialog::present(&window, sources);
                 }
             });
         }
 
-        // Browse and Table use the same bucket picker and writer.
+        // Browse and Table use the same bench picker and writer.
         {
             let weak = self.downgrade();
             filmstrip.connect_add_to_collection_requested(move |paths| {
                 if let Some(window) = weak.upgrade() {
-                    window.pick_buckets_for_paths(paths, None);
+                    window.pick_benches_for_paths(paths, None);
                 }
             });
         }
 
-        // Removing bucket membership uses the same transactional worker.
         {
             let weak = self.downgrade();
             filmstrip.connect_remove_from_collection_requested(move |paths| {
@@ -3329,7 +2982,7 @@ impl SharprWindow {
                         }
                     };
                     if let Some(id) = bucket {
-                        win.change_collection_tags(id, paths, true);
+                        win.remove_from_bench(id, paths);
                     }
                 }
             });
@@ -3668,7 +3321,7 @@ impl SharprWindow {
                 Self::browse_select_all as fn(&Self, &FilmstripPane) -> bool,
             ),
             ("<Control>b", |_, strip| {
-                strip.request_add_selection_to_bucket()
+                strip.request_add_selection_to_bench()
             }),
             ("<Control><Alt>c", |win, strip| {
                 win.copy_files(strip.selected_paths_for_action(), false)
@@ -3729,13 +3382,13 @@ impl SharprWindow {
                 viewed_with_guide
                     .or_else(|| strip.selected_single_path())
                     .is_some_and(|path| {
-                        win.present_copy_dialog(crate::ui::filmstrip::CopyKind::Crop, vec![path]);
+                        win.edit_picture(path, Some(crate::ui::crop_mode::CropPreset::Wide));
                         true
                     })
             }),
             ("<Control><Alt>g", |win, strip| {
                 strip.selected_single_path().is_some_and(|path| {
-                    win.present_copy_dialog(crate::ui::filmstrip::CopyKind::CropPhone, vec![path]);
+                    win.edit_picture(path, Some(crate::ui::crop_mode::CropPreset::Phone));
                     true
                 })
             }),
@@ -3764,12 +3417,23 @@ impl SharprWindow {
                 if paths.is_empty() {
                     return false;
                 }
+                win.delete_pressed(paths);
+                true
+            }),
+            ("<Shift>Delete", |win, strip| {
+                let paths = strip.selected_paths_for_action();
+                if paths.is_empty() {
+                    return false;
+                }
                 win.trash_paths(paths);
                 true
             }),
             // The receipt on screen, and only that one (D58).
             ("<Control>z", |win, _| {
                 win.activate_receipt_key(crate::ui::receipt::ReceiptKey::Undo)
+            }),
+            ("<Control><Shift>o", |win, _| {
+                win.activate_receipt_key(crate::ui::receipt::ReceiptKey::Open)
             }),
         ] {
             let strip = filmstrip.clone();
@@ -3945,7 +3609,6 @@ impl SharprWindow {
         }
         self.imp().browse_snapshot.borrow_mut().take();
         *self.imp().browse_options.borrow_mut() = Default::default();
-        self.set_search_cues(Default::default());
         self.show_search_status(None);
         self.rebuild_search_chips();
         let next_gen = self.imp().inline_search_generation.get().wrapping_add(1);
@@ -4247,16 +3910,17 @@ impl SharprWindow {
         let Some(button) = self.imp().table_entry.borrow().clone() else {
             return;
         };
-        let live = self.browse_live() && self.crop_session().is_none();
+        let live = self.browse_live();
         let searching = live && self.browse_has_search();
-        let bench = (live && !searching)
-            .then(|| self.selected_workbench())
-            .flatten();
         let Ok(state) = self.imp().state.try_borrow() else {
             self.queue_browse_entries();
             return;
         };
         let count = state.library.image_count();
+        let bench = match &state.scope {
+            ViewScope::Collection(id) if live && !searching => Some(state.bench_name(*id)),
+            _ => None,
+        };
         let selected = if state.selection.explicit && state.selection.selected_count() >= 2 {
             crate::ui::state::resolve_targets(&state, None).len()
         } else {
@@ -4268,10 +3932,7 @@ impl SharprWindow {
         } else if selected >= 2 {
             format!("Sort the {selected} selected images on a table · session only · Alt+T")
         } else if let Some(bench) = bench {
-            format!(
-                "Open {}'s table · layout saved · Alt+T",
-                self.bench_label(&bench)
-            )
+            format!("Open {bench} on the table · layout saved · Alt+T")
         } else {
             format!(
                 "Sort these {count} {} on a table · session only · Alt+T",
@@ -4601,6 +4262,7 @@ impl SharprWindow {
 
         search_row.append(&preview_search_entry);
         search_row.append(&all_library);
+        search_row.append(&self.build_save_search_button());
         search_row.append(&hide_btn);
         search_overlay.append(&search_row);
 

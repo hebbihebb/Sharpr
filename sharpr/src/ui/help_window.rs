@@ -29,7 +29,7 @@ pub fn show_help(parent: &SharprWindow) {
         (
             "Library Maintenance",
             vec![
-                ("Turn Tags into Buckets…", "win.tags-to-buckets"),
+                ("Turn Tags into Benches…", "win.tags-to-buckets"),
                 ("Remove Old Automatic Tags…", "win.remove-automatic-tags"),
             ],
         ),
@@ -163,7 +163,7 @@ pub fn show_about(parent: &SharprWindow) {
         ("GTK4", "https://gtk.org"),
         ("Rust", "https://rust-lang.org"),
         ("image-rs & glycin", "Image decoding"),
-        ("SQLite + rusqlite", "Library and bucket storage"),
+        ("SQLite + rusqlite", "Library and bench storage"),
     ] {
         let row = sheets::Row::new(title, Some(sub));
         stack_section.add(&row.root);

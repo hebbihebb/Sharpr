@@ -173,13 +173,7 @@ impl Tools {
             }
             let favourite = ["krita", "gimp"].iter().any(|name| id.contains(name));
             if favourite && row.observe_children().n_items() < 2 {
-                let button = wide(
-                    &app.display_name()
-                        .split(' ')
-                        .next()
-                        .unwrap_or("Open")
-                        .to_string(),
-                );
+                let button = wide(app.display_name().split(' ').next().unwrap_or("Open"));
                 button.set_tooltip_text(Some(&format!("Open a copy in {}", app.display_name())));
                 button.set_action_name(Some("edit.open-in"));
                 button.set_action_target_value(Some(&app.id().unwrap_or_default().to_variant()));

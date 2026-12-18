@@ -1,10 +1,7 @@
-//! "Export…" (`ROADMAP.md` Phase 6, decisions D13, D47, D65): where the
-//! selection goes and how. Always opens this sheet before moving or writing any
-//! file, defaulting to the Edit Bench (`originals/` → editable stage subfolder)
-//! with a 1-click toggle to export directly to a folder leaving originals in
-//! place.
+//! "Export…" (decisions D13, D47): which folder the copies go to, and in
+//! which format. The originals stay where they are.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -26,7 +23,7 @@ fn folder_label(dir: &std::path::Path) -> String {
     }
 }
 
-/// The folder a Folder only export (or crop) starts in: the last one used,
+/// The folder an export (or Edit's Save Copy) starts in: the last one used,
 /// when it is a full path inside an enabled library folder; otherwise
 /// Wallpapers. A folder outside the library (a project folder chosen once)
 /// is never offered again by itself: reported December 15, an export went
@@ -50,41 +47,10 @@ pub fn present(window: &SharprWindow, sources: Vec<PathBuf>) {
     if sources.is_empty() {
         return;
     }
-    let (saved, bench_available) = {
-        let st = window.app_state();
-        let st = st.borrow();
-        let avail = st.library_index.is_some()
-            && st.tags.is_some()
-            && window.workbench_scope().validate().is_ok();
-        (st.settings.webp_export.clone(), avail)
-    };
+    let saved = window.app_state().borrow().settings.webp_export.clone();
     let folder = Rc::new(RefCell::new(remembered_folder(window, saved.dir.clone())));
 
     let count = sources.len();
-    // Where the copies go on the Edit Bench (D66).
-    let outside = sources
-        .iter()
-        .filter(|path| window.can_send_to_bench(path))
-        .count();
-    let bench_note = match (outside, count - outside) {
-        (0, _) => "Copies go into each image's own workspace, in this subfolder.".to_string(),
-        (1, 0) => "The image moves into a new workspace on the Edit Bench, its copy beside it. \
-                   Undo takes everything back."
-            .to_string(),
-        (_, 0) => "The images move together into one new workspace on the Edit Bench, with \
-                   their copies. Undo takes everything back."
-            .to_string(),
-        (moving, staying) => format!(
-            "{} go into their own workspace; {} into one new workspace with their copies. \
-             Undo takes everything back.",
-            crate::ui::copies_dialog::images_text(staying),
-            if moving == 1 {
-                "the other moves".to_string()
-            } else {
-                format!("the other {moving} move")
-            }
-        ),
-    };
     let title = if count == 1 {
         "Export Image".to_string()
     } else {
@@ -92,7 +58,9 @@ pub fn present(window: &SharprWindow, sources: Vec<PathBuf>) {
     };
     let (root, body, _) = sheets::scrollable_sheet(window, &title, 460, 480);
 
-    let note = gtk4::Label::new(None);
+    let note = gtk4::Label::new(Some(
+        "Copies go to this folder. The originals stay where they are.",
+    ));
     note.add_css_class("dim-label");
     note.add_css_class("caption");
     note.set_xalign(0.0);
@@ -100,54 +68,6 @@ pub fn present(window: &SharprWindow, sources: Vec<PathBuf>) {
     body.append(&note);
 
     let group = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
-
-    // Destination mode toggle: always defaults to Edit Bench when available,
-    // with a 1-click switch to bypass the bench and write directly to a folder.
-    let dest_switch = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-    dest_switch.add_css_class("linked");
-    let bench_btn = gtk4::ToggleButton::with_label("Edit Bench");
-    bench_btn.set_widget_name("export-dest-bench");
-    bench_btn.set_sensitive(bench_available);
-    if !bench_available {
-        bench_btn.set_tooltip_text(Some(
-            "The Edit Bench needs its Work folder inside an enabled library folder",
-        ));
-    }
-    let folder_btn = gtk4::ToggleButton::with_label("Folder only");
-    folder_btn.set_widget_name("export-dest-folder");
-    folder_btn.set_group(Some(&bench_btn));
-    bench_btn.set_active(bench_available);
-    folder_btn.set_active(!bench_available);
-    dest_switch.append(&bench_btn);
-    dest_switch.append(&folder_btn);
-    group.append(&super::output_format::row("Destination", &dest_switch));
-
-    // Smaller copies and plain ones stay apart unless the user names a folder.
-    let usual_subfolder = |format: crate::export::OutputFormat, fit: bool| {
-        if format == crate::export::OutputFormat::Webp || fit {
-            "compressed"
-        } else {
-            "exported"
-        }
-    };
-    let subfolder_entry = gtk4::Entry::builder()
-        .text(usual_subfolder(saved.format, saved.fit))
-        .placeholder_text("exported")
-        .activates_default(true)
-        .hexpand(true)
-        .build();
-    subfolder_entry.set_widget_name("export-bench-subfolder");
-    let subfolder_row = super::output_format::row("Subfolder", &subfolder_entry);
-    group.append(&subfolder_row);
-
-    let subfolder_error = gtk4::Label::builder()
-        .xalign(0.0)
-        .wrap(true)
-        .visible(false)
-        .build();
-    subfolder_error.add_css_class("caption");
-    subfolder_error.add_css_class("error");
-    group.append(&subfolder_error);
 
     let folder_text = gtk4::Label::new(Some(&folder_label(&folder.borrow())));
     folder_text.set_ellipsize(pango::EllipsizeMode::Middle);
@@ -220,95 +140,34 @@ pub fn present(window: &SharprWindow, sources: Vec<PathBuf>) {
     let (footer, _, export) = sheets::footer(
         window,
         "Cancel",
-        Some(("Export to Edit Bench", sheets::Tone::Suggested)),
+        Some((
+            &format!("Export to {}", folder_label(&folder.borrow())),
+            sheets::Tone::Suggested,
+        )),
     );
     let export = export.unwrap();
     export.set_widget_name("export-confirm");
     root.append(&footer);
 
-    // The subfolder follows the format until the user types their own.
-    let subfolder_typed = Rc::new(Cell::new(false));
-    let follow_format = {
-        let entry = subfolder_entry.clone();
-        let (format, fit) = (format.clone(), fit.clone());
-        let typed = subfolder_typed.clone();
+    let show_folder: Rc<dyn Fn()> = {
+        let (folder, text, export) = (folder.clone(), folder_text.clone(), export.clone());
         Rc::new(move || {
-            if !typed.get() {
-                let usual =
-                    usual_subfolder(super::output_format::selected(&format), fit.is_active());
-                entry.set_text(usual);
-                typed.set(false);
-            }
+            let name = folder_label(&folder.borrow());
+            text.set_text(&name);
+            export.set_label(&format!("Export to {name}"));
         })
     };
     {
-        let follow = follow_format.clone();
-        format.connect_selected_notify(move |_| follow());
-    }
-    fit.connect_toggled(move |_| follow_format());
-    let sync_destination_ui: Rc<dyn Fn()> = {
-        let bench_btn = bench_btn.clone();
-        let subfolder_row = subfolder_row.clone();
-        let subfolder_entry = subfolder_entry.clone();
-        let subfolder_error = subfolder_error.clone();
-        let folder_row = folder_row.clone();
         let folder = folder.clone();
-        let note = note.clone();
-        let export = export.clone();
-        Rc::new(move || {
-            let to_bench = bench_btn.is_active();
-            subfolder_row.set_visible(to_bench);
-            folder_row.set_visible(!to_bench);
-            if to_bench {
-                let raw = subfolder_entry.text();
-                let validation = crate::workbench::stage_name(raw.as_str());
-                let valid = validation.is_ok();
-                subfolder_error.set_visible(!valid);
-                if let Err(err) = validation {
-                    subfolder_error.set_text(&err);
-                }
-                note.set_text(&bench_note);
-                export.set_label("Export to Edit Bench");
-                export.set_sensitive(valid);
-            } else {
-                subfolder_error.set_visible(false);
-                let name = folder_label(&folder.borrow());
-                note.set_text(
-                    "Copies go straight to this folder. The originals stay where they are.",
-                );
-                export.set_label(&format!("Export to {name}"));
-                export.set_sensitive(true);
-            }
-        })
-    };
-    sync_destination_ui();
-
-    {
-        let sync = sync_destination_ui.clone();
-        bench_btn.connect_toggled(move |_| sync());
-    }
-    {
-        let sync = sync_destination_ui.clone();
-        let typed = subfolder_typed.clone();
-        subfolder_entry.connect_changed(move |_| {
-            typed.set(true);
-            sync();
-        });
-    }
-    {
-        let folder = folder.clone();
-        let text = folder_text.clone();
-        let sync = sync_destination_ui.clone();
+        let show = show_folder.clone();
         wallpapers.connect_clicked(move |_| {
             *folder.borrow_mut() = wallpapers_dir();
-            text.set_text(&folder_label(&folder.borrow()));
-            sync();
+            show();
         });
     }
     {
         let folder = folder.clone();
-        let text = folder_text.clone();
-        let sync = sync_destination_ui.clone();
+        let show = show_folder.clone();
         let window = window.downgrade();
         choose.connect_clicked(move |_| {
             let Some(window) = window.upgrade() else {
@@ -317,34 +176,25 @@ pub fn present(window: &SharprWindow, sources: Vec<PathBuf>) {
             let chooser = gtk4::FileDialog::new();
             chooser.set_initial_folder(Some(&gio::File::for_path(&*folder.borrow())));
             let folder = folder.clone();
-            let text = text.clone();
-            let sync = sync.clone();
+            let show = show.clone();
             chooser.select_folder(Some(&window), None::<&gio::Cancellable>, move |result| {
                 if let Some(path) = result.ok().and_then(|file| file.path()) {
-                    text.set_text(&folder_label(&path));
                     *folder.borrow_mut() = path;
-                    sync();
+                    show();
                 }
             });
         });
     }
 
     let window_weak = window.downgrade();
-    let bench_submit = bench_btn.clone();
-    let subfolder_submit = subfolder_entry.clone();
     export.connect_clicked(move |_| {
         let Some(window) = window_weak.upgrade() else {
             return;
         };
-        let to_bench = bench_submit.is_active();
         let destination = folder.borrow().clone();
         let chosen_format = super::output_format::selected(&format);
         let settings = WebpExportSettings {
-            dir: if to_bench {
-                saved.dir.clone()
-            } else {
-                (destination != wallpapers_dir()).then(|| destination.clone())
-            },
+            dir: (destination != wallpapers_dir()).then(|| destination.clone()),
             format: chosen_format,
             lossless: lossless.is_active(),
             quality: quality.value() as u8,
@@ -352,36 +202,6 @@ pub fn present(window: &SharprWindow, sources: Vec<PathBuf>) {
             fit_width: width.value() as u32,
             fit_height: height.value() as u32,
         };
-        if to_bench {
-            let raw = subfolder_submit.text();
-            let Ok(subfolder) = crate::workbench::stage_name(raw.as_str()) else {
-                return;
-            };
-            let subfolder = subfolder.to_string();
-            if !window.allow_file_paths(sources.iter().map(PathBuf::as_path)) {
-                return;
-            }
-            window.close_sheet();
-            window
-                .app_state()
-                .borrow_mut()
-                .settings
-                .set_webp_export(settings.clone());
-            window.start_export_to_bench(
-                sources.clone(),
-                subfolder,
-                ExportOptions {
-                    destination,
-                    format: settings.format,
-                    lossless: settings.lossless,
-                    quality: settings.quality,
-                    fit: settings
-                        .fit
-                        .then_some((settings.fit_width, settings.fit_height)),
-                },
-            );
-            return;
-        }
         if !window.allow_file_paths(
             sources
                 .iter()

@@ -273,6 +273,86 @@ impl Vault {
         Ok(record)
     }
 
+    /// The pictures with versions the user hasn't decided about, newest first.
+    pub fn undecided(&self) -> Vec<PathBuf> {
+        let mut undecided: Vec<(i64, PathBuf)> = self
+            .all()
+            .into_iter()
+            .filter_map(|record| {
+                let newest = record.undecided().map(|v| v.made).max()?;
+                Some((newest, record.path))
+            })
+            .filter(|(_, path)| path.is_file())
+            .collect();
+        undecided.sort_by(|a, b| b.cmp(a));
+        undecided.dedup_by(|a, b| a.1 == b.1);
+        undecided.into_iter().map(|(_, path)| path).collect()
+    }
+
+    /// Nothing about the pictures at `paths` is left to decide. Returns the
+    /// records and the versions that were open, for `reopen`.
+    pub fn decide(&self, paths: &[PathBuf]) -> Result<Vec<(String, Vec<String>)>> {
+        let mut decided = Vec::new();
+        for record in self.all() {
+            if !paths.contains(&record.path) {
+                continue;
+            }
+            let open: Vec<String> = record.undecided().map(|v| v.id.clone()).collect();
+            if !open.is_empty() {
+                self.set_standing(&record.id, &open, Standing::Decided)?;
+                decided.push((record.id, open));
+            }
+        }
+        Ok(decided)
+    }
+
+    /// Undoes `decide`.
+    pub fn reopen(&self, decided: &[(String, Vec<String>)]) -> Result<()> {
+        for (record, versions) in decided {
+            self.amend(record, |_, record| {
+                record.reopen_versions(versions);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Sharpr moved or renamed these pictures itself: their records and the
+    /// links to them follow. Returns whether any did.
+    pub fn moved(&self, moves: &[(PathBuf, PathBuf)]) -> bool {
+        let to = |path: &Path| moves.iter().find(|(from, _)| from == path);
+        let touched: Vec<String> = self
+            .all()
+            .into_iter()
+            // An unfinished save still has to find the picture where it was.
+            .filter(|record| record.pending.is_none())
+            .filter(|record| {
+                let links = record.versions.iter().filter_map(Version::link);
+                links.chain([&record.path]).any(|path| to(path).is_some())
+            })
+            .map(|record| record.id)
+            .collect();
+        for id in &touched {
+            let followed = self.amend(id, |_, record| {
+                if let Some((_, new)) = to(&record.path) {
+                    record.path = new.clone();
+                }
+                for version in &mut record.versions {
+                    if let Source::Linked(path) = &mut version.source {
+                        if let Some((_, new)) = to(path) {
+                            *path = new.clone();
+                        }
+                    }
+                }
+                Ok(())
+            });
+            if let Err(error) = followed {
+                eprintln!("[edit] couldn't follow a moved picture: {error}");
+            }
+        }
+        !touched.is_empty()
+    }
+
     pub fn set_standing(
         &self,
         id: &str,
@@ -485,14 +565,20 @@ mod tests {
         let path = place.picture("lake.png", &original);
         let vault = place.vault();
         let copy = vault.hand_off(&path, "Krita", &original).unwrap();
-        assert_eq!(vault.collect_handoffs(), Returned::default());
+        assert_eq!(
+            vault.collect_handoffs(),
+            crate::edit::vault::handoff::Returned::default()
+        );
 
         std::fs::write(&copy, png(&pixels(61, 30))).unwrap();
         // Also after Sharpr was closed meanwhile.
         let vault = place.vault();
         let came = vault.collect_handoffs();
         assert_eq!(came.updated, [(path.clone(), "Krita".to_string())]);
-        assert_eq!(vault.collect_handoffs(), Returned::default());
+        assert_eq!(
+            vault.collect_handoffs(),
+            crate::edit::vault::handoff::Returned::default()
+        );
         std::fs::write(&copy, png(&pixels(62, 30))).unwrap();
         std::fs::write(copy.with_file_name("again.webp"), b"half").unwrap();
         std::fs::write(copy.with_extension("kra"), b"layers").unwrap();

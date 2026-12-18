@@ -86,10 +86,7 @@ impl SharprWindow {
             )
         };
         let allowed = match &source {
-            UpgradeSource::Folder(folder) => {
-                crate::buckets::visible(folder, &roots, &disabled)
-                    && self.work_path_kind(folder) == WorkPathKind::Ordinary
-            }
+            UpgradeSource::Folder(folder) => crate::buckets::visible(folder, &roots, &disabled),
             UpgradeSource::Paths(paths) => paths
                 .iter()
                 .all(|path| crate::buckets::visible(path, &roots, &disabled)),
@@ -384,7 +381,7 @@ impl SharprWindow {
             return;
         }
         let mut body = format!(
-            "Each upgrade takes its original's place and name (with its own extension), and keeps the original's buckets. The originals go to the trash; Undo puts everything back.\n\n{}",
+            "Each upgrade takes its original's place and name (with its own extension), and keeps the original's benches. The originals go to the trash; Undo puts everything back.\n\n{}",
             lines.join("\n")
         );
         if skipped + both > 0 {
@@ -602,8 +599,8 @@ fn find_upgrades(
     )
 }
 
-/// The library images that look most like `edit`, closest first, for "Add as
-/// Edit of…" (D67); `true` if the first is certainly a version of it.
+/// The library images that look most like `edit`, closest first, for "Link
+/// as Version of…"; `true` if the first is certainly a version of it.
 pub(super) fn closest_originals(
     index: &crate::library_index::LibraryIndex,
     edit: PathBuf,

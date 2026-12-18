@@ -139,13 +139,8 @@ pub struct CardMeta {
     pub resolution: (u32, u32),
     pub upscaled: bool,
     pub subfolder: Option<String>,
-    pub original: Option<OriginalBadge>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OriginalBadge {
-    Original,
-    InWork,
+    /// Others on the board are versions of it.
+    pub original: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -2104,11 +2099,7 @@ fn draw(canvas: &TableCanvas, snapshot: &gtk4::Snapshot) {
                     (at.0 + if below { 4.0 } else { 0.0 }, at.1),
                 );
             }
-            let badge = match meta.original {
-                Some(OriginalBadge::Original) => Some("ORIG"),
-                Some(OriginalBadge::InWork) => Some("ORIG · In Work"),
-                None => None,
-            };
+            let badge = meta.original.then_some("ORIG");
             match (badge, subfolder) {
                 (Some(badge), Some(folder)) => osd(
                     canvas,

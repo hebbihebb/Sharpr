@@ -69,8 +69,8 @@ fn scope_label(state: &crate::ui::state::AppState) -> String {
             .collections
             .iter()
             .find(|c| c.id == *id)
-            .map(|c| format!("in the bucket \u{201c}{}\u{201d}", c.name))
-            .unwrap_or_else(|| "in this bucket".into()),
+            .map(|c| format!("on the bench \u{201c}{}\u{201d}", c.name))
+            .unwrap_or_else(|| "on this bench".into()),
         ViewScope::Search => "among the search results".into(),
         _ => "among the images shown".into(),
     }

@@ -2,6 +2,7 @@
 use super::*;
 use std::collections::HashSet;
 
+mod bench;
 mod bucket_tree;
 mod edit_mode;
 mod shell;
@@ -30,11 +31,11 @@ fn isolated_fixture(case: &str) -> PathBuf {
     fixtures.join(unique)
 }
 
-/// Opens the crop that makes a copy, as the Edit Bench and the Table do, on
-/// the picture in the viewer.
-fn crop_viewed(window: &SharprWindow, phone: bool) {
-    let path = window.imp_viewer().unwrap().current_path().unwrap();
-    window.crop_copy(path, phone);
+/// Where Edit keeps the first version in this test. Without this, a test
+/// window has no such place, so it can never reach the real one.
+fn keep_originals_in(window: &SharprWindow, folder: PathBuf) {
+    let vault = crate::edit::vault::Vault::new(folder);
+    window.app_state().borrow_mut().originals = Some(std::sync::Arc::new(vault));
 }
 
 #[track_caller]
@@ -194,7 +195,7 @@ fn screenshot_widget(window: &impl IsA<gtk4::Window>, widget: &gtk4::Widget, pat
 
 #[test]
 #[ignore = "requires isolated GSettings/data directories and a graphical session"]
-fn scoped_search_restores_folder_and_bucket_and_crop_dialog_renders() {
+fn scoped_search_restores_folder_and_bench() {
     let root = isolated_fixture("search-copy");
     std::fs::create_dir_all(&root).unwrap();
     for (name, (w, h)) in [("mountain.png", (160, 90)), ("sea.png", (160, 120))] {
@@ -378,7 +379,7 @@ fn scoped_search_restores_folder_and_bucket_and_crop_dialog_renders() {
             .create_collection(
                 st.settings.active_library_id.as_deref().unwrap(),
                 None,
-                "Test bucket",
+                "Test bench",
                 &[],
                 None,
                 None,
@@ -429,7 +430,7 @@ fn scoped_search_restores_folder_and_bucket_and_crop_dialog_renders() {
             .create_collection(
                 st.settings.active_library_id.as_deref().unwrap(),
                 None,
-                "Second bucket",
+                "Second bench",
                 &[],
                 None,
                 None,
@@ -482,7 +483,7 @@ fn scoped_search_restores_folder_and_bucket_and_crop_dialog_renders() {
             .create_collection(
                 st.settings.active_library_id.as_deref().unwrap(),
                 None,
-                "Red bucket",
+                "Red bench",
                 &[],
                 Some("#e01b24"),
                 None,
@@ -707,85 +708,6 @@ fn scoped_search_restores_folder_and_bucket_and_crop_dialog_renders() {
             .map(|c| c.clicked_path.clone()),
         Some(sea.clone())
     );
-    // The right-click menu opens copies through this entry point (D21):
-    // Crop Copy crops in the viewer at full size (Phase 6). Its folder is
-    // set first; the default, Wallpapers, is the real Pictures folder.
-    {
-        let state = window.app_state();
-        let mut st = state.borrow_mut();
-        let mut export = st.settings.webp_export.clone();
-        export.dir = Some(root.join("crops"));
-        st.settings.set_webp_export(export);
-    }
-    window.crop_copy(sea.clone(), false);
-    pump_until(|| window.crop_session().is_some());
-    let session = window.crop_session().unwrap();
-    assert!(
-        super::file_actions_blocked(window.upcast_ref()),
-        "Delete, F2, Ctrl+D, and Shift+F10 are off while cropping"
-    );
-    assert_eq!(
-        session.rect(),
-        crate::export::CropRect {
-            x: 0,
-            y: 15,
-            width: 160,
-            height: 90
-        },
-        "starts as the largest centred 16:9"
-    );
-    session.set_rect(crate::export::CropRect {
-        x: 16,
-        y: 9,
-        width: 128,
-        height: 72,
-    });
-    let ready = std::time::Instant::now() + std::time::Duration::from_millis(500);
-    pump_until(|| std::time::Instant::now() > ready);
-    screenshot(&window, &root.parent().unwrap().join("crop-mode.png"));
-    session.save();
-    assert!(window.crop_session().is_none(), "saving leaves crop mode");
-    assert!(!super::file_actions_blocked(window.upcast_ref()));
-    // The finished copy, not the hidden partial file it is written as.
-    let finished = || {
-        std::fs::read_dir(root.join("crops"))
-            .ok()
-            .and_then(|entries| {
-                entries
-                    .filter_map(Result::ok)
-                    .map(|entry| entry.path())
-                    .find(|path| !path.file_name().unwrap().to_string_lossy().starts_with('.'))
-            })
-    };
-    pump_until(|| finished().is_some());
-    let cropped = finished().unwrap();
-    assert_eq!(
-        cropped.extension().unwrap(),
-        "png",
-        "viewer crop keeps the PNG source format"
-    );
-    assert_eq!(image::image_dimensions(&cropped).unwrap(), (128, 72));
-    let output = crate::export::crop_copy(&crate::export::CropConfig {
-        format: crate::export::OutputFormat::Original,
-        source: sea.clone(),
-        destination_dir: root.join("outputs"),
-        rectangle: crate::export::CropRect {
-            x: 0,
-            y: 0,
-            width: 160,
-            height: 120,
-        },
-    })
-    .unwrap()
-    .output;
-    window.show_created_copy(output.clone());
-    pump_until(|| {
-        let st = window.imp().state.borrow();
-        st.library
-            .selected_index
-            .and_then(|i| st.library.entry_at(i))
-            .is_some_and(|e| e.path() == output)
-    });
     // A very large image is shown as a screen-sized copy at its original size;
     // zooming to 1:1 loads full resolution.
     let large = root.parent().unwrap().join("large-6000x4000.bmp");
@@ -1061,7 +983,7 @@ fn visual_search_ranks_by_content() {
     assert!(status.more.is_visible());
     assert!(
         status.add.is_visible(),
-        "ranked results can go into a bucket"
+        "ranked results can go into a bench"
     );
     status.more.emit_clicked();
     pump_until(|| paths().len() == 4);
@@ -1098,7 +1020,7 @@ fn visual_search_ranks_by_content() {
     // A plain click is navigation, not a selection of one.
     filmstrip.set_action_selection_to_path(&third);
     assert!(!status.selected.is_visible());
-    // Without a selection, "Add to Bucket…" asks which results, then the
+    // Without a selection, "Add to Bench…" asks which results, then the
     // bucket picker opens.
     window.create_collection_with_paths("Picked".into(), Vec::new(), Vec::new());
     pump_until(|| {
@@ -1111,7 +1033,7 @@ fn visual_search_ranks_by_content() {
             .any(|c| c.name == "Picked")
     });
     filmstrip.clear_multi_selection();
-    window.add_search_results_to_bucket();
+    window.add_search_results_to_bench();
     // A small popup at the pointer (I7) offers the strong matches or all
     // shown; the bucket picker follows.
     let choice = || {
@@ -1216,7 +1138,7 @@ fn unused_tags_are_offered_as_buckets() {
         row_subtitle(sheet.upcast_ref(), "mountain").as_deref(),
         Some("3 images")
     );
-    let create_btn = sheet_button(sheet.upcast_ref(), "Create Buckets");
+    let create_btn = sheet_button(sheet.upcast_ref(), "Create Benches");
     assert!(!create_btn.is_sensitive(), "nothing chosen yet");
     find_widgets::<gtk4::CheckButton>(first.upcast_ref())[0].set_active(true);
     pump_until(|| create_btn.is_sensitive());
@@ -1274,32 +1196,13 @@ fn sheet_button(sheet: &gtk4::Widget, label: &str) -> gtk4::Button {
         .unwrap_or_else(|| panic!("sheet button {label:?} not found"))
 }
 
-/// D65: the export sheet opens on the Edit Bench every time; this picks
-/// "Folder only" and returns the confirm button.
-fn export_to_folder_only(sheet: &gtk4::Widget) -> gtk4::Button {
-    let named = |name: &str| {
-        find_widgets::<gtk4::ToggleButton>(sheet)
-            .into_iter()
-            .find(|b| b.widget_name() == name)
-            .unwrap_or_else(|| panic!("export toggle {name:?} not found"))
-    };
-    let confirm = || {
-        find_widgets::<gtk4::Button>(sheet)
-            .into_iter()
-            .find(|b| b.widget_name() == "export-confirm")
-            .expect("export confirm button")
-    };
-    let bench = named("export-dest-bench");
-    if bench.is_sensitive() {
-        assert!(bench.is_active(), "export defaults to the Edit Bench");
-        assert_eq!(confirm().label().as_deref(), Some("Export to Edit Bench"));
-    }
-    named("export-dest-folder").set_active(true);
-    assert!(!bench.is_active());
-    let button = confirm();
-    assert!(button
-        .label()
-        .is_some_and(|l| l.starts_with("Export to ") && l != "Export to Edit Bench"));
+/// The export sheet's confirm button, which names the folder it writes to.
+fn export_confirm(sheet: &gtk4::Widget) -> gtk4::Button {
+    let button = find_widgets::<gtk4::Button>(sheet)
+        .into_iter()
+        .find(|b| b.widget_name() == "export-confirm")
+        .expect("export confirm button");
+    assert!(button.label().is_some_and(|l| l.starts_with("Export to ")));
     button
 }
 
@@ -1506,7 +1409,7 @@ fn export_formats_run_in_the_background() {
     crate::ui::export_dialog::present(&window, sources.clone());
     pump_until(|| window.has_modal_sheet());
     let dialog = active_sheet(&window).unwrap();
-    let confirm = export_to_folder_only(dialog.upcast_ref());
+    let confirm = export_confirm(dialog.upcast_ref());
     let picker = find_widgets::<gtk4::DropDown>(dialog.upcast_ref())
         .into_iter()
         .find(|w| w.widget_name() == "output-format")
@@ -1816,12 +1719,6 @@ fn compare_narrows_five_images_to_one() {
     pump_until(|| !window.has_modal_sheet());
     filmstrip.imp().list_view.grab_focus();
     super::gtk_tests::settle(250);
-    window.imp().crop_preparing.set(true);
-    assert!(
-        !window_shortcut(&window, "<Control><Shift>c"),
-        "crop preparation blocks Compare"
-    );
-    window.imp().crop_preparing.set(false);
     assert!(
         window_shortcut(&window, "<Control><Shift>c"),
         "two or more selected images open Compare"
@@ -2541,11 +2438,6 @@ fn guide_moves_resizes_and_crops_to_its_frame() {
     pump_until(|| viewer.imp().picture.paintable().is_some());
     settle(300);
 
-    // Hidden, the guide neither grabs presses nor crops.
-    crop_viewed(&window, false);
-    pump_until(|| window.crop_session().is_some());
-    window.crop_session().unwrap().close();
-    pump_until(|| window.crop_session().is_none());
     assert!(window_shortcut(&window, "<Control>g"));
     settle(100);
     let ((x, y, w, h), view) = viewer.guide_geometry().unwrap();
@@ -2580,20 +2472,25 @@ fn guide_moves_resizes_and_crops_to_its_frame() {
     pump_until(|| viewer.imp().picture.paintable().is_some());
     settle(300);
 
-    // Crop Copy starts on the guide's share of the image.
+    // Cropping to 16:9 in Edit starts on the guide's share of the image.
     let frame = viewer.guide_frame().unwrap();
-    crop_viewed(&window, false);
-    pump_until(|| window.crop_session().is_some());
-    let crop = window.crop_session().unwrap();
-    assert_eq!(
-        crop.rect(),
-        CropRect::framed((640, 360), frame, Some((16, 9)))
+    keep_originals_in(&window, root.with_extension("originals"));
+    window.select_path(&paths[0]);
+    window.edit_picture(
+        paths[0].clone(),
+        Some(crate::ui::crop_mode::CropPreset::Wide),
     );
-    assert!(crop.rect().width < 640 && crop.rect().x > 0);
+    pump_until(|| window.edit_session().is_some_and(|edit| edit.ready()));
+    let edit = window.edit_session().unwrap();
+    let framed = CropRect::framed((640, 360), frame, Some((16, 9)));
+    let crop = edit.shape().rect.unwrap();
+    assert_eq!((crop.x, crop.y), (framed.x, framed.y));
+    assert!(crop.width < 640 && crop.x > 0);
     settle(200);
     screenshot(&window, &root.join("crop-from-guide.png"));
-    crop.close();
-    pump_until(|| window.crop_session().is_none());
+    window.handle_mode_key(gdk4::Key::Escape, gdk4::ModifierType::empty());
+    edit.click("edit-unsaved-discard");
+    pump_until(|| window.edit_session().is_none());
 
     // Showing it again fits it to the image.
     assert!(window_shortcut(&window, "<Control>g"));
@@ -2603,184 +2500,6 @@ fn guide_moves_resizes_and_crops_to_its_frame() {
     assert_eq!(viewer.guide_geometry().unwrap().0, (x, y, w, h));
 
     for (path, bytes) in paths.iter().zip(&originals) {
-        assert_eq!(&std::fs::read(path).unwrap(), bytes);
-    }
-    window.close();
-}
-
-/// Crop Copy opens on the viewer's zoom and position, the selection stays on
-/// the same pixels as it zooms, the viewer is left as it was, and zooming past
-/// the preview loads the full image.
-#[test]
-#[ignore = "requires isolated GSettings/data directories and a graphical session"]
-fn crop_zooms_with_the_selection_attached() {
-    let root = isolated_fixture("crop-zoom");
-    std::fs::create_dir_all(&root).unwrap();
-    let small = root.join("a-small.png");
-    image::RgbImage::from_pixel(640, 360, image::Rgb([90, 120, 200]))
-        .save(&small)
-        .unwrap();
-    let big = root.join("b-big.png");
-    image::RgbImage::from_pixel(4000, 2250, image::Rgb([200, 120, 90]))
-        .save(&big)
-        .unwrap();
-    let originals: Vec<Vec<u8>> = [&small, &big]
-        .iter()
-        .map(|p| std::fs::read(p).unwrap())
-        .collect();
-    gtk4::init().unwrap();
-    crate::register_resources();
-    let mut settings = AppSettings::load();
-    settings.libraries.clear();
-    settings
-        .add_library("Test", root.clone(), FolderMode::TopLevel)
-        .unwrap();
-    settings.set_active_library_last_folder(Some(root.clone()));
-    let app = gtk4::Application::builder()
-        .application_id("io.github.hebbihebb.Sharpr.GtkTest")
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
-        .build();
-    app.register(None::<&gio::Cancellable>).unwrap();
-    let window = SharprWindow::new(&app);
-    window.set_default_size(1700, 700);
-    window.present();
-    pump_until(|| window.imp().state.borrow().library.image_count() == 2 && window.is_mapped());
-    let viewer = window.imp().viewer.borrow().clone().unwrap();
-    viewer.load_image(small.clone());
-    pump_until(|| viewer.imp().picture.paintable().is_some());
-    settle(300);
-
-    // With the side panels already away, the viewer is as large as Crop
-    // Copy's canvas, so the view carries over to the pixel. Zoom the viewer
-    // in at a point, with the guide shown.
-    let _panels = window.hide_side_panels();
-    settle(300);
-    assert!(window_shortcut(&window, "<Control>g"));
-    viewer.imp().pointer_pos.set((300.0, 200.0));
-    for _ in 0..10 {
-        viewer.apply_zoom(1.1);
-        settle(40);
-    }
-    // Let the picture reach the size the zoom asked for.
-    pump_until(|| {
-        let picture = &viewer.imp().picture;
-        picture.width() == picture.size_request().0
-    });
-    settle(300);
-    let zoom = viewer.imp().zoom.get();
-    assert!(zoom > 2.0, "the viewer is zoomed: {zoom}");
-    let overlay = viewer.imp().overlay.clone();
-    let shown = viewer.imp().picture.compute_bounds(&overlay).unwrap();
-    let (guide, _) = viewer.guide_geometry().unwrap();
-
-    // Crop opens on the same view: the image is where it was, and the
-    // selection is inside the guide.
-    crop_viewed(&window, false);
-    pump_until(|| window.crop_session().is_some());
-    let crop = window.crop_session().unwrap();
-    settle(300);
-    let canvas = crop.canvas().compute_bounds(&overlay).unwrap();
-    assert!(
-        canvas.x().abs() < 1.0 && canvas.y().abs() < 1.0,
-        "{canvas:?}"
-    );
-    let (ox, oy, scale) = crop.image_on_canvas();
-    let near = |a: f64, b: f64| (a - b).abs() < 2.0;
-    assert!(near(ox, f64::from(shown.x())), "{ox} vs {}", shown.x());
-    assert!(near(oy, f64::from(shown.y())), "{oy} vs {}", shown.y());
-    assert!(near(scale * 640.0, f64::from(shown.width())));
-    let (x, y, w, h) = crop.selection_on_canvas();
-    assert!(x >= guide.0 - 1.0 && y >= guide.1 - 1.0);
-    assert!(x + w <= guide.0 + guide.2 + 1.0 && y + h <= guide.1 + guide.3 + 1.0);
-    assert!(near(x + w / 2.0, guide.0 + guide.2 / 2.0));
-    assert!(near(y + h / 2.0, guide.1 + guide.3 / 2.0));
-
-    // Scrolling zooms at the pointer: the image pixel under it stays, and
-    // the selection stays on the same pixels.
-    let rect = crop.rect();
-    let at = (400.0, 250.0);
-    let under = ((at.0 - ox) / scale, (at.1 - oy) / scale);
-    crop.zoom_at(1.1f64.powi(4), at);
-    let (nx, ny, nscale) = crop.image_on_canvas();
-    assert!(nscale > scale);
-    assert!(near(under.0 * nscale + nx, at.0) && near(under.1 * nscale + ny, at.1));
-    assert_eq!(crop.rect(), rect, "zooming leaves the selection alone");
-    let (sx, sy, sw, _) = crop.selection_on_canvas();
-    assert!(near(sx, nx + f64::from(rect.x) * nscale));
-    assert!(near(sy, ny + f64::from(rect.y) * nscale));
-    assert!(near(sw, f64::from(rect.width) * nscale));
-    // Zooming out reaches the whole image, centred, and no further.
-    crop.zoom_at(1e-6, at);
-    assert_eq!(crop.view(), crate::ui::crop_view::CropView::fit((640, 360)));
-
-    // Leaving puts the viewer back as it was.
-    crop.close();
-    pump_until(|| window.crop_session().is_none());
-    settle(100);
-    assert_eq!(viewer.imp().zoom.get(), zoom);
-    assert_eq!(
-        viewer.imp().picture.compute_bounds(&overlay).unwrap(),
-        shown
-    );
-
-    // With the panels showing (and taking room: the window is wide), opening
-    // Crop Copy hides them and widens the canvas; the image keeps its scale.
-    let showing = super::SidePanels {
-        outer_shown: true,
-        inner_shown: true,
-        outer_collapsed: false,
-        inner_collapsed: false,
-        width: window.width(),
-    };
-    window.restore_side_panels(showing);
-    settle(500);
-    let narrow = viewer.imp().scrolled_window.width();
-    assert!(narrow < 1700, "the panels take room: {narrow}");
-    let (scale_before, (fx, fy)) = viewer.view_state().unwrap();
-    crop_viewed(&window, false);
-    pump_until(|| window.crop_session().is_some());
-    let crop = window.crop_session().unwrap();
-    settle(300);
-    let (_, _, scale) = crop.image_on_canvas();
-    assert!((scale - scale_before).abs() < 0.01 * scale_before);
-    // The centre carries over, as far as the wider canvas allows.
-    let canvas_size = (
-        f64::from(crop.canvas().width()),
-        f64::from(crop.canvas().height()),
-    );
-    assert!(canvas_size.0 > f64::from(narrow));
-    assert_eq!(
-        crop.view(),
-        crate::ui::crop_view::CropView::from_scale(scale_before, (fx, fy), (640, 360), canvas_size)
-    );
-    let (x, y, w, h) = crop.selection_on_canvas();
-    let canvas = crop.canvas();
-    assert!(x >= 0.0 && y >= 0.0);
-    assert!(x + w <= f64::from(canvas.width()) && y + h <= f64::from(canvas.height()));
-    crop.close();
-    pump_until(|| window.crop_session().is_none());
-
-    // An image the viewer isn't showing opens on a 2560 pixel preview, and
-    // zooming past it loads the full image.
-    crate::ui::crop_mode::start(
-        &window,
-        big.clone(),
-        crate::ui::crop_mode::CropStart::Copy { frame: None },
-    );
-    pump_until(|| window.crop_session().is_some());
-    let crop = window.crop_session().unwrap();
-    assert_eq!(crop.picture_width(), 2560);
-    assert_eq!(
-        crop.view(),
-        crate::ui::crop_view::CropView::fit((4000, 2250))
-    );
-    crop.zoom_at(6.0, (400.0, 250.0));
-    pump_until(|| crop.picture_width() == 4000);
-    assert_eq!(crop.rect().width % 16, 0, "the selection is untouched");
-    crop.close();
-    pump_until(|| window.crop_session().is_none());
-
-    for (path, bytes) in [&small, &big].into_iter().zip(&originals) {
         assert_eq!(&std::fs::read(path).unwrap(), bytes);
     }
     window.close();
@@ -2932,124 +2651,8 @@ fn mode_headers_keep_choices_and_restore_search() {
             pump_until(|| entry.is_mapped());
             assert_eq!(entry.text(), query);
             assert_eq!(window.imp().browse_options.borrow().chips, chips);
-            crate::ui::crop_mode::start(
-                &window,
-                paths[0].clone(),
-                crate::ui::crop_mode::CropStart::Copy { frame: None },
-            );
-            pump_until(|| window.crop_session().is_some());
-            settle(500);
-            assert!(!entry.is_mapped());
-            let save = find_widgets::<gtk4::Button>(header.upcast_ref())
-                .into_iter()
-                .find(|b| button_text(b) == "Save Copy")
-                .unwrap();
-            let bounds = save.compute_bounds(&window).unwrap();
-            assert!(bounds.y() < 42.0 && bounds.x() + bounds.width() <= window.width() as f32);
-            screenshot(&window, &root.join(format!("{theme}-{width}-crop.png")));
-            save.grab_focus();
-            assert_eq!(
-                window.handle_mode_key(gdk4::Key::Escape, none),
-                glib::Propagation::Stop
-            );
-            pump_until(|| entry.is_mapped());
-            assert_eq!(entry.text(), query);
-            assert_eq!(window.imp().browse_options.borrow().chips, chips);
         }
     }
-    crate::ui::crop_mode::start(
-        &window,
-        paths[0].clone(),
-        crate::ui::crop_mode::CropStart::Copy { frame: None },
-    );
-    pump_until(|| window.crop_session().is_some());
-    assert!(header.has_css_class("sharpr-mode-active"));
-    let cancel = find_widgets::<gtk4::Button>(header.upcast_ref())
-        .into_iter()
-        .find(|b| button_text(b) == "Cancel")
-        .unwrap();
-    // Enter on a focused bar control is that control's (D58): on Cancel
-    // it never saves.
-    cancel.grab_focus();
-    assert_eq!(
-        window.handle_mode_key(gdk4::Key::Return, none),
-        glib::Propagation::Proceed
-    );
-    assert!(window.crop_session().is_some());
-    settle(100);
-    assert!(!std::fs::read_dir(&output)
-        .unwrap()
-        .filter_map(Result::ok)
-        .any(|e| e.path().extension().is_some_and(|e| e == "png")));
-    // The keyboard moves and resizes the selection inside the image,
-    // keeping 16:9: arrows move, Shift+arrows resize, Alt takes ten steps.
-    gtk4::prelude::GtkWindowExt::set_focus(&window, None::<&gtk4::Widget>);
-    let crop = window.crop_session().unwrap();
-    let start = crop.rect();
-    let alt = gdk4::ModifierType::ALT_MASK;
-    let shift = gdk4::ModifierType::SHIFT_MASK;
-    let press = |key, modifiers| {
-        assert_eq!(
-            window.handle_mode_key(key, modifiers),
-            glib::Propagation::Stop
-        );
-        crop.rect()
-    };
-    let shrunk = press(gdk4::Key::Left, shift);
-    assert!(shrunk.width < start.width && shrunk.width * 9 == shrunk.height * 16);
-    let moved = press(gdk4::Key::Right, gdk4::ModifierType::empty());
-    assert!(moved.x > shrunk.x && moved.width == shrunk.width);
-    let far = press(gdk4::Key::Right, alt);
-    assert!(far.x > moved.x && far.x + far.width <= 160, "{far:?}");
-    let down = press(gdk4::Key::Down, alt);
-    assert!(
-        down.y + down.height <= 90 && down.width == far.width,
-        "{down:?}"
-    );
-    let back = press(gdk4::Key::Up, gdk4::ModifierType::empty());
-    assert!(back.y <= down.y);
-    let free = find_widgets::<gtk4::ToggleButton>(header.upcast_ref())
-        .into_iter()
-        .find(|b| b.label().as_deref() == Some("Free"))
-        .unwrap();
-    free.set_active(true);
-    let before = crop.rect();
-    let narrower = press(gdk4::Key::Left, shift);
-    assert_eq!(
-        (narrower.width, narrower.height),
-        (before.width - 1, before.height)
-    );
-    let shorter = press(gdk4::Key::Up, shift);
-    assert_eq!(shorter.height, narrower.height - 1);
-    crop.set_rect(start);
-    // Enter with the canvas focused saves.
-    let save = find_widgets::<gtk4::Button>(header.upcast_ref())
-        .into_iter()
-        .find(|b| button_text(b) == "Save Copy")
-        .unwrap();
-    assert!(save.is_mapped());
-    gtk4::prelude::GtkWindowExt::set_focus(&window, None::<&gtk4::Widget>);
-    assert_eq!(
-        window.handle_mode_key(gdk4::Key::Return, none),
-        glib::Propagation::Stop
-    );
-    pump_until(|| {
-        std::fs::read_dir(&output)
-            .unwrap()
-            .filter_map(Result::ok)
-            .any(|e| e.path().extension().is_some_and(|e| e == "png"))
-    });
-    let copy = std::fs::read_dir(&output)
-        .unwrap()
-        .filter_map(Result::ok)
-        .find(|e| e.path().extension().is_some_and(|e| e == "png"))
-        .unwrap()
-        .path();
-    assert_eq!(
-        image::open(&copy).unwrap().to_rgb8(),
-        image::open(&paths[0]).unwrap().to_rgb8()
-    );
-    assert!(window.crop_session().is_none());
     for (path, bytes) in paths.iter().zip(originals) {
         assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
@@ -3495,13 +3098,14 @@ fn interface_tour_screenshots() {
     });
     filmstrip.clear_multi_selection();
 
-    // 05: crop at full size.
+    // 05: Edit.
     go_to("coast-sunset.png");
-    window.crop_copy(path_at("coast-sunset.png"), false);
-    pump_until(|| window.crop_session().is_some());
-    shot("05-crop");
-    window.crop_session().unwrap().close();
-    pump_until(|| window.crop_session().is_none());
+    keep_originals_in(&window, root.with_extension("originals"));
+    window.edit_picture(path_at("coast-sunset.png"), None);
+    pump_until(|| window.edit_session().is_some_and(|edit| edit.ready()));
+    shot("05-edit");
+    window.handle_mode_key(gdk4::Key::Escape, gdk4::ModifierType::empty());
+    pump_until(|| window.edit_session().is_none());
 
     // 06: search, with chips and the results line.
     let entry = window.imp().inline_search_entry.borrow().clone().unwrap();
@@ -3509,7 +3113,7 @@ fn interface_tour_screenshots() {
     entry.set_text("dawn 16:9 -water ");
     settle(800);
     shot("06-search-chips");
-    window.add_search_results_to_bucket();
+    window.add_search_results_to_bench();
     pump_until(|| picker().is_some());
     shot_widget(picker().unwrap().upcast_ref(), "06-add-results-choice");
     picker().unwrap().popdown();
@@ -3528,7 +3132,7 @@ fn interface_tour_screenshots() {
     // Four: the exact copy shares its fingerprint, so it belongs too.
     pump_until(|| window.imp().bucket_open_pending.get().is_none() && count() == 4);
     shot("07-bucket-view");
-    filmstrip.request_add_paths_to_bucket(vec![path_at("city-dusk.jpg")]);
+    filmstrip.request_add_paths_to_bench(vec![path_at("city-dusk.jpg")]);
     pump_until(|| picker().is_some());
     shot_widget(picker().unwrap().upcast_ref(), "07-bucket-picker");
     picker().unwrap().popdown();
@@ -3541,7 +3145,7 @@ fn interface_tour_screenshots() {
     close_dialog();
     let new_bucket = find_widgets::<gtk4::Button>(sidebar.upcast_ref())
         .into_iter()
-        .find(|b| b.tooltip_text().as_deref() == Some("New Bucket"))
+        .find(|b| b.tooltip_text().as_deref() == Some("New Bench"))
         .unwrap();
     new_bucket.emit_clicked();
     pump_until(|| window.has_modal_sheet());
@@ -3668,7 +3272,7 @@ fn repeat_bucket_and_expanding_info_preserve_originals() {
             == 2
     });
     window.app_state().borrow_mut().disabled_folders = vec![root.clone()];
-    window.add_to_last_bucket(vec![paths[0].clone()]);
+    window.add_to_last_bench(vec![paths[0].clone()]);
     settle(150);
     assert_eq!(
         crate::buckets::view(&index, bucket.id, std::slice::from_ref(&root), &[])
@@ -3918,7 +3522,7 @@ fn one_root_preserves_library_identity_members_fingerprints_and_vectors() {
     }));
     assert!(!rows.iter().any(|row| matches!(
         row_title_text(row).as_deref(),
-        Some("Add Library" | "Export Buckets" | "Import Buckets")
+        Some("Add Library" | "Export Benches" | "Import Benches")
     )));
     pump_until(|| active_sheet(&window).is_some_and(|sheet| sheet.is_mapped()));
     settle(200);
@@ -3995,8 +3599,8 @@ fn phase_nine_help_viewer_menu_and_theme_layouts() {
     );
     let icons = gtk4::IconTheme::for_display(&gdk4::Display::default().unwrap());
     for name in [
-        "bucket",
-        "add-bucket",
+        "workbench",
+        "add-bench",
         "compare",
         "crop",
         "export",
@@ -4048,7 +3652,7 @@ fn phase_nine_help_viewer_menu_and_theme_layouts() {
         .borrow()
         .settings
         .remember_bucket(bucket.id);
-    gtk4::prelude::WidgetExt::activate_action(&viewer, "filmstrip.add-last-bucket", None).unwrap();
+    gtk4::prelude::WidgetExt::activate_action(&viewer, "filmstrip.add-last-bench", None).unwrap();
     pump_until(|| index.all_bucket_members().unwrap().len() == 1);
     assert_eq!(index.all_bucket_members().unwrap()[0].last_path, path);
     window.enter_presentation_mode();
@@ -4190,233 +3794,14 @@ fn small_image_keeps_fitting_when_the_viewer_grows() {
     window.close();
 }
 
-/// D65/D66: Crop Copy, Duplicate and Export from Browse put the result and
-/// the original in the image's own workspace on the Edit Bench, show it
-/// there, and Undo takes all of it back, the emptied workspace included.
-/// Nothing joins the old Edits buckets, and no original changes.
-#[test]
-#[ignore = "requires isolated GSettings/data directories and a graphical session"]
-fn edits_from_browse_go_to_the_edit_bench_and_undo_home() {
-    let root = isolated_fixture("edit-bench");
-    let (photos, work) = (root.join("Photos"), root.join("Work"));
-    std::fs::create_dir_all(&photos).unwrap();
-    let files = ["a.png", "b.png", "c.png"].map(|name| photos.join(name));
-    for (path, shade) in files.iter().zip([60u8, 120, 180]) {
-        image::RgbImage::from_pixel(160, 90, image::Rgb([shade, 60, 40]))
-            .save(path)
-            .unwrap();
-    }
-    let [a, b, c] = &files;
-    let bytes = files.each_ref().map(|path| std::fs::read(path).unwrap());
-    gtk4::init().unwrap();
-    crate::register_resources();
-    let mut settings = AppSettings::load();
-    settings.libraries.clear();
-    settings
-        .add_library("Bench", root.clone(), FolderMode::DrillDown)
-        .unwrap();
-    settings.set_workbench_root(&work).unwrap();
-    settings.set_active_library_last_folder(Some(photos.clone()));
-    let app = gtk4::Application::builder()
-        .application_id("io.github.hebbihebb.Sharpr.GtkTest")
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
-        .build();
-    app.register(None::<&gio::Cancellable>).unwrap();
-    let window = SharprWindow::new(&app);
-    window.set_default_size(1024, 600);
-    window.present();
-    let state = window.app_state();
-    pump_until(|| {
-        let st = state.borrow();
-        window.is_mapped() && st.library.image_count() == 3 && !st.bucket_migration_pending
-    });
-    let line = window.receipt_line().unwrap();
-    let strip = window.imp().filmstrip.borrow().clone().unwrap();
-    let viewer = window.imp_viewer().unwrap();
-    let texts = || line.buttons().iter().map(button_text).collect::<Vec<_>>();
-    let press = |label: &str| {
-        line.buttons()
-            .into_iter()
-            .find(|button| button_text(button) == label)
-            .unwrap_or_else(|| panic!("no {label} on the receipt"))
-            .emit_clicked();
-    };
-    let listed = || -> Vec<PathBuf> {
-        let st = state.borrow();
-        (0..st.library.image_count())
-            .filter_map(|i| st.library.entry_at(i))
-            .map(|entry| entry.path())
-            .collect()
-    };
-    let in_stage = |stage: &str| -> Vec<PathBuf> {
-        let mut paths: Vec<_> = std::fs::read_dir(work.join(stage))
-            .map(|entries| entries.filter_map(Result::ok).map(|e| e.path()).collect())
-            .unwrap_or_default();
-        paths.sort();
-        paths
-    };
-    let cue = |path: &Path| {
-        strip
-            .imp()
-            .bench_cues
-            .borrow()
-            .get(path)
-            .map(|cue| (cue.label.clone(), cue.warning))
-    };
-    // Each edit from Browse opens the image's own workspace (D66).
-    let in_workspace = |name: &str| {
-        window
-            .selected_workbench()
-            .is_some_and(|bench| bench.folder.path == work.join(name))
-    };
-    let shots = root.with_extension("captures");
-    std::fs::create_dir_all(&shots).unwrap();
-
-    // Crop the second image: the view follows its crop to its workspace.
-    window.select_path(b);
-    pump_until(|| viewer.current_path().as_ref() == Some(b));
-    window.crop_copy(b.clone(), false);
-    pump_until(|| window.crop_session().is_some());
-    let session = window.crop_session().unwrap();
-    session.set_rect(crate::export::CropRect {
-        x: 16,
-        y: 9,
-        width: 128,
-        height: 72,
-    });
-    session.save();
-    let staged = work.join("b/originals/b.png");
-    pump_until(|| in_workspace("b") && listed().len() == 2 && texts() == ["Undo"]);
-    let crop = in_stage("b/cropped").remove(0);
-    assert_eq!(listed(), [staged.clone(), crop.clone()]);
-    pump_until(|| viewer.current_path().as_ref() == Some(&crop));
-    assert!(!b.exists());
-    assert_eq!(std::fs::read(&staged).unwrap(), bytes[1]);
-    assert_eq!(cue(&staged), Some(("Original".into(), false)));
-    assert_eq!(cue(&crop), Some(("Crop".into(), false)));
-    window
-        .imp()
-        .presentation_outer_split
-        .borrow()
-        .as_ref()
-        .unwrap()
-        .set_show_sidebar(true);
-    settle(350);
-    screenshot(&window, &shots.join("bench-after-crop-1024.png"));
-
-    // Undo: the crop goes, the original is home, and so is the user.
-    press("Undo");
-    pump_until(|| b.is_file() && !crop.exists() && !staged.exists());
-    // The emptied workspace goes too.
-    pump_until(|| !work.join("b").exists());
-    pump_until(|| state.borrow().scope == ViewScope::Folder(photos.clone()) && listed().len() == 3);
-    pump_until(|| viewer.current_path().as_ref() == Some(b));
-    assert_eq!(std::fs::read(b).unwrap(), bytes[1]);
-
-    // Duplicate, then export the same original again: one group, and the
-    // original moves only once.
-    window.duplicate_file(a.clone());
-    let staged = work.join("a/originals/a.png");
-    pump_until(|| in_workspace("a") && listed().len() == 2);
-    let duplicate = in_stage("a/duplicated").remove(0);
-    assert_eq!(std::fs::read(&duplicate).unwrap(), bytes[0]);
-    let options = crate::export::batch::ExportOptions {
-        format: crate::export::OutputFormat::Png,
-        destination: PathBuf::new(),
-        lossless: true,
-        quality: 90,
-        fit: Some((80, 80)),
-    };
-    window.start_export_to_bench(vec![staged.clone()], "my sizes".into(), options);
-    pump_until(|| listed().len() == 3);
-    let export = in_stage("a/my sizes").remove(0);
-    assert_eq!(
-        listed(),
-        [staged.clone(), duplicate.clone(), export.clone()]
-    );
-    assert_eq!(cue(&export), Some(("Export".into(), false)));
-    assert_eq!(std::fs::read(&staged).unwrap(), bytes[0]);
-
-    // A chip shows one subfolder of the workspace; the rest does not
-    // "arrive" beside it, and the whole workspace's Table layout is left alone.
-    window.set_edit_bench_subfolder(Some("my sizes".into()));
-    assert_eq!(listed(), std::slice::from_ref(&export));
-    window.roots_changed();
-    settle(1500);
-    assert_eq!(listed(), std::slice::from_ref(&export));
-    let bench = window.selected_workbench().unwrap();
-    window.enter_table(None);
-    pump_until(|| window.table_active());
-    assert!(!window.table_has_whole_workbench(bench.id));
-    window.exit_table();
-    pump_until(|| !window.table_active());
-
-    // Another program saves into a new folder of the workspace: it belongs
-    // to the workspace's one original, nothing to sort out, and only All
-    // shows it.
-    let external = work.join("a/gimp/stray.png");
-    std::fs::create_dir_all(external.parent().unwrap()).unwrap();
-    std::fs::copy(c, &external).unwrap();
-    window.roots_changed();
-    pump_until(|| {
-        window
-            .imp()
-            .workbenches
-            .all_paths
-            .borrow()
-            .contains(&external)
-    });
-    assert_eq!(listed(), std::slice::from_ref(&export));
-    window.set_edit_bench_subfolder(None);
-    pump_until(|| listed().contains(&external) && listed().len() == 4);
-    assert!(!cue(&external).is_some_and(|(_, warning)| warning));
-    assert!(!window.can_assign_bench_original(&external));
-    settle(200);
-    screenshot(&window, &shots.join("bench-groups-1024.png"));
-    window.set_default_size(1920, 1080);
-    pump_until(|| window.width() == 1920);
-    settle(350);
-    screenshot(&window, &shots.join("bench-groups-1920.png"));
-    window.set_default_size(1024, 600);
-
-    // The user is typing when an edit ends: they stay, with a way there.
-    window.go_to(&location::Place::Folder(photos.clone()));
-    pump_until(|| state.borrow().scope == ViewScope::Folder(photos.clone()) && listed().len() == 2);
-    line.dismiss_all();
-    window.show_inline_search();
-    let entry = window.imp().inline_search_entry.borrow().clone().unwrap();
-    entry.grab_focus();
-    settle(100);
-    window.duplicate_file(c.clone());
-    pump_until(|| texts() == ["Open", "Undo"]);
-    assert_eq!(state.borrow().scope, ViewScope::Folder(photos.clone()));
-    pump_until(|| listed() == [b.clone()]);
-    window.close_browse_search();
-    press("Open");
-    pump_until(|| in_workspace("c") && listed().len() == 2);
-    press("Undo");
-    pump_until(|| c.is_file() && !work.join("c").exists());
-    assert_eq!(std::fs::read(c).unwrap(), bytes[2]);
-
-    // D35's buckets are no longer filled.
-    let index = state.borrow().library_index.clone().unwrap();
-    assert!(index.list_collections().unwrap().is_empty());
-    window.close();
-}
-
 /// Reported December 15: an export once landed in the Sharpr repository
 /// (the folder chosen earlier for README screenshots, offered again as
-/// "Export to Sharpr"), and a WebP export sometimes needed a second try
-/// (an image still being moved was skipped without a word).
+/// "Export to Sharpr").
 #[test]
 #[ignore = "requires isolated GSettings/data directories and a graphical session"]
-fn export_never_reuses_an_outside_folder_and_waits_for_a_move() {
+fn export_never_offers_an_outside_folder_used_before() {
     let root = isolated_fixture("export-outside-folder");
-    let (photos, work, outside) = (
-        root.join("Lib/Photos"),
-        root.join("Lib/Work"),
-        root.join("Projects/Sharpr"),
-    );
+    let (photos, outside) = (root.join("Lib/Photos"), root.join("Projects/Sharpr"));
     std::fs::create_dir_all(&photos).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
     let a = photos.join("a.png");
@@ -4430,7 +3815,6 @@ fn export_never_reuses_an_outside_folder_and_waits_for_a_move() {
     settings
         .add_library("Lib", root.join("Lib"), FolderMode::DrillDown)
         .unwrap();
-    settings.set_workbench_root(&work).unwrap();
     settings.set_active_library_last_folder(Some(photos.clone()));
     let mut export = settings.webp_export.clone();
     export.dir = Some(outside.clone());
@@ -4457,602 +3841,14 @@ fn export_never_reuses_an_outside_folder_and_waits_for_a_move() {
     crate::ui::export_dialog::present(&window, vec![a.clone()]);
     pump_until(|| window.has_modal_sheet());
     let dialog = active_sheet(&window).unwrap();
-    let confirm = export_to_folder_only(dialog.upcast_ref());
+    let confirm = export_confirm(dialog.upcast_ref());
     let label = confirm.label().unwrap();
     assert!(label.ends_with("Wallpapers"), "{label}");
     assert!(!label.contains("Sharpr"), "{label}");
     window.close_sheet();
     pump_until(|| !window.has_modal_sheet());
 
-    // An image still being moved: the export waits and then runs.
-    window
-        .imp()
-        .file_jobs_pending
-        .borrow_mut()
-        .insert(a.clone());
-    let options = crate::export::batch::ExportOptions {
-        format: crate::export::OutputFormat::Webp,
-        destination: PathBuf::new(),
-        lossless: true,
-        quality: 90,
-        fit: None,
-    };
-    window.start_export_to_bench(vec![a.clone()], "compressed".into(), options);
-    settle(300);
-    assert!(a.is_file(), "nothing moves while the file job runs");
-    assert!(!work.join("a").exists());
-    window.imp().file_jobs_pending.borrow_mut().clear();
-    window.run_file_job_waiters();
-    // One image: its own workspace (D66).
-    pump_until(|| work.join("a/compressed/a.webp").is_file());
-    assert!(work.join("a/originals/a.png").is_file());
     assert!(!outside.read_dir().unwrap().any(|_| true));
-    window.close();
-}
-
-/// D67: an image edited elsewhere is added to its original, compared, and
-/// sent home under the original's name; copies pasted into a workspace leave
-/// their source alone; several covers open on the Table together.
-#[test]
-#[ignore = "requires isolated GSettings/data directories and a graphical session"]
-fn an_external_edit_is_compared_and_takes_its_originals_place() {
-    let root = isolated_fixture("external-edit");
-    let (photos, downloads, work) = (
-        root.join("Photos"),
-        root.join("Downloads"),
-        root.join("Work"),
-    );
-    let outside = root.with_extension("outside");
-    for dir in [&photos, &downloads, &outside] {
-        std::fs::create_dir_all(dir).unwrap();
-    }
-    let save = |path: &Path, shade: u8| {
-        image::RgbImage::from_pixel(160, 90, image::Rgb([shade, 60, 40]))
-            .save(path)
-            .unwrap();
-        std::fs::read(path).unwrap()
-    };
-    let (wall, tower) = (photos.join("wall.jpg"), photos.join("tower.png"));
-    let wall_bytes = save(&wall, 40);
-    save(&tower, 90);
-    let edit = outside.join("Horned Rider.png");
-    let edit_bytes = save(&edit, 160);
-    let download = downloads.join("Other Edit.png");
-    let download_bytes = save(&download, 200);
-
-    gtk4::init().unwrap();
-    crate::register_resources();
-    let mut settings = AppSettings::load();
-    settings.libraries.clear();
-    settings
-        .add_library("External", root.clone(), FolderMode::DrillDown)
-        .unwrap();
-    settings.set_workbench_root(&work).unwrap();
-    settings.set_active_library_last_folder(Some(photos.clone()));
-    let app = gtk4::Application::builder()
-        .application_id("io.github.hebbihebb.Sharpr.GtkTest")
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
-        .build();
-    app.register(None::<&gio::Cancellable>).unwrap();
-    let window = SharprWindow::new(&app);
-    window.set_default_size(1024, 600);
-    window.present();
-    let state = window.app_state();
-    pump_until(|| {
-        let st = state.borrow();
-        window.is_mapped() && st.library.image_count() == 2 && !st.bucket_migration_pending
-    });
-    let strip = window.imp().filmstrip.borrow().clone().unwrap();
-    let shots = root.with_extension("captures");
-    std::fs::create_dir_all(&shots).unwrap();
-    let comparing = || state.borrow().scope == ViewScope::Compare;
-    let mapped_button = |label: &str| {
-        find_widgets::<gtk4::Button>(window.upcast_ref())
-            .into_iter()
-            .find(|button| button_text(button) == label && button.is_mapped())
-    };
-
-    // The picker says so when nothing looks alike, and nothing is chosen.
-    window.add_as_edit_of(wall.clone());
-    let picker = || work_sheet(&window, "add-as-edit-of");
-    pump_until(|| {
-        picker().is_some_and(|card| {
-            find_widgets::<gtk4::Label>(card.upcast_ref())
-                .iter()
-                .any(|label| label.text().starts_with("No similar image"))
-        })
-    });
-    assert!(!mapped_button("Add & Compare").unwrap().is_sensitive());
-    settle(150);
-    screenshot(&window, &shots.join("add-as-edit-of.png"));
-    window.close_sheet();
-
-    // With Visual Search's vectors, the closest library image comes first.
-    let index = state.borrow().library_index.clone().unwrap();
-    let mut rows = Vec::new();
-    let model_dir = crate::visual_search::files::model_dir();
-    if crate::visual_search::files::locate().is_err() {
-        std::fs::create_dir_all(model_dir.join("runtime")).unwrap();
-        for file in [
-            crate::visual_search::files::MODEL_FILE,
-            crate::visual_search::files::PROJECTOR_FILE,
-        ] {
-            std::fs::write(model_dir.join(file), b"GGUF placeholder").unwrap();
-        }
-        // A server that never starts, so indexing records nothing.
-        let server = model_dir.join("runtime").join("llama-server");
-        std::fs::write(&server, "#!/bin/sh\nexit 1\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let store =
-        crate::visual_search::store::Store::open(&crate::visual_search::store::default_path())
-            .unwrap();
-    let key = store
-        .model_key(&crate::visual_search::files::locate().unwrap())
-        .unwrap();
-    for (path, degrees) in [(&download, 0f32), (&wall, 12.0), (&tower, 24.0)] {
-        let (size, mtime) = crate::fingerprint::file_stamp(&std::fs::metadata(path).unwrap());
-        let hash = crate::fingerprint::hash_file(path).unwrap();
-        let mut vector = vec![0.0; crate::visual_search::DIMENSIONS];
-        vector[0] = degrees.to_radians().cos();
-        vector[1] = degrees.to_radians().sin();
-        store.put_vector(&key, &hash, &vector).unwrap();
-        rows.push((path.clone(), size, mtime, hash));
-    }
-    index.store_fingerprints(&rows).unwrap();
-    window.add_as_edit_of(download.clone());
-    pump_until(|| {
-        picker().is_some_and(|card| {
-            find_widgets::<gtk4::Label>(card.upcast_ref())
-                .iter()
-                .any(|label| label.text() == "wall.jpg" && label.is_mapped())
-        })
-    });
-    settle(400);
-    screenshot(&window, &shots.join("add-as-edit-of-found.png"));
-    window.close_sheet();
-
-    // Added: the original is staged, the edit beside it, both in Compare.
-    window.add_edits(
-        vec![edit.clone()],
-        crate::workbench::EditTarget::Original(wall.clone()),
-    );
-    let (staged, placed) = (
-        work.join("wall/originals/wall.jpg"),
-        work.join("wall/edited/Horned Rider.png"),
-    );
-    pump_until(comparing);
-    let page = window.imp().compare_page.borrow().clone().unwrap();
-    assert_eq!(page.survivors(), [staged.clone(), placed.clone()]);
-    assert_eq!(std::fs::read(&staged).unwrap(), wall_bytes);
-    assert_eq!(std::fs::read(&edit).unwrap(), edit_bytes);
-    assert!(mapped_button("Use This Edit…").is_none());
-    // Its notice waits for Compare to close, clear of the buttons there.
-    let notice = || window.receipt_line().unwrap().shown();
-    assert!(notice().is_none());
-    // The original alone offers nothing to use; the edit does.
-    page.handle_key(gdk4::Key::Left, gdk4::ModifierType::empty());
-    settle(50);
-    assert!(mapped_button("Use This Edit…").is_none());
-    page.handle_key(gdk4::Key::z, gdk4::ModifierType::CONTROL_MASK);
-    page.handle_key(gdk4::Key::Right, gdk4::ModifierType::empty());
-    assert_eq!(page.survivors(), std::slice::from_ref(&placed));
-    pump_until(|| mapped_button("Use This Edit…").is_some());
-    settle(600);
-    screenshot(&window, &shots.join("use-this-edit.png"));
-    mapped_button("Use This Edit…").unwrap().emit_clicked();
-    let send_home = crate::ui::window::workbench_sidebar::SEND_HOME;
-    pump_until(|| work_sheet(&window, send_home).is_some_and(|card| card.is_mapped()));
-    // Cancelled, the edit can still be taken back.
-    assert!(notice().is_none());
-    window.close_sheet();
-    pump_until(|| notice().is_some_and(|shown| shown.title().starts_with("Added")));
-    window.receipt_line().unwrap().dismiss_all();
-    window.request_use_edit(placed.clone());
-    pump_until(|| work_sheet(&window, send_home).is_some_and(|card| card.is_mapped()));
-    let sheet = work_sheet(&window, send_home).unwrap();
-    let filename = find_widgets::<gtk4::Entry>(sheet.upcast_ref()).remove(0);
-    assert_eq!(
-        filename.text(),
-        "wall.png",
-        "the original's name, its own format"
-    );
-    settle(150);
-    screenshot(&window, &shots.join("use-this-edit-sheet.png"));
-    window
-        .sheet_host()
-        .unwrap()
-        .handle_key(gdk4::Key::Return, gdk4::ModifierType::empty());
-    let home = photos.join("wall.png");
-    pump_until(|| home.is_file() && !placed.exists());
-    assert_eq!(std::fs::read(&home).unwrap(), edit_bytes);
-    assert_eq!(std::fs::read(&staged).unwrap(), wall_bytes);
-
-    // A copy pasted into a workspace stays a copy, linked to its original.
-    pump_until(|| !window.imp().workbenches.open_pending.get());
-    settle(800);
-    let bench = window.selected_workbench().unwrap();
-    assert_eq!(bench.folder.path, work.join("wall"));
-    assert!(window.copy_files(vec![download.clone()], false));
-    pump_until(|| {
-        window
-            .clipboard()
-            .formats()
-            .contains_type(gdk4::FileList::static_type())
-    });
-    assert!(window.paste_files());
-    pump_until(comparing);
-    let pasted = work.join("wall/edited/Other Edit.png");
-    assert_eq!(page.survivors(), [staged.clone(), pasted.clone()]);
-    assert_eq!(std::fs::read(&download).unwrap(), download_bytes);
-    page.close();
-    pump_until(|| !comparing());
-    pump_until(|| notice().is_some_and(|shown| shown.has_action()));
-
-    // On that workspace's Table: files copy, and another edit opens there.
-    window.enter_table(None);
-    pump_until(|| window.table_active());
-    let table = window.table().unwrap();
-    pump_until(|| table.page.canvas.with_board(|board| board.len()) == Some(2));
-    window
-        .clipboard()
-        .set_content(None::<&gdk4::ContentProvider>)
-        .unwrap();
-    table
-        .page
-        .canvas
-        .select_paths(std::slice::from_ref(&staged), Some(&staged));
-    assert!(window.can_return_bench_original(&staged));
-    gtk4::prelude::ActionGroupExt::activate_action(&window, "table-copy-files", None);
-    pump_until(|| {
-        window
-            .clipboard()
-            .formats()
-            .contains_type(gdk4::FileList::static_type())
-    });
-    window.add_edits(
-        vec![edit.clone()],
-        crate::workbench::EditTarget::Original(staged.clone()),
-    );
-    pump_until(comparing);
-    page.handle_key(gdk4::Key::Right, gdk4::ModifierType::empty());
-    assert!(mapped_button("Use This Edit…").is_some());
-    page.close();
-    pump_until(|| window.table_active());
-    pump_until(|| table.page.canvas.with_board(|board| board.len()) == Some(3));
-    window.exit_table();
-
-    // Two covers chosen on the overview share one Table.
-    window.request_send_paths(vec![tower.clone()]);
-    pump_until(|| window.table_active());
-    window.exit_table();
-    window.open_workbench(window.edit_bench_workbench().unwrap(), false, |_| {});
-    pump_until(|| window.edit_bench_overview_open() && state.borrow().library.image_count() == 2);
-    strip.select_all();
-    window.enter_table(None);
-    pump_until(|| window.table_active());
-    pump_until(|| table.page.canvas.with_board(|board| board.len()) == Some(2));
-    let cards: HashSet<PathBuf> = {
-        table.page.canvas.select_paths(
-            &[staged.clone(), work.join("tower/originals/tower.png")],
-            None,
-        );
-        table.page.canvas.selection().into_iter().collect()
-    };
-    assert_eq!(cards.len(), 2, "both covers are on the board");
-    window.exit_table();
-    window.close();
-    let _ = std::fs::remove_dir_all(&outside);
-}
-
-/// D66: Edit on two images makes a workspace for each; the Edit Bench lists
-/// one cover per workspace, and activating a cover opens that workspace on
-/// its own Table. Exporting several images outside a workspace makes one
-/// batch workspace.
-#[test]
-#[ignore = "requires isolated GSettings/data directories and a graphical session"]
-fn the_edit_bench_lists_workspaces_and_a_batch_export_gets_one() {
-    let root = isolated_fixture("edit-workspaces");
-    let (photos, work) = (root.join("Photos"), root.join("Work"));
-    std::fs::create_dir_all(&photos).unwrap();
-    let files = ["a.png", "b.png", "c.png", "d.png"].map(|name| photos.join(name));
-    for (path, shade) in files.iter().zip([40u8, 90, 140, 190]) {
-        image::RgbImage::from_pixel(160, 90, image::Rgb([shade, 60, 40]))
-            .save(path)
-            .unwrap();
-    }
-    let [a, b, c, d] = &files;
-    let bytes = files.each_ref().map(|path| std::fs::read(path).unwrap());
-    gtk4::init().unwrap();
-    crate::register_resources();
-    let mut settings = AppSettings::load();
-    settings.libraries.clear();
-    settings
-        .add_library("Workspaces", root.clone(), FolderMode::DrillDown)
-        .unwrap();
-    settings.set_workbench_root(&work).unwrap();
-    settings.set_active_library_last_folder(Some(photos.clone()));
-    let app = gtk4::Application::builder()
-        .application_id("io.github.hebbihebb.Sharpr.GtkTest")
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
-        .build();
-    app.register(None::<&gio::Cancellable>).unwrap();
-    let window = SharprWindow::new(&app);
-    window.set_default_size(1024, 600);
-    window.present();
-    let state = window.app_state();
-    pump_until(|| {
-        let st = state.borrow();
-        window.is_mapped() && st.library.image_count() == 4 && !st.bucket_migration_pending
-    });
-    let strip = window.imp().filmstrip.borrow().clone().unwrap();
-    let listed = || -> Vec<PathBuf> {
-        let st = state.borrow();
-        (0..st.library.image_count())
-            .filter_map(|i| st.library.entry_at(i))
-            .map(|entry| entry.path())
-            .collect()
-    };
-
-    // Edit on two images: a workspace each, then the Edit Bench's overview.
-    window.request_send_paths(vec![a.clone(), b.clone()]);
-    let (in_a, in_b) = (
-        work.join("a/originals/a.png"),
-        work.join("b/originals/b.png"),
-    );
-    pump_until(|| in_a.is_file() && in_b.is_file() && window.edit_bench_overview_open());
-    // Newest workspace first.
-    pump_until(|| listed() == [in_b.clone(), in_a.clone()]);
-    assert_eq!(std::fs::read(&in_a).unwrap(), bytes[0]);
-    let cue = |path: &Path| {
-        strip
-            .imp()
-            .bench_cues
-            .borrow()
-            .get(path)
-            .map(|cue| cue.label.clone())
-    };
-    assert_eq!(cue(&in_a).as_deref(), Some("a"));
-    assert_eq!(cue(&in_b).as_deref(), Some("b"));
-
-    // A file saved into a workspace changes its cover's count, not the list.
-    let made = work.join("b/upscaled/b-4x.png");
-    std::fs::create_dir_all(made.parent().unwrap()).unwrap();
-    std::fs::copy(&in_b, &made).unwrap();
-    window.roots_changed();
-    pump_until(|| {
-        strip
-            .imp()
-            .bench_cues
-            .borrow()
-            .get(&in_b)
-            .is_some_and(|cue| cue.detail.starts_with("2 images"))
-    });
-    assert_eq!(listed(), [in_b.clone(), in_a.clone()]);
-
-    // The images a cover stands for are not arrivals: once settled, the
-    // overview is not listed again, so marks and the open menu stay.
-    let wait = |ms: u64| {
-        let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
-        pump_until(|| std::time::Instant::now() >= until);
-    };
-    wait(1500);
-    let opened = window.imp().workbenches.open_generation.get();
-    strip.select_all();
-    assert!(strip.open_context_menu_for_current());
-    let menu_open = || {
-        let mut open = false;
-        let mut rows = vec![strip.imp().list_view.clone().upcast::<gtk4::Widget>()];
-        while let Some(widget) = rows.pop() {
-            open |= widget.is::<gtk4::PopoverMenu>() && widget.is_visible();
-            rows.extend(std::iter::successors(widget.first_child(), |w| {
-                w.next_sibling()
-            }));
-        }
-        open
-    };
-    assert!(menu_open());
-    window.schedule_view_look(root_watch::VIEW_AFTER_ROWS, true);
-    wait(2500);
-    assert_eq!(window.imp().workbenches.open_generation.get(), opened);
-    assert!(menu_open(), "the image menu must stay open");
-    assert_eq!(strip.selected_paths_for_action().len(), 2);
-    // Compare from that menu takes both covers, across their workspaces.
-    strip
-        .activate_action("filmstrip.compare", None)
-        .expect("compare is in the image menu");
-    pump_until(|| state.borrow().scope == ViewScope::Compare);
-    window.exit_compare_mode(Vec::new());
-    pump_until(|| window.edit_bench_overview_open() && listed() == [in_b.clone(), in_a.clone()]);
-    strip.clear_multi_selection();
-
-    // An image behind a cover that goes away still updates the count.
-    let spare = work.join("b/upscaled/b-8x.png");
-    std::fs::copy(&in_b, &spare).unwrap();
-    pump_until(|| {
-        let cues = strip.imp().bench_cues.borrow();
-        cues.get(&in_b)
-            .is_some_and(|cue| cue.detail.starts_with("3 images"))
-    });
-    std::fs::remove_file(&spare).unwrap();
-    pump_until(|| {
-        let cues = strip.imp().bench_cues.borrow();
-        cues.get(&in_b)
-            .is_some_and(|cue| cue.detail.starts_with("2 images"))
-    });
-    // A cover that goes away makes room for the workspace's next image, and
-    // takes its place again when it comes back.
-    let aside = root.join("aside.png");
-    std::fs::rename(&in_b, &aside).unwrap();
-    pump_until(|| listed() == [made.clone(), in_a.clone()]);
-    std::fs::rename(&aside, &in_b).unwrap();
-    pump_until(|| listed() == [in_b.clone(), in_a.clone()]);
-
-    // Activating a cover opens its workspace on its own Table.
-    strip
-        .imp()
-        .list_view
-        .emit_by_name::<()>("activate", &[&0u32]);
-    pump_until(|| window.table_active());
-    let table = window.table().unwrap();
-    assert_eq!(table.page.source_text(), "b");
-    pump_until(|| table.page.canvas.with_board(|board| board.len()) == Some(2));
-    window.exit_table();
-    pump_until(|| !window.table_active());
-    assert!(window
-        .selected_workbench()
-        .is_some_and(|bench| bench.folder.path == work.join("b")));
-
-    // Export of two images outside a workspace: one batch workspace.
-    let options = crate::export::batch::ExportOptions {
-        format: crate::export::OutputFormat::Png,
-        destination: PathBuf::new(),
-        lossless: true,
-        quality: 90,
-        fit: Some((80, 80)),
-    };
-    window.start_export_to_bench(vec![c.clone(), d.clone()], "exported".into(), options);
-    let batch = || {
-        std::fs::read_dir(&work)
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .find(|path| {
-                path.file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("Export ")
-            })
-    };
-    pump_until(|| {
-        batch().is_some_and(|dir| {
-            std::fs::read_dir(dir.join("exported")).is_ok_and(|entries| entries.count() == 2)
-        })
-    });
-    let batch = batch().unwrap();
-    assert_eq!(
-        std::fs::read(batch.join("originals/c.png")).unwrap(),
-        bytes[2]
-    );
-    assert_eq!(
-        std::fs::read(batch.join("originals/d.png")).unwrap(),
-        bytes[3]
-    );
-    assert!(!c.exists() && !d.exists());
-    window.close();
-}
-
-/// Reported December 15: images placed on the Edit Bench did not show on its
-/// Table. A board put away earlier and a saved layout both held new edits
-/// back in the Arrived tray (or left them off entirely). What Sharpr made
-/// goes beside the image it came from.
-#[test]
-#[ignore = "requires isolated GSettings/data directories and a graphical session"]
-fn edits_made_while_the_bench_table_is_away_join_it() {
-    let root = isolated_fixture("bench-table-joins");
-    let (photos, work) = (root.join("Photos"), root.join("Work"));
-    std::fs::create_dir_all(&photos).unwrap();
-    let files = ["a.png", "b.png"].map(|name| photos.join(name));
-    for (path, shade) in files.iter().zip([60u8, 160]) {
-        image::RgbImage::from_pixel(160, 90, image::Rgb([shade, 60, 40]))
-            .save(path)
-            .unwrap();
-    }
-    let [a, _] = &files;
-    gtk4::init().unwrap();
-    crate::register_resources();
-    let mut settings = AppSettings::load();
-    settings.libraries.clear();
-    settings
-        .add_library("Bench", root.clone(), FolderMode::DrillDown)
-        .unwrap();
-    settings.set_workbench_root(&work).unwrap();
-    settings.set_active_library_last_folder(Some(photos.clone()));
-    let app = gtk4::Application::builder()
-        .application_id("io.github.hebbihebb.Sharpr.GtkTest")
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
-        .build();
-    app.register(None::<&gio::Cancellable>).unwrap();
-    let window = SharprWindow::new(&app);
-    window.set_default_size(1024, 600);
-    window.present();
-    let state = window.app_state();
-    pump_until(|| {
-        let st = state.borrow();
-        window.is_mapped() && st.library.image_count() == 2 && !st.bucket_migration_pending
-    });
-    let listed = || state.borrow().library.image_count();
-    let in_workspace = || {
-        window
-            .selected_workbench()
-            .is_some_and(|bench| bench.folder.path == work.join("a"))
-    };
-    let live = |path: &Path| {
-        let table = window.table().unwrap();
-        table
-            .page
-            .canvas
-            .snapshot(|board, _| board.id_for(path).is_some_and(|id| board.is_live(id)))
-            .unwrap_or(false)
-    };
-
-    // The first edit takes the user to the image's workspace; its Table is
-    // saved.
-    window.duplicate_file(a.clone());
-    pump_until(|| in_workspace() && listed() == 2);
-    let staged_a = work.join("a/originals/a.png");
-    let bench = window.selected_workbench().unwrap();
-    window.enter_table(Some(HashSet::new()));
-    pump_until(|| window.table_active() && live(&staged_a));
-    pump_until(|| window.table_has_whole_workbench(bench.id));
-    settle(300);
-    window.exit_table();
-    pump_until(|| !window.table_active());
-
-    // Another edit of it, made from Browse while the board is put away.
-    let first_copies: Vec<PathBuf> = std::fs::read_dir(work.join("a/duplicated"))
-        .unwrap()
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .collect();
-    window.go_to(&location::Place::Folder(photos.clone()));
-    pump_until(|| state.borrow().scope == ViewScope::Folder(photos.clone()));
-    window.duplicate_file(staged_a.clone());
-    pump_until(|| in_workspace() && listed() == 3);
-    let staged_b = staged_a.clone();
-    let copy_b = std::fs::read_dir(work.join("a/duplicated"))
-        .unwrap()
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .find(|path| !first_copies.contains(path))
-        .unwrap();
-    window.enter_table(Some(HashSet::new()));
-    pump_until(|| window.table_active() && live(&staged_b) && live(&copy_b));
-    let table = window.table().unwrap();
-    assert!(!table.page.is_arrived(&copy_b));
-    assert!(!table.page.is_arrived(&staged_b));
-    // The new copy sits beside its original.
-    let (orig_rect, copy_rect) = table
-        .page
-        .canvas
-        .snapshot(|board, _| {
-            (
-                board.card(board.id_for(&staged_b).unwrap()).rect,
-                board.card(board.id_for(&copy_b).unwrap()).rect,
-            )
-        })
-        .unwrap();
-    assert!((copy_rect.y - orig_rect.y).abs() < 1.0 && copy_rect.x > orig_rect.x);
-
-    // A file from another program still waits in Arrived.
-    let stray = work.join("a/gimp/stray.png");
-    std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
-    std::fs::copy(&staged_a, &stray).unwrap();
-    window.roots_changed();
-    pump_until(|| table.page.is_arrived(&stray));
-    assert!(!live(&stray));
-    window.exit_table();
     window.close();
 }
 
@@ -5257,7 +4053,7 @@ fn clipboard_decode_failure_is_reported_without_changing_the_source() {
     settings
         .add_library("Clipboard", root.clone(), FolderMode::DrillDown)
         .unwrap();
-    settings.set_active_library_last_folder(Some(root));
+    settings.set_active_library_last_folder(Some(root.clone()));
     let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
@@ -5351,7 +4147,7 @@ fn check_bucket_upgrade(fail_backup: bool) {
     let library = settings
         .add_library("Upgrade", root.clone(), FolderMode::DrillDown)
         .unwrap();
-    settings.set_active_library_last_folder(Some(root));
+    settings.set_active_library_last_folder(Some(root.clone()));
     let (index, _) = LibraryIndex::open().unwrap();
     let tags = crate::tags::TagDatabase::open().unwrap();
     let bucket = index
@@ -5377,7 +4173,7 @@ fn check_bucket_upgrade(fail_backup: bool) {
     if !fail_backup {
         assert!(
             !backups.exists(),
-            "window construction must not perform the bucket upgrade"
+            "window construction must not perform the bench upgrade"
         );
     }
     window.present();
@@ -5413,7 +4209,7 @@ fn check_bucket_upgrade(fail_backup: bool) {
         pump_until(|| {
             find_widgets::<gtk4::Label>(window.upcast_ref())
                 .iter()
-                .any(|label| label.text().contains("Buckets could not be upgraded"))
+                .any(|label| label.text().contains("Benches could not be upgraded"))
         });
         assert_eq!(std::fs::read(backups).unwrap(), b"block backup creation");
         assert_eq!(index.list_collections().unwrap().len(), 1);
@@ -5495,7 +4291,7 @@ fn late_bucket_write_preserves_newer_search_and_navigation() {
     assert_eq!(
         entry.text().as_str(),
         "a",
-        "a late bucket completion must not erase newer input"
+        "a late bench completion must not erase newer input"
     );
     pump_until(|| window.app_state().borrow().library.image_count() == 0);
     entry.set_text("");
@@ -5543,7 +4339,7 @@ fn fullscreen_shortcuts_share_presentation_and_preserve_mode_controls() {
     settings
         .add_library("Fullscreen", root.clone(), FolderMode::DrillDown)
         .unwrap();
-    settings.set_active_library_last_folder(Some(root));
+    settings.set_active_library_last_folder(Some(root.clone()));
     let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
@@ -5591,10 +4387,11 @@ fn fullscreen_shortcuts_share_presentation_and_preserve_mode_controls() {
     pump_until(|| window.is_fullscreen());
     assert!(window_shortcut(&window, "F11"));
     pump_until(|| !window.is_fullscreen());
-    for crop in [false, true] {
-        if crop {
-            window.crop_copy(paths[0].clone(), false);
-            pump_until(|| window.crop_session().is_some());
+    for edit in [false, true] {
+        if edit {
+            keep_originals_in(&window, root.with_extension("originals"));
+            window.edit_picture(paths[0].clone(), None);
+            pump_until(|| window.edit_session().is_some_and(|edit| edit.ready()));
         } else {
             window.enter_compare_mode(paths.clone());
             pump_until(|| window.imp().compare_page.borrow().is_some());
@@ -5608,9 +4405,9 @@ fn fullscreen_shortcuts_share_presentation_and_preserve_mode_controls() {
         assert!(window_shortcut(&window, "F11"));
         pump_until(|| !window.is_fullscreen());
         assert!(header.is_visible());
-        if crop {
-            window.crop_session().unwrap().close();
-            pump_until(|| window.crop_session().is_none());
+        if edit {
+            window.handle_mode_key(gdk4::Key::Escape, gdk4::ModifierType::empty());
+            pump_until(|| window.edit_session().is_none());
         } else {
             let page = window.imp().compare_page.borrow().clone().unwrap();
             page.close();
@@ -6564,7 +5361,7 @@ fn moving_an_image_out_of_an_open_bucket_keeps_the_bucket() {
     let mut settings = AppSettings::load();
     settings.libraries.clear();
     let library = settings
-        .add_library("Move out of bucket", root.clone(), FolderMode::DrillDown)
+        .add_library("Move out of bench", root.clone(), FolderMode::DrillDown)
         .unwrap();
     settings.set_active_library_last_folder(Some(root.join("A")));
     let app = gtk4::Application::builder()
@@ -6674,11 +5471,8 @@ fn moving_an_image_out_of_an_open_bucket_keeps_the_bucket() {
     pump_until(|| shown() == expected);
     settle(1500);
     assert_eq!(state.borrow().scope, ViewScope::Collection(three));
-    assert!(
-        !folder_selected(),
-        "no folder opened in place of the bucket"
-    );
-    assert_eq!(shown(), expected, "the moved image stays in its bucket");
+    assert!(!folder_selected(), "no folder opened in place of the bench");
+    assert_eq!(shown(), expected, "the moved image stays in its bench");
     assert!(selected().is_some_and(|path| path == c || path == a));
     assert!(moved.exists() && !b.exists());
 
@@ -6693,10 +5487,7 @@ fn moving_an_image_out_of_an_open_bucket_keeps_the_bucket() {
     pump_until(|| shown() == vec![moved_solo.clone()]);
     settle(1500);
     assert_eq!(state.borrow().scope, ViewScope::Collection(one));
-    assert!(
-        !folder_selected(),
-        "no folder opened in place of the bucket"
-    );
+    assert!(!folder_selected(), "no folder opened in place of the bench");
     assert_eq!(shown(), vec![moved_solo.clone()]);
     assert_eq!(selected(), Some(moved_solo));
     assert_eq!(
@@ -6964,8 +5755,8 @@ fn show_similar_lists_close_images_through_search() {
 
 #[test]
 #[ignore = "requires isolated GSettings/data directories and a graphical session"]
-fn crop_and_export_choices_cover_menus_guide_fullscreen_and_keyboard() {
-    use crate::export::{CropRect, OutputFormat};
+fn export_choices_cover_menus_and_keyboard() {
+    use crate::export::OutputFormat;
     let root = isolated_fixture("output-formats");
     std::fs::create_dir_all(&root).unwrap();
     let jpeg = root.join("a.jpg");
@@ -6991,7 +5782,6 @@ fn crop_and_export_choices_cover_menus_guide_fullscreen_and_keyboard() {
     export.dir = Some(root.join("out"));
     export.format = OutputFormat::Png;
     settings.set_webp_export(export);
-    settings.set_crop_output_format(OutputFormat::Png);
     let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
@@ -7003,12 +5793,6 @@ fn crop_and_export_choices_cover_menus_guide_fullscreen_and_keyboard() {
     pump_until(|| window.is_mapped() && window.imp().state.borrow().library.image_count() == 2);
     let viewer = window.imp().viewer.borrow().clone().unwrap();
     let strip = window.imp().filmstrip.borrow().clone().unwrap();
-    let picker = || {
-        find_widgets::<gtk4::DropDown>(window.upcast_ref())
-            .into_iter()
-            .find(|w| w.widget_name() == "output-format")
-            .unwrap()
-    };
     let outputs = || {
         std::fs::read_dir(root.join("out"))
             .map(|entries| {
@@ -7020,75 +5804,9 @@ fn crop_and_export_choices_cover_menus_guide_fullscreen_and_keyboard() {
             })
             .unwrap_or_default()
     };
-    for (i, choice) in [0, 1, 2, 0].into_iter().enumerate() {
-        // Viewer menu, filmstrip menu (a different viewed image), guide key,
-        // and viewer menu with the guide visible in fullscreen.
-        viewer.load_image(if i == 1 { png.clone() } else { jpeg.clone() });
-        pump_until(|| viewer.imp().picture.paintable().is_some());
-        settle(200);
-        if i == 2 {
-            assert!(window_shortcut(&window, "<Control>g"));
-            window.crop_copy(jpeg.clone(), false);
-        } else {
-            if i == 3 {
-                window.fullscreen();
-                pump_until(|| window.is_fullscreen());
-            }
-            window.crop_copy(jpeg.clone(), false);
-        }
-        pump_until(|| window.crop_session().is_some());
-        let format = picker();
-        if i == 0 {
-            assert_eq!(format.selected(), 0, "JPEG crop defaults to PNG");
-        }
-        format.set_selected(choice);
-        let crop = window.crop_session().unwrap();
-        crop.set_rect(CropRect {
-            x: 8,
-            y: 6,
-            width: 160,
-            height: 90,
-        });
-        settle(150);
-        screenshot(
-            &window,
-            &root.parent().unwrap().join(format!("crop-format-{i}.png")),
-        );
-        let before = outputs();
-        if i % 2 == 0 {
-            find_widgets::<gtk4::Button>(window.upcast_ref())
-                .into_iter()
-                .find(|b| button_text(b) == "Save Copy")
-                .unwrap()
-                .emit_clicked();
-        } else {
-            assert_eq!(
-                window.handle_mode_key(gdk4::Key::Return, gdk4::ModifierType::empty()),
-                glib::Propagation::Stop
-            );
-        }
-        pump_until(|| outputs().len() == before.len() + 1);
-        let path = outputs().into_iter().find(|p| !before.contains(p)).unwrap();
-        let extension = match choice {
-            1 => "webp",
-            2 => "jpg",
-            _ => "png",
-        };
-        assert_eq!(path.extension().unwrap(), extension);
-        assert_eq!(image::image_dimensions(&path).unwrap(), (160, 90));
-        if choice != 2 {
-            assert_eq!(
-                image::open(&path).unwrap().to_rgb8(),
-                crate::export::decode_oriented(&jpeg)
-                    .unwrap()
-                    .crop_imm(8, 6, 160, 90)
-                    .to_rgb8()
-            );
-        }
-        assert!(window.crop_session().is_none());
-    }
-    window.unfullscreen();
-    pump_until(|| !window.is_fullscreen());
+    viewer.load_image(jpeg.clone());
+    pump_until(|| viewer.imp().picture.paintable().is_some());
+    settle(200);
     // Ctrl+Shift+E, the viewer menu and the filmstrip menu reach the same form.
     for choice in [0, 1, 2] {
         if choice == 0 {
@@ -7114,7 +5832,7 @@ fn crop_and_export_choices_cover_menus_guide_fullscreen_and_keyboard() {
         }
         format.set_selected(choice);
         let before = outputs().len();
-        let button = export_to_folder_only(dialog.upcast_ref());
+        let button = export_confirm(dialog.upcast_ref());
         if choice == 1 {
             button.grab_focus();
             assert!(button.activate());
@@ -7125,7 +5843,6 @@ fn crop_and_export_choices_cover_menus_guide_fullscreen_and_keyboard() {
     }
     let reopened = AppSettings::load();
     assert_eq!(reopened.webp_export.format, OutputFormat::Original);
-    assert_eq!(reopened.crop_output_format(), OutputFormat::Png);
     for (p, original) in [&jpeg, &png].into_iter().zip(originals) {
         assert_eq!(std::fs::read(p).unwrap(), original);
     }
@@ -7306,7 +6023,7 @@ fn replace_with_upgrade_full_flow() {
     assert_eq!(
         kept_paths,
         vec![placed.clone()],
-        "the bucket follows the upgrade"
+        "the bench follows the upgrade"
     );
 
     // Undo puts back the files and the buckets.
@@ -8025,993 +6742,12 @@ fn table_mode_keyboard_round_trip_and_session_layout() {
 }
 
 #[test]
-#[ignore = "requires isolated GSettings/data directories and a graphical session"]
-fn workbench_send_browse_subfolder_compare_and_undo() {
-    let root = isolated_fixture("workbench-flow");
-    let origin = root.join("Wallpapers");
-    let work = root.join("Work");
-    std::fs::create_dir_all(&origin).unwrap();
-    let original = origin.join("Iceland.png");
-    image::RgbImage::from_pixel(160, 90, image::Rgb([200, 40, 40]))
-        .save(&original)
-        .unwrap();
-    let bytes = std::fs::read(&original).unwrap();
-    let nested = work.join("Handmade/tool/output.png");
-    std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
-    image::RgbImage::from_pixel(160, 90, image::Rgb([40, 80, 200]))
-        .save(&nested)
-        .unwrap();
-    let nested_bytes = std::fs::read(&nested).unwrap();
-    gtk4::init().unwrap();
-    crate::register_resources();
-    gtk4::Settings::default()
-        .unwrap()
-        .set_gtk_interface_color_scheme(gtk4::InterfaceColorScheme::Dark);
-    let mut settings = AppSettings::load();
-    settings.libraries.clear();
-    settings
-        .add_library("Work test", root.clone(), FolderMode::DrillDown)
-        .unwrap();
-    settings.set_active_library_last_folder(Some(origin.clone()));
-    let app = gtk4::Application::builder()
-        .application_id("io.github.hebbihebb.Sharpr.GtkTest")
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
-        .build();
-    app.register(None::<&gio::Cancellable>).unwrap();
-    let window = SharprWindow::new(&app);
-    window.set_default_size(1024, 600);
-    window.present();
-    pump_until(|| window.is_mapped() && window.app_state().borrow().library.image_count() == 1);
-
-    let find_sheet = |name: &str| work_sheet(&window, name).filter(|card| card.is_mapped());
-    // With the default outside this fixture, first use explains the choice.
-    let viewer = window.imp().viewer.borrow().clone().unwrap();
-    viewer.grab_focus();
-    let opener = focus_of(&window);
-    assert!(opener.is_some());
-    assert!(window_shortcut(&window, "<Control><Shift>w"));
-    pump_until(|| find_sheet("work-folder").is_some());
-    // In the window (D58): the modal gate holds, Escape closes it and the
-    // focus goes back to the viewer.
-    assert!(window.has_modal_sheet());
-    assert!(!window.browse_live());
-    let host = window.sheet_host().unwrap();
-    assert_eq!(
-        host.handle_key(gdk4::Key::Escape, gdk4::ModifierType::empty()),
-        glib::Propagation::Stop
-    );
-    assert!(!host.is_open());
-    assert!(!window.has_modal_sheet());
-    assert_eq!(
-        focus_of(&window),
-        opener,
-        "the focus goes back to the opener"
-    );
-    settings.set_workbench_root(&work).unwrap();
-    // Wait for the in-memory Work root to follow the settings change.
-    pump_until(|| window.workbench_scope().root == work);
-    assert!(window_shortcut(&window, "<Control><Shift>w"));
-    // Nothing to choose: there is one Edit Bench.
-    let captures = root.with_extension("captures");
-    std::fs::create_dir(&captures).unwrap();
-    // Edit makes the image a workspace of its own and opens it on its
-    // Table (D66).
-    let placed = work.join("Iceland/originals/Iceland.png");
-    pump_until(|| placed.is_file() && !original.exists());
-    assert_eq!(std::fs::read(&placed).unwrap(), bytes);
-    pump_until(|| window.table_active());
-    window.exit_table();
-    pump_until(|| !window.table_active());
-
-    let sidebar = window.imp().sidebar.borrow().clone().unwrap();
-    let list = &sidebar.imp().workbench_list;
-    pump_until(|| {
-        find_widgets::<gtk4::Label>(list.upcast_ref())
-            .iter()
-            .any(|label| label.text() == "2")
-    });
-    // The Edit Bench lists one cover per workspace: Handmade and Iceland.
-    let row = list.row_at_index(0).unwrap();
-    list.emit_by_name::<()>("row-activated", &[&row]);
-    pump_until(|| {
-        let state = window.app_state();
-        let state = state.borrow();
-        matches!(state.scope, ViewScope::Workbench(_))
-            && state.library.index_of_path(&nested).is_some()
-            && state.library.index_of_path(&placed).is_some()
-    });
-    window
-        .imp()
-        .presentation_outer_split
-        .borrow()
-        .as_ref()
-        .unwrap()
-        .set_show_sidebar(true);
-    settle(350);
-    screenshot(&window, &captures.join("work-sidebar-1024.png"));
-    window.set_default_size(1600, 900);
-    pump_until(|| window.width() == 1600);
-    settle(150);
-    screenshot(&window, &captures.join("work-sidebar-1600.png"));
-
-    let row_menu = |name: &str| {
-        row.grab_focus();
-        assert!(window_shortcut(&window, "<Shift>F10|Menu"));
-        let popover = find_widgets::<gtk4::PopoverMenu>(row.upcast_ref())
-            .into_iter()
-            .find(|menu| menu.is_visible())
-            .unwrap();
-        let action = menu_rows(&popover.menu_model().unwrap())
-            .into_iter()
-            .find(|(label, _)| label == name)
-            .unwrap()
-            .1;
-        popover.popdown();
-        action
-    };
-    assert!(
-        matches!(window.app_state().borrow().scope, ViewScope::Workbench(_)),
-        "revealing or resizing the sidebar must preserve Workbench navigation"
-    );
-    row_menu("Compare Edit Bench (2)");
-    row.activate_action(
-        "win.workbench-compare",
-        Some(&window.selected_workbench().unwrap().id.to_variant()),
-    )
-    .unwrap();
-    pump_until(|| window.app_state().borrow().scope == ViewScope::Compare);
-    window.exit_compare_mode(Vec::new());
-    assert!(matches!(
-        window.app_state().borrow().scope,
-        ViewScope::Workbench(_)
-    ));
-
-    row_menu("Add Subfolder…");
-    row.activate_action(
-        "win.workbench-subfolder",
-        Some(&window.selected_workbench().unwrap().id.to_variant()),
-    )
-    .unwrap();
-    let sheet = find_sheet("work-subfolder").unwrap();
-    let entry = find_widgets::<gtk4::Entry>(sheet.upcast_ref()).remove(0);
-    assert!(focus_of(&window).is_some_and(|f| f.is_ancestor(&entry)));
-    entry.set_text("upscaled");
-    // Enter in the name presses Create, the sheet's default.
-    find_widgets::<gtk4::Text>(entry.upcast_ref())
-        .remove(0)
-        .emit_by_name::<()>("activate", &[]);
-    pump_until(|| work.join("upscaled").is_dir());
-    assert!(!host.is_open());
-    let undo = || {
-        find_widgets::<gtk4::Button>(window.upcast_ref())
-            .into_iter()
-            .find(|button| button_text(button) == "Undo" && button.is_mapped())
-    };
-    pump_until(|| undo().is_some());
-    undo().unwrap().emit_clicked();
-    pump_until(|| original.exists() && !placed.exists());
-    assert_eq!(std::fs::read(&original).unwrap(), bytes);
-    assert_eq!(std::fs::read(&nested).unwrap(), nested_bytes);
-    assert!(work.join("upscaled").is_dir());
-
-    // Duplicating an image already in a workspace leaves it where it is.
-    window.duplicate_file(nested.clone());
-    let duplicate = work.join("Handmade/duplicated/output.png");
-    pump_until(|| {
-        window
-            .app_state()
-            .borrow()
-            .library
-            .index_of_path(&duplicate)
-            .is_some()
-    });
-    assert_eq!(std::fs::read(&nested).unwrap(), nested_bytes);
-    assert_eq!(std::fs::read(&duplicate).unwrap(), nested_bytes);
-    window.close();
-}
-
-#[test]
-#[ignore = "requires isolated GSettings/data directories and an off-screen GTK session"]
-fn send_home_readout_link_reopen_and_undo() {
-    let root = isolated_fixture("send-home-flow");
-    let origin = root.join("Wallpapers");
-    let work = root.join("Work");
-    std::fs::create_dir_all(&origin).unwrap();
-    let orig = origin.join("Vestrahorn.png");
-    image::RgbImage::from_pixel(160, 90, image::Rgb([180, 60, 40]))
-        .save(&orig)
-        .unwrap();
-    let orig_bytes = std::fs::read(&orig).unwrap();
-    gtk4::init().unwrap();
-    crate::register_resources();
-    gtk4::Settings::default()
-        .unwrap()
-        .set_gtk_interface_color_scheme(gtk4::InterfaceColorScheme::Dark);
-    let mut settings = AppSettings::load();
-    settings.libraries.clear();
-    settings
-        .add_library("SendHome", root.clone(), FolderMode::DrillDown)
-        .unwrap();
-    settings.set_workbench_root(&work).unwrap();
-    settings.set_active_library_last_folder(Some(origin.clone()));
-    let app = gtk4::Application::builder()
-        .application_id("io.github.hebbihebb.Sharpr.SendHomeTest")
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
-        .build();
-    app.register(None::<&gio::Cancellable>).unwrap();
-    let window = SharprWindow::new(&app);
-    window.set_default_size(1024, 600);
-    window.present();
-    pump_until(|| {
-        let state = window.imp().state.borrow();
-        window.is_mapped() && state.library.image_count() == 1 && !state.bucket_migration_pending
-    });
-
-    // Send original to Work and dismiss its receipt so the Send Home receipt is shown next.
-    let scope = window.workbench_scope();
-    window.send_to_work(
-        vec![orig.clone()],
-        scope,
-        crate::workbench::Destination::New("Vestrahorn".into()),
-    );
-    let in_orig = work.join("Vestrahorn/originals/Vestrahorn.png");
-    pump_until(|| in_orig.is_file() && !orig.exists());
-    let undo_btn = || {
-        find_widgets::<gtk4::Button>(window.upcast_ref())
-            .into_iter()
-            .find(|b| button_text(b) == "Undo" && b.is_mapped())
-    };
-    pump_until(|| undo_btn().is_some());
-    window.receipt_line().unwrap().dismiss_all();
-    pump_until(|| undo_btn().is_none());
-
-    // Seed an earlier winner so the same-name sheet also previews retirement.
-    let earlier = work.join("Vestrahorn/earlier.png");
-    std::fs::copy(&in_orig, &earlier).unwrap();
-    let scope = window.workbench_scope();
-    let index = window.app_state().borrow().library_index.clone().unwrap();
-    let plan = crate::workbench::plan_send_home(&index, &scope, &earlier).unwrap();
-    let earlier_home = origin.join("Vestrahorn-earlier.png");
-    window.send_home(crate::workbench::SendHomeRequest {
-        scope,
-        workbench: plan.workbench,
-        winner: earlier,
-        destination_folder: origin.clone(),
-        filename: "Vestrahorn-earlier.png".into(),
-        retire_original: None,
-        original_in_work: plan.original_in_work,
-        original_path: plan.original_path,
-        earlier_winner: None,
-        keep_both: false,
-        use_original_name: false,
-        original_stamp: None,
-    });
-    pump_until(|| earlier_home.is_file() && undo_btn().is_some());
-    window.receipt_line().unwrap().dismiss_all();
-    pump_until(|| undo_btn().is_none());
-
-    // Place an upscaled candidate in the Workbench.
-    let winner = work.join("Vestrahorn/upscaled/cand.png");
-    std::fs::create_dir_all(winner.parent().unwrap()).unwrap();
-    image::RgbImage::from_pixel(320, 180, image::Rgb([40, 180, 90]))
-        .save(&winner)
-        .unwrap();
-    let winner_bytes = std::fs::read(&winner).unwrap();
-    // The original is back in its origin folder as well as the Work copy.
-    std::fs::copy(&in_orig, &orig).unwrap();
-    pump_until(|| matches!(window.work_path_kind(&winner), WorkPathKind::InWorkbench(_)));
-
-    // Trigger Send Home sheet on the winner.
-    window.request_send_home_paths(vec![winner.clone()]);
-    let send_home = crate::ui::window::workbench_sidebar::SEND_HOME;
-    pump_until(|| work_sheet(&window, send_home).is_some_and(|card| card.is_mapped()));
-    let sheet = work_sheet(&window, send_home).unwrap();
-    assert!(window.has_modal_sheet());
-    let same_name = find_widgets::<gtk4::CheckButton>(sheet.upcast_ref())
-        .into_iter()
-        .find(|check| {
-            check
-                .label()
-                .is_some_and(|name| name.starts_with("Use the original"))
-        })
-        .expect("same-name choice with a live original");
-    let keep_both = find_widgets::<gtk4::CheckButton>(sheet.upcast_ref())
-        .into_iter()
-        .find(|check| check.label().as_deref() == Some("Keep both"))
-        .unwrap();
-    let note_says = |prefix| {
-        find_widgets::<gtk4::Label>(sheet.upcast_ref())
-            .iter()
-            .any(|label| label.text().starts_with(prefix))
-    };
-    assert!(note_says("Moves earlier winner"));
-    keep_both.set_active(true);
-    assert!(note_says("Keeps earlier winner"));
-    same_name.set_active(true);
-    let filename = find_widgets::<gtk4::Entry>(sheet.upcast_ref()).remove(0);
-    assert_eq!(filename.text(), "Vestrahorn.png");
-    assert!(find_widgets::<gtk4::Label>(sheet.upcast_ref())
-        .iter()
-        .any(|label| label.tooltip_text().as_deref() == orig.to_str()));
-    // Keep both previews live both ways.
-    keep_both.set_active(false);
-    assert!(note_says("Moves earlier winner"));
-    keep_both.set_active(true);
-    assert!(note_says("Keeps earlier winner"));
-    let shots = root.with_extension("captures");
-    std::fs::create_dir_all(&shots).unwrap();
-    settle(150);
-    screenshot(&window, &shots.join("send-home-sheet-1024.png"));
-    // Enter presses Send Home, the sheet's default, and the sheet closes.
-    let host = window.sheet_host().unwrap();
-    assert_eq!(
-        host.handle_key(gdk4::Key::Return, gdk4::ModifierType::empty()),
-        glib::Propagation::Stop
-    );
-    assert!(!host.is_open());
-
-    let sent_home_path = orig.clone();
-    pump_until(|| sent_home_path.is_file() && !winner.exists() && undo_btn().is_some());
-    assert_eq!(std::fs::read(&sent_home_path).unwrap(), winner_bytes);
-    assert_eq!(std::fs::read(&in_orig).unwrap(), orig_bytes);
-
-    assert_eq!(std::fs::read(&earlier_home).unwrap(), orig_bytes);
-    let archived = work.join("Vestrahorn/originals/Vestrahorn (copy).png");
-    assert_eq!(std::fs::read(&archived).unwrap(), orig_bytes);
-
-    // Load the sent-home wallpaper in the viewer and verify the readout link.
-    let viewer = window.imp().viewer.borrow().clone().unwrap();
-    viewer.load_image(sent_home_path.clone());
-    pump_until(|| viewer.linked_workbench_id().is_some());
-    let linked_id = viewer.linked_workbench_id().unwrap();
-    // The readout's link (D58, D66): `↗ <workspace> · N images`, its key only
-    // while Info is open.
-    let chip = viewer.imp().metadata_chip.clone();
-    let link = chip.work_link_text().unwrap();
-    assert!(link.starts_with("↗ Vestrahorn · "), "{link}");
-    assert!(
-        link.ends_with(" images") || link.ends_with(" 1 image"),
-        "{link}"
-    );
-    assert!(!chip.work_link_key_shown());
-    viewer.show_info();
-    pump_until(|| chip.is_info_open());
-    assert!(chip.work_link_key_shown());
-    viewer.hide_info();
-    assert!(!chip.work_link_key_shown());
-
-    // One-key/action reopen jumps straight into the Workbench.
-    window.open_workbench_by_id(linked_id);
-    pump_until(|| window.imp().state.borrow().scope == ViewScope::Workbench(linked_id));
-
-    // Click Undo on the Send Home receipt and confirm restoration.
-    undo_btn().unwrap().emit_clicked();
-    pump_until(|| winner.is_file() && !archived.exists());
-    assert_eq!(std::fs::read(&orig).unwrap(), orig_bytes);
-    assert_eq!(std::fs::read(&winner).unwrap(), winner_bytes);
-    assert_eq!(std::fs::read(&in_orig).unwrap(), orig_bytes);
-    window.close();
-}
-
-/// Work Order item 48: an open Workbench follows the disk (arrivals in a new
-/// subfolder, edits in place, deletions), whole-library search labels Work
-/// files with rejected ones last, `-work` leaves them out, and an edit moved
-/// home by hand is offered, linked and undone.
-#[test]
-#[ignore = "requires isolated GSettings/data directories and a graphical session"]
-fn work_follows_the_disk_and_search_knows_it() {
-    let root = isolated_fixture("live-work");
-    let walls = root.join("Wallpapers");
-    let work = root.join("Work");
-    // A workspace (D66).
-    let bench = work.join("tower");
-    let picture = |path: &Path, shade: u8, size: (u32, u32)| {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        image::RgbImage::from_pixel(size.0, size.1, image::Rgb([shade, 90, 200 - shade]))
-            .save(path)
-            .unwrap();
-    };
-    let original = walls.join("tower.png");
-    picture(&original, 20, (160, 90));
-    let rejected = bench.join("rejected/a-tower.png");
-    picture(&rejected, 60, (160, 90));
-    let candidate = bench.join("tower-try.png");
-    picture(&candidate, 100, (160, 90));
-    let original_bytes = std::fs::read(&original).unwrap();
-
-    gtk4::init().unwrap();
-    crate::register_resources();
-    gtk4::Settings::default()
-        .unwrap()
-        .set_gtk_interface_color_scheme(gtk4::InterfaceColorScheme::Dark);
-    let mut settings = AppSettings::load();
-    settings.libraries.clear();
-    settings
-        .add_library("LiveWork", root.clone(), FolderMode::DrillDown)
-        .unwrap();
-    settings.set_workbench_root(&work).unwrap();
-    settings.set_active_library_last_folder(Some(walls.clone()));
-    let app = gtk4::Application::builder()
-        .application_id("io.github.hebbihebb.Sharpr.LiveWorkTest")
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
-        .build();
-    app.register(None::<&gio::Cancellable>).unwrap();
-    let window = SharprWindow::new(&app);
-    window.set_default_size(1280, 800);
-    window.present();
-    let state = window.app_state();
-    pump_until(|| {
-        let state = window.imp().state.borrow();
-        window.is_mapped() && state.library.image_count() == 1 && !state.bucket_migration_pending
-    });
-    let index = state.borrow().library_index.clone().unwrap();
-    let fingerprinted = |path: &Path| {
-        index
-            .cached_fingerprints()
-            .unwrap()
-            .contains_key(path.to_str().unwrap())
-    };
-
-    // The open workspace takes an image made in a subfolder made with it.
-    // Work has no originals/ of its own, so tower is a workspace (D66).
-    let scope = window.workbench_scope();
-    let mut listed = crate::workbench::discover(&index, &scope).unwrap();
-    assert_eq!(listed.len(), 1);
-    let workbench = listed.remove(0).workbench;
-    assert_eq!(workbench.folder.path, bench);
-    window.open_workbench_by_id(workbench.id);
-    let shown = || {
-        let state = state.borrow();
-        (0..state.library.image_count())
-            .filter_map(|i| state.library.entry_at(i))
-            .map(|entry| entry.path())
-            .collect::<Vec<_>>()
-    };
-    pump_until(|| shown().len() == 2);
-    settle(800);
-    let arrived = bench.join("seedvr.v2/deep/arrived.png");
-    picture(&arrived, 140, (160, 90));
-    // A download still in progress is not an image yet.
-    std::fs::write(bench.join("half.png.crdownload"), b"half").unwrap();
-    pump_until(|| shown().contains(&arrived));
-    assert_eq!(shown().len(), 3);
-
-    // An edit in place replaces what was read from the old bytes.
-    let dimensions = |path: &Path| {
-        let state = state.borrow();
-        let at = state.library.index_of_path(path)?;
-        state.library.entry_at(at)?.dimensions()
-    };
-    pump_until(|| dimensions(&candidate) == Some((160, 90)));
-    settle(800);
-    // Table Mode covers the Workbench, which is still followed.
-    assert!(window_shortcut(&window, "<Alt>t"));
-    assert!(window.table_active());
-    let during_table = bench.join("while-sorting.png");
-    picture(&during_table, 120, (160, 90));
-    pump_until(|| shown().contains(&during_table));
-    picture(&candidate, 100, (320, 200));
-    pump_until(|| dimensions(&candidate) == Some((320, 200)));
-    assert!(window_shortcut(&window, "<Alt>t"));
-    pump_until(|| !window.table_active());
-    // The filmstrip's thumbnail is made again from the new bytes.
-    let thumbnail_shape = |path: &Path| {
-        let state = state.borrow();
-        let at = state.library.index_of_path(path)?;
-        let texture = state.library.entry_at(at)?.thumbnail()?;
-        Some(texture.width() * 10 / texture.height())
-    };
-    pump_until(|| thumbnail_shape(&candidate) == Some(16));
-    std::fs::remove_file(&during_table).unwrap();
-    pump_until(|| !shown().contains(&during_table));
-
-    // A deleted dot-named folder takes its rows with it.
-    std::fs::remove_dir_all(bench.join("seedvr.v2")).unwrap();
-    pump_until(|| shown().len() == 2);
-
-    // An edit made in Work is fingerprinted there, then moved home by hand.
-    let made = bench.join("tower-final.png");
-    picture(&made, 180, (320, 180));
-    window.request_fingerprints();
-    pump_until(|| fingerprinted(&made) && fingerprinted(&original));
-    let winner = walls.join("tower-final.png");
-    std::fs::rename(&made, &winner).unwrap();
-    let notice = || {
-        find_widgets::<gtk4::Box>(window.upcast_ref())
-            .into_iter()
-            .find(|b| b.widget_name() == "outside-move-notice")
-            .unwrap()
-    };
-    window.open_workbench_by_id(workbench.id);
-    window.request_fingerprints();
-    pump_until(|| fingerprinted(&winner));
-    window.check_outside_moves();
-    pump_until(|| notice().is_visible() && notice().is_mapped());
-
-    // Whole-library search: Work files are labelled and rejected ones last.
-    window.show_inline_search();
-    let whole = window.imp().search_whole_library.borrow().clone().unwrap();
-    whole.set_active(true);
-    let entry = window.imp().inline_search_entry.borrow().clone().unwrap();
-    entry.set_text("tower");
-    pump_until(|| shown().len() == 4);
-    assert_eq!(shown().last(), Some(&rejected), "{:?}", shown());
-    let cues = || {
-        let filmstrip = window.imp().filmstrip.borrow().clone().unwrap();
-        find_widgets::<gtk4::Label>(filmstrip.upcast_ref())
-            .into_iter()
-            .filter(|label| label.widget_name() == "search-cue" && label.is_visible())
-            .map(|label| label.text().to_string())
-            .collect::<Vec<_>>()
-    };
-    pump_until(|| cues().iter().any(|cue| cue == "Workspace tower"));
-    assert!(
-        cues().iter().any(|cue| cue == "Near-duplicate here"),
-        "{:?}",
-        cues()
-    );
-    settle(800);
-    if let Ok(dir) = std::env::var("SHARPR_SCREENSHOT_DIR") {
-        screenshot(&window, &Path::new(&dir).join("work-search.png"));
-    }
-
-    // `-work` becomes a chip and leaves everything in Work out.
-    entry.set_text("tower -work ");
-    pump_until(|| shown().len() == 2);
-    assert!(shown().iter().all(|path| path.starts_with(&walls)));
-    window.close_browse_search();
-    // Back in the workspace, the search's cues go: a file another program
-    // saved there belongs to its one original, nothing to flag (D66).
-    pump_until(|| cues().is_empty());
-
-    // Move the original into the workspace the edit came from and link it;
-    // Undo puts it back.
-    window.open_workbench_by_id(workbench.id);
-    window.check_outside_moves();
-    pump_until(|| notice().is_visible() && notice().is_mapped());
-    let button = |label: &str| {
-        find_widgets::<gtk4::Button>(window.upcast_ref())
-            .into_iter()
-            .find(|b| button_text(b) == label && b.is_mapped())
-    };
-    pump_until(|| button("Move original to Edit Bench & link").is_some());
-    button("Move original to Edit Bench & link")
-        .unwrap()
-        .emit_clicked();
-    let moved = bench.join("originals/tower.png");
-    pump_until(|| moved.is_file() && !original.exists() && button("Undo").is_some());
-    assert_eq!(std::fs::read(&moved).unwrap(), original_bytes);
-    assert!(winner.is_file());
-    assert_eq!(
-        index
-            .workbench_link_for_path(&winner)
-            .unwrap()
-            .unwrap()
-            .workbench
-            .id,
-        workbench.id
-    );
-    pump_until(|| !notice().is_visible() && shown().contains(&moved));
-    button("Undo").unwrap().emit_clicked();
-    pump_until(|| original.is_file() && !moved.exists());
-    assert_eq!(std::fs::read(&original).unwrap(), original_bytes);
-    assert!(winner.is_file());
-    assert!(index.workbench_link_for_path(&winner).unwrap().is_none());
-    window.close();
-}
-
-/// Item 50: a Workbench in Table Mode groups itself on first open from the
-/// stored vectors (original first, `rejected/` folded), Auto-Group takes
-/// only loose cards and undoes as one step, the user's moves, names and
-/// folds survive leaving and reopening, a pile saves as a bucket, and a
-/// pile goes through Compare to Send Home.
-#[test]
-#[ignore = "requires isolated GSettings/data directories and an off-screen GTK session"]
-fn workbench_table_groups_persists_saves_bucket_and_sends_home() {
-    use crate::table::board::Hit;
-    use crate::ui::table::canvas::OriginalBadge;
-    let root = isolated_fixture("workbench-table");
-    let origin = root.join("Wallpapers");
-    let work = root.join("Work");
-    std::fs::create_dir_all(&origin).unwrap();
-    let orig = origin.join("Vestrahorn.png");
-    image::RgbImage::from_pixel(160, 90, image::Rgb([180, 60, 40]))
-        .save(&orig)
-        .unwrap();
-    // Placeholder model files: vectors are keyed by them; the server never
-    // starts, so suggested labels are skipped quietly.
-    let model_dir = crate::visual_search::files::model_dir();
-    if crate::visual_search::files::locate().is_err() {
-        std::fs::create_dir_all(model_dir.join("runtime")).unwrap();
-        for file in [
-            crate::visual_search::files::MODEL_FILE,
-            crate::visual_search::files::PROJECTOR_FILE,
-        ] {
-            std::fs::write(model_dir.join(file), b"GGUF placeholder").unwrap();
-        }
-        let server = model_dir.join("runtime").join("llama-server");
-        std::fs::write(&server, "#!/bin/sh\nexit 1\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    gtk4::init().unwrap();
-    crate::register_resources();
-    gtk4::Settings::default()
-        .unwrap()
-        .set_gtk_interface_color_scheme(gtk4::InterfaceColorScheme::Dark);
-    let mut settings = AppSettings::load();
-    settings.libraries.clear();
-    settings
-        .add_library("WorkTable", root.clone(), FolderMode::DrillDown)
-        .unwrap();
-    settings.set_workbench_root(&work).unwrap();
-    settings.set_active_library_last_folder(Some(origin.clone()));
-    let app = gtk4::Application::builder()
-        .application_id("io.github.hebbihebb.Sharpr.WorkTableTest")
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
-        .build();
-    app.register(None::<&gio::Cancellable>).unwrap();
-    let window = SharprWindow::new(&app);
-    window.set_default_size(1024, 600);
-    window.present();
-    pump_until(|| {
-        let state = window.imp().state.borrow();
-        window.is_mapped() && state.library.image_count() == 1 && !state.bucket_migration_pending
-    });
-    let index = window.app_state().borrow().library_index.clone().unwrap();
-    let tags_before = window
-        .app_state()
-        .borrow()
-        .tags
-        .clone()
-        .unwrap()
-        .stored_rows()
-        .unwrap();
-
-    window.send_to_work(
-        vec![orig.clone()],
-        window.workbench_scope(),
-        crate::workbench::Destination::New("Vestrahorn".into()),
-    );
-    let bench = work.join("Vestrahorn");
-    let in_orig = bench.join("originals/Vestrahorn.png");
-    pump_until(|| in_orig.is_file() && !orig.exists());
-    let undo_btn = || {
-        find_widgets::<gtk4::Button>(window.upcast_ref())
-            .into_iter()
-            .find(|b| button_text(b) == "Undo" && b.is_mapped())
-    };
-    pump_until(|| undo_btn().is_some());
-    window.receipt_line().unwrap().dismiss_all();
-
-    // Candidates of the same picture, two rejects, and two unindexed files.
-    let file = |rel: &str, (w, h): (u32, u32), shade: u8| {
-        let path = bench.join(rel);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        image::RgbImage::from_pixel(w, h, image::Rgb([shade, 90, 160]))
-            .save(&path)
-            .unwrap();
-        path
-    };
-    let small = file("upscaled/cand-2k.png", (320, 180), 10);
-    let large = file("upscaled/cand-4k.png", (640, 360), 20);
-    let alt = file("chatgpt/alt.png", (200, 100), 30);
-    let reject_a = file("rejected/bad-1.png", (300, 170), 40);
-    let reject_b = file("rejected/bad-2.png", (310, 170), 50);
-    let loose_a = file("loose-a.png", (180, 100), 60);
-    let loose_b = file("loose-b.png", (190, 100), 70);
-    let store =
-        crate::visual_search::store::Store::open(&crate::visual_search::store::default_path())
-            .unwrap();
-    let key = store
-        .model_key(&crate::visual_search::files::locate().unwrap())
-        .unwrap();
-    let mut rows = Vec::new();
-    for (path, axis) in [
-        (&in_orig, Some(0)),
-        (&small, Some(0)),
-        (&large, Some(0)),
-        (&alt, Some(0)),
-        (&reject_a, Some(0)),
-        (&reject_b, Some(0)),
-        (&loose_a, None),
-        (&loose_b, None),
-    ] {
-        let metadata = std::fs::metadata(path).unwrap();
-        let (size, mtime) = crate::fingerprint::file_stamp(&metadata);
-        let hash = crate::fingerprint::hash_file(path).unwrap();
-        if let Some(axis) = axis {
-            let mut vector = vec![0.0; crate::visual_search::DIMENSIONS];
-            vector[axis] = 1.0;
-            vector[7] = 0.05 * f32::from(rows.len() as u8);
-            store.put_vector(&key, &hash, &vector).unwrap();
-        }
-        rows.push((path.to_path_buf(), size, mtime, hash));
-    }
-    index.store_fingerprints(&rows).unwrap();
-    // The searcher may have cached the vectors before these were added.
-    if let Some(visual) = window.imp().visual_index.borrow().as_ref() {
-        visual
-            .vectors_version()
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    let listing = crate::workbench::discover(&index, &window.workbench_scope())
-        .unwrap()
-        .remove(0);
-    let id = listing.workbench.id;
-    window.open_workbench(listing.workbench, false, |_| {});
-    pump_until(|| {
-        let state = window.imp().state.borrow();
-        state.scope == ViewScope::Workbench(id)
-            && state.library.image_count() == 8
-            && (0..8).all(|i| {
-                state
-                    .library
-                    .entry_at(i)
-                    .is_some_and(|e| e.dimensions().is_some())
-            })
-    });
-    assert_eq!(index.workbench_board(id).unwrap(), None);
-    let stack = window.imp().content_stack.borrow().clone().unwrap();
-    assert!(window_shortcut(&window, "<Alt>t"));
-    assert_eq!(stack.visible_child_name().as_deref(), Some("table"));
-    let table = window.table().unwrap();
-    let canvas = &table.page.canvas;
-    let key = |key, modifiers| {
-        assert_eq!(
-            window.handle_mode_key(key, modifiers),
-            glib::Propagation::Stop
-        );
-    };
-    let none = gdk4::ModifierType::empty();
-    let ctrl = gdk4::ModifierType::CONTROL_MASK;
-    let shift = gdk4::ModifierType::SHIFT_MASK;
-
-    // First open: one similarity pile led by the original, by resolution,
-    // and `rejected/` folded; saved at once so reopening never regroups.
-    pump_until(|| canvas.snapshot(|b, _| b.piles().len()) == Some(2));
-    let piles = canvas.snapshot(|b, _| b.piles().to_vec()).unwrap();
-    let paths_of = |members: &[u32]| -> Vec<PathBuf> {
-        canvas
-            .snapshot(|b, _| members.iter().map(|&m| b.card(m).path.clone()).collect())
-            .unwrap()
-    };
-    let similar = piles.iter().find(|p| p.auto).unwrap().clone();
-    let rejected = piles.iter().find(|p| p.folded).unwrap().clone();
-    assert_eq!(
-        paths_of(&similar.members),
-        vec![in_orig.clone(), large.clone(), small.clone(), alt.clone()]
-    );
-    assert_eq!(rejected.title, "rejected");
-    let mut rejects = paths_of(&rejected.members);
-    rejects.sort();
-    assert_eq!(rejects, vec![reject_a.clone(), reject_b.clone()]);
-    assert_eq!(
-        canvas.meta_of(&in_orig).unwrap().original,
-        Some(OriginalBadge::Original)
-    );
-    assert_eq!(
-        canvas.meta_of(&large).unwrap().subfolder.as_deref(),
-        Some("upscaled")
-    );
-    pump_until(|| index.workbench_board(id).unwrap().is_some());
-    pump_until(|| canvas.width() > 900);
-    settle(150);
-    let captures = root.with_extension("captures");
-    std::fs::create_dir_all(&captures).unwrap();
-    screenshot(&window, &captures.join("table-first-open-1024.png"));
-
-    // The user piles the two unindexed cards and names it, then explodes
-    // the similarity pile; Auto-Group regroups only the loose cards.
-    let id_of = |path: &Path| canvas.snapshot(|b, _| b.id_for(path).unwrap()).unwrap();
-    let (la, lb) = (id_of(&loose_a), id_of(&loose_b));
-    let user = canvas
-        .with_board(|b| {
-            b.checkpoint_named("Group 2 cards");
-            let pid = b.group(&[la, lb]).unwrap();
-            b.rename_pile(pid, "Keepers".into());
-            pid
-        })
-        .unwrap();
-    let keepers = canvas
-        .snapshot(|b, _| b.pile(user).cloned())
-        .unwrap()
-        .unwrap();
-    canvas.with_board(|b| b.pile_focus = Some(similar.id));
-    key(gdk4::Key::G, shift);
-    assert_eq!(canvas.snapshot(|b, _| b.piles().len()), Some(2));
-    key(gdk4::Key::a, none);
-    pump_until(|| canvas.snapshot(|b, _| b.piles().len()) == Some(3));
-    let regrouped = canvas
-        .snapshot(|b, _| b.piles().iter().find(|p| p.auto).map(|p| p.members.clone()))
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        paths_of(&regrouped),
-        vec![in_orig.clone(), large.clone(), small.clone(), alt.clone()],
-        "an Auto-Group pile is led by its original, then by resolution"
-    );
-    assert_eq!(
-        canvas
-            .snapshot(|b, _| b.pile(user).cloned())
-            .unwrap()
-            .as_ref(),
-        Some(&keepers),
-        "Auto-Group leaves the user's pile alone"
-    );
-    key(gdk4::Key::z, ctrl);
-    assert_eq!(canvas.status_text().as_deref(), Some("Undid Auto-Group"));
-    assert_eq!(canvas.snapshot(|b, _| b.piles().len()), Some(2));
-    key(gdk4::Key::Z, ctrl | shift);
-    assert_eq!(canvas.snapshot(|b, _| b.piles().len()), Some(3));
-
-    // A move, a rename and an unfold persist across leaving and reopening.
-    canvas.with_board(|b| {
-        b.checkpoint_named("Move pile");
-        b.move_pile(user, 700.0, 420.0);
-        b.rename_pile(user, "Finalists".into());
-        b.pile_focus = Some(rejected.id);
-    });
-    key(gdk4::Key::c, none);
-    assert!(!canvas
-        .snapshot(|b, _| b.pile(rejected.id).unwrap().folded)
-        .unwrap());
-    let moved = canvas.snapshot(|b, _| b.pile(user).unwrap().frame).unwrap();
-    key(gdk4::Key::Escape, none);
-    assert!(!window.table_active());
-    window.leave_table_for_scope_change();
-    pump_until(|| {
-        index.workbench_board(id).unwrap().is_some_and(|stored| {
-            stored.piles.iter().any(|p| {
-                p.title.as_deref() == Some("Finalists") && p.x == moved.x && p.y == moved.y
-            }) && stored
-                .piles
-                .iter()
-                .any(|p| p.id == i64::from(rejected.id) && !p.folded)
-        })
-    });
-    assert!(window_shortcut(&window, "<Alt>t"));
-    pump_until(|| {
-        canvas
-            .snapshot(|b, _| b.pile(user).is_some_and(|p| p.title == "Finalists"))
-            .unwrap_or(false)
-    });
-    assert_eq!(
-        canvas.snapshot(|b, _| b.pile(user).unwrap().frame).unwrap(),
-        moved
-    );
-    assert_eq!(canvas.snapshot(|b, _| b.piles().len()), Some(3));
-    assert!(!canvas
-        .snapshot(|b, _| b.pile(rejected.id).unwrap().folded)
-        .unwrap());
-    assert_eq!(table.page.arrived_count(), 0);
-
-    // The Arrived tray: a file that appears is held until placed.
-    let late = file("upscaled/late.png", (330, 180), 80);
-    window.table_files_arrived(vec![late.clone(), in_orig.clone()]);
-    // Where each belongs is looked up off the main thread first.
-    pump_until(|| table.page.arrived_count() == 1);
-    settle(100);
-    assert_eq!(table.page.arrived_count(), 1);
-    assert_eq!(table.page.place_all_arrived(), 1);
-    assert_eq!(table.page.arrived_count(), 0);
-    assert!(canvas
-        .snapshot(|b, _| b.id_for(&late).is_some_and(|id| b.is_shown(id)))
-        .unwrap());
-    canvas.with_board(|b| {
-        let id = b.id_for(&late).unwrap();
-        b.move_cards(&[id], -5000.0, -5000.0);
-    });
-
-    // Save Pile as Bucket… from the keyboard, with the title prefilled.
-    canvas.with_board(|b| b.pile_focus = Some(user));
-    key(gdk4::Key::b, ctrl);
-    let entry = find_widgets::<gtk4::Entry>(canvas.upcast_ref())
-        .into_iter()
-        .find(|e| e.text() == "Finalists")
-        .expect("Save Pile as Bucket sheet");
-    entry.set_text("Iceland finalists");
-    find_widgets::<gtk4::Button>(canvas.upcast_ref())
-        .into_iter()
-        .find(|b| b.label().as_deref() == Some("Save Bucket"))
-        .unwrap()
-        .emit_clicked();
-    pump_until(|| {
-        index
-            .list_collections()
-            .unwrap()
-            .iter()
-            .any(|c| c.name == "Iceland finalists")
-    });
-    let bucket = index
-        .list_collections()
-        .unwrap()
-        .into_iter()
-        .find(|c| c.name == "Iceland finalists")
-        .unwrap();
-    let mut members: Vec<PathBuf> = index
-        .bucket_members(&[bucket.id])
-        .unwrap()
-        .into_iter()
-        .map(|row| row.last_path)
-        .collect();
-    members.sort();
-    assert_eq!(members, vec![loose_a.clone(), loose_b.clone()]);
-
-    // Pile → Compare → Send Home.
-    let grouped = canvas
-        .snapshot(|b, _| b.piles().iter().find(|p| p.auto).map(|p| p.id))
-        .unwrap()
-        .unwrap();
-    let frame = canvas
-        .snapshot(|b, _| b.pile(grouped).unwrap().frame)
-        .unwrap();
-    canvas.fit_pile(grouped);
-    let at = canvas
-        .camera()
-        .unwrap()
-        .to_screen((frame.x + 60.0, frame.y + 6.0));
-    assert_eq!(canvas.focus_at(at), Hit::Pile(grouped));
-    assert_eq!(canvas.selection().len(), 4);
-    key(gdk4::Key::C, ctrl | shift);
-    let page = window.imp().compare_page.borrow().clone().unwrap();
-    assert_eq!(stack.visible_child_name().as_deref(), Some("compare"));
-    for _ in 0..3 {
-        key(gdk4::Key::bracketleft, none);
-    }
-    let survivors = page.survivors();
-    assert_eq!(survivors.len(), 1);
-    assert_ne!(survivors[0], in_orig, "the original is knocked out first");
-    let winner = survivors[0].clone();
-    let winner_bytes = std::fs::read(&winner).unwrap();
-    key(gdk4::Key::Escape, none);
-    assert_eq!(stack.visible_child_name().as_deref(), Some("table"));
-    assert_eq!(canvas.selection(), survivors);
-    key(gdk4::Key::p, ctrl | shift);
-    let send_home = crate::ui::window::workbench_sidebar::SEND_HOME;
-    pump_until(|| work_sheet(&window, send_home).is_some_and(|card| card.is_mapped()));
-    let sheet = work_sheet(&window, send_home).unwrap();
-    assert!(window.has_modal_sheet());
-    find_widgets::<gtk4::Button>(sheet.upcast_ref())
-        .into_iter()
-        .find(|b| b.label().as_deref() == Some("Send Home"))
-        .unwrap()
-        .emit_clicked();
-    let suffix = winner
-        .parent()
-        .and_then(|p| p.file_name())
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-    let sent = origin.join(format!("Vestrahorn-{suffix}.png"));
-    pump_until(|| sent.is_file() && !winner.exists());
-    assert_eq!(std::fs::read(&sent).unwrap(), winner_bytes);
-    assert!(in_orig.is_file());
-
-    // Suggested labels are no tags: tags.sqlite3 rows are unchanged.
-    assert_eq!(
-        window
-            .app_state()
-            .borrow()
-            .tags
-            .clone()
-            .unwrap()
-            .stored_rows()
-            .unwrap(),
-        tags_before
-    );
-    window.close();
-}
-
-#[test]
 #[ignore = "requires isolated GSettings/data directories and an off-screen GTK session"]
 fn d58_scope_targeting_and_filtered_boards() {
     let root = isolated_fixture("d58-targeting");
     let work = root.join("Work");
     let bench = work.join("Bench");
-    // A named Workbench from before D65 keeps an `originals/` folder.
-    std::fs::create_dir_all(bench.join("originals")).unwrap();
+    std::fs::create_dir_all(&bench).unwrap();
     let viewed = root.join("viewed.png");
     let selected = root.join("selected.png");
     let loose = work.join("loose.png");
@@ -9032,7 +6768,6 @@ fn d58_scope_targeting_and_filtered_boards() {
     settings
         .add_library("D58", root.clone(), FolderMode::DrillDown)
         .unwrap();
-    settings.set_workbench_root(&work).unwrap();
     settings.set_active_library_last_folder(Some(root.clone()));
     let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.D58Test")
@@ -9049,7 +6784,6 @@ fn d58_scope_targeting_and_filtered_boards() {
             && !state.bucket_migration_pending
             && !state.library.is_loading_folder()
             && state.library.image_count() == 2
-            && window.workbench_at_folder(&bench).is_some()
     });
     let strip = window.imp().filmstrip.borrow().clone().unwrap();
     let viewer = window.imp_viewer().unwrap();
@@ -9077,31 +6811,20 @@ fn d58_scope_targeting_and_filtered_boards() {
     window.close_sheet();
     pump_until(|| !window.has_modal_sheet());
     viewer.grab_focus();
-    // Ctrl+D duplicates the selection too, in a fresh workspace (D66 U2);
-    // Undo brings its original home and removes the emptied workspace.
+    // Ctrl+D duplicates the selection too, beside it.
     assert!(window_shortcut(&window, "<Control>d"));
-    let staged = work.join("selected/originals/selected.png");
-    let duplicated = || {
-        std::fs::read_dir(work.join("selected/duplicated"))
-            .map(|entries| entries.count())
-            .unwrap_or(0)
-    };
-    pump_until(|| staged.is_file() && duplicated() == 1);
-    assert!(viewed.is_file() && !work.join("viewed").exists());
-    let line = window.receipt_line().unwrap();
-    let undo = || {
-        line.buttons()
-            .into_iter()
-            .find(|button| button_text(button) == "Undo")
-    };
-    pump_until(|| undo().is_some());
-    undo().unwrap().emit_clicked();
-    pump_until(|| selected.is_file() && !staged.exists() && duplicated() == 0);
-    pump_until(|| !work.join("selected").exists());
-    pump_until(|| {
-        state.borrow().scope == ViewScope::Folder(root.clone())
-            && !state.borrow().library.is_loading_folder()
-    });
+    pump_until(|| state.borrow().library.image_count() == 3);
+    let copies: Vec<PathBuf> = std::fs::read_dir(&root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && *path != viewed && *path != selected)
+        .collect();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(
+        std::fs::read(&copies[0]).unwrap(),
+        std::fs::read(&selected).unwrap()
+    );
 
     load_virtual_async(
         &state,
@@ -9126,29 +6849,23 @@ fn d58_scope_targeting_and_filtered_boards() {
         labels
     };
     let has = |labels: &[String], text: &str| labels.iter().any(|label| label == text);
-    // Outside a workspace: Edit and Export, no edit tools (D66 U1).
-    let labels = menu(&loose);
-    assert!(has(&labels, "Edit") && has(&labels, "Put on Edit Bench"));
-    assert!(!has(&labels, "Send Home…"));
-    assert!(!has(&labels, "Copy Winner Home…"), "{labels:?}");
-    assert!(
-        !has(&labels, "Crop Copy…") && !has(&labels, "Duplicate"),
-        "{labels:?}"
-    );
-    let labels = menu(&winner);
-    assert!(
-        has(&labels, "Send Home…") && has(&labels, "Open on Bench ↗"),
-        "{labels:?}"
-    );
-    assert!(
-        !has(&labels, "Put on Edit Bench") && has(&labels, "Duplicate"),
-        "{labels:?}"
-    );
+    // Every picture has the same menu, wherever its file is.
+    for path in [&loose, &winner] {
+        let labels = menu(path);
+        assert!(has(&labels, "Edit"), "{labels:?}");
+        assert!(has(&labels, "Link as Version of…"), "{labels:?}");
+        assert!(
+            !labels
+                .iter()
+                .any(|label| label.contains("Edit Bench") || label.contains("Home")),
+            "{labels:?}"
+        );
+    }
     let labels = menu(&viewed);
     assert!(has(&labels, "Edit") && has(&labels, "16:9 Guide"));
     assert!(!labels
         .iter()
-        .any(|label| label.contains("Replace Originals") || label.contains("Last Bucket")));
+        .any(|label| label.contains("Replace Originals") || label.contains("Last Bench")));
 
     let mixed = [viewed.clone(), winner.clone()];
     {
@@ -9172,9 +6889,7 @@ fn d58_scope_targeting_and_filtered_boards() {
         "Copy Image",
         "Show Similar",
         "Rename…",
-        "Duplicate",
-        "Send Home…",
-        "Send to Edit Bench",
+        "Link as Version of…",
     ] {
         assert!(!has(&labels, label), "multi-selection hid {label}");
     }
@@ -9246,9 +6961,9 @@ fn d58_scope_targeting_and_filtered_boards() {
     window.present_browse_paths(Some(&viewed));
     strip.set_action_selection_to_path(&viewed);
     let labels = menu(&viewed);
-    assert!(has(&labels, "Remove from Targeting"), "{labels:?}");
+    assert!(has(&labels, "Take off Targeting"), "{labels:?}");
     let labels = menu(&winner);
-    assert!(!has(&labels, "Remove from Targeting"), "{labels:?}");
+    assert!(!has(&labels, "Take off Targeting"), "{labels:?}");
     let folder = |path: &Path| {
         find_widgets::<crate::ui::sidebar::FolderRow>(sidebar.upcast_ref())
             .into_iter()
@@ -9262,14 +6977,14 @@ fn d58_scope_targeting_and_filtered_boards() {
             .unwrap()
             .emit_clicked();
     }
-    let folder_row = folder(&bench).expect("Workbench folder under the expanded Work row");
+    let folder_row = folder(&bench).expect("the folder under its expanded parent");
     folder_row
         .parent()
         .and_downcast::<gtk4::ListBox>()
         .unwrap()
         .select_row(Some(&folder_row));
     pump_until(|| {
-        matches!(state.borrow().scope, ViewScope::Workbench(_))
+        state.borrow().scope == ViewScope::Folder(bench.clone())
             && state.borrow().library.image_count() == 2
     });
     folder_row.set_ignored(true);
@@ -9297,13 +7012,10 @@ fn d58_scope_targeting_and_filtered_boards() {
     assert!(window.table_active());
     assert!(
         table.persist.borrow().is_none(),
-        "a Workbench search opens a session board"
+        "a search opens a session board"
     );
     window.exit_table();
     window.imp().browse_options.borrow_mut().similar = None;
-    assert!(window_shortcut(&window, "<Alt>t"));
-    pump_until(|| table.persist.borrow().is_some());
-    window.exit_table();
     load_virtual_async(&state, &[]);
     window.present_browse_paths(None);
     window.enter_presentation_mode();
@@ -9536,7 +7248,7 @@ fn d58_table_entry_selection_strip_and_mode_bars() {
     screenshot(&window, &captures.join("browse-strip-1024.png"));
 
     // The strip's Compare opens Compare on the three; Done names Browse.
-    let [compare, clear] = strip.shown_buttons();
+    let [_, _, compare, clear] = strip.shown_buttons();
     compare.emit_clicked();
     assert_eq!(stack.visible_child_name().as_deref(), Some("compare"));
     let page = window.imp().compare_page.borrow().clone().unwrap();
@@ -9575,7 +7287,7 @@ fn d58_table_entry_selection_strip_and_mode_bars() {
     pump_until(|| !strip.root.is_visible());
     select(&paths[..2]);
     pump_until(|| strip.root.is_mapped());
-    let [_, clear_now] = strip.shown_buttons();
+    let [_, _, _, clear_now] = strip.shown_buttons();
     assert_eq!(clear_now, clear);
     clear.emit_clicked();
     assert!(!state.borrow().selection.explicit);
@@ -9718,147 +7430,6 @@ fn d58_table_entry_selection_strip_and_mode_bars() {
     assert!(!window.table_active());
     pump_until(|| gtk4::prelude::GtkWindowExt::focus(&window).as_ref() == Some(entry.upcast_ref()));
     pump_until(|| entry.is_sensitive());
-    window.close();
-}
-
-/// D58 Phase 2: a Workbench row's ▦ opens it on Table, and the badge says
-/// `saved` only once the saver confirmed the latest layout.
-#[test]
-#[ignore = "requires isolated GSettings/data directories and an off-screen GTK session"]
-fn d58_workbench_table_entry_and_truthful_badge() {
-    let root = isolated_fixture("d58-bench-badge");
-    let work = root.join("Work");
-    // A workspace (D66): the row's ▦ opens it on its own board.
-    let bench = work.join("Vestrahorn");
-    std::fs::create_dir_all(&bench).unwrap();
-    let paths: Vec<_> = (0..3)
-        .map(|i| {
-            let path = bench.join(format!("peak-{i}.png"));
-            image::RgbImage::from_pixel(128, 72, image::Rgb([60 + 40 * i, 80, 120]))
-                .save(&path)
-                .unwrap();
-            path
-        })
-        .collect();
-    image::RgbImage::from_pixel(128, 72, image::Rgb([9, 9, 9]))
-        .save(root.join("home.png"))
-        .unwrap();
-    gtk4::init().unwrap();
-    crate::register_resources();
-    let mut settings = AppSettings::load();
-    settings.libraries.clear();
-    settings
-        .add_library("Bench", root.clone(), FolderMode::DrillDown)
-        .unwrap();
-    settings.set_workbench_root(&work).unwrap();
-    settings.set_active_library_last_folder(Some(root.clone()));
-    let app = gtk4::Application::builder()
-        .application_id("io.github.hebbihebb.Sharpr.D58BenchTest")
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
-        .build();
-    app.register(None::<&gio::Cancellable>).unwrap();
-    let window = SharprWindow::new(&app);
-    window.set_default_size(1500, 850);
-    window.present();
-    let state = window.app_state();
-    pump_until(|| {
-        let state = state.borrow();
-        window.is_mapped()
-            && !state.bucket_migration_pending
-            && !state.library.is_loading_folder()
-            && window.edit_bench_workbench().is_some()
-    });
-    pump_until(|| window.workbench_at_folder(&bench).is_some());
-    let id = window.workbench_at_folder(&bench).unwrap().id;
-    let index = state.borrow().library_index.clone().unwrap();
-    let sidebar = window.imp().sidebar.borrow().clone().unwrap();
-    let list = &sidebar.imp().workbench_list;
-    let row_table = find_widgets::<gtk4::Button>(list.upcast_ref())
-        .into_iter()
-        .find(|b| b.has_css_class("sharpr-row-table"))
-        .unwrap();
-    assert!(!row_table.is_focusable());
-    assert_eq!(
-        row_table.tooltip_text().as_deref(),
-        Some("Open a workspace on Table (Alt+T)")
-    );
-    row_table.emit_clicked();
-    pump_until(|| window.table_active());
-    let table = window.table().unwrap();
-    let canvas = &table.page.canvas;
-    assert_eq!(table.page.source_text(), "Vestrahorn");
-    pump_until(|| table.page.badge_text() == "saved");
-    assert!(index.workbench_board(id).unwrap().is_some());
-    assert_eq!(canvas.with_board(|b| b.len()), Some(3));
-    // The first-open fit happens while drawing, after the grouping was
-    // saved; it is part of the layout, so it is saved too and the badge
-    // ends on "saved" with the stored camera matching the screen.
-    let camera_saved = || {
-        let live = canvas.camera().unwrap();
-        let stored = index.workbench_board(id).unwrap().unwrap().camera;
-        table.page.badge_text() == "saved" && stored == (live.pan.0, live.pan.1, live.zoom)
-    };
-    pump_until(camera_saved);
-
-    // A selection is not a layout change; the badge stays.
-    canvas.select_paths(&paths[..2], Some(&paths[0]));
-    assert_eq!(table.page.badge_text(), "saved");
-    // A layout change says saving… until the saver confirms it.
-    canvas.explode_all();
-    canvas.select_paths(&paths[..2], Some(&paths[0]));
-    canvas.group();
-    assert_eq!(table.page.badge_text(), "saving…");
-    pump_until(|| table.page.badge_text() == "saved");
-    let stored = index.workbench_board(id).unwrap().unwrap();
-    assert!(
-        stored
-            .cards
-            .iter()
-            .filter(|card| card.pile_id.is_some())
-            .count()
-            >= 2
-    );
-    window.exit_table();
-
-    // In Browse, the Table entry names the workspace's saved table.
-    let entry = window.imp().table_entry.borrow().clone().unwrap();
-    pump_until(|| {
-        entry.tooltip_text().as_deref() == Some("Open Vestrahorn's table · layout saved · Alt+T")
-    });
-    entry.emit_clicked();
-    assert!(window.table_active());
-    assert_eq!(table.page.badge_text(), "saved");
-    assert_eq!(table.page.source_text(), "Vestrahorn");
-    window.exit_table();
-
-    // A fresh open starts the load worker. Edit before yielding to GTK so
-    // the worker's reply cannot win the race on a fast machine.
-    window.leave_table_for_scope_change();
-    entry.emit_clicked();
-    assert!(window.table_active());
-    assert_eq!(table.page.badge_text(), "loading…");
-    let edited = canvas
-        .with_board(|board| {
-            let id = board.id_for(&paths[0]).unwrap();
-            board.move_cards(&[id], 733.0, 419.0);
-            board.card(id).rect
-        })
-        .unwrap();
-    pump_until(|| table.page.badge_text() == "session");
-    let current_rect = || {
-        canvas
-            .snapshot(|board, _| board.card(board.id_for(&paths[0]).unwrap()).rect)
-            .unwrap()
-    };
-    assert_eq!(current_rect(), edited);
-    assert_eq!(index.workbench_board(id).unwrap().as_ref(), Some(&stored));
-    window.exit_table();
-    assert_eq!(index.workbench_board(id).unwrap().as_ref(), Some(&stored));
-    entry.emit_clicked();
-    assert!(window.table_active());
-    assert_eq!(table.page.badge_text(), "session");
-    assert_eq!(current_rect(), edited);
-    window.exit_table();
     window.close();
 }
 
@@ -10169,7 +7740,7 @@ fn d58_table_arrivals_peek_menus_and_keyboard_targets() {
     stop(gdk4::Key::Delete, none);
     assert_eq!(
         canvas.status_text().as_deref(),
-        Some("Delete trashes cards · Shift+G explodes the pile")
+        Some("Select cards to trash · Shift+G explodes the pile")
     );
     assert_eq!(state_of(), (4, Some(vec![first_id, second_id])));
 
@@ -10203,7 +7774,7 @@ fn d58_table_arrivals_peek_menus_and_keyboard_targets() {
             "Unfold",
             "Rename Pile…",
             "Compare Pile (2)",
-            "Save Pile as Bucket…",
+            "Save Pile as Bench…",
             "Explode Pile"
         ]
     );
@@ -10230,7 +7801,7 @@ fn d58_table_arrivals_peek_menus_and_keyboard_targets() {
         .find(|p| p.has_css_class("sharpr-save-pile"))
         .unwrap();
     find_widgets::<gtk4::Entry>(save.upcast_ref())[0].set_text("Entire pile");
-    button(save.upcast_ref(), "Save Bucket").emit_clicked();
+    button(save.upcast_ref(), "Save Bench").emit_clicked();
     pump_until(|| {
         index
             .list_collections()
@@ -10401,7 +7972,7 @@ fn keys_sheet_follows_the_mode_filters_and_gives_focus_back() {
     assert!(window.has_modal_sheet() && !window.browse_live());
     assert_eq!(app.windows().len(), 1);
     let groups = crate::ui::keys_sheet::shown_groups(card.upcast_ref());
-    assert_eq!(&groups[..3], ["MODES", "BROWSE", "EDIT BENCH"]);
+    assert_eq!(&groups[..3], ["MODES", "BROWSE", "TABLE"]);
     assert_eq!(groups.len(), crate::ui::keys::Group::ALL.len());
     let all_rows = crate::ui::keys_sheet::shown_rows(card.upcast_ref());
     assert_eq!(all_rows, crate::ui::keys::KEYS.len());
@@ -10506,8 +8077,8 @@ fn keys_sheet_follows_the_mode_filters_and_gives_focus_back() {
         groups.contains(&"PEEK".to_string()) && groups.len() <= 3,
         "{groups:?}"
     );
-    filter.set_text("ctrl+shift+w");
-    assert_eq!(crate::ui::keys_sheet::shown_rows(card.upcast_ref()), 1);
+    filter.set_text("ctrl+shift+s");
+    assert_eq!(crate::ui::keys_sheet::shown_rows(card.upcast_ref()), 2);
     filter.set_text("zzqx");
     assert_eq!(crate::ui::keys_sheet::shown_rows(card.upcast_ref()), 0);
     assert!(find_widgets::<gtk4::Label>(card.upcast_ref())
@@ -10700,15 +8271,13 @@ fn user_guide_tables_wrap_at_minimum_size() {
     window.close();
 }
 
-/// The receipt line: Send to Work into one Workbench offers Open and Undo;
-/// Ctrl+Shift+O opens it and keeps Undo; Ctrl+Z in Browse undoes the
-/// receipt on screen and nothing once it is gone.
+/// The receipt line: Ctrl+Shift+O opens what it names and keeps Undo;
+/// Ctrl+Z in Browse undoes the receipt on screen and nothing once it is gone.
 #[test]
 #[ignore = "requires isolated GSettings/data directories and a graphical session"]
 fn receipt_line_open_undo_and_browse_ctrl_z() {
     let root = isolated_fixture("receipt-line");
     let origin = root.join("Wallpapers");
-    let work = root.join("Work");
     std::fs::create_dir_all(&origin).unwrap();
     let a = origin.join("Vestrahorn.png");
     let b = origin.join("Skogafoss.png");
@@ -10727,7 +8296,6 @@ fn receipt_line_open_undo_and_browse_ctrl_z() {
     settings
         .add_library("Receipts", root.clone(), FolderMode::DrillDown)
         .unwrap();
-    settings.set_workbench_root(&work).unwrap();
     settings.set_active_library_last_folder(Some(origin.clone()));
     let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
@@ -10750,15 +8318,23 @@ fn receipt_line_open_undo_and_browse_ctrl_z() {
         .list_view
         .clone();
 
-    window.send_to_work(
-        vec![a.clone()],
-        window.workbench_scope(),
-        crate::workbench::Destination::New("Vestrahorn".into()),
-    );
-    let placed = work.join("Vestrahorn/originals/Vestrahorn.png");
-    pump_until(|| placed.is_file() && texts() == ["Open", "Undo"]);
+    let (opened, undone) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+    let put = |title: &str| {
+        use crate::ui::receipt::{Receipt, ReceiptKey};
+        let receipt = Receipt::new(title);
+        for (label, key, count) in [
+            ("Open", ReceiptKey::Open, &opened),
+            ("Undo", ReceiptKey::Undo, &undone),
+        ] {
+            let count = count.clone();
+            receipt.add_action(label, Some(key), move || count.set(count.get() + 1));
+        }
+        window.add_receipt(receipt);
+    };
+    put("Put 1 picture on Coast");
+    pump_until(|| texts() == ["Open", "Undo"]);
     let shown = line.shown().unwrap();
-    assert_eq!(shown.title(), "Moved 1 file to Vestrahorn");
+    assert_eq!(shown.title(), "Put 1 picture on Coast");
     assert!(line.countdown().starts_with('·') && line.countdown().ends_with('s'));
     assert!(line.widget().is_mapped());
     let caps: Vec<String> = find_widgets::<gtk4::Label>(line.widget().upcast_ref())
@@ -10793,10 +8369,10 @@ fn receipt_line_open_undo_and_browse_ctrl_z() {
     }
     window.remove_css_class(crate::ui::look::HIGH_CONTRAST_CLASS);
 
-    // Ctrl+Shift+O opens that Workbench, and the receipt keeps its Undo.
+    // Ctrl+Shift+O opens what it names, and the receipt keeps its Undo.
     list.grab_focus();
     assert!(window_shortcut(&window, "<Control><Shift>o"));
-    pump_until(|| matches!(window.imp().state.borrow().scope, ViewScope::Workbench(_)));
+    assert_eq!(opened.get(), 1);
     assert!(shown.is_live());
     // A text field keeps Ctrl+Z.
     window.show_inline_search();
@@ -10809,27 +8385,17 @@ fn receipt_line_open_undo_and_browse_ctrl_z() {
         .grab_focus();
     settle(100);
     assert!(!window_shortcut(&window, "<Control>z"));
-    assert!(placed.is_file());
+    assert_eq!(undone.get(), 0);
     window.close_browse_search();
     list.grab_focus();
     settle(100);
     // Ctrl+Z in Browse undoes the receipt on screen.
     assert!(window_shortcut(&window, "<Control>z"));
-    pump_until(|| a.is_file() && !placed.exists());
+    assert_eq!(undone.get(), 1);
     assert!(!shown.is_live());
 
-    // The Edit Bench is the usual place.
-    pump_until(|| {
-        line.shown()
-            .is_some_and(|r| r.title().starts_with("Returned"))
-    });
-    window.send_to_work(
-        vec![a.clone(), b.clone()],
-        window.workbench_scope(),
-        crate::workbench::Destination::EditBench,
-    );
-    pump_until(|| !a.exists() && !b.exists() && texts() == ["Open", "Undo"]);
-    assert_eq!(line.shown().unwrap().title(), "Moved 2 files to Edit Bench");
+    put("Put 2 pictures on Coast");
+    pump_until(|| texts() == ["Open", "Undo"]);
     // Dismissed is gone: Ctrl+Z does nothing.
     let close = find_widgets::<gtk4::Button>(line.widget().upcast_ref())
         .into_iter()
@@ -10839,8 +8405,7 @@ fn receipt_line_open_undo_and_browse_ctrl_z() {
     list.grab_focus();
     settle(100);
     assert!(!window_shortcut(&window, "<Control>z"));
-    settle(300);
-    assert!(!a.exists() && !b.exists());
+    assert_eq!(undone.get(), 1);
 
     // Expired is gone too.
     let undone = Rc::new(Cell::new(false));
@@ -11016,8 +8581,7 @@ fn rendered_luminance(
 }
 
 /// D58 Phase 5: dark under a light desktop, the scope-aware search hint,
-/// honest per-scope empty, loading and failure states, the Work section's
-/// empty and unreadable lines, Browse Escape from the filmstrip ending Show
+/// honest per-scope empty, loading and failure states, Browse Escape from the filmstrip ending Show
 /// Similar after Info, and one set of Selection Strip buttons.
 #[test]
 #[ignore = "requires isolated GSettings/data directories and an off-screen GTK session"]
@@ -11026,8 +8590,7 @@ fn d58_phase5_states_hint_escape_strip_and_dark() {
     let root = isolated_fixture("d58-phase5");
     let mountains = root.join("Mountains");
     let empty = root.join("Empty");
-    let work = root.join("Work");
-    for dir in [&mountains, &empty, &work] {
+    for dir in [&mountains, &empty] {
         std::fs::create_dir_all(dir).unwrap();
     }
     let paths: Vec<PathBuf> = (0..3)
@@ -11049,7 +8612,6 @@ fn d58_phase5_states_hint_escape_strip_and_dark() {
     settings
         .add_library("Phase 5", root.clone(), FolderMode::DrillDown)
         .unwrap();
-    settings.set_workbench_root(&work).unwrap();
     settings.set_active_library_last_folder(Some(mountains.clone()));
     let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.D58PhaseFiveTest")
@@ -11106,31 +8668,7 @@ fn d58_phase5_states_hint_escape_strip_and_dark() {
         "Search An exceptiona…: describe, or 4k png 16:9…"
     );
 
-    // The Edit Bench: one quiet line while it is empty, an error line when
-    // Work can't be read (D65).
-    let sends = || window.work_hint();
-    let quiet = || Some(("Crop, export or upscale an image to start".into(), false));
-    pump_until(|| sends() == quiet());
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o000)).unwrap();
-    window.refresh_workbenches();
-    pump_until(|| {
-        sends().is_some_and(|(text, error)| {
-            error && text.starts_with("Edit Bench could not be read · ")
-        })
-    });
-    std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o755)).unwrap();
-    window.refresh_workbenches();
     let sidebar = window.imp().sidebar.borrow().clone().unwrap();
-    let list = sidebar.imp().workbench_list.clone();
-    pump_until(|| sends() == quiet() && list.row_at_index(0).is_some());
-    assert!(list.row_at_index(1).is_none(), "one Edit Bench row");
-    // The Edit Bench row lines its name up with folder rows: same triangle
-    // slot, a 16 px glyph, 8 px apart.
-    let work_row = list.row_at_index(0).unwrap();
-    assert!(find_widgets::<gtk4::Image>(work_row.upcast_ref())
-        .iter()
-        .any(|image| image.icon_name().as_deref() == Some("sharpr-workbench-symbolic")));
     let headings: Vec<String> = find_widgets::<gtk4::Box>(sidebar.upcast_ref())
         .into_iter()
         .filter(|b| b.has_css_class("sharpr-section-heading"))
@@ -11140,41 +8678,7 @@ fn d58_phase5_states_hint_escape_strip_and_dark() {
             label.text().to_string()
         })
         .collect();
-    assert_eq!(headings, ["Folders", "Buckets"]);
-
-    // An empty Edit Bench says so, a read failure says that instead.
-    list.emit_by_name::<()>("row-activated", &[&work_row]);
-    pump_until(|| {
-        matches!(state.borrow().scope, ViewScope::Workbench(_))
-            && !window.imp().workbenches.open_pending.get()
-            && filmstrip.shows_empty_state()
-    });
-    assert_eq!(
-        filmstrip.empty_state(),
-        EmptyState::Empty {
-            title: "The Edit Bench is empty · crop, export or upscale an image to start".into(),
-            detail: None
-        }
-    );
-    assert_eq!(
-        placeholder(),
-        "Search Edit Bench: describe, or 4k png 16:9…"
-    );
-    let bench = window.selected_workbench().unwrap().id;
-    window
-        .imp()
-        .workbenches
-        .open_error
-        .replace(Some((bench, "Permission denied".into())));
-    window.update_empty_title();
-    assert_eq!(
-        filmstrip.empty_state(),
-        EmptyState::Failed {
-            title: "Could not read Edit Bench".into(),
-            detail: "Permission denied".into()
-        }
-    );
-    window.imp().workbenches.open_error.replace(None);
+    assert_eq!(headings, ["Folders", "Searches", "Benches"]);
 
     // An empty folder: loading, then empty, named.
     let open = window.imp().open_folder_cb.borrow().clone().unwrap();
@@ -11192,7 +8696,7 @@ fn d58_phase5_states_hint_escape_strip_and_dark() {
         }
     );
 
-    // An empty bucket asks for a drag, never Ctrl+B; a failed read says so.
+    // An empty bench asks for a drag, never Ctrl+B; a failed read says so.
     let index = state.borrow().library_index.clone().unwrap();
     let library_id = state.borrow().settings.active_library_id.clone().unwrap();
     let bucket = index
@@ -11276,7 +8780,7 @@ fn d58_phase5_states_hint_escape_strip_and_dark() {
     pump_until(|| state.borrow().scope == ViewScope::Folder(mountains.clone()));
     assert!(!browse_escape_key(&window), "nothing left for Browse");
 
-    // The Selection Strip: one Compare and one Esc button (no duplicate Table),
+    // The Selection Strip: Upscale, Export, Compare and one Esc button,
     // at any width; a search keeps an explicit selection.
     {
         let mut st = state.borrow_mut();
@@ -11296,7 +8800,7 @@ fn d58_phase5_states_hint_escape_strip_and_dark() {
             .map(|button| button_text(&button))
             .collect::<Vec<_>>()
     };
-    assert_eq!(names(&strip).len(), 2, "{:?}", names(&strip));
+    assert_eq!(names(&strip).len(), 4, "{:?}", names(&strip));
     let inner = window
         .imp()
         .presentation_inner_split
@@ -11305,16 +8809,16 @@ fn d58_phase5_states_hint_escape_strip_and_dark() {
         .unwrap();
     settle(100);
     screenshot(&window, &captures.join("phase5-strip-1024.png"));
-    let normal = (strip.shows_keycaps(), strip.count_text());
+    let normal = strip.count_text();
     let (min, max) = (inner.min_sidebar_width(), inner.max_sidebar_width());
     inner.set_min_sidebar_width(110.0);
     inner.set_max_sidebar_width(130.0);
-    pump_until(|| !strip.shows_keycaps());
-    assert_eq!(names(&strip).len(), 2);
+    pump_until(|| strip.count_text() == "3");
+    assert_eq!(names(&strip).len(), 4);
     assert_eq!(strip.count_text(), "3");
     inner.set_min_sidebar_width(min);
     inner.set_max_sidebar_width(max);
-    pump_until(|| (strip.shows_keycaps(), strip.count_text()) == normal);
+    pump_until(|| strip.count_text() == normal);
     window.set_default_size(1920, 1080);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
     pump_until(|| window.width() == 1920 || std::time::Instant::now() > deadline);
@@ -11333,296 +8837,6 @@ fn d58_phase5_states_hint_escape_strip_and_dark() {
     );
     assert_eq!(state.borrow().selection.selected_count(), 3);
     pump_until(|| strip.root.is_mapped());
-    window.close();
-}
-
-/// D58 hand-off pictures: Browse in a Workbench with the Selection Strip,
-/// Table with Arrived and Map, Peek, the Keys Sheet from Table, and the
-/// in-window Send Home sheet, at 1024 × 600 and 1920 × 1080. Run it again
-/// with `SHARPR_HIGH_CONTRAST=1` for the high-contrast set (`-hc`).
-/// Pictures go to `SHARPR_SHOT_DIR`, else beside the fixtures.
-#[test]
-#[ignore = "requires isolated GSettings/data directories and an off-screen GTK session"]
-fn d58_final_screenshots() {
-    use crate::ui::table::canvas::CardMeta;
-    let root = isolated_fixture("d58-final");
-    let origin = root.join("Wallpapers");
-    let work = root.join("Work");
-    std::fs::create_dir_all(&origin).unwrap();
-    std::fs::create_dir_all(&work).unwrap();
-    let palettes: [Palette; 4] = [
-        [[38, 65, 96], [190, 104, 68], [255, 198, 115], [22, 31, 46]],
-        [[10, 30, 40], [40, 160, 130], [190, 255, 220], [20, 30, 45]],
-        [[90, 60, 120], [250, 120, 80], [255, 210, 120], [35, 40, 75]],
-        [
-            [70, 140, 210],
-            [230, 200, 150],
-            [255, 245, 215],
-            [170, 100, 60],
-        ],
-    ];
-    let make = |path: &Path, i: usize| {
-        scene(1920, 1080, palettes[i % 4], i as f32 / 7.0)
-            .save(path)
-            .unwrap();
-    };
-    let original = origin.join("Vestrahorn.png");
-    make(&original, 0);
-    for (i, name) in ["Skogafoss.png", "Reynisfjara.png", "Kirkjufell.png"]
-        .iter()
-        .enumerate()
-    {
-        make(&origin.join(name), i + 1);
-    }
-    gtk4::init().unwrap();
-    crate::register_resources();
-    let mut settings = AppSettings::load();
-    settings.libraries.clear();
-    settings
-        .add_library("Iceland", root.clone(), FolderMode::DrillDown)
-        .unwrap();
-    settings.set_workbench_root(&work).unwrap();
-    settings.set_active_library_last_folder(Some(origin.clone()));
-    let app = gtk4::Application::builder()
-        .application_id("io.github.hebbihebb.Sharpr.D58FinalShots")
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
-        .build();
-    app.register(None::<&gio::Cancellable>).unwrap();
-    let window = SharprWindow::new(&app);
-    window.set_default_size(1024, 600);
-    window.present();
-    let state = window.app_state();
-    pump_until(|| {
-        let state = state.borrow();
-        window.is_mapped() && state.library.image_count() == 4 && !state.bucket_migration_pending
-    });
-    let high = crate::ui::look::is_high_contrast();
-    let out = std::env::var("SHARPR_SHOT_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| root.with_extension("final-shots"));
-    std::fs::create_dir_all(&out).unwrap();
-    let suffix = if high { "-hc" } else { "" };
-    let resize = |width: i32, height: i32| {
-        window.set_default_size(width, height);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
-        pump_until(|| {
-            (window.width() == width && window.height() == height)
-                || std::time::Instant::now() > deadline
-        });
-        settle(400);
-    };
-    let shot = |name: &str| {
-        let path = out.join(format!("{name}-{}{suffix}.png", window.width()));
-        screenshot(&window, &path);
-        eprintln!("D58 shot: {}", path.display());
-    };
-    let undo = || {
-        find_widgets::<gtk4::Button>(window.upcast_ref())
-            .into_iter()
-            .find(|b| button_text(b) == "Undo" && b.is_mapped())
-    };
-
-    // A Workbench with its original and three upscales.
-    window.send_to_work(
-        vec![original.clone()],
-        window.workbench_scope(),
-        crate::workbench::Destination::New("Vestrahorn".into()),
-    );
-    let in_orig = work.join("Vestrahorn/originals/Vestrahorn.png");
-    pump_until(|| in_orig.is_file() && !original.exists() && undo().is_some());
-    window.receipt_line().unwrap().dismiss_all();
-    let upscaled = work.join("Vestrahorn/upscaled");
-    std::fs::create_dir_all(&upscaled).unwrap();
-    let winners: Vec<PathBuf> = (0..3)
-        .map(|i| {
-            let path = upscaled.join(format!("vestrahorn-4x-{i}.png"));
-            make(&path, i + 4);
-            path
-        })
-        .collect();
-    std::fs::copy(&in_orig, &original).unwrap();
-    window.refresh_workbenches();
-    let sidebar = window.imp().sidebar.borrow().clone().unwrap();
-    let list = sidebar.imp().workbench_list.clone();
-    pump_until(|| list.row_at_index(0).is_some());
-    // The Edit Bench lists one cover per workspace; the shots show the
-    // Vestrahorn workspace itself.
-    let row = list.row_at_index(0).unwrap();
-    list.emit_by_name::<()>("row-activated", &[&row]);
-    pump_until(|| {
-        let state = state.borrow();
-        matches!(state.scope, ViewScope::Workbench(_)) && state.library.image_count() == 1
-    });
-    pump_until(|| {
-        window
-            .workbench_at_folder(&work.join("Vestrahorn"))
-            .is_some()
-    });
-    let vestrahorn = window
-        .workbench_at_folder(&work.join("Vestrahorn"))
-        .unwrap();
-    window.open_workbench_by_id(vestrahorn.id);
-    pump_until(|| {
-        let state = state.borrow();
-        matches!(state.scope, ViewScope::Workbench(_)) && state.library.image_count() == 4
-    });
-    pump_until(|| {
-        matches!(
-            window.work_path_kind(&winners[0]),
-            WorkPathKind::InWorkbench(_)
-        )
-    });
-    settle(1500);
-
-    // 1: Browse with three chosen on purpose.
-    let filmstrip = window.imp().filmstrip.borrow().clone().unwrap();
-    {
-        let mut st = state.borrow_mut();
-        let crate::ui::state::AppState {
-            ref library,
-            ref mut selection,
-            ..
-        } = *st;
-        selection.set_explicit_paths(library, winners.iter().cloned());
-    }
-    filmstrip.refresh_multi_selection_visuals();
-    let strip = filmstrip.selection_strip().unwrap();
-    pump_until(|| strip.root.is_mapped());
-    settle(300);
-    shot("01-browse-work-strip");
-    resize(1920, 1080);
-    shot("01-browse-work-strip");
-    resize(1024, 600);
-    window.clear_explicit_selection();
-
-    // 2: Table with Arrived and Map, then Peek.
-    assert!(window_shortcut(&window, "<Alt>t"));
-    let table = window.table().unwrap();
-    let canvas = table.page.canvas.clone();
-    pump_until(|| canvas.width() > 600 && canvas.camera().is_some());
-    let arriving: Vec<PathBuf> = (0..2)
-        .map(|i| {
-            let path = upscaled.join(format!("arrived-{i}.png"));
-            make(&path, i + 2);
-            path
-        })
-        .collect();
-    table.page.push_arrived(
-        arriving
-            .iter()
-            .map(|path| (path.clone(), CardMeta::default()))
-            .collect(),
-    );
-    let none = gdk4::ModifierType::empty();
-    window.handle_mode_key(gdk4::Key::m, none);
-    settle(500);
-    shot("02-table-arrived-map");
-    resize(1920, 1080);
-    shot("02-table-arrived-map");
-    resize(1024, 600);
-    let tray = find_widgets::<gtk4::Box>(table.page.widget().upcast_ref())
-        .into_iter()
-        .find(|w| w.has_css_class("sharpr-arrived"))
-        .unwrap();
-    find_widgets::<gtk4::Button>(tray.upcast_ref())
-        .into_iter()
-        .find(|b| b.tooltip_text().as_deref() == arriving[0].to_str())
-        .unwrap()
-        .emit_clicked();
-    pump_until(|| canvas.peek_open() && canvas.peek_ready());
-    settle(400);
-    shot("02-table-peek");
-    window.handle_mode_key(gdk4::Key::Escape, none);
-    pump_until(|| !canvas.peek_open());
-
-    // 3: Keys from Table open on Table & Peek.
-    window.toggle_keys_sheet();
-    pump_until(|| {
-        window
-            .sheet_host()
-            .is_some_and(|host| host.name() == Some(crate::ui::keys_sheet::NAME))
-    });
-    settle(300);
-    shot("03-keys-from-table");
-    resize(1920, 1080);
-    shot("03-keys-from-table");
-    resize(1024, 600);
-    window.close_sheet();
-    window.exit_table();
-    pump_until(|| !window.table_active());
-
-    // 4: Send Home, in the window, with the original's name offered.
-    window.request_send_home_paths(vec![winners[0].clone()]);
-    let send_home = workbench_sidebar::SEND_HOME;
-    pump_until(|| work_sheet(&window, send_home).is_some_and(|card| card.is_mapped()));
-    let sheet = work_sheet(&window, send_home).unwrap();
-    find_widgets::<gtk4::CheckButton>(sheet.upcast_ref())
-        .into_iter()
-        .find(|check| {
-            check
-                .label()
-                .is_some_and(|name| name.starts_with("Use the original's name"))
-        })
-        .expect("the original is home, so its name is offered")
-        .set_active(true);
-    settle(300);
-    shot("04-send-home-sheet");
-    resize(1920, 1080);
-    shot("04-send-home-sheet");
-    window.close_sheet();
-    window.close();
-}
-
-/// A bucket moved under another shows its images there too; moved back out
-/// it stands alone, and deleting a parent takes its sub-buckets. No image
-/// file changes.
-#[test]
-#[ignore = "requires isolated GSettings/data directories and a graphical session"]
-fn nested_buckets_move_in_and_out_and_delete_with_their_parent() {
-    let (root, window) = phase4_window("nested-buckets", 2);
-    let files = [root.join("0.png"), root.join("1.png")];
-    let originals = files.each_ref().map(|path| std::fs::read(path).unwrap());
-    let index = window.app_state().borrow().library_index.clone().unwrap();
-    let find = |name: &str| {
-        index
-            .list_collections()
-            .unwrap()
-            .into_iter()
-            .find(|bucket| bucket.name == name)
-    };
-    let shown = |id: i64| {
-        let mut paths = crate::buckets::view(&index, id, std::slice::from_ref(&root), &[])
-            .unwrap()
-            .paths;
-        paths.sort();
-        paths
-    };
-    for (name, path) in [("Places", &files[0]), ("Iceland", &files[1])] {
-        window.create_collection_with_paths(name.into(), Vec::new(), vec![path.clone()]);
-        pump_until(|| find(name).is_some_and(|bucket| !shown(bucket.id).is_empty()));
-    }
-    let (places, iceland) = (find("Places").unwrap().id, find("Iceland").unwrap().id);
-    assert_eq!(shown(places), files[..1]);
-
-    window.reparent_collection(iceland, Some(places));
-    pump_until(|| find("Iceland").unwrap().parent_id == Some(places));
-    assert_eq!(shown(places), files, "the parent shows both");
-    assert_eq!(shown(iceland), files[1..]);
-
-    // A bucket can't go inside its own sub-bucket.
-    assert!(crate::buckets::reparent_bucket(&index, places, Some(iceland)).is_err());
-
-    window.reparent_collection(iceland, None);
-    pump_until(|| find("Iceland").unwrap().parent_id.is_none());
-    assert_eq!(shown(places), files[..1]);
-
-    window.reparent_collection(iceland, Some(places));
-    pump_until(|| find("Iceland").unwrap().parent_id == Some(places));
-    index.delete_collection(places).unwrap();
-    assert!(find("Places").is_none() && find("Iceland").is_none());
-    for (path, bytes) in files.iter().zip(&originals) {
-        assert_eq!(&std::fs::read(path).unwrap(), bytes);
-    }
     window.close();
 }
 
@@ -11957,23 +9171,14 @@ fn sidebar_resize_bounds_collapse_and_width_persistence() {
         .list_box
         .ancestor(gtk4::ScrolledWindow::static_type())
         .expect("folders must be inside a ScrolledWindow");
-    let work_scroll = sidebar
-        .imp()
-        .workbench_list
-        .ancestor(gtk4::ScrolledWindow::static_type())
-        .expect("workbenches must be inside a ScrolledWindow");
     let bucket_scroll = sidebar
         .imp()
         .collection_list
         .ancestor(gtk4::ScrolledWindow::static_type())
-        .expect("buckets must be inside a ScrolledWindow");
-    assert_eq!(
-        folder_scroll, work_scroll,
-        "Folders and Work must share one unified ScrolledWindow"
-    );
+        .expect("benches must be inside a ScrolledWindow");
     assert_eq!(
         folder_scroll, bucket_scroll,
-        "Folders and Buckets must share one unified ScrolledWindow"
+        "Folders and Benches must share one unified ScrolledWindow"
     );
     assert!(
         outer.imp().handle.is_child_visible(),
@@ -12296,7 +9501,7 @@ fn managed_file_clipboard_copy_cut_paste_and_escape() {
 }
 
 /// A library for the breadcrumb, the finder and history: two folders and a
-/// nested bucket all named Mountains, another bucket and a Workbench.
+/// nested bench row all named Mountains, and another bench.
 /// (Two buckets cannot share a name: the database keeps them unique.)
 /// Returns the window (1024 × 600, on Posters/Mountains) and the IDs of
 /// Nature › Europe › Mountains and Wall Art › Prints.
@@ -12319,8 +9524,6 @@ fn places_window(case: &str) -> (PathBuf, SharprWindow, i64, i64) {
         );
     }
     picture(root.join("Work/Vestrahorn/horn.png"), 40);
-    // A named Workbench from before D65 keeps an `originals/` folder.
-    std::fs::create_dir_all(root.join("Work/Vestrahorn/originals")).unwrap();
 
     gtk4::init().unwrap();
     crate::register_resources();
@@ -12332,7 +9535,6 @@ fn places_window(case: &str) -> (PathBuf, SharprWindow, i64, i64) {
     settings
         .add_library("Places", root.clone(), FolderMode::DrillDown)
         .unwrap();
-    settings.set_workbench_root(&root.join("Work")).unwrap();
     settings.set_active_library_last_folder(Some(root.join("Posters/Mountains")));
     let app = gtk4::Application::builder()
         .application_id("io.github.hebbihebb.Sharpr.GtkTest")
@@ -12371,12 +9573,9 @@ fn places_window(case: &str) -> (PathBuf, SharprWindow, i64, i64) {
         .borrow()
         .as_ref()
         .unwrap()();
-    window.refresh_workbenches();
     let sidebar = window.imp().sidebar.borrow().clone().unwrap();
     pump_until(|| {
-        state.borrow().collections.len() == 5
-            && !window.listed_workbenches().is_empty()
-            && sidebar.listed_folders().contains(&deep)
+        state.borrow().collections.len() == 5 && sidebar.listed_folders().contains(&deep)
     });
     (root, window, mountains, prints)
 }
@@ -12511,7 +9710,7 @@ fn a_place_found_by_keyboard_comes_back_as_it_was_left() {
         .filter_map(|row| row.tooltip_text().map(|text| text.to_string()))
         .collect();
     for expected in [
-        "Bucket: Nature › Europe › Mountains",
+        "Bench: Mountains",
         "Folder: Pictures › Posters › Mountains",
         "Folder: Pictures › Trips › 2024 › Scandinavia › Mountains",
     ] {
@@ -12527,13 +9726,12 @@ fn a_place_found_by_keyboard_comes_back_as_it_was_left() {
     assert_eq!(focus_of(&window), before, "Escape gives the focus back");
     assert_eq!(scope(), ViewScope::Folder(folder.clone()));
 
-    go_to_by_keyboard(&window, "nature mount");
+    go_to_by_keyboard(&window, "bench mount");
     pump_until(|| scope() == ViewScope::Collection(mountains) && count() == 24);
     settle(200);
     let trail = shown_trail(&window);
     assert_eq!(trail.last().unwrap(), "Mountains");
-    assert!(trail.iter().any(|label| label == "Europe" || label == "…"));
-    // The bucket's row is the one that looks open.
+    // The bench's row is the one that looks open.
     let sidebar = window.imp().sidebar.borrow().clone().unwrap();
     assert!(sidebar.imp().list_box.selected_row().is_none());
     assert_eq!(
@@ -12757,23 +9955,9 @@ fn the_breadcrumb_and_history_follow_every_kind_of_place() {
     pump_until(|| window.sheet_host().unwrap().name() == Some("go-to"));
     window.close_sheet();
 
-    // The Edit Bench is one place of its own (D65).
-    let benches = window.listed_workbenches();
-    let edit_bench = benches[0].clone();
-    assert_eq!(edit_bench.folder.path, root.join("Work"));
-    window.go_to(&Place::Workbench(edit_bench.id));
-    pump_until(|| scope() == ViewScope::Workbench(edit_bench.id));
-    settle(200);
-    assert_eq!(shown_trail(&window).last().unwrap(), "Edit Bench");
-
-    // A named Workbench opens as itself, also from its folder.
-    let bench = benches
-        .iter()
-        .find(|bench| bench.folder.path.ends_with("Vestrahorn"))
-        .unwrap()
-        .clone();
-    window.go_to(&Place::Folder(bench.folder.path.clone()));
-    pump_until(|| scope() == ViewScope::Workbench(bench.id) && count() == 1);
+    let horn = root.join("Work/Vestrahorn");
+    window.go_to(&Place::Folder(horn.clone()));
+    pump_until(|| scope() == ViewScope::Folder(horn.clone()) && count() == 1);
     settle(200);
     let trail = shown_trail(&window);
     assert!(trail.contains(&"Work".into()) && trail.contains(&"Vestrahorn".into()));
@@ -12801,24 +9985,24 @@ fn the_breadcrumb_and_history_follow_every_kind_of_place() {
     assert!(shown_trail(&window).contains(&"Vestrahorn".into()));
 
     // An open overtaken by another never enters the history.
-    window.go_to(&Place::Bucket(mountains));
-    window.go_to(&Place::Bucket(prints));
+    window.go_to(&Place::Bench(mountains));
+    window.go_to(&Place::Bench(prints));
     pump_until(|| scope() == ViewScope::Collection(prints) && count() == 2);
     settle(200);
     assert!(window.go_in_history(true));
-    pump_until(|| scope() == ViewScope::Workbench(bench.id) && count() == 1);
+    pump_until(|| scope() == ViewScope::Folder(horn.clone()) && count() == 1);
     // Back before an open has finished: where it started.
-    window.go_to(&Place::Bucket(mountains));
+    window.go_to(&Place::Bench(mountains));
     assert!(window.go_in_history(true));
-    pump_until(|| scope() == ViewScope::Workbench(bench.id) && count() == 1);
+    pump_until(|| scope() == ViewScope::Folder(horn.clone()) && count() == 1);
     settle(300);
-    assert_eq!(scope(), ViewScope::Workbench(bench.id));
+    assert_eq!(scope(), ViewScope::Folder(horn.clone()));
     assert!(window.go_in_history(false), "what was ahead is still ahead");
     pump_until(|| scope() == ViewScope::Collection(prints) && count() == 2);
     settle(200);
 
     // A deleted bucket is passed over.
-    window.go_to(&Place::Bucket(mountains));
+    window.go_to(&Place::Bench(mountains));
     pump_until(|| scope() == ViewScope::Collection(mountains) && count() == 24);
     settle(200);
     index.delete_collection(prints).unwrap();
@@ -12831,7 +10015,7 @@ fn the_breadcrumb_and_history_follow_every_kind_of_place() {
     refresh();
     pump_until(|| state.borrow().collections.len() == 4);
     assert!(window.go_in_history(true));
-    pump_until(|| scope() == ViewScope::Workbench(bench.id) && count() == 1);
+    pump_until(|| scope() == ViewScope::Folder(horn.clone()) && count() == 1);
     settle(200);
 
     // A disabled folder is neither offered nor returned to.
@@ -12848,7 +10032,7 @@ fn the_breadcrumb_and_history_follow_every_kind_of_place() {
         .contains(&Place::Folder(deep.clone())));
     assert_eq!(shown_trail(&window), ["Go to…"], "nothing is open");
     assert!(window.go_in_history(true), "the place before it is");
-    pump_until(|| scope() == ViewScope::Workbench(bench.id) && count() == 1);
+    pump_until(|| scope() == ViewScope::Folder(horn.clone()) && count() == 1);
     window.close();
 }
 
@@ -12914,7 +10098,7 @@ fn browse_selection_truthful_recycle_explicit_zero_and_anchor_reset() {
     });
     let filmstrip = window.imp().filmstrip.borrow().clone().unwrap();
     let strip = filmstrip.selection_strip().unwrap();
-    let [compare, _clear] = strip.shown_buttons();
+    let [_, _, compare, _clear] = strip.shown_buttons();
 
     let path_a = state.borrow().library.entry_at(0).unwrap().path();
     let path_b = state.borrow().library.entry_at(1).unwrap().path();
@@ -13890,11 +11074,11 @@ fn context_menu_copy_keeps_folder_and_bucket_scope() {
     assert_eq!(
         state.borrow().scope,
         ViewScope::Collection(bucket_id),
-        "Copy Image from viewer menu in bucket must not jump to Pictures"
+        "Copy Image from viewer menu in bench must not jump to Pictures"
     );
     assert!(
         focus_in_filmstrip(),
-        "focus after viewer Copy Image in bucket must return to filmstrip, got {:?}",
+        "focus after viewer Copy Image in bench must return to filmstrip, got {:?}",
         focus_of(&window)
     );
 
@@ -13909,11 +11093,11 @@ fn context_menu_copy_keeps_folder_and_bucket_scope() {
     assert_eq!(
         state.borrow().scope,
         ViewScope::Collection(bucket_id),
-        "Copy Files from viewer menu in bucket must not jump to Pictures"
+        "Copy Files from viewer menu in bench must not jump to Pictures"
     );
     assert!(
         focus_in_filmstrip(),
-        "focus after viewer Copy Files in bucket must return to filmstrip, got {:?}",
+        "focus after viewer Copy Files in bench must return to filmstrip, got {:?}",
         focus_of(&window)
     );
 
@@ -13924,11 +11108,11 @@ fn context_menu_copy_keeps_folder_and_bucket_scope() {
     assert_eq!(
         state.borrow().scope,
         ViewScope::Collection(bucket_id),
-        "TabForward into sidebar while in bucket must not open Pictures"
+        "TabForward into sidebar while in bench must not open Pictures"
     );
     assert!(
         sidebar.imp().list_box.selected_row().is_none(),
-        "TabForward while in bucket must not select a folder row"
+        "TabForward while in bench must not select a folder row"
     );
 
     // 4. Bucket open: Copy Image from filmstrip context menu keeps bucket scope and returns focus to filmstrip.
@@ -13948,7 +11132,7 @@ fn context_menu_copy_keeps_folder_and_bucket_scope() {
     assert_eq!(
         state.borrow().scope,
         ViewScope::Collection(bucket_id),
-        "Copy Image from filmstrip menu in bucket must not jump to Pictures"
+        "Copy Image from filmstrip menu in bench must not jump to Pictures"
     );
     assert!(
         focus_in_filmstrip(),
@@ -13956,11 +11140,11 @@ fn context_menu_copy_keeps_folder_and_bucket_scope() {
         focus_of(&window)
     );
 
-    // 5. Bucket open: Add to Bucket… from viewer menu opens its picker and keeps focus there,
+    // 5. Bucket open: Add to Bench… from viewer menu opens its picker and keeps focus there,
     // then closing the picker returns focus to filmstrip without leaving the bucket.
     assert!(filmstrip.open_viewer_menu(&viewer, 40.0, 40.0));
     pump_until(|| viewer_popover.is_mapped());
-    let bucket_btn = find_menu_button(&viewer_popover, "Add to Bucket…");
+    let bucket_btn = find_menu_button(&viewer_popover, "Add to Bench…");
     bucket_btn.grab_focus();
     settle(50);
     bucket_btn.activate();
@@ -13968,13 +11152,13 @@ fn context_menu_copy_keeps_folder_and_bucket_scope() {
     let picker = find_widgets::<gtk4::Popover>(window.upcast_ref())
         .into_iter()
         .find(|p| p.has_css_class("sharpr-picker") && p.is_visible())
-        .expect("Add to Bucket picker popover must open");
+        .expect("Add to Bench picker popover must open");
     picker.popdown();
     settle(150);
     assert_eq!(state.borrow().scope, ViewScope::Collection(bucket_id));
     assert!(
         focus_in_filmstrip(),
-        "focus after Add to Bucket picker closes must return to filmstrip, got {:?}",
+        "focus after Add to Bench picker closes must return to filmstrip, got {:?}",
         focus_of(&window)
     );
 
@@ -14018,410 +11202,6 @@ fn context_menu_copy_keeps_folder_and_bucket_scope() {
         sidebar.imp().list_box.selected_row().is_none(),
         "focusing fallback folder row must not select it"
     );
-
-    window.close();
-}
-
-/// D68: Crop presets (16:9, Phone / Galaxy S25 6:13, Free, More), portrait /
-/// landscape turning, Crop for Phone (`Ctrl+Alt+G`) on Browse and Table,
-/// bordered content-box framing, Edit Bench `Phone Crop` lineage, and
-/// 1024×600 / 1440×900 dark + high-contrast header fit checks.
-#[test]
-#[ignore]
-fn crop_presets_phone_orientation_and_layout() {
-    let root = isolated_fixture("crop-presets-d68");
-    let bench_root = root.join("Sharpr Edits");
-    std::fs::create_dir_all(&bench_root).unwrap();
-    // 1. Wide 16:9 landscape (640×360) with a bright feature on the right.
-    let wide_path = root.join("landscape.png");
-    {
-        let mut img = image::RgbImage::from_pixel(640, 360, image::Rgb([30, 42, 58]));
-        for y in 40..320 {
-            for x in 420..600 {
-                let c = if (x + y) % 4 == 0 { 235 } else { 70 };
-                img.put_pixel(x, y, image::Rgb([c, 190, 95]));
-            }
-        }
-        img.save(&wide_path).unwrap();
-    }
-    let original_bytes = std::fs::read(&wide_path).unwrap();
-
-    // 2. Bordered image (480×360 with 60 px pure black bars on all four sides,
-    //    leaving a 360×240 textured content box).
-    let bordered_path = root.join("bordered.png");
-    {
-        let mut img = image::RgbImage::from_pixel(480, 360, image::Rgb([0, 0, 0]));
-        for y in 60..300 {
-            for x in 60..420 {
-                let r = ((x * 5 + y * 3) % 200 + 40) as u8;
-                let g = ((x * 2 + y * 7) % 180 + 50) as u8;
-                let b = ((x + y * 11) % 160 + 60) as u8;
-                img.put_pixel(x, y, image::Rgb([r, g, b]));
-            }
-        }
-        img.save(&bordered_path).unwrap();
-    }
-
-    gtk4::init().unwrap();
-    crate::register_resources();
-    let mut settings = AppSettings::load();
-    settings.libraries.clear();
-    settings
-        .add_library("Test", root.clone(), FolderMode::TopLevel)
-        .unwrap();
-    settings.set_workbench_root(&bench_root).unwrap();
-    settings.set_active_library_last_folder(Some(root.clone()));
-    settings.set_crop_output_format(crate::export::OutputFormat::Original);
-
-    let app = gtk4::Application::builder()
-        .application_id("io.github.hebbihebb.Sharpr.GtkTest")
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
-        .build();
-    app.register(None::<&gio::Cancellable>).unwrap();
-    let window = SharprWindow::new(&app);
-    window.set_default_size(1024, 600);
-    window.present();
-    pump_until(|| window.is_mapped() && window.app_state().borrow().library.image_count() == 2);
-
-    let viewer = window.imp_viewer().unwrap();
-    let strip = window.imp().filmstrip.borrow().clone().unwrap();
-    let header = window.imp().presentation_header.borrow().clone().unwrap();
-    let shots = std::env::var_os("SHARPR_CROP_SCREENSHOT_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.parent().unwrap().to_path_buf());
-    std::fs::create_dir_all(&shots).unwrap();
-
-    // Outside a workspace: neither Crop Copy… nor Crop for Phone… in image menu (D66).
-    viewer.load_image(wide_path.clone());
-    pump_until(|| {
-        viewer.current_path().as_ref() == Some(&wide_path)
-            && viewer.imp().picture.paintable().is_some()
-    });
-    settle(150);
-    assert!(strip.open_viewer_menu(&viewer, 50.0, 50.0));
-    let outside_labels: Vec<_> = menu_rows(&viewer.imp().image_menu.menu_model().unwrap())
-        .into_iter()
-        .map(|(l, _)| l)
-        .collect();
-    viewer.imp().image_menu.popdown();
-    assert!(!outside_labels.iter().any(|l| l == "Crop for Phone…"));
-
-    // Turn on the 16:9 guide, then open Crop Copy: guide seeds 16:9; P -> D restores guide.
-    assert!(window_shortcut(&window, "<Control>g"));
-    pump_until(|| viewer.guide_visible() && viewer.guide_frame().is_some());
-    crop_viewed(&window, false);
-    pump_until(|| window.crop_session().is_some());
-    let crop = window.crop_session().unwrap();
-    assert_eq!(crop.preset(), crate::ui::crop_mode::CropPreset::Wide);
-    let guide_rect = crop.rect();
-    let none = gdk4::ModifierType::empty();
-    let shift = gdk4::ModifierType::SHIFT_MASK;
-
-    // Layout fit check at 1024×600 (worst case: Original format + To Edit Bench…)
-    // in dark and high contrast, plus 1440×900 wide screenshots.
-    let assert_bar_fits = |tag: &str| {
-        settle(300);
-        let save = find_widgets::<gtk4::Button>(header.upcast_ref())
-            .into_iter()
-            .find(|b| button_text(b) == "Save Copy")
-            .unwrap();
-        let sb = save.compute_bounds(&window).unwrap();
-        assert!(
-            sb.y() < 42.0 && sb.x() + sb.width() <= window.width() as f32 + 1.0,
-            "{tag}: Save Copy overflowed header: {sb:?} in width {}",
-            window.width()
-        );
-        let turn = find_widgets::<gtk4::Button>(header.upcast_ref())
-            .into_iter()
-            .find(|b| b.icon_name().as_deref() == Some("sharpr-turn-symbolic"))
-            .unwrap();
-        let format_dd = find_widgets::<gtk4::DropDown>(header.upcast_ref())
-            .into_iter()
-            .find(|d| d.widget_name() == "output-format")
-            .unwrap();
-        let tb = turn.compute_bounds(&window).unwrap();
-        let fb = format_dd.compute_bounds(&window).unwrap();
-        assert!(
-            tb.x() + tb.width() < fb.x(),
-            "{tag}: start group ({tb:?}) collided with end group ({fb:?})"
-        );
-    };
-
-    assert_bar_fits("dark-1024-wide");
-    screenshot(&window, &shots.join("crop-d68-1024-dark-wide.png"));
-
-    // P switches to Phone (exact 6:13 portrait); X turns Phone to 13:6 landscape;
-    // D restores the untouched 16:9 guide rect.
-    assert_eq!(
-        window.handle_mode_key(gdk4::Key::p, none),
-        glib::Propagation::Stop
-    );
-    assert_eq!(crop.preset(), crate::ui::crop_mode::CropPreset::Phone);
-    assert!(!crop.turned());
-    let phone_r = crop.rect();
-    assert_eq!(phone_r.width * 13, phone_r.height * 6);
-    assert_bar_fits("dark-1024-phone");
-    screenshot(&window, &shots.join("crop-d68-1024-dark-phone.png"));
-
-    // High contrast check at 1024×600 with Phone active.
-    window.add_css_class("sharpr-high-contrast");
-    assert_bar_fits("hc-1024-phone");
-    screenshot(&window, &shots.join("crop-d68-1024-hc-phone.png"));
-    window.remove_css_class("sharpr-high-contrast");
-
-    // Wide 1440×900 check with Phone active.
-    window.set_default_size(1440, 900);
-    settle(250);
-    assert_bar_fits("dark-1440-phone");
-    screenshot(&window, &shots.join("crop-d68-1440-dark-phone.png"));
-
-    // Back to D (16:9) while untouched restores the exact guide rectangle.
-    assert_eq!(
-        window.handle_mode_key(gdk4::Key::d, none),
-        glib::Propagation::Stop
-    );
-    assert_eq!(crop.preset(), crate::ui::crop_mode::CropPreset::Wide);
-    assert_eq!(crop.rect(), guide_rect);
-
-    // X turns 16:9 -> 9:16 portrait; label becomes "9:16".
-    assert_eq!(
-        window.handle_mode_key(gdk4::Key::x, none),
-        glib::Propagation::Stop
-    );
-    assert!(crop.turned());
-    assert_eq!(crop.rect().width * 16, crop.rect().height * 9);
-    let wide_toggle = find_widgets::<gtk4::ToggleButton>(header.upcast_ref())
-        .into_iter()
-        .find(|b| b.label().as_deref() == Some("9:16"));
-    assert!(wide_toggle.is_some(), "turned 16:9 toggle reads 9:16");
-
-    // Phone + X turns to 13:6 landscape; Shift+Left resizes by 1 unit and
-    // Alt+Shift+Left resizes by 10× that step, both keeping exact 13:6.
-    assert_eq!(
-        window.handle_mode_key(gdk4::Key::p, none),
-        glib::Propagation::Stop
-    );
-    assert_eq!(
-        window.handle_mode_key(gdk4::Key::x, none),
-        glib::Propagation::Stop
-    );
-    assert!(crop.turned());
-    let phone_land = crop.rect();
-    assert_eq!(phone_land.width * 6, phone_land.height * 13);
-    assert_eq!(
-        window.handle_mode_key(gdk4::Key::Left, shift),
-        glib::Propagation::Stop
-    );
-    let phone_shrunk = crop.rect();
-    let one_step = phone_land.width - phone_shrunk.width;
-    assert!(one_step > 0 && phone_shrunk.width * 6 == phone_shrunk.height * 13);
-    assert_eq!(
-        window.handle_mode_key(gdk4::Key::Left, shift | gdk4::ModifierType::ALT_MASK),
-        glib::Propagation::Stop
-    );
-    let phone_big_shrunk = crop.rect();
-    assert_eq!(phone_big_shrunk.width * 6, phone_big_shrunk.height * 13);
-    assert_eq!(
-        phone_shrunk.width - phone_big_shrunk.width,
-        one_step * 10,
-        "Alt+Shift resizes by 10× a normal Shift step"
-    );
-
-    // More popover: open it, activate Ultrawide, dismiss, verify arrow nudges
-    // immediately after focus returns; also verify Square dims Turn.
-    let more = find_widgets::<gtk4::MenuButton>(header.upcast_ref())
-        .into_iter()
-        .find(|b| b.label().as_deref() == Some("More"))
-        .unwrap();
-    let more_popover = more.popover().unwrap();
-    more.popup();
-    pump_until(|| more_popover.is_mapped());
-    gtk4::prelude::WidgetExt::activate_action(
-        &more,
-        "crop.preset",
-        Some(&"ultrawide".to_variant()),
-    )
-    .unwrap();
-    more.popdown();
-    pump_until(|| !more_popover.is_mapped());
-    settle(50);
-    assert_eq!(crop.preset(), crate::ui::crop_mode::CropPreset::Ultrawide);
-    assert_eq!(crop.rect().width * 18, crop.rect().height * 43);
-    assert!(more.has_css_class("active"));
-    assert_eq!(more.label().as_deref(), Some("21:9"));
-    let before_nudge = crop.rect();
-    assert_eq!(
-        window.handle_mode_key(gdk4::Key::Down, none),
-        glib::Propagation::Stop
-    );
-    assert!(
-        crop.rect().y > before_nudge.y,
-        "arrow key nudges immediately after More popover closes"
-    );
-    screenshot(&window, &shots.join("crop-d68-1440-dark-ultrawide.png"));
-
-    gtk4::prelude::WidgetExt::activate_action(&more, "crop.preset", Some(&"square".to_variant()))
-        .unwrap();
-    assert_eq!(crop.preset(), crate::ui::crop_mode::CropPreset::Square);
-    assert_eq!(crop.rect().width, crop.rect().height);
-    let turn = find_widgets::<gtk4::Button>(header.upcast_ref())
-        .into_iter()
-        .find(|b| b.icon_name().as_deref() == Some("sharpr-turn-symbolic"))
-        .unwrap();
-    assert!(!turn.is_sensitive(), "Turn is dimmed on 1:1 Square");
-
-    // F switches to Free leaving the square rect intact and Turn dimmed.
-    let sq = crop.rect();
-    assert_eq!(
-        window.handle_mode_key(gdk4::Key::f, none),
-        glib::Propagation::Stop
-    );
-    assert_eq!(crop.preset(), crate::ui::crop_mode::CropPreset::Free);
-    assert_eq!(crop.rect(), sq);
-    assert!(!turn.is_sensitive(), "Turn is dimmed on Free");
-
-    let canvas_weak = crop.canvas().downgrade();
-    let turn_weak = turn.downgrade();
-    drop(turn);
-    drop(more);
-    drop(more_popover);
-    crop.close();
-    drop(crop);
-    pump_until(|| window.crop_session().is_none());
-    settle(100);
-    assert!(
-        canvas_weak.upgrade().is_none() && turn_weak.upgrade().is_none(),
-        "closing Crop releases canvas and header controls with no reference cycle"
-    );
-
-    // Bordered image + Ctrl+Alt+G (Crop for Phone) opens at Fit inside the content box.
-    viewer.load_image(bordered_path.clone());
-    pump_until(|| {
-        viewer.current_path().as_ref() == Some(&bordered_path)
-            && viewer.imp().picture.paintable().is_some()
-    });
-    settle(150);
-    crate::ui::crop_mode::start(
-        &window,
-        bordered_path.clone(),
-        crate::ui::crop_mode::CropStart::Phone,
-    );
-    pump_until(|| window.crop_session().is_some());
-    let crop = window.crop_session().unwrap();
-    assert_eq!(crop.preset(), crate::ui::crop_mode::CropPreset::Phone);
-    assert_eq!(crop.view(), crate::ui::crop_view::CropView::fit((480, 360)));
-    let br = crop.rect();
-    assert_eq!(br.width * 13, br.height * 6);
-    assert!(
-        br.x >= 58 && br.y >= 58 && br.x + br.width <= 422 && br.y + br.height <= 302,
-        "Phone crop stayed inside detected content box: {br:?}"
-    );
-    crop.close();
-    pump_until(|| window.crop_session().is_none());
-
-    // Ctrl+Alt+G on landscape.png (even while 16:9 guide is on) opens Phone at Fit and
-    // saves an exact 6:13 PNG onto the Edit Bench with "Phone Crop" lineage.
-    window.select_path(&wide_path);
-    viewer.load_image(wide_path.clone());
-    pump_until(|| {
-        viewer.current_path().as_ref() == Some(&wide_path)
-            && viewer.imp().picture.paintable().is_some()
-    });
-    assert!(viewer.guide_visible(), "16:9 guide is still active");
-    crop_viewed(&window, true);
-    pump_until(|| window.crop_session().is_some());
-    let crop = window.crop_session().unwrap();
-    assert_eq!(crop.preset(), crate::ui::crop_mode::CropPreset::Phone);
-    assert_eq!(crop.view(), crate::ui::crop_view::CropView::fit((640, 360)));
-    let saved_rect = crop.rect();
-    assert_eq!(saved_rect.width * 13, saved_rect.height * 6);
-    crop.save();
-    pump_until(|| window.crop_session().is_none());
-
-    let cropped_dir = bench_root.join("landscape").join("cropped");
-    let staged_orig = bench_root
-        .join("landscape")
-        .join("originals")
-        .join("landscape.png");
-    let find_crop = || {
-        std::fs::read_dir(&cropped_dir).ok().and_then(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .map(|e| e.path())
-                .find(|p| !p.file_name().unwrap().to_string_lossy().starts_with('.'))
-        })
-    };
-    pump_until(|| find_crop().is_some() && staged_orig.exists());
-    let phone_out = find_crop().unwrap();
-    assert_eq!(
-        image::image_dimensions(&phone_out).unwrap(),
-        (saved_rect.width, saved_rect.height)
-    );
-    assert_eq!(
-        std::fs::read(&staged_orig).unwrap(),
-        original_bytes,
-        "original bytes are untouched"
-    );
-    let lineage = window
-        .app_state()
-        .borrow()
-        .library_index
-        .as_ref()
-        .unwrap()
-        .edit_lineage_for_output(&phone_out)
-        .unwrap()
-        .expect("lineage recorded");
-    assert_eq!(lineage.op_label, "Phone Crop");
-
-    // Inside the workspace, image menu shows Crop for Phone… directly under Crop Copy….
-    pump_until(|| viewer.current_path().as_ref() == Some(&phone_out));
-    settle(150);
-    assert!(strip.open_viewer_menu(&viewer, 50.0, 50.0));
-    let inside_labels: Vec<_> = menu_rows(&viewer.imp().image_menu.menu_model().unwrap())
-        .into_iter()
-        .map(|(l, _)| l)
-        .collect();
-    viewer.imp().image_menu.popdown();
-    let crop_pos = inside_labels
-        .iter()
-        .position(|l| l == "Crop Copy…")
-        .expect("Crop Copy… in workspace menu");
-    assert_eq!(
-        inside_labels.get(crop_pos + 1).map(String::as_str),
-        Some("Crop for Phone…"),
-        "Crop for Phone… sits directly under Crop Copy…: {inside_labels:?}"
-    );
-
-    // Table Mode: unrelated Ctrl+Alt combos (Ctrl+Alt+D, Ctrl+Alt+X) do NOT
-    // fire Duplicate or Cut; Ctrl+Alt+G opens Crop for Phone for the selected card.
-    window.enter_table_with_targets(vec![staged_orig.clone()]);
-    pump_until(|| window.table_active());
-    let table = window.table().unwrap();
-    table
-        .page
-        .canvas
-        .select_paths(std::slice::from_ref(&staged_orig), Some(&staged_orig));
-    settle(150);
-    let ctrl_alt = gdk4::ModifierType::CONTROL_MASK | gdk4::ModifierType::ALT_MASK;
-    assert_eq!(
-        window.handle_mode_key(gdk4::Key::d, ctrl_alt),
-        glib::Propagation::Proceed,
-        "Ctrl+Alt+D must not trigger Table Duplicate"
-    );
-    assert_eq!(
-        window.handle_mode_key(gdk4::Key::x, ctrl_alt),
-        glib::Propagation::Proceed,
-        "Ctrl+Alt+X must not trigger Table Cut"
-    );
-    assert_eq!(
-        window.handle_mode_key(gdk4::Key::g, ctrl_alt),
-        glib::Propagation::Stop
-    );
-    pump_until(|| window.crop_session().is_some());
-    let table_crop = window.crop_session().unwrap();
-    assert_eq!(table_crop.preset(), crate::ui::crop_mode::CropPreset::Phone);
-    table_crop.close();
-    pump_until(|| window.crop_session().is_none());
 
     window.close();
 }

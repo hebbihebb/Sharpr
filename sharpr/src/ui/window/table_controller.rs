@@ -1,4 +1,4 @@
-//! Table Mode owns the browsing return state and one session-only board.
+//! Table Mode owns the browsing return state and one open board.
 use super::*;
 use crate::ui::table::canvas::{BoardSession, CardMeta};
 use crate::ui::table::lane::BusyProbe;
@@ -18,7 +18,7 @@ fn board_identity(
     loading: bool,
 ) -> BoardIdentity {
     match scope {
-        ViewScope::Workbench(id) if !searching && !subset && !loading => BoardIdentity::Bench(*id),
+        ViewScope::Collection(id) if !searching && !subset && !loading => BoardIdentity::Bench(*id),
         _ => BoardIdentity::Session,
     }
 }
@@ -57,16 +57,18 @@ pub(super) struct TableController {
     mirrored: RefCell<Option<HashSet<PathBuf>>>,
     return_generation: Cell<u64>,
     pending_open: RefCell<Option<ViewScope>>,
-    /// The open board's Workbench persistence; `None` for session-only boards.
-    pub(super) persist: RefCell<Option<super::table_workbench::Persist>>,
-    pub(super) saver: RefCell<Option<super::table_workbench::Saver>>,
+    /// A card is being edited; the board comes back when the edit closes.
+    editing: Cell<bool>,
+    /// The open board's bench persistence; `None` for session-only boards.
+    pub(super) persist: RefCell<Option<super::table_bench::Persist>>,
+    pub(super) saver: RefCell<Option<super::table_bench::Saver>>,
     /// Bumped when a new board opens, so late worker replies are dropped.
     pub(super) load_generation: Cell<u64>,
     pub(super) deferred_layout: RefCell<Option<ApplyLayout>>,
     pub(super) labels_running: Cell<bool>,
     /// The label model couldn't run this session; don't keep trying.
     pub(super) labels_unavailable: Cell<bool>,
-    /// Why a Workbench board fell back to session-only, for the badge.
+    /// Why a bench board fell back to session-only, for the badge.
     pub(super) session_note: RefCell<Option<String>>,
 }
 
@@ -79,6 +81,7 @@ impl SharprWindow {
             mirrored: RefCell::new(None),
             return_generation: Cell::new(0),
             pending_open: RefCell::new(None),
+            editing: Cell::new(false),
             persist: RefCell::new(None),
             saver: RefCell::new(None),
             load_generation: Cell::new(0),
@@ -119,9 +122,8 @@ impl SharprWindow {
             ("table-edit", Self::table_edit),
             ("table-duplicate", Self::table_duplicate),
             ("table-export", Self::table_export),
-            ("table-add-as-edit-of", Self::table_add_as_edit_of),
-            ("table-add-external-edit", Self::table_add_external_edit),
-            ("table-return-original", Self::table_return_original),
+            ("table-link-version", Self::table_link_version),
+            ("table-remove", Self::table_remove),
             ("table-reveal", Self::table_reveal),
             ("table-copy-files", Self::table_copy_files),
             ("table-cut-files", Self::table_cut_files),
@@ -138,8 +140,8 @@ impl SharprWindow {
             ("table-place-arrived", Self::table_place_arrived),
             ("table-auto-group", Self::table_auto_group),
             ("table-fold", Self::table_fold),
-            ("table-add-to-bucket", Self::table_add_to_bucket),
-            ("table-save-pile-bucket", Self::table_save_pile_bucket),
+            ("table-add-to-bench", Self::table_add_to_bench),
+            ("table-save-pile-bench", Self::table_save_pile_bench),
         ] {
             let action = gio::SimpleAction::new(name, None);
             if name == "table-compare" {
@@ -195,11 +197,7 @@ impl SharprWindow {
     }
 
     fn toggle_table(&self) {
-        if self.has_modal_sheet()
-            || self.crop_session().is_some()
-            || self.edit_session().is_some()
-            || self.imp().crop_preparing.get()
-        {
+        if self.has_modal_sheet() || self.edit_session().is_some() {
             return;
         }
         if self.table_active() {
@@ -223,7 +221,6 @@ impl SharprWindow {
                     || self.imp().folder_open_pending.get() == Some(state.library.load_token())
             }
             ViewScope::Collection(_) => self.imp().bucket_open_pending.get().is_some(),
-            ViewScope::Workbench(_) => self.imp().workbenches.open_pending.get(),
             _ => false,
         }
     }
@@ -240,7 +237,7 @@ impl SharprWindow {
         });
         self.add_action(&folder);
 
-        let bucket = gio::SimpleAction::new("table-bucket", Some(glib::VariantTy::INT64));
+        let bucket = gio::SimpleAction::new("table-bench", Some(glib::VariantTy::INT64));
         let weak = self.downgrade();
         bucket.connect_activate(move |_, param| {
             if let (Some(win), Some(id)) = (weak.upgrade(), param.and_then(|p| p.get::<i64>())) {
@@ -290,12 +287,7 @@ impl SharprWindow {
         }
         match scope.clone() {
             ViewScope::Folder(path) => {
-                if let Some(bench) = self.workbench_at_folder(&path) {
-                    if let Some(table) = self.table() {
-                        table.pending_open.take();
-                    }
-                    self.open_workbench(bench, false, |win| win.enter_table(Some(HashSet::new())));
-                } else if let Some(open) = self.imp().open_folder_cb.borrow().as_ref().cloned() {
+                if let Some(open) = self.imp().open_folder_cb.borrow().as_ref().cloned() {
                     let already_open = self.imp().state.borrow().scope == scope;
                     if already_open && self.browse_has_search() {
                         self.close_browse_search();
@@ -342,47 +334,6 @@ impl SharprWindow {
         }
     }
 
-    /// On the Edit Bench overview, Table opens a workspace on its own board
-    /// (D66): the selected cover's, else the first one's. An old flat bench's
-    /// own images still open together, as before.
-    fn overview_table_workspace(&self) -> Option<crate::workbench::Workbench> {
-        if !self.edit_bench_overview_open() {
-            return None;
-        }
-        let covers = self.imp().workbenches.covers.borrow();
-        if covers.is_empty() {
-            return None;
-        }
-        let selected = self
-            .imp()
-            .state
-            .borrow()
-            .library
-            .selected_entry()
-            .map(|entry| entry.path());
-        match selected {
-            Some(path) => covers.get(&path).cloned().or_else(|| {
-                let flat = self
-                    .imp()
-                    .workbenches
-                    .all_paths
-                    .borrow()
-                    .iter()
-                    .any(|path| !covers.contains_key(path));
-                (!flat).then(|| self.first_cover(&covers)).flatten()
-            }),
-            None => self.first_cover(&covers),
-        }
-    }
-
-    fn first_cover(
-        &self,
-        covers: &std::collections::HashMap<PathBuf, crate::workbench::Workbench>,
-    ) -> Option<crate::workbench::Workbench> {
-        let all = self.imp().workbenches.all_paths.borrow();
-        all.iter().find_map(|path| covers.get(path).cloned())
-    }
-
     pub(super) fn enter_table(&self, targets: Option<HashSet<PathBuf>>) {
         let Some(table) = self.table() else { return };
         let Some(stack) = self.imp().content_stack.borrow().clone() else {
@@ -396,26 +347,8 @@ impl SharprWindow {
         if loading {
             return;
         }
-        // Several covers chosen on the overview open together, one opens its
-        // whole workspace.
-        let several = match &targets {
-            Some(targets) => targets.len() >= 2,
-            None => {
-                let state = self.imp().state.borrow();
-                state.selection.explicit
-                    && state.selection.snapshot(&state.library).paths.len() >= 2
-            }
-        };
-        if let Some(workspace) = self.overview_table_workspace().filter(|_| !several) {
-            self.open_workspace_on_table(workspace);
-            return;
-        }
-        // A bench with a chip on shows part of itself, like a search does.
-        let chip = self.active_edit_bench_subfolder().is_some()
-            && matches!(scope, ViewScope::Workbench(_));
         let searching = self.browse_has_search();
         let whole_scope = targets.as_ref().is_some_and(HashSet::is_empty);
-        let workbench = self.selected_workbench();
         let (mut source, images, selected, snapshot, focus_path) = {
             let state = self.imp().state.borrow();
             let snapshot = state.selection.snapshot(&state.library);
@@ -431,11 +364,9 @@ impl SharprWindow {
                     (!whole_scope && state.selection.explicit && selected.len() >= 2)
                         .then_some(&selected)
                 });
-            let identity =
-                board_identity(&state.scope, searching, members.is_some() || chip, loading);
+            let identity = board_identity(&state.scope, searching, members.is_some(), loading);
             let folder = match &state.scope {
                 ViewScope::Folder(folder) => Some(folder.as_path()),
-                ViewScope::Workbench(_) => workbench.as_ref().map(|w| w.folder.path.as_path()),
                 _ => state.library.current_folder.as_deref(),
             };
             let mut seen = HashSet::new();
@@ -463,18 +394,14 @@ impl SharprWindow {
                             resolution,
                             upscaled,
                             subfolder,
-                            original: None,
+                            original: false,
                         },
                     ))
                 })
                 .collect();
             let members = (members.is_some()
                 || searching
-                || chip
-                || !matches!(
-                    state.scope,
-                    ViewScope::Folder(_) | ViewScope::Collection(_) | ViewScope::Workbench(_)
-                ))
+                || !matches!(state.scope, ViewScope::Folder(_) | ViewScope::Collection(_)))
             .then(|| images.iter().map(|(path, _)| path.clone()).collect());
             let origin = if searching {
                 Origin::Search
@@ -504,10 +431,11 @@ impl SharprWindow {
         if images.is_empty() && table.retained.borrow().is_none() {
             return;
         }
+        let back = table.editing.take();
         let retained = table.retained.take().filter(|(saved, _)| {
             saved == &source
+                || (back && saved.library == source.library && saved.scope == source.scope)
                 || (!searching
-                    && !chip
                     && targets.is_none()
                     && saved.library == source.library
                     && saved.scope == source.scope
@@ -549,10 +477,12 @@ impl SharprWindow {
                 .page
                 .canvas
                 .select_paths(&selected, focus_path.as_deref());
-            // Only a whole Workbench keeps its layout (D57); every other
-            // board is session-only.
-            let persistent =
-                workbench.filter(|work| source.identity == BoardIdentity::Bench(work.id));
+            // Only a whole bench keeps its layout (D70); every other board
+            // is session-only.
+            let persistent = match source.identity {
+                BoardIdentity::Bench(id) => Some(id),
+                BoardIdentity::Session => None,
+            };
             self.table_board_opened(&table, persistent);
         }
 
@@ -580,13 +510,6 @@ impl SharprWindow {
     /// The bar's name for a board's source, and its full description.
     fn table_source_label(&self, source: &Source) -> (String, String) {
         let (name, detail) = match &source.scope {
-            ViewScope::Workbench(_) => match self.opened_workbench(&source.scope) {
-                Some(bench) => (
-                    self.bench_label(&bench),
-                    format!("Workbench {}", bench.folder.path.display()),
-                ),
-                None => ("Work".to_owned(), "A Workbench".to_owned()),
-            },
             ViewScope::Folder(path) => (
                 path.file_name()
                     .map(|name| name.to_string_lossy().into_owned())
@@ -594,13 +517,9 @@ impl SharprWindow {
                 format!("Folder {}", path.display()),
             ),
             ViewScope::Collection(id) => {
-                let state = self.imp().state.borrow();
-                let name = state
-                    .collections
-                    .iter()
-                    .find(|bucket| bucket.id == *id)
-                    .map_or_else(|| "Bucket".to_owned(), |bucket| bucket.name.clone());
-                (name.clone(), format!("Bucket {name}"))
+                let name = self.imp().state.borrow().bench_name(*id);
+                let detail = format!("Bench {name}");
+                (name, detail)
             }
             _ => ("Library".to_owned(), "The whole library".to_owned()),
         };
@@ -702,22 +621,12 @@ impl SharprWindow {
         let table_ctrl_alt = ctrl && alt && !shift && matches!(key, gdk4::Key::c | gdk4::Key::g);
         if modifiers.contains(gdk4::ModifierType::SUPER_MASK) || (alt && !table_ctrl_alt) {
             // Keep the filmstrip's Alt+arrows out of the mode, and only allow
-            // Table's explicit Ctrl+Alt shortcuts (Copy Files, Crop for Phone).
+            // Table's explicit Ctrl+Alt shortcuts (Copy Files, Phone crop).
             return if matches!(key, gdk4::Key::Left | gdk4::Key::Right) {
                 glib::Propagation::Stop
             } else {
                 glib::Propagation::Proceed
             };
-        }
-        if self.imp().crop_preparing.get() {
-            if key == gdk4::Key::Escape {
-                self.imp()
-                    .crop_request
-                    .set(self.imp().crop_request.get().wrapping_add(1));
-                self.imp().crop_preparing.set(false);
-                table.page.canvas.grab_focus();
-            }
-            return glib::Propagation::Stop;
         }
         let canvas = &table.page.canvas;
         let button_focused = gtk4::prelude::GtkWindowExt::focus(self)
@@ -742,22 +651,22 @@ impl SharprWindow {
             gdk4::Key::c if ctrl && shift && !alt => self.table_compare(),
             gdk4::Key::g if ctrl && shift && !alt => self.table_crop(),
             gdk4::Key::g if ctrl && alt && !shift => self.table_crop_phone(),
-            gdk4::Key::w if ctrl && shift && !alt => self.table_edit(),
+            gdk4::Key::e if ctrl && !shift && !alt => self.table_edit(),
             gdk4::Key::d if ctrl && !shift && !alt => self.table_duplicate(),
             gdk4::Key::e | gdk4::Key::E if ctrl && shift && !alt => self.table_export(),
             gdk4::Key::x if ctrl && !shift && !alt => self.table_cut_files(),
             gdk4::Key::c if ctrl && alt && !shift => self.table_copy_files(),
-            gdk4::Key::p if ctrl && shift && !alt => self.request_table_send_home(),
             gdk4::Key::s if ctrl && shift && !alt => self.table_similar(),
             gdk4::Key::F2 if !ctrl && !alt => self.table_rename(),
-            gdk4::Key::Delete if !ctrl && !shift && !alt => self.table_trash(),
+            gdk4::Key::Delete if shift && !ctrl && !alt => self.table_trash(),
+            gdk4::Key::Delete if !ctrl && !alt => self.table_remove(),
             gdk4::Key::m if !ctrl && !alt => self.table_map(),
             gdk4::Key::a if !ctrl && !alt => self.table_auto_group(),
             gdk4::Key::b if ctrl && !shift && !alt => {
                 if canvas.focused_pile().is_some() {
-                    self.table_save_pile_bucket();
+                    self.table_save_pile_bench();
                 } else {
-                    self.table_add_to_bucket();
+                    self.table_add_to_bench();
                 }
             }
             gdk4::Key::Menu | gdk4::Key::F10 if !ctrl && (key == gdk4::Key::Menu || shift) => {
@@ -782,24 +691,9 @@ impl SharprWindow {
     pub(super) fn table_for_action(&self) -> Option<Rc<TableController>> {
         (self.table_active()
             && !self.has_modal_sheet()
-            && self.crop_session().is_none()
-            && !self.imp().crop_preparing.get()
             && !self.imp().state.borrow().bucket_migration_pending)
             .then(|| self.table())
             .flatten()
-    }
-
-    pub(crate) fn table_can_send_home(&self, paths: &[PathBuf]) -> bool {
-        matches!(paths, [path] if matches!(self.work_path_kind(path), WorkPathKind::InWorkbench(_)))
-    }
-
-    pub(super) fn request_table_send_home(&self) {
-        if let Some(table) = self.table_for_action() {
-            let paths = table.page.canvas.selection();
-            if table.page.canvas.focused_pile().is_none() && self.table_can_send_home(&paths) {
-                self.request_send_home_paths(paths);
-            }
-        }
     }
 
     fn table_compare(&self) {
@@ -942,13 +836,30 @@ impl SharprWindow {
         }
     }
 
+    /// Delete on a bench takes cards off it; anywhere else it trashes them.
+    fn table_remove(&self) {
+        let Some(table) = self.table_for_action() else {
+            return;
+        };
+        let bench = match self.table_browse_scope() {
+            Some(ViewScope::Collection(id)) => id,
+            _ => return self.table_trash(),
+        };
+        if table.page.canvas.focused_pile().is_some() {
+            let status = "Delete takes cards off the bench · Shift+G explodes the pile";
+            table.page.canvas.show_status(status.into());
+        } else {
+            self.remove_from_bench(bench, table.page.canvas.selection());
+        }
+    }
+
     fn table_trash(&self) {
         if let Some(table) = self.table_for_action() {
             if table.page.canvas.focused_pile().is_some() {
                 table
                     .page
                     .canvas
-                    .show_status("Delete trashes cards · Shift+G explodes the pile".into());
+                    .show_status("Select cards to trash · Shift+G explodes the pile".into());
             } else {
                 self.trash_paths(table.page.canvas.selection());
             }
@@ -974,13 +885,47 @@ impl SharprWindow {
             .unwrap_or_default()
     }
 
-    /// Edit (D66) from the Table: Browse comes back, then the images go into
-    /// workspaces of their own and the first opens on its Table.
     fn table_edit(&self) {
-        let paths = self.table_cards();
-        if !paths.is_empty() {
-            self.exit_table();
-            self.send_to_bench(paths, None, true);
+        self.table_edit_cropped(None);
+    }
+
+    fn table_crop(&self) {
+        self.table_edit_cropped(Some(crate::ui::crop_mode::CropPreset::Wide));
+    }
+
+    fn table_crop_phone(&self) {
+        self.table_edit_cropped(Some(crate::ui::crop_mode::CropPreset::Phone));
+    }
+
+    /// Edits one card. The board comes back when the edit closes.
+    fn table_edit_cropped(&self, preset: Option<crate::ui::crop_mode::CropPreset>) {
+        let cards = self.table_cards();
+        let [path] = cards.as_slice() else {
+            if let Some(table) = self.table_for_action().filter(|_| cards.len() > 1) {
+                table
+                    .page
+                    .canvas
+                    .show_status("Select one card to edit".into());
+            }
+            return;
+        };
+        let Some(table) = self.table() else { return };
+        self.exit_table();
+        self.select_path(path);
+        self.edit_picture(path.clone(), preset);
+        table.editing.set(self.edit_session().is_some());
+    }
+
+    /// The board a card was edited from, once Edit mode is closed.
+    pub(crate) fn back_to_table_after_edit(&self) {
+        if self.table().is_some_and(|table| table.editing.get()) {
+            self.enter_table(None);
+        }
+    }
+
+    fn table_link_version(&self) {
+        if let [path] = self.table_cards().as_slice() {
+            self.link_as_version_of(path.clone());
         }
     }
 
@@ -994,26 +939,6 @@ impl SharprWindow {
         let paths = self.table_cards();
         if !paths.is_empty() {
             crate::ui::export_dialog::present(self, paths);
-        }
-    }
-
-    fn table_add_as_edit_of(&self) {
-        if let [path] = self.table_cards().as_slice() {
-            self.add_as_edit_of(path.clone());
-        }
-    }
-
-    fn table_add_external_edit(&self) {
-        if let [path] = self.table_cards().as_slice() {
-            self.add_external_edit(path.clone());
-        }
-    }
-
-    /// Browse comes back first: the workspace may be gone afterwards.
-    fn table_return_original(&self) {
-        if let [path] = self.table_cards().as_slice() {
-            self.exit_table();
-            self.request_return_original_for_path(path.clone());
         }
     }
 
@@ -1051,39 +976,10 @@ impl SharprWindow {
         }
     }
 
-    fn table_crop(&self) {
-        if let Some(table) = self.table_for_action() {
-            if table.page.canvas.focused_pile().is_none() {
-                let paths = table.page.canvas.selection();
-                let [path] = paths.as_slice() else { return };
-                crate::ui::crop_mode::start(
-                    self,
-                    path.clone(),
-                    crate::ui::crop_mode::CropStart::Copy { frame: None },
-                );
-            }
-        }
-    }
-
-    fn table_crop_phone(&self) {
-        if let Some(table) = self.table_for_action() {
-            if table.page.canvas.focused_pile().is_none() {
-                let paths = table.page.canvas.selection();
-                let [path] = paths.as_slice() else { return };
-                crate::ui::crop_mode::start(
-                    self,
-                    path.clone(),
-                    crate::ui::crop_mode::CropStart::Phone,
-                );
-            }
-        }
-    }
-
-    /// Crop uses the viewer overlay while the Table owns the saved browse state.
-    pub(crate) fn show_table_crop(&self) {
-        if let Some(stack) = self.imp().content_stack.borrow().as_ref() {
-            stack.set_transition_type(gtk4::StackTransitionType::None);
-            stack.set_visible_child_name("viewer");
+    /// The Table again after a comparison that was someone else's.
+    pub(super) fn back_to_table_page(&self) {
+        if let Some(table) = self.table() {
+            self.show_table_page(&table);
         }
     }
 
@@ -1092,32 +988,6 @@ impl SharprWindow {
         self.table()
             .filter(|_| self.table_active())
             .is_some_and(|table| table.page.canvas.grab_focus())
-    }
-
-    pub(crate) fn return_from_table_crop(&self) {
-        if let Some(table) = self.table() {
-            self.show_table_page(&table);
-        }
-    }
-
-    pub(crate) fn table_crop_created(&self, source: &Path, output: PathBuf, size: (u32, u32)) {
-        let enabled = {
-            let state = self.imp().state.borrow();
-            !path_is_disabled(&output, &state.disabled_folders)
-                && state.settings.active_library().is_some_and(|library| {
-                    library.roots().iter().any(|root| output.starts_with(root))
-                })
-        };
-        if !enabled {
-            return;
-        }
-        if let Some(table) = self.table() {
-            if let Some((_, board)) = table.retained.borrow_mut().as_mut() {
-                board.add_copy(source, output.clone(), size);
-            }
-            table.page.canvas.add_copy(source, output, size);
-        }
-        self.table_board_edited();
     }
 
     pub(super) fn refresh_table_files(&self) {
@@ -1129,7 +999,16 @@ impl SharprWindow {
         }
     }
 
-    pub(super) fn table_has_whole_workbench(&self, id: i64) -> bool {
+    /// The bench the open board shows, when it shows a whole one.
+    pub(crate) fn table_bench_name(&self) -> Option<String> {
+        let id = match self.table()?.browsing.borrow().as_ref()?.source.identity {
+            BoardIdentity::Bench(id) => id,
+            _ => return None,
+        };
+        Some(self.imp().state.borrow().bench_name(id))
+    }
+
+    pub(super) fn table_has_whole_bench(&self, id: i64) -> bool {
         self.table().is_some_and(|table| {
             table
                 .browsing
@@ -1213,9 +1092,6 @@ impl SharprWindow {
 
     pub(super) fn leave_table_for_scope_change(&self) {
         if self.table_active() {
-            if let Some(crop) = self.crop_session() {
-                crop.close();
-            }
             self.exit_table();
         } else if self.imp().state.borrow().compare_return_target == CompareReturnTarget::Table {
             if let Some(page) = self.imp().compare_page.borrow().clone() {
@@ -1244,10 +1120,10 @@ mod board_identity_tests {
     use super::*;
 
     #[test]
-    fn only_a_complete_unfiltered_workbench_persists() {
-        let workbench = ViewScope::Workbench(7);
+    fn only_a_complete_unfiltered_bench_persists() {
+        let bench = ViewScope::Collection(7);
         assert!(matches!(
-            board_identity(&workbench, false, false, false),
+            board_identity(&bench, false, false, false),
             BoardIdentity::Bench(7)
         ));
         for (searching, subset, loading) in [
@@ -1256,15 +1132,11 @@ mod board_identity_tests {
             (false, false, true),
         ] {
             assert!(matches!(
-                board_identity(&workbench, searching, subset, loading),
+                board_identity(&bench, searching, subset, loading),
                 BoardIdentity::Session
             ));
         }
-        for scope in [
-            ViewScope::Collection(7),
-            ViewScope::Folder("/Work/Peak".into()),
-            ViewScope::Search,
-        ] {
+        for scope in [ViewScope::Folder("/Work/Peak".into()), ViewScope::Search] {
             assert!(matches!(
                 board_identity(&scope, false, false, false),
                 BoardIdentity::Session

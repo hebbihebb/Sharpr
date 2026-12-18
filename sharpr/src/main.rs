@@ -24,7 +24,9 @@ mod metadata;
 mod model;
 mod ops;
 mod palette;
+mod pinned;
 mod quality;
+mod reconcile;
 mod table;
 mod tags;
 mod thumbnails;
@@ -33,7 +35,6 @@ mod ui;
 mod upgrade;
 mod visual_search;
 mod wallslaed;
-mod workbench;
 
 use app::SharprApplication;
 use gtk4::{gio, prelude::*};

@@ -79,7 +79,7 @@ pub fn present(parent: &SharprWindow) {
     // ── Visual Search ────────────────────────────────────────────────────────
     body.append(&build_visual_search_section(parent));
 
-    // ── ComfyUI Workbench Bridge (D59) ───────────────────────────────────────
+    // ── AI server (D59) ───────────────────────────────────────
     body.append(&build_comfy_bridge_section(parent));
 
     let sheet = Sheet::new(NAME, "Preferences", &root);
@@ -112,17 +112,17 @@ fn build_visual_search_section(parent: &SharprWindow) -> gtk4::Box {
 
 fn build_comfy_bridge_section(parent: &SharprWindow) -> gtk4::Box {
     let section = Section::new(
-        Some("ComfyUI Bridge"),
+        Some("AI Server"),
         Some(
-            "Opt-in LAN bridge for external workflows (SeedVR2 upscaling, diffusion cleanup). \
-             Export API-format JSON workflows from ComfyUI into the presets folder; outputs land \
-             on the Edit Bench.",
+            "Upscaling and clean-up in Edit, run by ComfyUI on your own network. Each workflow \
+             exported from ComfyUI in API format into the presets folder becomes a preset; \
+             results become versions of the picture.",
         ),
         None::<&gtk4::Widget>,
     );
 
     let (enabled_row, enabled_switch) = sheets::switch_row(
-        "Enable LAN ComfyUI Bridge",
+        "Use a ComfyUI Server",
         Some("Off by default. Connects only to private LAN or loopback http:// servers."),
         parent
             .app_state()

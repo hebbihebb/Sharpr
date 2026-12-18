@@ -186,8 +186,6 @@ pub type Detail<'a> = Option<&'a crate::detail::Stored>;
 /// An image's bars/borders & brightness summary, `None` when not measured yet.
 pub type Look<'a> = Option<&'a crate::look_metrics::ImageLook>;
 
-const NOT_WORK_WORD: &str = "-work";
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Chip {
     Format(Format),
@@ -206,9 +204,6 @@ pub enum Chip {
     /// A strict negative word (`--water`): leaves out more of what looks
     /// like it, at the cost of some good results.
     WithoutStrictly(String),
-    /// `-work` (D57): leaves out everything in the Work folder. The search
-    /// applies it, knowing where that folder is.
-    NotWork,
 }
 
 impl Chip {
@@ -224,7 +219,6 @@ impl Chip {
             Self::Not(inner) => format!("Not {}", inner.label()),
             Self::Without(word) => format!("Not {word}"),
             Self::WithoutStrictly(word) => format!("Strictly not {word}"),
-            Self::NotWork => "Not in Work".into(),
         }
     }
 
@@ -244,7 +238,6 @@ impl Chip {
             Self::Not(inner) => return format!("-{}", inner.as_literal().trim_matches('"')),
             Self::Without(word) => return format!("-{word}"),
             Self::WithoutStrictly(word) => return format!("--{word}"),
-            Self::NotWork => return NOT_WORK_WORD.into(),
             _ => {}
         }
         let word = match self {
@@ -260,11 +253,19 @@ impl Chip {
                 Aspect::Narrower(a, b) => format!("<{a}:{b}"),
                 Aspect::Wider(a, b) => format!(">{a}:{b}"),
             },
-            Self::Not(_) | Self::Without(_) | Self::WithoutStrictly(_) | Self::NotWork => {
+            Self::Not(_) | Self::Without(_) | Self::WithoutStrictly(_) => {
                 unreachable!("returned above")
             }
         };
         format!("\"{word}\"")
+    }
+
+    /// The word that types this chip, for a search kept as text.
+    pub fn as_word(&self) -> String {
+        match self {
+            Self::Below(resolution) => format!("<{}", resolution.word),
+            _ => self.as_literal().trim_matches('"').to_string(),
+        }
     }
 
     /// Positive chips of one kind are alternatives; `None` for negations,
@@ -277,7 +278,7 @@ impl Chip {
             Self::Aspect(_) => Some(2),
             Self::Upscaled => Some(3),
             Self::Bordered => Some(4),
-            Self::Not(_) | Self::Without(_) | Self::WithoutStrictly(_) | Self::NotWork => None,
+            Self::Not(_) | Self::Without(_) | Self::WithoutStrictly(_) => None,
         }
     }
 
@@ -304,7 +305,6 @@ impl Chip {
             | Self::WithoutStrictly(_)
             | Self::Upscaled
             | Self::Bordered => false,
-            Self::NotWork => false,
             Self::Not(inner) => inner.needs_dimensions(),
             _ => true,
         }
@@ -341,7 +341,6 @@ impl Chip {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|name| name.to_lowercase().contains(word.as_str())),
-            Self::NotWork => true,
         }
     }
 }
@@ -412,11 +411,6 @@ impl ChipFilters {
                 .all(|chip| chip.matches(path, dimensions, detail, look))
     }
 
-    /// Whether the Work folder is left out (`-work`).
-    pub fn hides_work(&self) -> bool {
-        self.chips.contains(&Chip::NotWork)
-    }
-
     /// The negative words, and whether each is strict, whose visual part
     /// the search applies.
     pub fn without_words(&self) -> Vec<(String, bool)> {
@@ -448,8 +442,6 @@ fn parse_words(words: &[&str]) -> ParsedQuery {
         let chip = if let Some(resolution) = below {
             i += 1;
             Some(Chip::Below(resolution))
-        } else if lower == NOT_WORK_WORD {
-            Some(Chip::NotWork)
         } else if let Some(rest) = lower.strip_prefix('<') {
             Resolution::parse(rest)
                 .map(Chip::Below)
@@ -643,30 +635,19 @@ pub fn apply_suggestion(input: &str, suggestion: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn minus_work_is_its_own_filter() {
-        let parsed = parse("tower -work");
-        assert_eq!(parsed.chips, vec![Chip::NotWork]);
-        assert_eq!(parsed.text, "tower");
-        assert_eq!(Chip::NotWork.label(), "Not in Work");
-        assert_eq!(Chip::NotWork.as_literal(), "-work");
-        let filters = ChipFilters {
-            chips: parsed.chips,
-        };
-        assert!(filters.hides_work() && filters.without_words().is_empty());
-        assert!(!filters.needs_dimensions());
-        let (chips, rest) = take_completed_chips("-Work sea");
-        assert_eq!((chips, rest.as_str()), (vec![Chip::NotWork], "sea"));
-        // Other words keep their old meaning.
-        assert_eq!(parse("-works").chips, vec![Chip::Without("works".into())]);
-        assert_eq!(
-            parse("--work").chips,
-            vec![Chip::WithoutStrictly("work".into())]
-        );
-        assert!(parse("work").chips.is_empty());
-    }
-
     use super::*;
+
+    #[test]
+    fn chips_come_back_from_the_words_that_type_them() {
+        for word in [
+            "png", "4k", "<4k", "16:9", "<16:9", ">16:9", "portrait", "upscaled", "bordered",
+            "-jpg", "-4k", "-16:9", "-<16:9", "-water", "--water",
+        ] {
+            let chips = parse(word).chips;
+            assert_eq!(chips.len(), 1, "{word}");
+            assert_eq!(chips[0].as_word(), word);
+        }
+    }
 
     #[test]
     fn aspect_comparisons_form_strict_ranges_without_rounding() {

@@ -129,6 +129,24 @@ pub(super) fn move_fingerprint_row(
 }
 
 impl LibraryIndex {
+    /// A picture on a bench edited in place by another program stays there:
+    /// its new fingerprint goes on the cache and its member rows, so the next
+    /// re-link does not hand its place to a copy of the old bytes.
+    pub fn record_edit(
+        &self,
+        path: &Path,
+        size: u64,
+        mtime_ns: i64,
+        hash: &str,
+    ) -> rusqlite::Result<()> {
+        self.store_fingerprints(&[(path.to_path_buf(), size, mtime_ns, hash.to_string())])?;
+        self.curation_conn()?.execute(
+            "UPDATE bucket_members SET fingerprint = ?2 WHERE last_path = ?1",
+            params![path_to_string(path), hash],
+        )?;
+        Ok(())
+    }
+
     /// A missing file's bucket paths still reserve its name, just like tags.
     pub fn retains_bucket_path(&self, path: &Path) -> rusqlite::Result<bool> {
         self.conn()?.query_row(
@@ -174,7 +192,7 @@ impl LibraryIndex {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
         if !membership_migrated(&tx).map_err(|e| e.to_string())? {
-            return Err("Wait until buckets have been upgraded before moving files".into());
+            return Err("Wait until benches have been upgraded before moving files".into());
         }
         let retained: bool = tx
             .query_row(
@@ -185,7 +203,7 @@ impl LibraryIndex {
             .map_err(|e| e.to_string())?;
         if retained || !tags.tags_for_path_checked(to)?.is_empty() {
             return Err(format!(
-                "Sharpr still keeps buckets or tags for {}; choose another name",
+                "Sharpr still keeps benches or tags for {}; choose another name",
                 to.display()
             ));
         }
@@ -207,6 +225,7 @@ impl LibraryIndex {
         .map_err(|e| e.to_string())?;
         super::workbench::relocate_link_in_tx(&tx, from, to).map_err(|e| e.to_string())?;
         super::workbench::rename_edit_lineage_in_tx(&tx, from, to).map_err(|e| e.to_string())?;
+        super::bench_board::move_layout_rows(&tx, from, to).map_err(|e| e.to_string())?;
         prepare(&tx).map_err(|e| e.to_string())?;
         move_file()?;
         if let Err(error) = tags.rename_path(from, to) {
@@ -218,8 +237,8 @@ impl LibraryIndex {
         if let Err(error) = tx.commit() {
             let restored = restore_file().and_then(|()| tags.rename_path(to, from));
             return Err(match restored {
-                Ok(()) => format!("File left unchanged: could not save bucket paths: {error}"),
-                Err(restore) => format!("Could not save bucket paths for {}: {error}; restoring the file and tags failed: {restore}", to.display()),
+                Ok(()) => format!("File left unchanged: could not save bench paths: {error}"),
+                Err(restore) => format!("Could not save bench paths for {}: {error}; restoring the file and tags failed: {restore}", to.display()),
             });
         }
         Ok(())
@@ -247,7 +266,7 @@ impl LibraryIndex {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(text)?;
         if !membership_migrated(&tx).map_err(text)? {
-            return Err("Wait until buckets have been upgraded before replacing files".into());
+            return Err("Wait until benches have been upgraded before replacing files".into());
         }
         let mut paths: Vec<String> = std::iter::once(original)
             .chain(also.iter().map(PathBuf::as_path))
@@ -722,7 +741,7 @@ impl LibraryIndex {
                     .map_err(|e| e.to_string())?;
                 if stored as usize != expected {
                     return Err(format!(
-                        "bucket {id} would have {stored} members instead of {expected}"
+                        "bench {id} would have {stored} members instead of {expected}"
                     ));
                 }
             }
@@ -782,7 +801,7 @@ impl LibraryIndex {
     ) -> Result<super::Collection, String> {
         let name = name.trim();
         if name.is_empty() {
-            return Err("A bucket needs a name".into());
+            return Err("A bench needs a name".into());
         }
         let mut conn = self.curation_conn().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
@@ -796,7 +815,7 @@ impl LibraryIndex {
             .optional()
             .map_err(|e| e.to_string())?;
         if let Some(existing) = taken {
-            return Err(format!("A bucket named “{existing}” already exists"));
+            return Err(format!("A bench named “{existing}” already exists"));
         }
         let mut bucket = super::insert_collection(&tx, library_id, None, name, &[], None, None)
             .map_err(|e| e.to_string())?;

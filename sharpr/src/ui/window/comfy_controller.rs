@@ -38,8 +38,11 @@ impl SharprWindow {
             let Some(raw) = param.and_then(|v| v.get::<String>()) else {
                 return;
             };
-            if let Some((preset_id, path_str)) = raw.split_once('\n') {
-                win.request_run_comfy_preset(preset_id, vec![PathBuf::from(path_str)]);
+            if let Some((preset_id, paths)) = raw.split_once('\n') {
+                win.request_run_comfy_preset(
+                    preset_id,
+                    paths.split('\n').map(Into::into).collect(),
+                );
             }
         });
         self.add_action(&table_action);
@@ -74,6 +77,9 @@ impl SharprWindow {
             let Ok(presets) = rx.recv().await else { return };
             let Some(win) = weak.upgrade() else { return };
             *win.imp().comfy_presets.borrow_mut() = presets;
+            if let Some(strip) = win.imp().filmstrip.borrow().as_ref() {
+                strip.sync_selection_strip();
+            }
             if let Some(edit) = win.edit_session() {
                 edit.sync();
             }
@@ -97,6 +103,15 @@ impl SharprWindow {
         presets
             .iter()
             .map(|p| (p.id.clone(), p.label.clone(), p.requires_mask))
+            .collect()
+    }
+
+    /// The presets that take several images: `(id, label)`.
+    pub(crate) fn comfy_batch_presets(&self) -> Vec<(String, String)> {
+        self.comfy_presets_shown()
+            .into_iter()
+            .filter(|(_, _, paints)| !paints)
+            .map(|(id, label, _)| (id, label))
             .collect()
     }
 

@@ -1,20 +1,19 @@
-//! Table Mode for Workbenches (D53, D54, D57): the saved layout, `ORIG`
-//! cues, first-open grouping, Auto-Group, suggested labels, Save Pile as
-//! Bucket and the Arrived tray feed.
+//! Table Mode for benches (D53, D54, D70): the saved layout, `ORIG` cues,
+//! first-open grouping, Auto-Group, suggested labels, Save Pile as Bench
+//! and the Arrived tray feed.
 //!
 //! Every database read, vector lookup and model call runs on a worker;
 //! only the board changes on the GTK thread. Saves go through one saver
 //! thread in order, debounced after edits and flushed on leaving and on
-//! closing. Ordinary folders, buckets, searches and selections stay
-//! session-only.
+//! closing. Folders, searches and selections stay session-only.
 use super::table_controller::TableController;
 use super::*;
+use crate::edit::vault::Source;
 use crate::library_index::StoredBoard;
 use crate::table::board::{CardId, PileId, PlannedPile};
 use crate::table::grouping::{self, GroupCard, LabelScore};
 use crate::table::persist;
-use crate::ui::table::canvas::{CardMeta, OriginalBadge};
-use crate::workbench::Workbench;
+use crate::ui::table::canvas::CardMeta;
 use std::collections::HashSet;
 use std::sync::Mutex;
 
@@ -23,10 +22,9 @@ const SAVE_DEBOUNCE_MS: u64 = 700;
 /// Closing waits at most this long for the last save.
 const CLOSE_FLUSH: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// The open Workbench board's persistence state.
+/// The open bench board's persistence state.
 pub(super) struct Persist {
-    pub(super) workbench_id: i64,
-    pub(super) root: PathBuf,
+    pub(super) bench_id: i64,
     /// The saved layout (or first-open grouping) is on the board, so
     /// edits may be saved. Until then nothing is written.
     pub(super) ready: bool,
@@ -58,7 +56,7 @@ enum SaveJob {
 /// The saver's reply: the board and sequence written, or why not.
 type SaveAck = Result<(i64, u64), (i64, u64, String)>;
 
-/// One thread writes every Workbench board in order.
+/// One thread writes every bench board in order.
 pub(super) struct Saver {
     jobs: std::sync::mpsc::Sender<(SaveJob, Option<std::sync::mpsc::Sender<()>>)>,
 }
@@ -68,8 +66,8 @@ static LABELS: Mutex<Option<(String, Arc<LabelVectors>)>> = Mutex::new(None);
 
 struct Loaded {
     stored: Option<StoredBoard>,
-    /// Relative path → retired (`ORIG · In Work`) or not (`ORIG`).
-    origins: HashMap<PathBuf, bool>,
+    /// Pictures others on the board are versions of (`ORIG`).
+    originals: HashSet<PathBuf>,
     plan: Option<grouping::Plan>,
 }
 
@@ -101,7 +99,7 @@ impl Saver {
                                     // Nothing changed since the last good save.
                                     let _ = errors.send_blocking(Ok((id, seq)));
                                 } else {
-                                    match index.save_workbench_board(id, &board, last_ok.get(&id)) {
+                                    match index.save_bench_board(id, &board, last_ok.get(&id)) {
                                         Ok(()) => {
                                             last_ok.insert(id, board);
                                             let _ = errors.send_blocking(Ok((id, seq)));
@@ -233,12 +231,12 @@ impl SharprWindow {
                 return;
             };
             match result {
-                Ok((id, seq)) if id == persist.workbench_id => {
+                Ok((id, seq)) if id == persist.bench_id => {
                     persist.acked_seq = persist.acked_seq.max(seq);
                     persist.error = None;
                     None
                 }
-                Err((id, seq, error)) if id == persist.workbench_id => {
+                Err((id, seq, error)) if id == persist.bench_id => {
                     persist.acked_seq = persist.acked_seq.max(seq);
                     let first = persist.error.is_none();
                     persist.error = Some(error.clone());
@@ -285,12 +283,9 @@ impl SharprWindow {
             let Some(persist) = persist.as_ref() else {
                 return;
             };
-            persist.ready.then(|| {
-                table
-                    .page
-                    .canvas
-                    .snapshot(|board, camera| persist::to_stored(board, &persist.root, camera))
-            })
+            persist
+                .ready
+                .then(|| table.page.canvas.snapshot(persist::to_stored))
         };
         let debounce = {
             let mut persist = table.persist.borrow_mut();
@@ -340,8 +335,8 @@ impl SharprWindow {
                 table
                     .page
                     .canvas
-                    .snapshot(|board, camera| persist::to_stored(board, &p.root, camera))
-                    .map(|stored| (p.workbench_id, stored))
+                    .snapshot(persist::to_stored)
+                    .map(|stored| (p.bench_id, stored))
             })
         };
         if self.table_saver(table).is_none() {
@@ -398,8 +393,8 @@ impl SharprWindow {
     }
 
     /// A new board opened: forget the last one's persistence and, for a
-    /// whole Workbench, load its saved layout (or group it) on a worker.
-    pub(super) fn table_board_opened(&self, table: &TableController, workbench: Option<Workbench>) {
+    /// whole bench, load its saved layout (or group it) on a worker.
+    pub(super) fn table_board_opened(&self, table: &TableController, bench: Option<i64>) {
         table.persist.replace(None);
         table.session_note.replace(None);
         table.deferred_layout.take();
@@ -407,13 +402,12 @@ impl SharprWindow {
         table
             .load_generation
             .set(table.load_generation.get().wrapping_add(1));
-        let Some(workbench) = workbench else { return };
+        let Some(id) = bench else { return };
         let Some(index) = self.table_index() else {
             return;
         };
         table.persist.replace(Some(Persist {
-            workbench_id: workbench.id,
-            root: workbench.folder.path.clone(),
+            bench_id: id,
             ready: false,
             dirty: false,
             debounce: 0,
@@ -425,7 +419,6 @@ impl SharprWindow {
         }));
         let generation = table.load_generation.get();
         let opened_at = table.page.canvas.edit_count();
-        let root = workbench.folder.path.clone();
         let cards: Vec<(PathBuf, (u32, u32))> = table
             .page
             .canvas
@@ -436,18 +429,23 @@ impl SharprWindow {
             })
             .unwrap_or_default();
         let searcher = self.imp().visual_searcher.borrow().clone();
-        let id = workbench.id;
-        let worker_root = root.clone();
+        let vault = self.imp().state.borrow().originals.clone();
         let weak = self.downgrade();
         worker(
             move || -> Result<Loaded, String> {
-                let stored = index.workbench_board(id).map_err(|e| e.to_string())?;
-                let origins = index
-                    .workbench_origins(id)
-                    .map_err(|e| e.to_string())?
-                    .into_iter()
-                    .map(|origin| (origin.relative_path, origin.status == "retired"))
-                    .collect::<HashMap<_, _>>();
+                let stored = index.bench_board(id).map_err(|e| e.to_string())?;
+                let here: HashSet<&Path> = cards.iter().map(|(p, _)| p.as_path()).collect();
+                let originals: HashSet<PathBuf> = vault
+                    .iter()
+                    .flat_map(|vault| vault.all())
+                    .filter(|record| {
+                        record.versions.iter().any(|version| match &version.source {
+                            Source::Linked(path) => here.contains(path.as_path()),
+                            _ => false,
+                        })
+                    })
+                    .map(|record| record.path)
+                    .collect();
                 let plan = if stored.is_none() {
                     let paths: Vec<PathBuf> = cards.iter().map(|(p, _)| p.clone()).collect();
                     let vectors = stored_vectors(searcher.as_ref());
@@ -456,17 +454,9 @@ impl SharprWindow {
                     } else {
                         vec![None; paths.len()]
                     };
-                    let relative: Vec<PathBuf> = paths
+                    let folders: Vec<Option<String>> = paths
                         .iter()
-                        .map(|p| p.strip_prefix(&worker_root).unwrap_or(p).to_path_buf())
-                        .collect();
-                    let subfolders: Vec<Option<String>> = relative
-                        .iter()
-                        .map(|r| {
-                            r.parent()
-                                .filter(|p| !p.as_os_str().is_empty())
-                                .map(|p| p.to_string_lossy().into_owned())
-                        })
+                        .map(|path| Some(path.parent()?.to_string_lossy().into_owned()))
                         .collect();
                     let group_cards: Vec<GroupCard> = cards
                         .iter()
@@ -477,11 +467,9 @@ impl SharprWindow {
                                 .zip(hashes[i].as_ref())
                                 .and_then(|(v, hash)| v.get(hash))
                                 .map(Vec::as_slice),
-                            original: origins.contains_key(&relative[i])
-                                || grouping::in_originals(&relative[i]),
-                            rejected: grouping::is_rejected(&relative[i]),
+                            original: originals.contains(&paths[i]),
                             pixels: u64::from(*w) * u64::from(*h),
-                            subfolder: subfolders[i].as_deref(),
+                            folder: folders[i].as_deref(),
                         })
                         .collect();
                     grouping::first_open(&group_cards, &|| false)
@@ -490,7 +478,7 @@ impl SharprWindow {
                 };
                 Ok(Loaded {
                     stored,
-                    origins,
+                    originals,
                     plan,
                 })
             },
@@ -501,22 +489,21 @@ impl SharprWindow {
                     return;
                 }
                 if table.page.canvas.is_loaded() {
-                    win.table_workbench_loaded(&table, &root, opened_at, result);
+                    win.table_bench_loaded(&table, opened_at, result);
                 } else {
                     table
                         .deferred_layout
                         .replace(Some(Box::new(move |win, table| {
-                            win.table_workbench_loaded(table, &root, opened_at, result);
+                            win.table_bench_loaded(table, opened_at, result);
                         })));
                 }
             },
         );
     }
 
-    fn table_workbench_loaded(
+    fn table_bench_loaded(
         &self,
         table: &TableController,
-        root: &Path,
         opened_at: u64,
         result: Result<Loaded, String>,
     ) {
@@ -537,21 +524,9 @@ impl SharprWindow {
             }
         };
         canvas.update_meta(|path, meta| {
-            let Ok(relative) = path.strip_prefix(root) else {
-                return;
-            };
-            meta.subfolder = relative
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(|p| p.to_string_lossy().into_owned());
-            meta.original = match loaded.origins.get(relative) {
-                Some(true) => Some(OriginalBadge::InWork),
-                Some(false) => Some(OriginalBadge::Original),
-                None if grouping::in_originals(relative) => Some(OriginalBadge::Original),
-                None => None,
-            };
+            meta.original = loaded.originals.contains(path);
         });
-        let id = table.persist.borrow().as_ref().map(|p| p.workbench_id);
+        let id = table.persist.borrow().as_ref().map(|p| p.bench_id);
         let Some(id) = id else { return };
         let first_open = loaded.stored.is_none();
         if let Some(stored) = loaded.stored {
@@ -569,14 +544,14 @@ impl SharprWindow {
                 return;
             }
             let layout = canvas
-                .snapshot(|board, _| persist::from_stored(board, root, &stored))
+                .snapshot(|board, _| persist::from_stored(board, &stored))
                 .map(|(layout, camera)| canvas.apply_saved(layout, camera));
             if let Some(unplaced) = layout {
                 self.table_take_in(table, unplaced);
             }
             // Later saves diff against what is on the board now, so rows
             // for files that are away are never touched.
-            let base = canvas.snapshot(|board, camera| persist::to_stored(board, root, camera));
+            let base = canvas.snapshot(persist::to_stored);
             if let Some(persist) = table.persist.borrow_mut().as_mut() {
                 persist.last_sent = base.clone();
             }
@@ -749,9 +724,7 @@ impl SharprWindow {
         let ranks: Vec<_> = loose
             .iter()
             .map(|(_, path, pixels)| {
-                let original = canvas
-                    .meta_of(path)
-                    .is_some_and(|meta| meta.original.is_some());
+                let original = canvas.meta_of(path).is_some_and(|meta| meta.original);
                 grouping::pile_rank(original, *pixels)
             })
             .collect();
@@ -819,29 +792,29 @@ impl SharprWindow {
         );
     }
 
-    /// Save Pile as Bucket… (D53): an explicit, one-way snapshot of the
-    /// focused pile's files into a new bucket.
-    pub(crate) fn table_bucket_ready(&self) -> bool {
+    /// Save Pile as Bench… (D53): an explicit, one-way snapshot of the
+    /// focused pile's pictures into a new bench.
+    pub(crate) fn table_benches_ready(&self) -> bool {
         self.table_index().is_some()
     }
 
-    pub(super) fn table_add_to_bucket(&self) {
+    pub(super) fn table_add_to_bench(&self) {
         let Some(table) = self.table_for_action() else {
             return;
         };
         let canvas = &table.page.canvas;
-        if canvas.peek_open() || canvas.focused_pile().is_some() || !self.table_bucket_ready() {
+        if canvas.peek_open() || canvas.focused_pile().is_some() || !self.table_benches_ready() {
             return;
         }
         let (_, anchor) = canvas.focused_menu_hit();
-        self.pick_buckets_for_paths(canvas.selection(), Some((canvas.upcast_ref(), anchor)));
+        self.pick_benches_for_paths(canvas.selection(), Some((canvas.upcast_ref(), anchor)));
     }
 
-    pub(super) fn table_save_pile_bucket(&self) {
+    pub(super) fn table_save_pile_bench(&self) {
         let Some(table) = self.table_for_action() else {
             return;
         };
-        if table.page.canvas.peek_open() || !self.table_bucket_ready() {
+        if table.page.canvas.peek_open() || !self.table_benches_ready() {
             return;
         }
         let pile = table
@@ -856,14 +829,14 @@ impl SharprWindow {
                     .filter(|&&id| board.is_live(id))
                     .map(|&id| board.card(id).path.clone())
                     .collect();
-                Some((pile.bucket_name(), paths))
+                Some((pile.bench_name(), paths))
             })
             .flatten();
         let Some((name, paths)) = pile.filter(|(_, paths)| !paths.is_empty()) else {
             table
                 .page
                 .canvas
-                .show_status("Focus a pile to save it as a bucket".into());
+                .show_status("Focus a pile to save it as a bench".into());
             return;
         };
         let weak = self.downgrade();
@@ -883,7 +856,6 @@ impl SharprWindow {
         if !table.page.canvas.is_loaded() {
             return;
         }
-        let root = table.persist.borrow().as_ref().map(|p| p.root.clone());
         let shown: HashSet<PathBuf> = table
             .page
             .canvas
@@ -897,107 +869,18 @@ impl SharprWindow {
         let items: Vec<(PathBuf, CardMeta)> = paths
             .into_iter()
             .filter(|path| !shown.contains(path) && !table.page.is_arrived(path))
-            .map(|path| {
-                let subfolder = root
-                    .as_ref()
-                    .and_then(|root| path.parent()?.strip_prefix(root).ok())
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .map(|p| p.to_string_lossy().into_owned());
-                (
-                    path,
-                    CardMeta {
-                        subfolder,
-                        ..CardMeta::default()
-                    },
-                )
-            })
+            .map(|path| (path, CardMeta::default()))
             .collect();
         self.table_take_in(&table, items);
     }
 
-    /// Files new to the open board. An edit Sharpr made (an `edit_lineage`
-    /// row) goes beside the image it came from, and an original Sharpr
-    /// moved in (`originals/` or an origin record) is placed at once: what
-    /// Sharpr itself put on the bench never hides in the Arrived tray.
-    /// Everything else waits there for the user.
+    /// Pictures new to the open board wait in the Arrived tray until the user
+    /// places them.
     pub(super) fn table_take_in(&self, table: &TableController, items: Vec<(PathBuf, CardMeta)>) {
         if items.is_empty() {
             return;
         }
-        let Some(index) = self.table_index() else {
-            table.page.push_arrived(items);
-            return;
-        };
-        let generation = table.load_generation.get();
-        let (root, workbench_id) = table
-            .persist
-            .borrow()
-            .as_ref()
-            .map(|p| (Some(p.root.clone()), Some(p.workbench_id)))
-            .unwrap_or_default();
-        let paths: Vec<PathBuf> = items.iter().map(|(path, _)| path.clone()).collect();
-        let weak = self.downgrade();
-        worker(
-            move || -> Vec<(Vec<PathBuf>, bool)> {
-                let origins: HashSet<PathBuf> = workbench_id
-                    .and_then(|id| index.workbench_origins(id).ok())
-                    .into_iter()
-                    .flatten()
-                    .map(|origin| origin.relative_path)
-                    .collect();
-                paths
-                    .iter()
-                    .map(|path| {
-                        let parents = index
-                            .edit_lineage_for_output(path)
-                            .ok()
-                            .flatten()
-                            .map(|lineage| {
-                                let mut parents = vec![lineage.parent_path];
-                                if lineage.root_original_path != parents[0] {
-                                    parents.push(lineage.root_original_path);
-                                }
-                                parents
-                            })
-                            .unwrap_or_default();
-                        let original = root
-                            .as_ref()
-                            .and_then(|root| path.strip_prefix(root).ok())
-                            .is_some_and(|relative| {
-                                origins.contains(relative) || grouping::in_originals(relative)
-                            });
-                        (parents, original)
-                    })
-                    .collect()
-            },
-            move |known| {
-                let Some(win) = weak.upgrade() else { return };
-                let Some(table) = win.table() else { return };
-                if table.load_generation.get() != generation || !table.page.canvas.is_loaded() {
-                    return;
-                }
-                let mut beside = Vec::new();
-                let mut place = Vec::new();
-                let mut arrived = Vec::new();
-                for ((path, meta), (parents, original)) in items.into_iter().zip(known) {
-                    if !parents.is_empty() {
-                        beside.push((path, meta, parents));
-                    } else if original {
-                        place.push((path, meta));
-                    } else {
-                        arrived.push((path, meta));
-                    }
-                }
-                // An edit whose sources are not on the board is still Sharpr's.
-                place.extend(table.page.canvas.place_beside(beside));
-                if !place.is_empty() {
-                    table.page.canvas.place_arrived(place, false);
-                }
-                if !arrived.is_empty() {
-                    table.page.push_arrived(arrived);
-                }
-            },
-        );
+        table.page.push_arrived(items);
     }
 
     pub(super) fn table_fold(&self) {

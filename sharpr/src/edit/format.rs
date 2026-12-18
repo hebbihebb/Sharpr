@@ -267,8 +267,10 @@ fn encode_plain(kind: Kind, extras: &Extras, image: &DynamicImage) -> Result<Vec
 const WEBP_EDGE: u32 = 16_383;
 const WEBP_QUALITY: u8 = 95;
 
-/// `(name, data)` of every chunk.
-fn webp_chunks(bytes: &[u8]) -> Result<Vec<(&[u8], &[u8])>, String> {
+/// A chunk's name and data.
+type WebpChunk<'a> = (&'a [u8], &'a [u8]);
+
+fn webp_chunks(bytes: &[u8]) -> Result<Vec<WebpChunk<'_>>, String> {
     let damaged = || "This WebP is damaged".to_string();
     let length = bytes.get(4..8).ok_or_else(damaged)?;
     let length = u32::from_le_bytes([length[0], length[1], length[2], length[3]]) as usize;

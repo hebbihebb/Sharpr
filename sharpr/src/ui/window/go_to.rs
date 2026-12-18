@@ -1,4 +1,4 @@
-//! Go To (Ctrl+L): every folder, bucket and Workbench by name, in an
+//! Go To (Ctrl+L): every folder and bench by name, in an
 //! in-window sheet. It searches what the sidebar already lists, so opening
 //! it and typing never touch the disk or the database. Each row says where
 //! its place is, so places that share a name can be told apart.
@@ -98,7 +98,7 @@ impl Finder {
         let total = found.len();
         self.note.set_text(&match total {
             0 if self.candidates.is_empty() => "Nothing is listed yet".to_owned(),
-            0 => "No folder, bucket or Edit Bench matches".to_owned(),
+            0 => "No folder or bench matches".to_owned(),
             1 => "1 place".to_owned(),
             _ if total > SHOWN => format!("{SHOWN} of {total} places · type to narrow"),
             _ => format!("{total} places"),
@@ -176,49 +176,34 @@ fn row(candidate: &Candidate) -> gtk4::ListBoxRow {
 
 impl SharprWindow {
     /// Everywhere the finder can go: the places visited most recently, then
-    /// buckets, Workbenches and folders.
+    /// benches and folders.
     fn go_to_candidates(&self) -> Vec<Candidate> {
         let here = self.current_place();
         let mut places = self.recent_places();
         let mut trails = HashMap::new();
-        let recent_buckets: std::collections::HashSet<_> = places
+        let recent_benches: std::collections::HashSet<_> = places
             .iter()
             .filter_map(|p| match p {
-                Place::Bucket(id) => Some(*id),
+                Place::Bench(id) => Some(*id),
                 _ => None,
             })
             .collect();
-        visit_collection_paths(
-            &self.imp().state.borrow().collections,
-            " › ",
-            |bucket, above, _| {
-                trails.insert(bucket.id, (bucket.name.clone(), above.to_owned()));
-                if !recent_buckets.contains(&bucket.id) {
-                    places.push(Place::Bucket(bucket.id));
+        {
+            let state = self.imp().state.borrow();
+            let named = state.collections.iter().map(|bench| bench.id);
+            for id in std::iter::once(crate::buckets::UNDECIDED).chain(named) {
+                trails.insert(id, state.bench_name(id));
+                if !recent_benches.contains(&id) {
+                    places.push(Place::Bench(id));
                 }
-            },
-        );
-        let benches = self.listed_workbenches();
-        for bench in &benches {
-            let place = Place::Workbench(bench.id);
-            if !places.contains(&place) {
-                places.push(place);
             }
         }
-        // A named Workbench's own folder opens as the Workbench: listed once.
-        // The Work folder opens as a folder, so it stays beside Edit Bench.
         let mut seen: std::collections::HashSet<PathBuf> = places
             .iter()
             .filter_map(|place| match place {
                 Place::Folder(path) => Some(path.clone()),
                 _ => None,
             })
-            .chain(
-                benches
-                    .iter()
-                    .map(|bench| bench.folder.path.clone())
-                    .filter(|path| self.workbench_at_folder(path).is_some()),
-            )
             .collect();
         let folders = self
             .imp()
@@ -241,9 +226,8 @@ impl SharprWindow {
         places
             .into_iter()
             .filter_map(|place| {
-                if let Place::Bucket(id) = place {
-                    let (name, above) = trails.remove(&id)?;
-                    return Some(Candidate::new(place, name, above));
+                if let Place::Bench(id) = place {
+                    return Some(Candidate::new(place, trails.remove(&id)?, String::new()));
                 }
                 let mut crumbs = self.crumbs_of(&place);
                 let name = crumbs.pop()?.label;
@@ -265,9 +249,9 @@ impl SharprWindow {
         entry.set_hexpand(true);
         entry.set_valign(gtk4::Align::Center);
         entry.set_search_delay(0);
-        entry.set_placeholder_text(Some("Folder, bucket or Edit Bench"));
+        entry.set_placeholder_text(Some("Folder or bench"));
         entry.update_property(&[gtk4::accessible::Property::Label(
-            "Find a folder, bucket or Edit Bench",
+            "Find a folder or a bench",
         )]);
         bar.append(&entry);
         let close = crate::ui::look::key_button("Close", &crate::ui::keys::cap("Escape"));
@@ -399,7 +383,7 @@ mod tests {
     #[test]
     fn the_name_counts_most_and_the_trail_tells_twins_apart() {
         let candidate = |id, above: &str, name: &str| {
-            Candidate::new(Place::Bucket(id), name.into(), above.into())
+            Candidate::new(Place::Bench(id), name.into(), above.into())
         };
         let candidates = [
             candidate(1, "Mountains", "Lakes"),
@@ -423,7 +407,7 @@ mod tests {
             names(&candidates, "posters/mountains"),
             ["Posters/Mountains"]
         );
-        assert_eq!(names(&candidates, "bucket lakes"), ["Mountains/Lakes"]);
+        assert_eq!(names(&candidates, "bench lakes"), ["Mountains/Lakes"]);
         assert!(names(&candidates, "folder").is_empty());
         // Nothing typed: the order they came in.
         assert_eq!(matches(&candidates, "  "), [0, 1, 2, 3, 4]);

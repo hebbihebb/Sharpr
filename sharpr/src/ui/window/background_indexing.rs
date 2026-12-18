@@ -13,7 +13,6 @@ impl SharprWindow {
         // refresh when fingerprints or members changed.
         let (changed_tx, changed_rx) = async_channel::unbounded::<()>();
         let (dropped_tx, dropped_rx) = async_channel::unbounded::<String>();
-        let (passed_tx, passed_rx) = async_channel::unbounded::<()>();
         let relink_index = index.clone();
         let backups = dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from("."))
@@ -71,8 +70,6 @@ impl SharprWindow {
                         roots: job.roots.clone(),
                         disabled: job.disabled.clone(),
                     });
-                    // Edits moved home by hand are looked for after each pass.
-                    let _ = passed_tx.send_blocking(());
                 }
                 match crate::buckets::relink_guarded(
                     &relink_index,
@@ -115,7 +112,7 @@ impl SharprWindow {
                         );
                         if last_trash_error.as_ref() != Some(&error) {
                             let _ = dropped_tx.send_blocking(format!(
-                                "Bucket cleanup paused: {error}. Memberships were kept."
+                                "Bench cleanup paused: {error}. Memberships were kept."
                             ));
                             last_trash_error = Some(error);
                         }
@@ -174,13 +171,6 @@ impl SharprWindow {
                 if let ViewScope::Collection(id) = scope {
                     win.refresh_bucket_if_members_changed(id);
                 }
-            }
-        });
-        let weak = self.downgrade();
-        glib::MainContext::default().spawn_local(async move {
-            while passed_rx.recv().await.is_ok() {
-                let Some(win) = weak.upgrade() else { return };
-                win.check_outside_moves();
             }
         });
         *self.imp().fingerprints.borrow_mut() = Some(Rc::new(service));

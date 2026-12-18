@@ -1,8 +1,8 @@
-//! Repeat the last successful bucket destination through the existing writer.
+//! Repeat the last bench pictures were added to through the existing writer.
 use super::*;
 
 impl SharprWindow {
-    pub(crate) fn add_to_last_bucket(&self, paths: Vec<PathBuf>) {
+    pub(crate) fn add_to_last_bench(&self, paths: Vec<PathBuf>) {
         if !self.browse_live() || paths.is_empty() {
             return;
         }
@@ -17,13 +17,13 @@ impl SharprWindow {
             self.change_collection_tags(id, paths, false);
         } else {
             self.add_receipt(crate::ui::receipt::Receipt::new(
-                "Choose a bucket with Ctrl+B first",
+                "Choose a bench with Ctrl+B first",
             ));
         }
     }
 
     pub(super) fn setup_bucket_repeat(&self) {
-        let action = gio::SimpleAction::new("add-last-bucket", None);
+        let action = gio::SimpleAction::new("add-last-bench", None);
         let weak = self.downgrade();
         action.connect_activate(move |_, _| {
             let Some(window) = weak.upgrade() else { return };
@@ -34,7 +34,7 @@ impl SharprWindow {
                 .as_ref()
                 .map(|filmstrip| filmstrip.selected_paths_for_action())
                 .unwrap_or_default();
-            window.add_to_last_bucket(paths);
+            window.add_to_last_bench(paths);
         });
         self.add_action(&action);
         let shortcuts = gtk4::ShortcutController::new();
@@ -49,7 +49,7 @@ impl SharprWindow {
                 if !window.browse_shortcut_allowed() {
                     return glib::Propagation::Proceed;
                 }
-                gio::prelude::ActionGroupExt::activate_action(window, "add-last-bucket", None);
+                gio::prelude::ActionGroupExt::activate_action(window, "add-last-bench", None);
                 glib::Propagation::Stop
             })),
         ));

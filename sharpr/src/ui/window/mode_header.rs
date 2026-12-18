@@ -1,4 +1,4 @@
-//! Compare and crop use the viewer's existing header. Browsing's search
+//! Compare, Edit and the review use the viewer's existing header. Browsing's search
 //! widgets stay alive, with their text, chips and scope left intact (D28).
 use super::*;
 
@@ -206,45 +206,7 @@ impl SharprWindow {
                 glib::Propagation::Proceed
             };
         }
-        if let Some(crop) = self.crop_session() {
-            if modifiers
-                .intersects(gdk4::ModifierType::CONTROL_MASK | gdk4::ModifierType::SUPER_MASK)
-            {
-                return glib::Propagation::Proceed;
-            }
-            let alt = modifiers.contains(gdk4::ModifierType::ALT_MASK);
-            let shift = modifiers.contains(gdk4::ModifierType::SHIFT_MASK);
-            let step = match key {
-                gdk4::Key::Left | gdk4::Key::KP_Left => Some((-1, 0)),
-                gdk4::Key::Right | gdk4::Key::KP_Right => Some((1, 0)),
-                gdk4::Key::Up | gdk4::Key::KP_Up => Some((0, -1)),
-                gdk4::Key::Down | gdk4::Key::KP_Down => Some((0, 1)),
-                _ => None,
-            };
-            match key {
-                gdk4::Key::Escape if !alt => crop.close(),
-                gdk4::Key::Return | gdk4::Key::KP_Enter if !alt => crop.save(),
-                gdk4::Key::d | gdk4::Key::D if !alt && !shift => {
-                    crop.select_preset(crate::ui::crop_mode::CropPreset::Wide);
-                }
-                gdk4::Key::p | gdk4::Key::P if !alt && !shift => {
-                    crop.select_preset(crate::ui::crop_mode::CropPreset::Phone);
-                }
-                gdk4::Key::f | gdk4::Key::F if !alt && !shift => {
-                    crop.select_preset(crate::ui::crop_mode::CropPreset::Free);
-                }
-                gdk4::Key::x | gdk4::Key::X if !alt && !shift => crop.turn(),
-                gdk4::Key::c | gdk4::Key::C if !alt && !shift && !on_bar => crop.center(),
-                // Arrows move the selection, Shift+arrows resize it, Alt
-                // takes ten steps; on a bar control they move the focus.
-                _ if step.is_some() && !on_bar => {
-                    let (dx, dy) = step.unwrap_or_default();
-                    crop.nudge(dx, dy, shift, alt);
-                }
-                _ => return glib::Propagation::Proceed,
-            }
-            return glib::Propagation::Stop;
-        } else if self.table_active() {
+        if self.table_active() {
             return self.handle_table_key(key, modifiers);
         } else if is_comparing(self.upcast_ref()) {
             if let Some(page) = self.imp().compare_page.borrow().as_ref() {

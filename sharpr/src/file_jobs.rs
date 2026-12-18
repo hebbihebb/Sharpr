@@ -17,8 +17,6 @@ use gtk4::prelude::FileExt;
 
 use crate::library_index::LibraryIndex;
 use crate::tags::TagDatabase;
-use crate::workbench::outside_moves::{link_original, LinkRequest};
-use crate::workbench::{self, Destination, Scope, SendHomeRequest, Sent, SentHome};
 
 pub enum Job {
     Trash(Vec<PathBuf>),
@@ -39,19 +37,6 @@ pub enum Job {
         guard: Option<Box<crate::transfer::Guard>>,
     },
     Duplicate(PathBuf),
-    /// Edit Bench (D65): stage original into `originals/` (if outside bench),
-    /// duplicate into `duplicated/`, and record `edit_lineage`.
-    DuplicateToEditBench {
-        path: PathBuf,
-        scope: Scope,
-    },
-    /// Images edited in another program, copied into their original's
-    /// workspace (D67).
-    AddEdits {
-        edits: Vec<PathBuf>,
-        target: workbench::EditTarget,
-        scope: Scope,
-    },
     /// Find Copies' confirmed trash, checked against the review first.
     TrashCopies(Vec<crate::copies::TrashGroup>),
     /// Replace with upgrade (D49): each confirmed pair is checked again,
@@ -60,44 +45,6 @@ pub enum Job {
     Replace(Vec<crate::upgrade::Pair>),
     /// Undo of a `Replace`.
     UndoReplace(Vec<crate::upgrade::Replaced>),
-    SendToWork {
-        paths: Vec<PathBuf>,
-        scope: Scope,
-        destination: Destination,
-    },
-    UndoSendToWork {
-        scope: Scope,
-        sent: Vec<Sent>,
-    },
-    WorkbenchSubfolder {
-        scope: Scope,
-        workbench: workbench::Workbench,
-        name: String,
-    },
-    SendHome(Box<SendHomeRequest>),
-    /// Edit Bench (D65): copies winner home leaving original + drafts on bench.
-    CopyWinnerHome(Box<SendHomeRequest>),
-    /// Edit Bench (D65): returns staged original to source folder and moves its
-    /// derived drafts to system trash.
-    ReturnOriginalFromBench {
-        scope: Scope,
-        workbench: workbench::Workbench,
-        original_path: PathBuf,
-        discard_drafts: Vec<PathBuf>,
-    },
-    /// Originals parked on the Edit Bench go back to their folders; edits made
-    /// from them stay.
-    BringHome {
-        scope: Scope,
-        parked: Vec<workbench::ParkedOriginal>,
-    },
-    /// "Move original to Work & link" for an edit moved home by hand; undone
-    /// by `UndoSendHome`.
-    LinkOutsideWinner(Box<LinkRequest>),
-    UndoSendHome {
-        scope: Scope,
-        sent: Box<SentHome>,
-    },
 }
 
 impl Job {
@@ -107,59 +54,8 @@ impl Job {
             Job::Trash(paths)
             | Job::Restore(paths)
             | Job::Move { paths, .. }
-            | Job::Copy { paths, .. }
-            | Job::SendToWork { paths, .. } => paths.clone(),
-            Job::UndoSendToWork { sent, .. } => sent
-                .iter()
-                .flat_map(|file| [file.placed.clone(), file.original.clone()])
-                .collect(),
-            Job::WorkbenchSubfolder { workbench, .. } => vec![workbench.folder.path.clone()],
-            Job::SendHome(req) | Job::CopyWinnerHome(req) => {
-                let mut paths = vec![req.winner.clone(), req.destination_path()];
-                if let Some(orig) = &req.retire_original {
-                    paths.push(orig.clone());
-                }
-                if let Some(earlier) = &req.earlier_winner {
-                    if !req.keep_both {
-                        paths.push(earlier.clone());
-                    }
-                }
-                paths
-            }
-            Job::ReturnOriginalFromBench {
-                original_path,
-                discard_drafts,
-                ..
-            } => std::iter::once(original_path.clone())
-                .chain(discard_drafts.iter().cloned())
-                .collect(),
-            Job::BringHome { parked, .. } => parked.iter().map(|p| p.path.clone()).collect(),
-            Job::LinkOutsideWinner(request) => vec![
-                request.finding.original.clone(),
-                request.finding.winner.clone(),
-            ],
-            Job::UndoSendHome { sent, .. } => {
-                let mut paths = vec![sent.winner.to.clone(), sent.winner.from.clone()];
-                if let Some(orig) = &sent.retired_original {
-                    paths.push(orig.to.clone());
-                    paths.push(orig.from.clone());
-                }
-                if let Some(earlier) = &sent.retired_earlier_winner {
-                    paths.push(earlier.to.clone());
-                    paths.push(earlier.from.clone());
-                }
-                paths
-            }
-            Job::Rename { path, .. }
-            | Job::Duplicate(path)
-            | Job::DuplicateToEditBench { path, .. } => vec![path.clone()],
-            Job::AddEdits { edits, target, .. } => {
-                let mut paths = edits.clone();
-                if let workbench::EditTarget::Original(original) = target {
-                    paths.push(original.clone());
-                }
-                paths
-            }
+            | Job::Copy { paths, .. } => paths.clone(),
+            Job::Rename { path, .. } | Job::Duplicate(path) => vec![path.clone()],
             Job::TrashCopies(groups) => groups
                 .iter()
                 .flat_map(|group| group.extras.iter().map(|(path, _)| path.clone()))
@@ -197,12 +93,6 @@ pub struct Report {
     pub replaced: Vec<crate::upgrade::Replaced>,
     /// Whether Wallslæd took the changed paths; `None` when none were sent.
     pub relinked: Option<bool>,
-    pub sent: Vec<Sent>,
-    /// The bench a Duplicate or an added edit went to.
-    pub bench: Option<workbench::Workbench>,
-    /// The image added edits were made from, where it is now.
-    pub original: Option<PathBuf>,
-    pub sent_home: Option<Box<SentHome>>,
 }
 
 pub enum Event {
@@ -298,9 +188,6 @@ pub fn run(
     let total = match &job {
         Job::Replace(pairs) => pairs.len(),
         Job::UndoReplace(done) => done.len(),
-        Job::UndoSendToWork { sent, .. } => sent.len(),
-        Job::AddEdits { edits, .. } => edits.len(),
-        Job::SendHome(_) | Job::LinkOutsideWinner(_) | Job::UndoSendHome { .. } => 1,
         _ => job.paths().len(),
     };
     let mut step = |report: &mut Report, path: &Path, outcome: Result<Option<PathBuf>, String>| {
@@ -312,7 +199,7 @@ pub fn run(
     };
     let stores = || match (&ctx.index, &ctx.tags) {
         (Some(index), Some(tags)) => Ok((index.clone(), tags.clone())),
-        _ => Err("bucket or tag database is unavailable".to_string()),
+        _ => Err("bench or tag database is unavailable".to_string()),
     };
     match job {
         Job::Trash(paths) => {
@@ -400,100 +287,6 @@ pub fn run(
                 step(&mut report, &path, outcome);
             }
         }
-        Job::DuplicateToEditBench { path, mut scope } => {
-            if cancelled() {
-                report.cancelled = true;
-            } else {
-                scope.disabled.extend(ctx.disabled.paths());
-                let outcome = stores().and_then(|(index, tags)| {
-                    let staged =
-                        workbench::stage_for_edit(&index, &tags, &scope, &path, "duplicated")?;
-                    let copy_res = crate::file_ops::copy_to_folder_checked(
-                        &staged.staged_source,
-                        &staged.stage_dir,
-                        &|| {
-                            ctx.disabled
-                                .check([staged.staged_source.as_path(), staged.stage_dir.as_path()])
-                        },
-                    );
-                    match copy_res {
-                        Ok(dest) => {
-                            let _ = index.record_edit_lineage(
-                                &dest,
-                                &staged.staged_source,
-                                None,
-                                staged.workbench.id,
-                                "Duplicate",
-                            );
-                            report.sent.extend(staged.moved);
-                            report.bench = Some(staged.workbench);
-                            Ok(Some(dest))
-                        }
-                        Err(error) => match staged.moved {
-                            Some(sent) => {
-                                match workbench::undo_send_to_work(&index, &tags, &scope, &sent) {
-                                    Ok(_) => Err(error),
-                                    Err(stuck) => {
-                                        // Keep it known, so the view follows it.
-                                        report.sent.push(sent);
-                                        report.bench = Some(staged.workbench);
-                                        Err(format!(
-                                            "{error}. The original stays on the Edit Bench: {stuck}"
-                                        ))
-                                    }
-                                }
-                            }
-                            None => Err(error),
-                        },
-                    }
-                });
-                step(&mut report, &path, outcome);
-            }
-        }
-        Job::AddEdits {
-            edits,
-            mut target,
-            mut scope,
-        } => {
-            scope.disabled.extend(ctx.disabled.paths());
-            let copy = |edit: &Path, dir: &Path| {
-                crate::file_ops::copy_to_folder_checked(edit, dir, &|| {
-                    ctx.disabled.check([edit, dir])
-                })
-            };
-            for edit in edits {
-                if cancelled() {
-                    report.cancelled = true;
-                    break;
-                }
-                let ready = scope.validate().and_then(|()| stores());
-                let outcome = ready.and_then(|(index, tags)| {
-                    let added = workbench::add_edit(&index, &tags, &scope, &edit, &target, &copy);
-                    match added {
-                        Ok(added) => {
-                            // The next edit finds the original where it is now.
-                            if let Some(original) = added.original {
-                                target = workbench::EditTarget::Original(original.clone());
-                                report.original = Some(original);
-                            }
-                            report.sent.extend(added.moved);
-                            report.bench = Some(added.workbench);
-                            Ok(Some(added.edit))
-                        }
-                        Err(refused) => {
-                            // Keep it known, so the view follows it.
-                            if let Some(stuck) = refused.stuck {
-                                let (sent, bench) = *stuck;
-                                report.sent.push(sent);
-                                report.bench = Some(bench);
-                            }
-                            Err(refused.error)
-                        }
-                    }
-                });
-                step(&mut report, &edit, outcome);
-            }
-        }
         Job::TrashCopies(groups) => {
             'groups: for group in &groups {
                 for verdict in crate::copies::verify(group) {
@@ -509,205 +302,6 @@ pub fn run(
                         crate::copies::Verdict::Skip(path, reason) => {
                             step(&mut report, &path, Err(reason.to_string()))
                         }
-                    }
-                }
-            }
-        }
-        Job::SendToWork {
-            paths,
-            scope,
-            destination,
-        } => {
-            let stores = stores();
-            let mut batch = stores
-                .as_ref()
-                .map_err(Clone::clone)
-                .and_then(|(index, tags)| {
-                    workbench::SendBatch::new(index, tags, &scope, destination)
-                });
-            for path in paths {
-                if cancelled() {
-                    report.cancelled = true;
-                    break;
-                }
-                let outcome = batch
-                    .as_mut()
-                    .map_err(|error| error.clone())
-                    .and_then(|batch| batch.send_to_work(&path))
-                    .map(|sent| {
-                        let placed = sent.placed.clone();
-                        report.sent.push(sent);
-                        Some(placed)
-                    });
-                step(&mut report, &path, outcome);
-            }
-        }
-        Job::UndoSendToWork { scope, sent } => {
-            for file in sent.iter().rev() {
-                if cancelled() {
-                    report.cancelled = true;
-                    break;
-                }
-                let outcome = stores().and_then(|(index, tags)| {
-                    workbench::undo_send_to_work(&index, &tags, &scope, file)
-                        .map(|()| Some(file.original.clone()))
-                });
-                step(&mut report, &file.placed, outcome);
-            }
-        }
-        Job::WorkbenchSubfolder {
-            scope,
-            workbench,
-            name,
-        } => {
-            if cancelled() {
-                report.cancelled = true;
-            } else {
-                let outcome = workbench::create_subfolder(&scope, &workbench, &name).map(Some);
-                step(&mut report, &workbench.folder.path, outcome);
-            }
-        }
-        Job::SendHome(request) => {
-            if cancelled() {
-                report.cancelled = true;
-            } else {
-                let winner = request.winner.clone();
-                let mut request = request;
-                request.scope.disabled.extend(ctx.disabled.paths());
-                let outcome = stores()
-                    .and_then(|(index, tags)| workbench::send_home(&index, &tags, &request));
-                let outcome = outcome.map(|done| {
-                    let placed = done.winner.to.clone();
-                    let pairs = workbench::relink_pairs_for_send_home(&done, false);
-                    if let (Some(relink), false) = (&ctx.relink, pairs.is_empty()) {
-                        report.relinked = Some(relink(&pairs));
-                    }
-                    report.sent_home = Some(Box::new(done));
-                    Some(placed)
-                });
-                step(&mut report, &winner, outcome);
-            }
-        }
-        Job::CopyWinnerHome(request) => {
-            if cancelled() {
-                report.cancelled = true;
-            } else {
-                let winner = request.winner.clone();
-                let mut request = request;
-                request.scope.disabled.extend(ctx.disabled.paths());
-                let outcome = stores()
-                    .and_then(|(index, tags)| workbench::copy_winner_home(&index, &tags, &request));
-                let outcome = outcome.map(|done| {
-                    let placed = done.winner.to.clone();
-                    let pairs = workbench::relink_pairs_for_send_home(&done, false);
-                    if let (Some(relink), false) = (&ctx.relink, pairs.is_empty()) {
-                        report.relinked = Some(relink(&pairs));
-                    }
-                    report.sent_home = Some(Box::new(done));
-                    Some(placed)
-                });
-                step(&mut report, &winner, outcome);
-            }
-        }
-        Job::ReturnOriginalFromBench {
-            mut scope,
-            workbench,
-            original_path,
-            discard_drafts,
-        } => {
-            scope.disabled.extend(ctx.disabled.paths());
-            if cancelled() {
-                report.cancelled = true;
-            } else {
-                let outcome = stores().and_then(|(index, tags)| {
-                    workbench::return_original_from_bench(
-                        &index,
-                        &tags,
-                        &scope,
-                        &workbench,
-                        &original_path,
-                    )
-                    .map(|ret| Some(ret.to))
-                });
-                let returned_ok = outcome.is_ok();
-                step(&mut report, &original_path, outcome);
-                if returned_ok {
-                    for draft in discard_drafts {
-                        if cancelled() {
-                            report.cancelled = true;
-                            break;
-                        }
-                        if !draft.exists() {
-                            continue;
-                        }
-                        let outcome = ctx
-                            .disabled
-                            .check([draft.as_path()])
-                            // Its lineage stays, for a restore from the trash.
-                            .and_then(|()| (ctx.trash)(&draft))
-                            .map(|()| None);
-                        step(&mut report, &draft, outcome);
-                    }
-                }
-            }
-        }
-        Job::BringHome { mut scope, parked } => {
-            scope.disabled.extend(ctx.disabled.paths());
-            let mut moved = Vec::new();
-            for original in parked {
-                if cancelled() {
-                    report.cancelled = true;
-                    break;
-                }
-                let outcome = stores()
-                    .and_then(|(index, tags)| {
-                        workbench::bring_home(&index, &tags, &scope, &original)
-                    })
-                    .map(|returned| {
-                        moved.push((returned.from, returned.to.clone()));
-                        Some(returned.to)
-                    });
-                step(&mut report, &original.path, outcome);
-            }
-            if let (Some(relink), false) = (&ctx.relink, moved.is_empty()) {
-                report.relinked = Some(relink(&moved));
-            }
-        }
-        Job::LinkOutsideWinner(request) => {
-            if cancelled() {
-                report.cancelled = true;
-            } else {
-                let original = request.finding.original.clone();
-                let outcome =
-                    stores().and_then(|(index, tags)| link_original(&index, &tags, &request));
-                let outcome = outcome.map(|done| {
-                    let placed = done.retired_original.as_ref().map(|moved| moved.to.clone());
-                    let pairs = workbench::relink_pairs_for_send_home(&done, false);
-                    if let (Some(relink), false) = (&ctx.relink, pairs.is_empty()) {
-                        report.relinked = Some(relink(&pairs));
-                    }
-                    report.sent_home = Some(Box::new(done));
-                    placed
-                });
-                step(&mut report, &original, outcome);
-            }
-        }
-        Job::UndoSendHome { mut scope, sent } => {
-            if cancelled() {
-                report.cancelled = true;
-            } else {
-                let from = sent.winner.to.clone();
-                scope.disabled.extend(ctx.disabled.paths());
-                let outcome = stores().and_then(|(index, tags)| {
-                    workbench::undo_send_home(&index, &tags, &scope, &sent)
-                        .map(|()| Some(sent.winner.from.clone()))
-                });
-                let undone = outcome.is_ok();
-                step(&mut report, &from, outcome);
-                if undone {
-                    let pairs = workbench::relink_pairs_for_send_home(&sent, true);
-                    if let (Some(relink), false) = (&ctx.relink, pairs.is_empty()) {
-                        report.relinked = Some(relink(&pairs));
                     }
                 }
             }
@@ -998,8 +592,6 @@ mod tests {
             library: Some("library".into()),
             roots: vec![f.root.clone()],
             disabled: vec![],
-            work: f.root.join("Work"),
-            legacy: None,
         };
         let guard = scope
             .snapshot(std::slice::from_ref(&src))
@@ -1119,10 +711,7 @@ mod tests {
             .map(|row| row.last_path)
             .collect();
         assert!(members.contains(&dest.join("a.png")));
-        assert!(
-            members.contains(&b),
-            "the failed file keeps its bucket path"
-        );
+        assert!(members.contains(&b), "the failed file keeps its bench path");
         assert_eq!(tags.tags_for_path(&dest.join("c.png")), vec!["legacy"]);
     }
 

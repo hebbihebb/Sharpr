@@ -1,12 +1,10 @@
-//! Between a Workbench board and its rows in `library-index.sqlite`
-//! (`library_index::StoredBoard`). Cards are keyed by Workbench-relative
-//! path; only live cards inside the Workbench are stored.
+//! Between a bench's board and its rows in `library-index.sqlite`
+//! (`library_index::StoredBoard`). Cards are keyed by the picture's path;
+//! only live cards are stored.
 //!
 //! The schema has no column for "made by grouping", so a pile's
 //! `confidence` carries it: set for grouped piles (`UNSCORED` until a
 //! label pass scored it), empty for piles the user made.
-
-use std::path::Path;
 
 use super::board::{Board, SavedCard, SavedLayout, SavedPile};
 use super::camera::Camera;
@@ -16,7 +14,7 @@ use crate::library_index::{StoredBoard, StoredCard, StoredPile};
 /// A grouped pile not scored yet. Below any cosine.
 pub const UNSCORED: f64 = -9.0;
 
-pub fn to_stored(board: &Board, root: &Path, camera: Camera) -> StoredBoard {
+pub fn to_stored(board: &Board, camera: Camera) -> StoredBoard {
     let saved = board.saved_layout();
     let piles = saved
         .piles
@@ -39,15 +37,12 @@ pub fn to_stored(board: &Board, root: &Path, camera: Camera) -> StoredBoard {
         .cards
         .into_iter()
         .filter(|card| board.is_live(card.id))
-        .filter_map(|card| {
-            let relative = board.card(card.id).path.strip_prefix(root).ok()?;
-            Some(StoredCard {
-                relative_path: relative.to_path_buf(),
-                x: card.at.0,
-                y: card.at.1,
-                pile_id: card.pile.map(i64::from),
-                z: i64::from(card.z),
-            })
+        .map(|card| StoredCard {
+            path: board.card(card.id).path.clone(),
+            x: card.at.0,
+            y: card.at.1,
+            pile_id: card.pile.map(i64::from),
+            z: i64::from(card.z),
         })
         .collect();
     StoredBoard {
@@ -58,7 +53,7 @@ pub fn to_stored(board: &Board, root: &Path, camera: Camera) -> StoredBoard {
 }
 
 /// The saved layout for `board`'s cards, and the saved camera.
-pub fn from_stored(board: &Board, root: &Path, stored: &StoredBoard) -> (SavedLayout, Camera) {
+pub fn from_stored(board: &Board, stored: &StoredBoard) -> (SavedLayout, Camera) {
     let piles = stored
         .piles
         .iter()
@@ -81,7 +76,7 @@ pub fn from_stored(board: &Board, root: &Path, stored: &StoredBoard) -> (SavedLa
         .cards
         .iter()
         .filter_map(|card| {
-            let id = board.id_for(&root.join(&card.relative_path))?;
+            let id = board.id_for(&card.path)?;
             Some(SavedCard {
                 id,
                 at: (card.x, card.y),
@@ -108,7 +103,7 @@ pub fn from_stored(board: &Board, root: &Path, stored: &StoredBoard) -> (SavedLa
 mod tests {
     use super::*;
     use crate::table::board::PlannedPile;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn board(root: &Path, names: &[&str]) -> Board {
         let mut board = Board::new(&vec![(3840, 2160); names.len()]);
@@ -120,8 +115,8 @@ mod tests {
 
     #[test]
     fn user_moves_titles_folds_and_suggestions_survive_exit_and_reopen() {
-        let (index, id, base) = crate::library_index::workbench_index();
-        let root = base.join("Pictures/Work/Vestrahorn");
+        let (index, id, base) = crate::library_index::bench_index();
+        let root = base.join("Pictures/Wallpapers");
         let names = [
             "originals/a.png",
             "upscaled/b.png",
@@ -158,15 +153,15 @@ mod tests {
             pan: (12.0, -4.0),
             zoom: 0.75,
         };
-        let stored = to_stored(&b, &root, camera);
-        index.save_workbench_board(id, &stored, None).unwrap();
+        let stored = to_stored(&b, camera);
+        index.save_bench_board(id, &stored, None).unwrap();
 
         // Reopen: a new board for the same files, plus one that arrived.
-        let loaded = index.workbench_board(id).unwrap().unwrap();
+        let loaded = index.bench_board(id).unwrap().unwrap();
         let mut names_now = names.to_vec();
         names_now.push("upscaled/new.png");
         let mut again = board(&root, &names_now);
-        let (layout, cam) = from_stored(&again, &root, &loaded);
+        let (layout, cam) = from_stored(&again, &loaded);
         assert_eq!(cam, camera);
         let unplaced = again.apply_saved(layout);
         assert_eq!(unplaced, vec![5]);
@@ -185,20 +180,16 @@ mod tests {
         let mut unscored = loaded.clone();
         unscored.piles[0].suggested_label = None;
         unscored.piles[0].confidence = Some(UNSCORED);
-        let (layout, _) = from_stored(&again, &root, &unscored);
+        let (layout, _) = from_stored(&again, &unscored);
         assert!(layout.piles[0].auto && layout.piles[0].confidence.is_none());
         assert!(!layout.piles[1].auto);
-        // Files outside the Workbench are never stored.
-        let mut outside = board(&root, &names);
-        outside.set_path(4, PathBuf::from("/elsewhere/e.png"));
-        assert_eq!(to_stored(&outside, &root, camera).cards.len(), 4);
         std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
     fn labels_and_layouts_never_touch_tags_and_a_saved_bucket_is_a_snapshot() {
-        let (index, id, base) = crate::library_index::workbench_index();
-        let root = base.join("Pictures/Work/Vestrahorn");
+        let (index, id, base) = crate::library_index::bench_index();
+        let root = base.join("Pictures/Wallpapers");
         let tags_path = base.join("tags.sqlite3");
         let tags = crate::tags::TagDatabase::open_at(&tags_path).unwrap();
         let names = ["originals/a.png", "upscaled/b.png", "c.png"];
@@ -221,7 +212,7 @@ mod tests {
         let score = crate::table::grouping::suggest(&mean, &labels).unwrap();
         assert!(b.set_suggestion(made[0], &[0, 1], score.label, score.confidence));
         index
-            .save_workbench_board(id, &to_stored(&b, &root, Camera::default()), None)
+            .save_bench_board(id, &to_stored(&b, Camera::default()), None)
             .unwrap();
         assert_eq!(
             before,
@@ -234,14 +225,14 @@ mod tests {
 
         // Save Pile as Bucket… snapshots the pile's files into a bucket.
         let pile = b.pile(made[0]).unwrap();
-        assert_eq!(pile.bucket_name(), "Mountain dawn");
+        assert_eq!(pile.bench_name(), "Mountain dawn");
         let paths: Vec<PathBuf> = pile
             .members
             .iter()
             .map(|&m| b.card(m).path.clone())
             .collect();
         let bucket = index
-            .create_collection("library", None, &pile.bucket_name(), &[], None, None)
+            .create_collection("library", None, &pile.bench_name(), &[], None, None)
             .unwrap();
         crate::buckets::add_to_bucket(&index, bucket.id, &paths).unwrap();
         b.explode(made[0]);

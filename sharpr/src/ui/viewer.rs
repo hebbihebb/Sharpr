@@ -1419,7 +1419,6 @@ impl ViewerPane {
         imp.metadata_chip.clear();
         imp.metadata_chip.update_collections(&[]);
         imp.metadata_chip.update_duplicate_count(0);
-        imp.metadata_chip.update_workbench_link(None);
         self.forget_close_count();
         self.set_quality_score(None);
         imp.spinner.stop();
@@ -1471,7 +1470,6 @@ impl ViewerPane {
         imp.metadata_chip.update_location(&path);
         imp.metadata_chip.update_collections(&[]);
         imp.metadata_chip.update_duplicate_count(0);
-        imp.metadata_chip.update_workbench_link(None);
         self.forget_close_count();
         imp.error_label.set_visible(false);
         self.set_quality_score(None);
@@ -1896,11 +1894,6 @@ impl ViewerPane {
         self.imp().zoom_mode.get()
     }
 
-    /// Linked Workbench id for the image currently shown, if available.
-    pub fn linked_workbench_id(&self) -> Option<i64> {
-        self.imp().metadata_chip.linked_workbench_id()
-    }
-
     pub(crate) fn refresh_membership(&self) {
         let imp = self.imp();
         let path = match imp.current_path.borrow().clone() {
@@ -1908,12 +1901,11 @@ impl ViewerPane {
             None => {
                 imp.metadata_chip.update_collections(&[]);
                 imp.metadata_chip.update_duplicate_count(0);
-                imp.metadata_chip.update_workbench_link(None);
                 return;
             }
         };
 
-        let (index, library_id, roots, disabled, (work_root, legacy)) = imp
+        let (index, library_id, roots, disabled) = imp
             .state
             .borrow()
             .as_ref()
@@ -1924,7 +1916,6 @@ impl ViewerPane {
                     st.settings.active_library_id.clone(),
                     st.settings.library_roots(),
                     st.disabled_folders.clone(),
-                    (st.work_root.clone(), st.legacy_work_root.clone()),
                 )
             })
             .unwrap_or_default();
@@ -1932,7 +1923,6 @@ impl ViewerPane {
         imp.membership_gen.set(generation);
         imp.metadata_chip.update_collections(&[]);
         imp.metadata_chip.update_duplicate_count(0);
-        imp.metadata_chip.update_workbench_link(None);
         let worker_path = path.clone();
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
@@ -1960,29 +1950,7 @@ impl ViewerPane {
                         crate::copies::identical_elsewhere(index, &worker_path, &roots, &disabled)
                     })
                     .unwrap_or(0);
-                // Linked Workbench readout (`↗ Edit Bench · N images`, D52, C12):
-                // indexed lookup only, never hashes on disk.
-                let work_link = index.as_ref().and_then(|index| {
-                    let info = index.workbench_link_for_path(&worker_path).ok()??;
-                    if !info.available {
-                        return None;
-                    }
-                    let scope = crate::workbench::Scope {
-                        root: work_root.clone(),
-                        legacy: legacy.clone(),
-                        library_roots: roots.clone(),
-                        disabled: disabled.clone(),
-                    };
-                    let count = crate::workbench::image_count(&scope, &info.workbench).ok()?;
-                    let folder = &info.workbench.folder.path;
-                    let name = if *folder == work_root {
-                        crate::workbench::EDIT_BENCH.to_string()
-                    } else {
-                        folder.file_name()?.to_str()?.to_string()
-                    };
-                    Some((info.workbench.id, name, count))
-                });
-                Ok((names, duplicates, work_link))
+                Ok((names, duplicates))
             })();
             let _ = tx.send_blocking(result);
         });
@@ -1997,10 +1965,9 @@ impl ViewerPane {
                 return;
             }
             match result {
-                Ok((names, duplicates, work_link)) => {
+                Ok((names, duplicates)) => {
                     imp.metadata_chip.update_collections(&names);
                     imp.metadata_chip.update_duplicate_count(duplicates);
-                    imp.metadata_chip.update_workbench_link(work_link);
                 }
                 Err(error) => {
                     crate::bench_warn!("viewer.membership.fail", serde_json::json!({"error":error}))

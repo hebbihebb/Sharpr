@@ -10,8 +10,6 @@
 //! Suggested labels are not tags (D54): they are scored here against a
 //! fixed offline vocabulary and stored on the pile only.
 
-use std::path::{Component, Path};
-
 use crate::visual_search::similarity;
 
 /// Cosine to a pile's centroid at which a card joins it. Versions of one
@@ -21,7 +19,7 @@ pub const JOIN_SIMILARITY: f32 = 0.86;
 /// The largest pile grouping makes.
 pub const MAX_PILE: usize = 60;
 /// At most this many piles are open for joining, which bounds the work at
-/// cards × `MAX_OPEN` comparisons however varied a big Workbench is.
+/// cards × `MAX_OPEN` comparisons however varied a big bench is.
 pub const MAX_OPEN: usize = 256;
 /// How often clustering checks whether it was superseded.
 const CHECK_EVERY: usize = 32;
@@ -81,13 +79,11 @@ pub const VOCABULARY: &[&str] = &[
 #[derive(Clone, Debug, Default)]
 pub struct GroupCard<'a> {
     pub vector: Option<&'a [f32]>,
-    /// The Workbench original (`ORIG`, or a file in `originals/`).
+    /// Others on the board are versions of it (`ORIG`).
     pub original: bool,
-    /// Under a `rejected/` folder.
-    pub rejected: bool,
     /// Width × height; 0 when unknown.
     pub pixels: u64,
-    pub subfolder: Option<&'a str>,
+    pub folder: Option<&'a str>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -112,24 +108,6 @@ pub struct LabelScore {
     /// Set only when the score clears both gates.
     pub label: Option<String>,
     pub confidence: f32,
-}
-
-/// Whether a Workbench-relative path lies under a `rejected/` folder.
-pub fn is_rejected(relative: &Path) -> bool {
-    let mut parts: Vec<_> = relative.components().collect();
-    parts.pop();
-    parts.into_iter().any(|part| {
-        matches!(part, Component::Normal(name) if name.to_str().is_some_and(|n| n.eq_ignore_ascii_case("rejected")))
-    })
-}
-
-/// Whether a Workbench-relative path lies in its `originals/` folder.
-pub fn in_originals(relative: &Path) -> bool {
-    relative
-        .components()
-        .next()
-        .is_some_and(|part| part.as_os_str() == "originals")
-        && relative.components().count() > 1
 }
 
 fn unit(vector: &[f32]) -> Option<Vec<f32>> {
@@ -221,20 +199,16 @@ pub fn pile_rank(original: bool, pixels: u64) -> (bool, std::cmp::Reverse<u64>) 
     (!original, std::cmp::Reverse(pixels))
 }
 
-/// The first-open layout of a Workbench (D54): similar cards piled, each
-/// pile led by its original and ordered by resolution; cards under
-/// `rejected/` in one folded pile; everything else loose, originals first,
-/// then by subfolder and resolution. With no vectors at all this is the
-/// plain subfolder grid. `None` when superseded.
+/// The first-open layout of a bench (D54): similar cards piled, each pile
+/// led by its original and ordered by resolution; everything else loose,
+/// originals first, then by folder and resolution. With no vectors at all
+/// this is the plain grid by folder. `None` when superseded.
 pub fn first_open(cards: &[GroupCard], superseded: &dyn Fn() -> bool) -> Option<Plan> {
-    let vectors: Vec<Option<&[f32]>> = cards
-        .iter()
-        .map(|card| card.vector.filter(|_| !card.rejected))
-        .collect();
+    let vectors: Vec<Option<&[f32]>> = cards.iter().map(|card| card.vector).collect();
     let indexed = cards.iter().filter(|card| card.vector.is_some()).count();
     let clusters = cluster(&vectors, superseded)?;
     let mut piled = vec![false; cards.len()];
-    let mut piles: Vec<PlanPile> = clusters
+    let piles: Vec<PlanPile> = clusters
         .into_iter()
         .map(|mut members| {
             order_pile(&mut members, cards);
@@ -249,25 +223,12 @@ pub fn first_open(cards: &[GroupCard], superseded: &dyn Fn() -> bool) -> Option<
             }
         })
         .collect();
-    let mut rejected: Vec<usize> = (0..cards.len()).filter(|&i| cards[i].rejected).collect();
-    if !rejected.is_empty() {
-        order_pile(&mut rejected, cards);
-        for &i in &rejected {
-            piled[i] = true;
-        }
-        piles.push(PlanPile {
-            members: rejected,
-            title: "rejected".into(),
-            folded: true,
-            auto: false,
-        });
-    }
     let mut loose: Vec<usize> = (0..cards.len()).filter(|&i| !piled[i]).collect();
     loose.sort_by(|&a, &b| {
         let (a, b) = (&cards[a], &cards[b]);
-        (!a.original, a.subfolder, std::cmp::Reverse(a.pixels)).cmp(&(
+        (!a.original, a.folder, std::cmp::Reverse(a.pixels)).cmp(&(
             !b.original,
-            b.subfolder,
+            b.folder,
             std::cmp::Reverse(b.pixels),
         ))
     });
@@ -377,35 +338,27 @@ mod tests {
     }
 
     #[test]
-    fn first_open_leads_with_the_original_orders_by_resolution_and_folds_rejected() {
+    fn first_open_leads_with_the_original_orders_by_resolution() {
         let a = near(0, 0.0, 5);
         let b = near(3, 0.0, 5);
         let cards = vec![
             GroupCard {
                 vector: Some(&a),
                 pixels: 1920 * 1080,
-                subfolder: Some("upscaled"),
+                folder: Some("upscaled"),
                 ..Default::default()
             },
             GroupCard {
                 vector: Some(&a),
                 pixels: 7680 * 4320,
-                subfolder: Some("upscaled"),
+                folder: Some("upscaled"),
                 ..Default::default()
             },
             GroupCard {
                 vector: Some(&a),
                 original: true,
                 pixels: 1280 * 720,
-                subfolder: Some("originals"),
-                ..Default::default()
-            },
-            GroupCard {
-                vector: Some(&a),
-                rejected: true,
-                pixels: 3840 * 2160,
-                subfolder: Some("rejected"),
-                ..Default::default()
+                folder: Some("originals"),
             },
             GroupCard {
                 vector: Some(&b),
@@ -415,14 +368,7 @@ mod tests {
             GroupCard {
                 vector: None,
                 pixels: 3840 * 2160,
-                subfolder: Some("chatgpt"),
-                ..Default::default()
-            },
-            GroupCard {
-                vector: None,
-                rejected: true,
-                pixels: 10,
-                subfolder: Some("rejected"),
+                folder: Some("chatgpt"),
                 ..Default::default()
             },
             GroupCard {
@@ -432,17 +378,14 @@ mod tests {
             },
         ];
         let plan = first_open(&cards, &|| false).unwrap();
-        assert_eq!(plan.indexed, 6);
-        assert_eq!(plan.piles.len(), 2);
-        assert_eq!(plan.piles[0].members, vec![2, 1, 7, 0]);
+        assert_eq!(plan.indexed, 5);
+        assert_eq!(plan.piles.len(), 1);
+        assert_eq!(plan.piles[0].members, vec![2, 1, 5, 0]);
         assert!(plan.piles[0].auto && !plan.piles[0].folded && plan.piles[0].title.is_empty());
-        assert_eq!(plan.piles[1].members, vec![3, 6]);
-        assert!(plan.piles[1].folded && !plan.piles[1].auto);
-        assert_eq!(plan.piles[1].title, "rejected");
-        assert_eq!(plan.loose, vec![4, 5]);
+        assert_eq!(plan.loose, vec![3, 4]);
 
-        // Nothing indexed yet: no similarity piles, `rejected/` still folds,
-        // the rest is a grid with the original first.
+        // Nothing indexed yet: no similarity piles, only
+        // a grid with the original first.
         let none: Vec<GroupCard> = cards
             .iter()
             .map(|c| GroupCard {
@@ -452,19 +395,9 @@ mod tests {
             .collect();
         let plan = first_open(&none, &|| false).unwrap();
         assert_eq!(plan.indexed, 0);
-        assert_eq!(plan.piles.len(), 1);
+        assert!(plan.piles.is_empty());
         assert_eq!(plan.loose[0], 2);
         assert_eq!(plan.loose.len(), 6);
-    }
-
-    #[test]
-    fn relative_paths_name_rejected_and_originals() {
-        assert!(is_rejected(Path::new("rejected/a.png")));
-        assert!(is_rejected(Path::new("upscaled/Rejected/a.png")));
-        assert!(!is_rejected(Path::new("rejected.png")));
-        assert!(in_originals(Path::new("originals/a.png")));
-        assert!(!in_originals(Path::new("originals")));
-        assert!(!in_originals(Path::new("upscaled/originals.png")));
     }
 
     #[test]

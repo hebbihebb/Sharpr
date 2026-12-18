@@ -43,7 +43,7 @@ pub struct TablePage {
     pile: gtk4::MenuButton,
 }
 
-/// What the persistence badge says (D57): only a whole Workbench saves.
+/// What the persistence badge says (D57): only a whole bench saves.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Badge {
     Loading,
@@ -55,7 +55,7 @@ pub enum Badge {
 
 /// How a session-only board is kept (D57).
 pub const SESSION_NOTE: &str =
-    "Kept until another board opens or Sharpr quits. Only the whole Edit Bench saves its layout.";
+    "Kept until another board opens or Sharpr quits. Only a whole bench saves its layout.";
 
 impl TablePage {
     pub fn new() -> Self {
@@ -130,7 +130,7 @@ impl TablePage {
                         &pile_menu,
                         bar.pile_folded,
                         bar.compare,
-                        bucket_ready(&canvas),
+                        benches_ready(&canvas),
                     );
                 }
             });
@@ -331,7 +331,7 @@ impl TablePage {
     }
 
     /// Adds files to the Arrived tray (once each), e.g. from live
-    /// reconciliation or a Workbench's files with no saved place.
+    /// reconciliation or a bench's pictures with no saved place.
     pub fn push_arrived(&self, items: Vec<(PathBuf, CardMeta)>) {
         {
             let mut held = self.arrived.items.borrow_mut();
@@ -377,21 +377,21 @@ impl TablePage {
         self.arrived.place(false)
     }
 
-    /// Save Pile as Bucket…: a small sheet over the canvas with the name
+    /// Save Pile as Bench…: a small sheet over the canvas with the name
     /// prefilled from the pile's title or suggested label. `save` gets the
     /// chosen name.
     pub fn save_pile_sheet(&self, name: &str, count: usize, save: impl Fn(String) + 'static) {
         let heading = gtk4::Label::new(Some(&format!(
-            "Save {count} {} as a bucket",
+            "Save {count} {} as a bench",
             if count == 1 { "image" } else { "images" }
         )));
         heading.add_css_class("heading");
         heading.set_xalign(0.0);
         let entry = gtk4::Entry::new();
         entry.set_text(name);
-        entry.set_placeholder_text(Some("Bucket name"));
+        entry.set_placeholder_text(Some("Bench name"));
         entry.set_width_chars(28);
-        entry.update_property(&[gtk4::accessible::Property::Label("Bucket name")]);
+        entry.update_property(&[gtk4::accessible::Property::Label("Bench name")]);
         let note = gtk4::Label::new(Some(
             "A copy of the pile now; later changes to the pile don't follow",
         ));
@@ -401,7 +401,7 @@ impl TablePage {
         note.set_wrap(true);
         note.set_max_width_chars(36);
         let cancel = gtk4::Button::with_label("Cancel");
-        let create = gtk4::Button::with_label("Save Bucket");
+        let create = gtk4::Button::with_label("Save Bench");
         create.add_css_class("suggested-action");
         create.set_sensitive(!name.trim().is_empty());
         let buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
@@ -583,7 +583,7 @@ impl TablePage {
                     })
                     .flatten()
                 {
-                    fill_pile_menu(&menu, folded, live, bucket_ready(canvas));
+                    fill_pile_menu(&menu, folded, live, benches_ready(canvas));
                 }
             }
             MenuHit::Card(id) => {
@@ -614,17 +614,11 @@ impl TablePage {
                     );
                 }
                 menu.append_section(None, &look);
-                // What makes a new version: the same entries as Browse (D66).
+                // What makes a new version: the same entries as Browse.
                 if let Some(win) = canvas.root().and_downcast::<super::window::SharprWindow>() {
                     use crate::ui::image_menu::{accel, edit_entries, label, EditEntry};
-                    let in_workspace = paths.iter().all(|path| !win.can_send_to_bench(path));
-                    let can_edit = paths.iter().any(|path| win.can_send_to_bench(path));
-                    let presets = if count == 1 && in_workspace {
-                        win.comfy_menu_presets()
-                    } else {
-                        Vec::new()
-                    };
-                    let entries = edit_entries(count, in_workspace, can_edit, &presets);
+                    let presets = win.comfy_menu_presets();
+                    let entries = edit_entries(count, &presets);
                     let edit = gio::Menu::new();
                     let comfy = gio::Menu::new();
                     let flat = presets.len() <= crate::ui::image_menu::FLAT_PRESETS;
@@ -632,25 +626,17 @@ impl TablePage {
                         let text = label(entry, count);
                         let accel = accel(entry).unwrap_or_default();
                         match entry {
-                            // Edit mode works in the viewer, not on cards.
-                            EditEntry::Edit => {}
-                            EditEntry::Bench => append(&edit, &text, "win.table-edit", accel),
-                            EditEntry::Crop => append(&edit, &text, "win.table-crop", accel),
-                            EditEntry::CropPhone => {
-                                append(&edit, &text, "win.table-crop-phone", accel)
-                            }
-                            EditEntry::Duplicate => {
-                                append(&edit, &text, "win.table-duplicate", accel)
+                            // The viewer opens for it and the Table comes back after.
+                            EditEntry::Edit => append(&edit, &text, "win.table-edit", accel),
+                            EditEntry::LinkVersion => {
+                                append(&edit, &text, "win.table-link-version", accel)
                             }
                             EditEntry::Export => append(&edit, &text, "win.table-export", accel),
-                            EditEntry::AsEditOf => {
-                                append(&edit, &text, "win.table-add-as-edit-of", accel)
-                            }
-                            EditEntry::AddEdit => {
-                                append(&edit, &text, "win.table-add-external-edit", accel)
-                            }
                             EditEntry::Preset { id, .. } => {
-                                let target = format!("{id}\n{}", paths[0].to_string_lossy());
+                                let target = std::iter::once(id.clone())
+                                    .chain(paths.iter().map(|p| p.to_string_lossy().into_owned()))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
                                 let item = gio::MenuItem::new(Some(&text), None);
                                 item.set_action_and_target_value(
                                     Some("win.table-run-comfy-preset"),
@@ -670,38 +656,30 @@ impl TablePage {
                     }
                 }
 
-                if count > 0 && bucket_ready(canvas) {
+                let bench = canvas
+                    .root()
+                    .and_downcast::<super::window::SharprWindow>()
+                    .and_then(|win| win.table_bench_name());
+                if count > 0 {
                     let keep = gio::Menu::new();
-                    append(
-                        &keep,
-                        "Add to Bucket…",
-                        "win.table-add-to-bucket",
-                        "<Control>b",
-                    );
-                    menu.append_section(None, &keep);
-                }
-                if count == 1 {
-                    let work = gio::Menu::new();
-                    if let Some(win) = canvas.root().and_downcast::<super::window::SharprWindow>() {
-                        if win.table_can_send_home(&paths) {
-                            append(
-                                &work,
-                                win.home_label(&paths[0]),
-                                "win.send-home",
-                                "<Control><Shift>p",
-                            );
-                        }
-                        if win.can_return_bench_original(&paths[0]) {
-                            append(
-                                &work,
-                                "Return Original & Discard Drafts",
-                                "win.table-return-original",
-                                "",
-                            );
-                        }
+                    if benches_ready(canvas) {
+                        append(
+                            &keep,
+                            "Add to Bench…",
+                            "win.table-add-to-bench",
+                            "<Control>b",
+                        );
                     }
-                    if work.n_items() > 0 {
-                        menu.append_section(None, &work);
+                    if let Some(bench) = &bench {
+                        append(
+                            &keep,
+                            &format!("Take off {bench}"),
+                            "win.table-remove",
+                            "Delete",
+                        );
+                    }
+                    if keep.n_items() > 0 {
+                        menu.append_section(None, &keep);
                     }
                 }
                 if count > 0 {
@@ -712,6 +690,9 @@ impl TablePage {
                     }
                     // Real file transfers stay together in one submenu.
                     let transfers = gio::Menu::new();
+                    if count == 1 {
+                        append(&transfers, "Duplicate", "win.table-duplicate", "<Control>d");
+                    }
                     append(
                         &transfers,
                         "Copy Files",
@@ -741,7 +722,12 @@ impl TablePage {
                     } else {
                         format!("Move {count} to Trash")
                     };
-                    append(&remove, &label, "win.table-trash", "Delete");
+                    let key = if bench.is_some() {
+                        "<Shift>Delete"
+                    } else {
+                        "Delete"
+                    };
+                    append(&remove, &label, "win.table-trash", key);
                     menu.append_section(None, &remove);
                 }
             }
@@ -759,11 +745,11 @@ impl TablePage {
     }
 }
 
-fn bucket_ready(canvas: &TableCanvas) -> bool {
+fn benches_ready(canvas: &TableCanvas) -> bool {
     canvas
         .root()
         .and_downcast::<super::window::SharprWindow>()
-        .is_some_and(|win| win.table_bucket_ready())
+        .is_some_and(|win| win.table_benches_ready())
 }
 
 /// Arrange ▾ (D58): bulk layout tools; their keys work on the canvas too.
@@ -802,7 +788,7 @@ fn fill_arrange_menu(menu: &gio::Menu, bar: &BarState) {
 }
 
 /// Pile ▾ (D58): everything for the focused pile, reachable at any zoom.
-fn fill_pile_menu(menu: &gio::Menu, folded: bool, count: usize, bucket_ready: bool) {
+fn fill_pile_menu(menu: &gio::Menu, folded: bool, count: usize, benches_ready: bool) {
     menu.remove_all();
     let look = gio::Menu::new();
     append(&look, "Zoom to Pile", "win.table-fit-selection", "f");
@@ -823,11 +809,11 @@ fn fill_pile_menu(menu: &gio::Menu, folded: bool, count: usize, bucket_ready: bo
             "<Control><Shift>c",
         );
     }
-    if count > 0 && bucket_ready {
+    if count > 0 && benches_ready {
         append(
             &keep,
-            "Save Pile as Bucket…",
-            "win.table-save-pile-bucket",
+            "Save Pile as Bench…",
+            "win.table-save-pile-bench",
             "<Control>b",
         );
     }

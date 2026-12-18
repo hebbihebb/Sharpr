@@ -1,5 +1,5 @@
-//! The bucket list in the sidebar: creating, opening, renaming, recolouring,
-//! deleting and reparenting buckets. Wired once from `SharprWindow::setup`.
+//! The benches in the sidebar: creating, opening, renaming, recolouring and
+//! deleting them, and taking pictures off one. Wired once from `SharprWindow::setup`.
 use super::*;
 
 impl SharprWindow {
@@ -14,7 +14,7 @@ impl SharprWindow {
         receipt_line: &crate::ui::receipt::ReceiptLine,
         refresh_sidebar_collections: impl Fn() + Clone + 'static,
     ) {
-        // "New Bucket" + button → create root collection metadata.
+        // The + button makes a bench.
         {
             let state_c = state.clone();
             let receipt_line_c = receipt_line.clone();
@@ -67,10 +67,11 @@ impl SharprWindow {
                 apply_scope_to_sidebar(&ViewScope::Collection(id), &sidebar_c);
                 win.imp().bucket_open_error.replace(None);
                 win.update_empty_title();
-                let (index, active_roots, disabled) = {
+                let (index, vault, active_roots, disabled) = {
                     let state = state_c.borrow();
                     (
                         state.library_index.clone(),
+                        state.originals.clone(),
                         state.settings.library_roots(),
                         state.disabled_folders.clone(),
                     )
@@ -82,9 +83,15 @@ impl SharprWindow {
                 std::thread::spawn(move || {
                     let result = (|| -> Result<crate::buckets::BucketView, String> {
                         let Some(index) = index else {
-                            return Err("the bucket database is unavailable".into());
+                            return Err("the library database is unavailable".into());
                         };
-                        crate::buckets::view(&index, id, &active_roots, &disabled)
+                        crate::buckets::bench(
+                            &index,
+                            vault.as_deref(),
+                            id,
+                            &active_roots,
+                            &disabled,
+                        )
                     })();
                     let _ = tx.send_blocking(result);
                 });
@@ -117,7 +124,7 @@ impl SharprWindow {
                                 .bucket_open_error
                                 .replace(Some((id, error.clone())));
                             receipt_line_c.add_receipt(crate::ui::receipt::Receipt::new(&format!(
-                                "Could not open bucket: {error}"
+                                "Could not open the bench: {error}"
                             )));
                             Vec::new()
                         }
@@ -261,106 +268,48 @@ impl SharprWindow {
                                 refresh();
                             }
                             Err(error) => receipt.add_receipt(crate::ui::receipt::Receipt::new(
-                                &format!("Could not delete bucket: {error}"),
+                                &format!("Could not delete the bench: {error}"),
                             )),
                         },
                     );
                 }
             });
         }
+    }
 
-        // Reparent a leaf collection under another collection.
-        {
-            let window_weak = self.downgrade();
-            let reparent_collection = Rc::new(move |source_id: i64, parent: Option<i64>| {
-                if let Some(win) = window_weak.upgrade() {
-                    win.reparent_collection(source_id, parent);
-                }
-            });
+    /// Delete takes pictures off the open bench; anywhere else, and in a
+    /// search, it moves them to the trash.
+    pub(super) fn delete_pressed(&self, paths: Vec<PathBuf>) {
+        let scope = self.imp().state.borrow().scope.clone();
+        match scope {
+            ViewScope::Collection(id) if !self.browse_has_search() => {
+                self.remove_from_bench(id, paths)
+            }
+            _ => self.trash_paths(paths),
+        }
+    }
 
-            let state_move = state.clone();
-            let receipts_move = receipt_line.clone();
-            let window_weak = self.downgrade();
-            let reparent_from_dialog = reparent_collection.clone();
-            sidebar.connect_collection_move_requested(move |source_id| {
-                let Some(win) = window_weak.upgrade() else {
-                    return;
-                };
-                let collections = {
-                    let state = state_move.borrow();
-                    collections_for_sidebar(&state)
-                };
-                let options: Vec<(i64, String)> = flatten_collection_paths(&collections)
-                    .into_iter()
-                    .filter(|(id, _)| {
-                        crate::ui::sidebar::valid_bucket_parent(&collections, source_id, *id)
-                    })
-                    .collect();
-                if options.is_empty() {
-                    receipts_move.add_receipt(crate::ui::receipt::Receipt::new(
-                        "No target bucket is available for reparenting",
-                    ));
-                    return;
-                }
+    /// Takes `paths` off bench `id`. Their files stay where they are.
+    pub(crate) fn remove_from_bench(&self, id: i64, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+        } else if id == crate::buckets::UNDECIDED {
+            self.decide_versions_of(paths);
+        } else {
+            self.change_collection_tags(id, paths, true);
+        }
+    }
 
-                let (root, body) = crate::ui::sheets::card(&win, "Move Bucket Into", 380);
-                let list_box = gtk4::ListBox::new();
-                list_box.add_css_class("sharpr-group-box");
-                list_box.set_selection_mode(gtk4::SelectionMode::Single);
-                for (id, label) in options {
-                    let row = gtk4::ListBoxRow::new();
-                    unsafe {
-                        row.set_data("collection-id", id);
-                    }
-                    let lbl = gtk4::Label::new(Some(&label));
-                    lbl.set_halign(gtk4::Align::Start);
-                    lbl.set_margin_top(6);
-                    lbl.set_margin_bottom(6);
-                    lbl.set_margin_start(10);
-                    lbl.set_margin_end(10);
-                    row.set_child(Some(&lbl));
-                    list_box.append(&row);
-                }
-                let scroll = gtk4::ScrolledWindow::builder()
-                    .hscrollbar_policy(gtk4::PolicyType::Never)
-                    .vscrollbar_policy(gtk4::PolicyType::Automatic)
-                    .max_content_height(300)
-                    .propagate_natural_height(true)
-                    .child(&list_box)
-                    .build();
-                body.append(&scroll);
-                let (footer, _, _) = crate::ui::sheets::footer(&win, "Cancel", None);
-                root.append(&footer);
-
-                let reparent = reparent_from_dialog.clone();
-                let weak_win = win.downgrade();
-                list_box.connect_row_activated(move |_, row| {
-                    let Some(target_id) =
-                        (unsafe { row.data("collection-id").map(|p| *p.as_ref()) })
-                    else {
-                        return;
-                    };
-                    if let Some(w) = weak_win.upgrade() {
-                        w.close_sheet();
-                    }
-                    reparent(source_id, Some(target_id));
-                });
-                win.present_sheet(crate::ui::sheet_host::Sheet::new(
-                    "move-bucket",
-                    "Move Bucket Into",
-                    &root,
-                ));
-            });
-
-            let reparent_from_drop = reparent_collection.clone();
-            sidebar.connect_collection_reparent_requested(move |source_id, target_parent_id| {
-                reparent_from_drop(source_id, Some(target_parent_id));
-            });
-
-            let promote_to_root = reparent_collection.clone();
-            sidebar.connect_collection_promote_requested(move |source_id| {
-                promote_to_root(source_id, None);
-            });
+    /// Cards follow the bench on the Table: what left goes at once, what was
+    /// added waits in the Arrived tray.
+    pub(super) fn bench_changed(&self, id: i64, paths: &[PathBuf], removed: bool) {
+        if !self.table_has_whole_bench(id) {
+            return;
+        }
+        self.table_file_presence(paths, !removed);
+        if removed {
+            self.drop_paths_from_view(paths);
+        } else {
+            self.table_files_arrived(paths.to_vec());
         }
     }
 }

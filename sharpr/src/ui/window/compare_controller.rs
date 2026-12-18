@@ -7,9 +7,7 @@ pub(super) struct BrowseTicket {
     scope: ViewScope,
     folder: u64,
     bucket: u64,
-    workbench: u64,
     search: u64,
-    crop: u64,
     roots: Vec<PathBuf>,
     disabled: Vec<PathBuf>,
 }
@@ -22,9 +20,7 @@ impl SharprWindow {
             scope: state.scope.clone(),
             folder: state.library.load_token(),
             bucket: imp.bucket_open_generation.get(),
-            workbench: imp.workbenches.open_generation.get(),
             search: imp.inline_search_generation.get(),
-            crop: imp.crop_request.get(),
             roots: state.settings.library_roots(),
             disabled: state.disabled_folders.clone(),
         }
@@ -121,9 +117,6 @@ impl SharprWindow {
     /// Switches to Compare, letting `begin` start the page (a comparison,
     /// or the replace review of D49).
     pub(super) fn show_compare(&self, begin: impl FnOnce(&crate::ui::compare_page::ComparePage)) {
-        if let Some(crop) = self.crop_session() {
-            crop.close();
-        }
         let target = {
             let state_rc = self.app_state();
             let mut state = state_rc.borrow_mut();
@@ -169,9 +162,6 @@ impl SharprWindow {
                     && self.imp().compare_done.borrow().is_none()
                     && target == CompareReturnTarget::Viewer,
             );
-            page.set_use_edit_enabled(
-                !page.reviewing() && self.imp().compare_done.borrow().is_none(),
-            );
             self.set_mode_header(Some(&page.header()));
         }
         // The side panels make way, which also keeps the filmstrip's file
@@ -202,13 +192,6 @@ impl SharprWindow {
     /// Back to browsing, with `survivors` selected and the first one shown,
     /// or handed to whoever opened Compare (`compare_then`).
     pub fn exit_compare_mode(&self, survivors: Vec<PathBuf>) {
-        // Later, so "Use This Edit…" can take it first.
-        let weak = self.downgrade();
-        glib::idle_add_local_once(move || {
-            if let Some(window) = weak.upgrade() {
-                drop(window.imp().workbenches.after_compare.take());
-            }
-        });
         let target = {
             let mut state = self.imp().state.borrow_mut();
             let target = std::mem::take(&mut state.compare_return_target);
@@ -220,7 +203,7 @@ impl SharprWindow {
         let done = self.imp().compare_done.take();
         if target == CompareReturnTarget::Table {
             if done.is_some() {
-                self.return_from_table_crop();
+                self.back_to_table_page();
             } else {
                 self.return_from_table_compare(survivors.clone());
             }
@@ -269,15 +252,14 @@ impl SharprWindow {
     ) {
         use crate::ui::compare_page::WinnerAction;
         match action {
-            WinnerAction::UseEdit => self.request_use_edit(path),
             WinnerAction::CopyFiles => {
                 let _ = self.copy_files(vec![path], false);
             }
             WinnerAction::CopyToFolder => self.prompt_transfer_to_folder(vec![path], false),
             WinnerAction::MoveToFolder => self.prompt_transfer_to_folder(vec![path], true),
-            WinnerAction::AddToBucket => {
+            WinnerAction::AddToBench => {
                 if let Some(strip) = self.imp().filmstrip.borrow().as_ref() {
-                    let _ = strip.request_add_selection_to_bucket();
+                    let _ = strip.request_add_selection_to_bench();
                 }
             }
             WinnerAction::Reveal => crate::ui::filmstrip::reveal_in_file_manager(&path),
@@ -292,9 +274,8 @@ pub(super) fn is_comparing(widget: &gtk4::Widget) -> bool {
         .is_some_and(|win| win.app_state().borrow().scope == ViewScope::Compare)
 }
 
-/// Compare never changes files, and a crop works on one chosen image, so
-/// the shortcuts and menus that change files are off during either (and
-/// while a crop is being prepared).
+/// Compare never changes files and Edit works on one picture, so the
+/// shortcuts and menus that change files are off during either.
 pub(crate) fn file_actions_blocked(widget: &gtk4::Widget) -> bool {
     is_comparing(widget)
         || widget.downcast_ref::<SharprWindow>().is_some_and(|win| {
@@ -303,9 +284,7 @@ pub(crate) fn file_actions_blocked(widget: &gtk4::Widget) -> bool {
                 .try_borrow()
                 .map_or(true, |state| state.bucket_migration_pending)
                 || win.table_active()
-                || win.imp().crop_session.borrow().is_some()
                 || win.imp().edit_session.borrow().is_some()
                 || win.imp().review_session.borrow().is_some()
-                || win.imp().crop_preparing.get()
         })
 }

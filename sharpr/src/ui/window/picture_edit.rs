@@ -6,13 +6,6 @@ use crate::edit::vault::{SaveError, Saved, Vault};
 use crate::ui::receipt::{Receipt, ReceiptKey};
 
 impl SharprWindow {
-    pub(super) fn is_in_workspace(&self, path: &Path) -> bool {
-        matches!(
-            self.work_path_kind(path),
-            super::workbench_sidebar::WorkPathKind::InWorkbench(_)
-        )
-    }
-
     /// Runs `work`, which changes the file at `path`, on a worker. Then the
     /// library index and every view follow, and `done` gets the result.
     pub(crate) fn write_picture(
@@ -105,67 +98,5 @@ impl SharprWindow {
             );
         });
         self.add_receipt(receipt);
-    }
-
-    /// Before Edit mode, editing moved originals onto the Edit Bench. This
-    /// offers to put back those nothing has replaced.
-    pub(super) fn offer_parked_home(&self, parked: Vec<crate::workbench::ParkedOriginal>) {
-        let text = match parked.len() {
-            1 => "1 original is still on the Edit Bench, out of its folder".to_string(),
-            n => format!("{n} originals are still on the Edit Bench, out of their folders"),
-        };
-        let receipt = Receipt::new(&text);
-        receipt.set_timeout(0);
-        let weak = self.downgrade();
-        receipt.add_action("Put back", None, move || {
-            if let Some(window) = weak.upgrade() {
-                window.bring_parked_home(parked.clone());
-            }
-        });
-        self.add_receipt(receipt);
-    }
-
-    fn bring_parked_home(&self, parked: Vec<crate::workbench::ParkedOriginal>) {
-        let paths = parked.iter().map(|original| original.path.clone());
-        if self.without_pending(paths.collect()).len() != parked.len() {
-            return;
-        }
-        let job = crate::file_jobs::Job::BringHome {
-            scope: self.workbench_scope(),
-            parked,
-        };
-        self.queue_file_job(
-            job,
-            "Putting originals back…".into(),
-            move |window, report| {
-                let moved: Vec<PathBuf> =
-                    report.done.iter().map(|(from, _)| from.clone()).collect();
-                window.table_file_presence(&moved, false);
-                window.drop_paths_from_view(&moved);
-                let homes = report.done.iter().filter_map(|(_, to)| to.clone());
-                window.show_new_files(homes.collect(), |_| {});
-                window.refresh_workbench_after_job();
-                let mut text = match moved.len() {
-                    1 => "1 original is back in its folder".to_string(),
-                    n => format!("{n} originals are back in their folders"),
-                };
-                if let Some((path, error)) = report.failed.first() {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    text.push_str(&format!(
-                        ". {} stayed on the Edit Bench: {name}: {error}",
-                        report.failed.len()
-                    ));
-                } else if !report.cancelled {
-                    let state = window.app_state();
-                    state.borrow().settings.set_parked_originals_settled();
-                }
-                if report.relinked == Some(false) {
-                    text.push_str(" (Wallslæd not notified)");
-                }
-                let receipt = Receipt::new(&text);
-                receipt.set_timeout(if report.failed.is_empty() { 10 } else { 0 });
-                window.add_receipt(receipt);
-            },
-        );
     }
 }

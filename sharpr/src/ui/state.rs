@@ -423,7 +423,7 @@ impl BrowseSelection {
         true
     }
 
-    /// Full reset on folder/bucket/workbench/root/new-search scope switch.
+    /// Full reset on folder/bench/root/new-search scope switch.
     pub fn reset_for_scope_change(&mut self) {
         self.explicit = false;
         self.preview_path = None;
@@ -454,9 +454,6 @@ pub struct AppState {
     pub previous_scope: Option<ViewScope>,
     pub compare_return_target: CompareReturnTarget,
     pub disabled_folders: Vec<PathBuf>,
-    pub work_root: PathBuf,
-    /// The Work folder from before D66, still readable (`legacy_work_root`).
-    pub legacy_work_root: Option<PathBuf>,
     pub write_exclusions: crate::file_jobs::DisabledPaths,
     pub bucket_members: Option<(i64, HashSet<PathBuf>)>,
     pub collections: Vec<crate::library_index::Collection>,
@@ -466,7 +463,6 @@ pub struct AppState {
 pub enum ViewScope {
     Folder(PathBuf),
     Collection(i64),
-    Workbench(i64),
     Duplicates,
     #[default]
     Search,
@@ -484,8 +480,6 @@ pub enum CompareReturnTarget {
 impl AppState {
     pub fn new(ops: crate::ops::queue::OpQueue) -> Self {
         let settings = AppSettings::load();
-        let work_root = settings.workbench_root();
-        let legacy_work_root = settings.legacy_work_root();
         let mut library = LibraryManager::new();
         library.set_thumbnail_cache_max(settings.thumbnail_cache_max as usize);
         let (library_index, library_index_error) = match LibraryIndex::open() {
@@ -534,12 +528,25 @@ impl AppState {
             previous_scope: None,
             compare_return_target: CompareReturnTarget::Viewer,
             disabled_folders,
-            work_root,
-            legacy_work_root,
             write_exclusions,
             bucket_members: None,
             collections: Vec::new(),
         }
+    }
+}
+
+impl AppState {
+    pub fn is_bench(&self, id: i64) -> bool {
+        id == crate::buckets::UNDECIDED || self.collections.iter().any(|bench| bench.id == id)
+    }
+
+    /// What bench `id` is called.
+    pub fn bench_name(&self, id: i64) -> String {
+        if id == crate::buckets::UNDECIDED {
+            return "Undecided".into();
+        }
+        let bench = self.collections.iter().find(|bench| bench.id == id);
+        bench.map_or_else(|| "Bench".into(), |bench| bench.name.clone())
     }
 }
 

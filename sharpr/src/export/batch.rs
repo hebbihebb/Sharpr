@@ -422,7 +422,7 @@ mod tests {
             width: 64,
             height: 36,
         };
-        let crop = super::super::crop_copy(&super::super::CropConfig {
+        let crop = super::super::tests::crop_copy(&super::super::tests::CropConfig {
             source: source.clone(),
             destination_dir: out.clone(),
             rectangle: rect,
@@ -496,7 +496,7 @@ mod tests {
                         image::open(src).unwrap().to_rgba8()
                     );
                 }
-                let crop = super::super::crop_copy(&super::super::CropConfig {
+                let crop = super::super::tests::crop_copy(&super::super::tests::CropConfig {
                     source: src.clone(),
                     destination_dir: out.clone(),
                     format,

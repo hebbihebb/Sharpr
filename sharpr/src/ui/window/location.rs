@@ -1,6 +1,6 @@
 //! Where Browse is: the breadcrumb on the viewer's bar, the way back, and
 //! the one dispatcher the breadcrumb, the finder and history go through to
-//! the existing folder, bucket and Workbench openers.
+//! the existing folder and bench openers.
 //!
 //! A place is read from `ViewScope`; search, Table and Compare are ways of
 //! looking at one, never places of their own. The openers call `leaving`
@@ -18,8 +18,7 @@ const HISTORY_MAX: usize = 50;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Place {
     Folder(PathBuf),
-    Bucket(i64),
-    Workbench(i64),
+    Bench(i64),
 }
 
 impl Place {
@@ -27,8 +26,7 @@ impl Place {
     pub(super) fn of(scope: &ViewScope) -> Option<Self> {
         match scope {
             ViewScope::Folder(path) => Some(Self::Folder(path.clone())),
-            ViewScope::Collection(id) => Some(Self::Bucket(*id)),
-            ViewScope::Workbench(id) => Some(Self::Workbench(*id)),
+            ViewScope::Collection(id) => Some(Self::Bench(*id)),
             ViewScope::Duplicates | ViewScope::Search | ViewScope::Compare | ViewScope::Table => {
                 None
             }
@@ -38,16 +36,14 @@ impl Place {
     pub(super) fn kind(&self) -> &'static str {
         match self {
             Self::Folder(_) => "Folder",
-            Self::Bucket(_) => "Bucket",
-            Self::Workbench(_) => "Workbench",
+            Self::Bench(_) => "Bench",
         }
     }
 
     pub(super) fn icon(&self) -> &'static str {
         match self {
             Self::Folder(_) => "folder-symbolic",
-            Self::Bucket(_) => "sharpr-bucket-symbolic",
-            Self::Workbench(_) => "sharpr-workbench-symbolic",
+            Self::Bench(_) => "sharpr-workbench-symbolic",
         }
     }
 }
@@ -120,7 +116,7 @@ pub(super) fn bucket_crumbs(id: i64, buckets: &[Collection]) -> Vec<Crumb> {
         }
         crumbs.push(Crumb {
             label: bucket.name.clone(),
-            place: Place::Bucket(bucket.id),
+            place: Place::Bench(bucket.id),
         });
         next = bucket.parent_id;
     }
@@ -153,7 +149,7 @@ pub(super) struct Bookmark {
     /// The unfiltered place.
     base: View,
     sort: SortOrder,
-    /// The sort was chosen here. Buckets and Workbenches open in their own
+    /// The sort was chosen here. Benches open in their own
     /// order, so coming back has to sort them again.
     resort: bool,
     search: Option<SearchView>,
@@ -276,7 +272,7 @@ pub(super) struct Controller {
     after_query: RefCell<Option<(u64, AfterQuery)>>,
     /// Text put in the search box by a return: its delayed change signal
     /// must not run the same search twice.
-    restored_text: RefCell<Option<String>>,
+    pub(super) restored_text: RefCell<Option<String>>,
     /// The sort order when the open place's rows came in, and whether a
     /// return has sorted them since.
     opened_sort: Cell<Option<SortOrder>>,
@@ -302,8 +298,14 @@ impl SharprWindow {
         let state = self.imp().state.borrow();
         match place {
             Place::Folder(path) => folder_crumbs(path, &state.settings.library_roots()),
-            Place::Bucket(id) => {
+            Place::Bench(id) => {
                 let crumbs = bucket_crumbs(*id, &state.collections);
+                if *id == crate::buckets::UNDECIDED {
+                    return vec![Crumb {
+                        label: state.bench_name(*id),
+                        place: place.clone(),
+                    }];
+                }
                 if crumbs.is_empty() {
                     // Its list has not been read yet.
                     return vec![Crumb {
@@ -313,49 +315,11 @@ impl SharprWindow {
                 }
                 crumbs
             }
-            Place::Workbench(id) => {
-                if self.is_edit_bench_id(*id) {
-                    let mut crumbs = vec![Crumb {
-                        label: crate::workbench::EDIT_BENCH.into(),
-                        place: place.clone(),
-                    }];
-                    if self.current_place().as_ref() == Some(place) {
-                        if let Some(sub) = self.active_edit_bench_subfolder() {
-                            crumbs.push(Crumb {
-                                label: sub,
-                                place: place.clone(),
-                            });
-                        }
-                    }
-                    return crumbs;
-                }
-                let label = self
-                    .known_workbench(*id)
-                    .map(|bench| workbench_sidebar::workbench_name(&bench).to_owned())
-                    .unwrap_or_else(|| place.kind().into());
-                let mut crumbs = Vec::new();
-                let work = &state.work_root;
-                if crate::buckets::visible(
-                    work,
-                    &state.settings.library_roots(),
-                    &state.disabled_folders,
-                ) {
-                    crumbs.push(Crumb {
-                        label: folder_name(work),
-                        place: Place::Folder(work.clone()),
-                    });
-                }
-                crumbs.push(Crumb {
-                    label,
-                    place: place.clone(),
-                });
-                crumbs
-            }
         }
     }
 
     /// Whether `place` can still be opened: its root is in the library, its
-    /// folder is enabled, its bucket or Workbench exists.
+    /// folder is enabled, its bench exists.
     fn place_usable(&self, place: &Place) -> bool {
         let state = self.imp().state.borrow();
         match place {
@@ -364,8 +328,7 @@ impl SharprWindow {
                 &state.settings.library_roots(),
                 &state.disabled_folders,
             ),
-            Place::Bucket(id) => state.collections.iter().any(|bucket| bucket.id == *id),
-            Place::Workbench(id) => self.known_workbench(*id).is_some(),
+            Place::Bench(id) => state.is_bench(*id),
         }
     }
 
@@ -379,11 +342,6 @@ impl SharprWindow {
             if self.imp().location.pending.borrow().is_none() && self.browse_has_search() {
                 self.close_browse_search();
             }
-            if let Place::Workbench(id) = place {
-                if self.is_edit_bench_id(*id) && self.active_edit_bench_subfolder().is_some() {
-                    self.set_edit_bench_subfolder(None);
-                }
-            }
             return;
         }
         self.open_place(place);
@@ -393,10 +351,6 @@ impl SharprWindow {
         let sidebar = self.imp().sidebar.borrow().clone();
         match place {
             Place::Folder(path) => {
-                if let Some(bench) = self.workbench_at_folder(path) {
-                    self.open_workbench(bench, false, |_| {});
-                    return;
-                }
                 if let Some(sidebar) = sidebar {
                     sidebar.reveal_folder(path);
                 }
@@ -405,15 +359,11 @@ impl SharprWindow {
                     open(path.clone());
                 }
             }
-            Place::Bucket(id) => {
+            Place::Bench(id) => {
                 if let Some(sidebar) = sidebar {
                     sidebar.emit_collection_selected(*id);
                 }
             }
-            Place::Workbench(id) => match self.known_workbench(*id) {
-                Some(bench) => self.open_workbench(bench, false, |_| {}),
-                None => self.open_workbench_by_id(*id),
-            },
         }
     }
 
@@ -467,20 +417,6 @@ impl SharprWindow {
         true
     }
 
-    /// Returns to `place`, as it was left if it is the last place visited.
-    pub(super) fn return_to_place(&self, place: &Place) {
-        let last = self.history_target(true).map(|step| {
-            self.imp().location.history.borrow().visits[step]
-                .place
-                .clone()
-        });
-        if last.as_ref() == Some(place) {
-            self.go_in_history(true);
-        } else if self.place_usable(place) {
-            self.open_place(place);
-        }
-    }
-
     /// The places visited, the most recent first, without the open one.
     pub(super) fn recent_places(&self) -> Vec<Place> {
         let here = self.current_place();
@@ -492,9 +428,6 @@ impl SharprWindow {
     /// An opener is about to replace the view with `scope`. Call it before
     /// the search, the selection or the rows are touched.
     pub(super) fn leaving(&self, scope: &ViewScope) {
-        if !matches!(scope, ViewScope::Workbench(_)) {
-            self.clear_edit_bench_ui();
-        }
         let Some(place) = Place::of(scope) else {
             return;
         };
@@ -1250,16 +1183,12 @@ mod tests {
     }
 
     #[test]
-    fn only_folders_buckets_and_workbenches_are_places() {
+    fn only_folders_and_benches_are_places() {
         assert_eq!(
             Place::of(&ViewScope::Folder("/p".into())),
             Some(folder("/p"))
         );
-        assert_eq!(Place::of(&ViewScope::Collection(3)), Some(Place::Bucket(3)));
-        assert_eq!(
-            Place::of(&ViewScope::Workbench(4)),
-            Some(Place::Workbench(4))
-        );
+        assert_eq!(Place::of(&ViewScope::Collection(3)), Some(Place::Bench(3)));
         for scope in [ViewScope::Search, ViewScope::Compare, ViewScope::Table] {
             assert_eq!(Place::of(&scope), None, "{scope:?}");
         }
@@ -1355,12 +1284,12 @@ mod tests {
     fn history_is_bounded() {
         let mut history = History::<u32>::default();
         for i in 0..HISTORY_MAX + 20 {
-            history.visit(Place::Bucket(i as i64));
+            history.visit(Place::Bench(i as i64));
         }
         assert_eq!(history.visits.len(), HISTORY_MAX);
         assert_eq!(
             history.current(),
-            Some(&Place::Bucket(HISTORY_MAX as i64 + 19))
+            Some(&Place::Bench(HISTORY_MAX as i64 + 19))
         );
     }
 }

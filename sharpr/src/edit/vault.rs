@@ -26,13 +26,12 @@ use serde::{Deserialize, Serialize};
 use super::format;
 use super::recipe::Recipe;
 use crate::fingerprint::{file_stamp, hash_open_file};
-use crate::workbench::fs::{Directory, Mounts};
+use crate::pinned::{Directory, Mounts};
 
 mod handoff;
 mod versions;
 
 pub use handoff::Handoff;
-use handoff::Returned;
 pub use versions::{Mark, Source, Standing, Version};
 
 pub const FOLDER: &str = "Sharpr Originals";

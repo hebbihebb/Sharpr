@@ -12,19 +12,17 @@ use crate::quality::QualityClass;
 
 mod identity;
 pub use identity::{MemberRecord, MemberRow};
-mod outside_moves;
-pub use outside_moves::WorkbenchRecords;
+mod bench_board;
+mod saved_searches;
 mod schema;
 mod workbench;
-mod workbench_board;
 use crate::db_version::{BUCKET_MEMBERSHIP_VERSION, PRE_MEMBERSHIP_VERSION, WORKBENCH_VERSION};
-use schema::initialize_schema;
-pub use workbench::{
-    EditLineage, SendHomeCommit, SendHomeDbOutcome, StoredWorkbenchLink, WorkbenchOrigin,
-};
 #[cfg(test)]
-pub(crate) use workbench_board::tests::workbench_index;
-pub use workbench_board::{StoredBoard, StoredCard, StoredPile};
+pub(crate) use bench_board::tests::bench_index;
+pub use bench_board::{StoredBoard, StoredCard, StoredPile};
+pub use saved_searches::SavedSearch;
+use schema::initialize_schema;
+pub use workbench::StoredWorkbenchLink;
 
 const LEGACY_SCHEMA_META_VERSION: &str = "3";
 
@@ -700,7 +698,7 @@ impl LibraryIndex {
         let name = name.trim();
         if name.is_empty() {
             return Err(rusqlite::Error::InvalidParameterName(
-                "bucket name cannot be empty".into(),
+                "bench name cannot be empty".into(),
             ));
         }
         if let Some(parent_id) = parent_id {
@@ -719,7 +717,7 @@ impl LibraryIndex {
         let name = name.trim();
         if name.is_empty() {
             return Err(rusqlite::Error::InvalidParameterName(
-                "bucket name cannot be empty".into(),
+                "bench name cannot be empty".into(),
             ));
         }
 
@@ -793,7 +791,7 @@ impl LibraryIndex {
         match existing {
             Some(name) => Err(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
-                Some(format!("A bucket named “{name}” already exists")),
+                Some(format!("A bench named “{name}” already exists")),
             )),
             None => Ok(()),
         }
@@ -810,7 +808,7 @@ impl LibraryIndex {
         let name = name.trim();
         if name.is_empty() {
             return Err(rusqlite::Error::InvalidParameterName(
-                "bucket name cannot be empty".into(),
+                "bench name cannot be empty".into(),
             ));
         }
         let now = now_secs();
@@ -852,53 +850,46 @@ impl LibraryIndex {
             let mut stmt = tx.prepare_cached("DELETE FROM collections WHERE id = ?1")?;
             for id in ids {
                 stmt.execute(params![id])?;
+                bench_board::delete_board(&tx, id)?;
             }
         }
         tx.commit()?;
         Ok(())
     }
 
-    pub fn reparent_collection(&self, id: i64, new_parent_id: Option<i64>) -> rusqlite::Result<()> {
-        let Some(collection) = self.collection(id)? else {
-            return Err(rusqlite::Error::QueryReturnedNoRows);
-        };
-        if let Some(parent_id) = new_parent_id {
-            if id == parent_id {
-                return Err(rusqlite::Error::InvalidParameterName(
-                    "bucket cannot be its own parent".into(),
-                ));
+    /// Takes buckets out of the ones they were in, which keep what they
+    /// showed (`buckets::flatten`). One transaction: no bucket may end up
+    /// showing less than before, or nothing changes.
+    pub(crate) fn flatten_collections(
+        &self,
+        nested: &[crate::buckets::Nested],
+    ) -> rusqlite::Result<()> {
+        let mut conn = self.curation_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let before: i64 =
+            tx.query_row("SELECT COUNT(*) FROM bucket_members", [], |row| row.get(0))?;
+        let mut copied = 0;
+        for bucket in nested {
+            for above in &bucket.shown_by {
+                copied += tx.execute(
+                    "INSERT OR IGNORE INTO bucket_members
+                        (collection_id, last_path, fingerprint, added_at)
+                     SELECT ?1, last_path, fingerprint, added_at
+                     FROM bucket_members WHERE collection_id = ?2",
+                    params![above, bucket.id],
+                )? as i64;
             }
-            if self.collection(parent_id)?.is_none() {
-                return Err(rusqlite::Error::QueryReturnedNoRows);
-            }
+            tx.execute(
+                "UPDATE collections SET parent_id = NULL, color = ?2, updated_at = ?3 WHERE id = ?1",
+                params![bucket.id, bucket.color, now_secs()],
+            )?;
         }
-        let collections = self.list_collections()?;
-        if let Some(parent_id) = new_parent_id {
-            let mut current = Some(parent_id);
-            while let Some(current_id) = current {
-                if current_id == id {
-                    return Err(rusqlite::Error::InvalidParameterName(
-                        "bucket cannot be moved under its own child".into(),
-                    ));
-                }
-                current = collections
-                    .iter()
-                    .find(|collection| collection.id == current_id)
-                    .and_then(|collection| collection.parent_id);
-            }
+        let after: i64 =
+            tx.query_row("SELECT COUNT(*) FROM bucket_members", [], |row| row.get(0))?;
+        if after != before + copied {
+            return Err(rusqlite::Error::StatementChangedRows(after as usize));
         }
-        if collection.parent_id == new_parent_id {
-            return Ok(());
-        }
-        let now = now_secs();
-        let conn = self.curation_conn()?;
-        conn.execute(
-            "UPDATE collections
-             SET parent_id = ?2, updated_at = ?3
-             WHERE id = ?1",
-            params![id, new_parent_id, now],
-        )?;
-        Ok(())
+        tx.commit()
     }
 
     pub fn collection_effective_tags(&self, collection_id: i64) -> rusqlite::Result<Vec<String>> {
@@ -984,7 +975,7 @@ impl LibraryIndex {
         {
             return Err(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY),
-                Some("Bucket changes are unavailable until the Workbench upgrade succeeds".into()),
+                Some("Bench changes are unavailable until the Workbench upgrade succeeds".into()),
             ));
         }
         self.conn()
@@ -2152,44 +2143,6 @@ mod tests {
                 "blonde".to_string()
             ]
         );
-    }
-
-    #[test]
-    fn reparent_leaf_collection_updates_parent() {
-        let idx = LibraryIndex::open_in_memory().unwrap();
-        let art = idx
-            .create_collection("", None, "Art", &[], None, None)
-            .unwrap();
-        let diffusion = idx
-            .create_collection("", None, "Diffusion", &[], None, None)
-            .unwrap();
-
-        idx.reparent_collection(diffusion.id, Some(art.id)).unwrap();
-        let moved = idx.collection(diffusion.id).unwrap().unwrap();
-        assert_eq!(moved.parent_id, Some(art.id));
-    }
-
-    #[test]
-    fn reparent_collection_allows_subtrees_but_rejects_cycles() {
-        let idx = LibraryIndex::open_in_memory().unwrap();
-        let art = idx
-            .create_collection("", None, "Art", &[], None, None)
-            .unwrap();
-        let root = idx
-            .create_collection("", None, "People", &[], None, None)
-            .unwrap();
-        let model = idx
-            .create_collection("", Some(root.id), "Model", &[], None, None)
-            .unwrap();
-
-        idx.reparent_collection(root.id, Some(art.id)).unwrap();
-        assert_eq!(
-            idx.collection(root.id).unwrap().unwrap().parent_id,
-            Some(art.id)
-        );
-        assert!(idx.reparent_collection(root.id, Some(model.id)).is_err());
-        idx.reparent_collection(root.id, None).unwrap();
-        assert_eq!(idx.collection(root.id).unwrap().unwrap().parent_id, None);
     }
 
     #[test]

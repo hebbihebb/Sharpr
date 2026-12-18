@@ -113,6 +113,48 @@ pub(super) fn initialize_schema(conn: &Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS idx_bucket_members_path
             ON bucket_members(last_path);
 
+        -- How a bench looks on the Table (D70): user data. The bench is a row
+        -- of collections, or -1 for Undecided, so nothing is referenced.
+        CREATE TABLE IF NOT EXISTS bench_boards (
+            bench_id INTEGER PRIMARY KEY,
+            camera_x REAL NOT NULL DEFAULT 0,
+            camera_y REAL NOT NULL DEFAULT 0,
+            zoom REAL NOT NULL DEFAULT 1 CHECK (zoom > 0)
+        );
+        CREATE TABLE IF NOT EXISTS bench_piles (
+            bench_id INTEGER NOT NULL,
+            id INTEGER NOT NULL,
+            title TEXT,
+            suggested_label TEXT,
+            confidence REAL,
+            folded INTEGER NOT NULL DEFAULT 0,
+            x REAL NOT NULL,
+            y REAL NOT NULL,
+            width REAL NOT NULL,
+            height REAL NOT NULL,
+            PRIMARY KEY (bench_id, id)
+        );
+        CREATE TABLE IF NOT EXISTS bench_layouts (
+            bench_id INTEGER NOT NULL,
+            path TEXT NOT NULL,
+            x REAL NOT NULL,
+            y REAL NOT NULL,
+            pile_id INTEGER,
+            z INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (bench_id, path)
+        );
+        CREATE INDEX IF NOT EXISTS idx_bench_layouts_path ON bench_layouts(path);
+
+        -- Searches the user keeps in the sidebar (D70): user data.
+        CREATE TABLE IF NOT EXISTS saved_searches (
+            id INTEGER PRIMARY KEY,
+            library_id TEXT,
+            name TEXT NOT NULL,
+            query TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+
         -- Pictures the user chose to keep both of when asked about a
         -- near-duplicate in one folder (item 48): user data.
         CREATE TABLE IF NOT EXISTS workbench_kept_pairs (

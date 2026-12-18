@@ -54,17 +54,7 @@ impl SharprWindow {
                 .flat_map(|record| &record.versions)
                 .filter(|version| matches!(version.standing, Standing::Review(_)))
                 .count();
-            let mut undecided: Vec<(i64, PathBuf)> = records
-                .iter()
-                .filter_map(|record| {
-                    let newest = record.undecided().map(|v| v.made).max()?;
-                    Some((newest, record.path.clone()))
-                })
-                .filter(|(_, path)| path.is_file())
-                .collect();
-            undecided.sort_by(|a, b| b.cmp(a));
-            undecided.dedup_by(|a, b| a.1 == b.1);
-            let undecided = undecided.into_iter().map(|(_, path)| path).collect();
+            let undecided = vault.undecided();
             let _ = tx.send_blocking((undecided, review));
         });
         let weak = self.downgrade();
@@ -89,7 +79,7 @@ impl SharprWindow {
     pub(super) fn build_review_line(&self) -> gtk4::Box {
         let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         bar.set_widget_name("review-line");
-        bar.add_css_class("sharpr-outside-notice");
+        bar.add_css_class("sharpr-review-line");
         bar.set_visible(false);
         let label = gtk4::Label::new(None);
         label.set_xalign(0.0);
@@ -122,13 +112,78 @@ impl SharprWindow {
                 n => format!("{n} results are waiting for your choice"),
             });
         }
-        if let Some(outside) = self.imp().outside_bar.borrow().as_ref() {
-            outside.set_reveal_child(self.outside_notice_visible());
-        }
     }
 
     /// The sidebar shows how many pictures have something undecided.
-    fn undecided_changed(&self) {}
+    fn undecided_changed(&self) {
+        let (count, open) = {
+            let state = self.imp().state.borrow();
+            let undecided = self.imp().version_notes.undecided.borrow();
+            let roots = state.settings.library_roots();
+            let count = undecided
+                .iter()
+                .filter(|path| crate::buckets::visible(path, &roots, &state.disabled_folders))
+                .count();
+            (count, state.scope.clone())
+        };
+        if let Some(sidebar) = self.imp().sidebar.borrow().as_ref() {
+            sidebar.set_undecided(count);
+        }
+        let undecided = crate::buckets::UNDECIDED;
+        if open == ViewScope::Collection(undecided) {
+            self.refresh_bucket_if_members_changed(undecided);
+        }
+    }
+
+    /// Keeps the versions of `paths` without choosing one, which takes the
+    /// pictures off the Undecided bench.
+    pub(super) fn decide_versions_of(&self, paths: Vec<PathBuf>) {
+        let Some(vault) = self.versions_vault() else {
+            return;
+        };
+        let (tx, rx) = async_channel::bounded(1);
+        let (deciding, shown) = (vault.clone(), paths.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(deciding.decide(&paths));
+        });
+        let weak = self.downgrade();
+        glib::MainContext::default().spawn_local(async move {
+            let Ok(result) = rx.recv().await else { return };
+            let Some(win) = weak.upgrade() else { return };
+            let decided = match result {
+                Ok(decided) => decided,
+                Err(error) => {
+                    win.add_receipt(Receipt::new(&error.to_string()));
+                    win.versions_changed();
+                    return;
+                }
+            };
+            win.bench_changed(crate::buckets::UNDECIDED, &shown, true);
+            win.versions_changed();
+            let receipt = Receipt::new(&match shown.len() {
+                1 => "Took 1 image off Undecided. Its versions are kept".to_string(),
+                n => format!("Took {n} images off Undecided. Their versions are kept"),
+            });
+            receipt.set_timeout(10);
+            let weak = win.downgrade();
+            receipt.add_action("Undo", Some(ReceiptKey::Undo), move || {
+                let (vault, decided) = (vault.clone(), decided.clone());
+                let (tx, rx) = async_channel::bounded(1);
+                std::thread::spawn(move || {
+                    let _ = tx.send_blocking(vault.reopen(&decided).is_ok());
+                });
+                let (weak, shown) = (weak.clone(), shown.clone());
+                glib::MainContext::default().spawn_local(async move {
+                    let _ = rx.recv().await;
+                    if let Some(win) = weak.upgrade() {
+                        win.bench_changed(crate::buckets::UNDECIDED, &shown, false);
+                        win.versions_changed();
+                    }
+                });
+            });
+            win.add_receipt(receipt);
+        });
+    }
 
     /// Changes what becomes of versions, on a worker.
     pub(crate) fn set_version_standing(

@@ -8,28 +8,24 @@
 pub enum Group {
     Modes,
     Browse,
-    Work,
     Table,
     Peek,
     Compare,
     Replace,
     Edit,
-    Crop,
     Paint,
     Review,
 }
 
 impl Group {
-    pub const ALL: [Group; 11] = [
+    pub const ALL: [Group; 9] = [
         Group::Modes,
         Group::Browse,
-        Group::Work,
         Group::Table,
         Group::Peek,
         Group::Compare,
         Group::Replace,
         Group::Edit,
-        Group::Crop,
         Group::Paint,
         Group::Review,
     ];
@@ -38,13 +34,11 @@ impl Group {
         match self {
             Group::Modes => "Modes",
             Group::Browse => "Browse",
-            Group::Work => "Edit Bench",
             Group::Table => "Table",
             Group::Peek => "Peek",
             Group::Compare => "Compare",
             Group::Replace => "Replace",
             Group::Edit => "Edit",
-            Group::Crop => "Crop",
             Group::Paint => "Painting for the AI, in Edit",
             Group::Review => "Review",
         }
@@ -59,7 +53,6 @@ pub enum Mode {
     Compare,
     Replace,
     Edit,
-    Crop,
     Review,
 }
 
@@ -67,12 +60,11 @@ pub enum Mode {
 /// then the rest in their usual order.
 pub fn order(mode: Mode) -> Vec<Group> {
     let first: &[Group] = match mode {
-        Mode::Browse => &[Group::Modes, Group::Browse, Group::Work],
+        Mode::Browse => &[Group::Modes, Group::Browse],
         Mode::Table => &[Group::Table, Group::Peek],
         Mode::Compare => &[Group::Compare],
         Mode::Replace => &[Group::Replace],
         Mode::Edit => &[Group::Edit, Group::Paint],
-        Mode::Crop => &[Group::Crop],
         Mode::Review => &[Group::Review],
     };
     let mut order = first.to_vec();
@@ -150,7 +142,7 @@ pub static KEYS: &[Key] = &[
         "table.open",
         "<Alt>t",
         Modes,
-        "Table: the folder, bucket, Edit Bench, search or selection"
+        "Table: the folder, bench, search or selection"
     ),
     key!(
         "compare.open",
@@ -162,15 +154,13 @@ pub static KEYS: &[Key] = &[
         "crop.open",
         "<Control><Shift>g",
         Modes,
-        "Edit with a 16:9 crop (starts on the guide when shown)",
-        "on the Edit Bench: Crop Copy"
+        "Edit with a 16:9 crop (starts on the guide when shown)"
     ),
     key!(
         "crop.phone",
         "<Control><Alt>g",
         Modes,
-        "Edit with a phone crop (Galaxy S25, 19.5:9)",
-        "on the Edit Bench: Crop for Phone"
+        "Edit with a phone crop (Galaxy S25, 19.5:9)"
     ),
     key!("edit.open", "<Control>e", Modes, "Edit the picture"),
     key!(
@@ -184,7 +174,7 @@ pub static KEYS: &[Key] = &[
         "go.to",
         "<Control>l",
         Modes,
-        "Go to a folder, bucket or Workbench by name"
+        "Go to a folder or bench by name"
     ),
     key!(
         "view.sidebar",
@@ -248,12 +238,12 @@ pub static KEYS: &[Key] = &[
         Browse,
         "Toggle the focused image in the selection"
     ),
-    key!("browse.bucket", "<Control>b", Browse, "Add to a bucket…"),
+    key!("browse.bench", "<Control>b", Browse, "Add to a bench…"),
     key!(
-        "browse.bucket-again",
+        "browse.bench-again",
         "<Control><Shift>b",
         Browse,
-        "Add to the last bucket again"
+        "Add to the last bench again"
     ),
     key!(
         "browse.copy",
@@ -295,7 +285,18 @@ pub static KEYS: &[Key] = &[
         "Show Similar"
     ),
     key!("browse.rename", "F2", Browse, "Rename…"),
-    key!("browse.trash", "Delete", Browse, "Move to the trash"),
+    key!(
+        "browse.remove",
+        "Delete",
+        Browse,
+        "Move to the trash; on a bench, take off the bench"
+    ),
+    key!(
+        "browse.trash",
+        "<Shift>Delete",
+        Browse,
+        "Move to the trash, on a bench too"
+    ),
     key!(
         "browse.open-default",
         "Return",
@@ -333,20 +334,11 @@ pub static KEYS: &[Key] = &[
         Browse,
         "First / last image in fullscreen"
     ),
-    // Edit Bench.
-    key!("work.send", "<Control><Shift>w", Work, "Send to Edit Bench"),
     key!(
-        "work.home",
-        "<Control><Shift>p",
-        Work,
-        "Copy Winner Home… (one image on the Edit Bench)"
-    ),
-    key!(
-        "work.open",
+        "receipt.open",
         "<Control><Shift>o",
-        Work,
-        "Open the image on the Edit Bench",
-        "or the bench a receipt names"
+        Browse,
+        "Open what the receipt line names"
     ),
     // Table.
     key!("table.done", "Escape", Table, "Done: back to Browse"),
@@ -398,33 +390,45 @@ pub static KEYS: &[Key] = &[
         "Compare the selected cards"
     ),
     key!(
-        "table.bucket",
+        "table.bench",
         "<Control>b",
         Table,
-        "Add cards to a bucket…",
-        "on a pile head: Save Pile as Bucket…"
+        "Add cards to a bench…",
+        "on a pile head: Save Pile as Bench…"
+    ),
+    key!(
+        "table.remove",
+        "Delete",
+        Table,
+        "Take the selected cards off the bench",
+        "where the Table shows a folder or a search: move to the trash"
     ),
     key!(
         "table.trash",
-        "Delete",
+        "<Shift>Delete",
         Table,
-        "Move the selected cards to the trash",
-        "cards only; Shift+G explodes a pile"
+        "Move the selected cards to the trash"
     ),
     key!("table.rename", "F2", Table, "Rename the card or pile…"),
     key!("table.similar", "<Control><Shift>s", Table, "Show Similar"),
-    key!("table.crop", "<Control><Shift>g", Table, "Crop Copy…"),
+    key!("table.edit", "<Control>e", Table, "Edit the card's picture"),
+    key!(
+        "table.duplicate",
+        "<Control>d",
+        Table,
+        "Duplicate the card's picture"
+    ),
+    key!(
+        "table.crop",
+        "<Control><Shift>g",
+        Table,
+        "Edit with a 16:9 crop"
+    ),
     key!(
         "table.crop-phone",
         "<Control><Alt>g",
         Table,
-        "Crop for Phone…"
-    ),
-    key!(
-        "table.home",
-        "<Control><Shift>p",
-        Table,
-        "Copy Winner Home… (one card on the Edit Bench)"
+        "Edit with a phone crop"
     ),
     key!(
         "table.menu",
@@ -517,33 +521,6 @@ pub static KEYS: &[Key] = &[
         "Undo a change, or the last save while its receipt shows"
     ),
     key!("edit.redo", "<Control><Shift>z", Edit, "Redo"),
-    // Crop.
-    key!("crop.save", "Return", Crop, "Save Copy"),
-    key!("crop.cancel", "Escape", Crop, "Cancel"),
-    key!("crop.wide", "d", Crop, "Desktop: 16:9"),
-    key!("crop.to-phone", "p", Crop, "Phone: Galaxy S25, 19.5:9"),
-    key!("crop.free", "f", Crop, "Free shape"),
-    key!("crop.turn", "x", Crop, "Turn: portrait or landscape"),
-    key!(
-        "crop.move",
-        "Left|Right|Up|Down",
-        Crop,
-        "Move the selection"
-    ),
-    key!(
-        "crop.resize",
-        "<Shift>Left|<Shift>Right|<Shift>Up|<Shift>Down",
-        Crop,
-        "Resize from the corner"
-    ),
-    key!(
-        "crop.big-step",
-        "<Alt>Left|<Alt>Right|<Alt>Up|<Alt>Down",
-        Crop,
-        "Ten steps at a time",
-        "with Shift too to resize"
-    ),
-    key!("crop.center", "c", Crop, "Centre the selection"),
     key!("edit.version", "v", Edit, "The next version", "Shift+V goes back"),
     key!("paint.run", "Return", Paint, "Send it"),
     key!("paint.cancel", "Escape", Paint, "Stop painting"),
@@ -731,19 +708,14 @@ mod tests {
         assert_eq!(order(Mode::Compare)[0], Group::Compare);
         assert_eq!(order(Mode::Replace)[0], Group::Replace);
         assert_eq!(order(Mode::Edit)[0], Group::Edit);
-        assert_eq!(order(Mode::Crop)[0], Group::Crop);
         assert_eq!(order(Mode::Review)[0], Group::Review);
-        assert_eq!(
-            &order(Mode::Browse)[..3],
-            &[Group::Modes, Group::Browse, Group::Work]
-        );
+        assert_eq!(&order(Mode::Browse)[..2], &[Group::Modes, Group::Browse]);
         for mode in [
             Mode::Browse,
             Mode::Table,
             Mode::Compare,
             Mode::Replace,
             Mode::Edit,
-            Mode::Crop,
             Mode::Review,
         ] {
             let mut groups = order(mode);

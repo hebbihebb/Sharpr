@@ -101,7 +101,10 @@ fn collect(vault: &Vault) -> Vec<Item> {
     items
 }
 
-fn read(file: &Path, recipe: &Recipe) -> Option<((u32, u32), u32, u32, Vec<u8>)> {
+/// The picture's own size, then the screen copy's size and pixels.
+type Shown = ((u32, u32), u32, u32, Vec<u8>);
+
+fn read(file: &Path, recipe: &Recipe) -> Option<Shown> {
     let image = format::decode(&std::fs::read(file).ok()?).ok()?;
     let image = recipe.render(&image).ok()?;
     let size = (image.width(), image.height());

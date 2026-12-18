@@ -74,7 +74,7 @@ impl Pile {
     }
 
     /// What Save Pile as Bucket… offers as the name.
-    pub fn bucket_name(&self) -> String {
+    pub fn bench_name(&self) -> String {
         if !self.title.is_empty() {
             self.title.clone()
         } else {
@@ -1647,12 +1647,12 @@ mod tests {
         b.drop_cards(&[3], (frame.x + 4.0, frame.y + 4.0));
         assert_eq!(b.pile(pid).unwrap().title, "Finalists");
         assert!(b.piles_needing_labels().is_empty());
-        assert_eq!(b.pile(pid).unwrap().bucket_name(), "Finalists");
+        assert_eq!(b.pile(pid).unwrap().bench_name(), "Finalists");
         // A pile the user made never gets a label.
         let own = b.group(&[4, 5]).unwrap();
         assert!(!b.pile(own).unwrap().auto);
         assert!(!b.set_suggestion(own, &[4, 5], Some("Cars".into()), 0.3));
-        assert_eq!(b.pile(own).unwrap().bucket_name(), "");
+        assert_eq!(b.pile(own).unwrap().bench_name(), "");
     }
 
     #[test]

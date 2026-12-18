@@ -15,24 +15,14 @@ use crate::model::library::{SortField, SortOrder};
 use crate::model::ImageEntry;
 use crate::thumbnails::worker::WorkerRequest;
 use crate::ui::state::{resolve_targets, AppState, ViewScope};
-use crate::ui::window::{SharprWindow, WorkPathKind};
+use crate::ui::window::SharprWindow;
 
 type ImageSelectedCallback = Box<dyn Fn(u32) + 'static>;
 type TrashRequestedCallback = Box<dyn Fn(Vec<PathBuf>) + 'static>;
 type AddToCollectionRequestedCallback = Box<dyn Fn(Vec<PathBuf>) + 'static>;
-type CopyRequestedCallback = Box<dyn Fn(CopyKind, Vec<PathBuf>) + 'static>;
+type ExportRequestedCallback = Box<dyn Fn(Vec<PathBuf>) + 'static>;
 type InfoRequestedCallback = Box<dyn Fn(PathBuf) + 'static>;
 
-/// Copies offered on an image's right-click menu (decision D21).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CopyKind {
-    /// Crop the clicked image.
-    Crop,
-    /// Crop the clicked image for a phone wallpaper (Galaxy S25, 19.5:9, D68).
-    CropPhone,
-    /// Export the clicked image, or the selection, in the chosen format (D47).
-    Export,
-}
 type ActionSelectionChangedCallback = Box<dyn Fn(usize) + 'static>;
 type RemoveFromCollectionRequestedCallback = Box<dyn Fn(Vec<PathBuf>) + 'static>;
 type CopyToFolderRequestedCallback = Box<dyn Fn(Vec<PathBuf>) + 'static>;
@@ -50,12 +40,11 @@ pub(crate) struct MenuContext {
 fn menu_item(label: &str, action: &str, accel: Option<&str>) -> gio::MenuItem {
     let item = gio::MenuItem::new(Some(label), Some(action));
     let icon = match action {
-        "filmstrip.add-to-collection" | "filmstrip.add-last-bucket" => {
-            Some("sharpr-add-bucket-symbolic")
+        "filmstrip.add-to-collection" | "filmstrip.add-last-bench" => {
+            Some("sharpr-add-bench-symbolic")
         }
-        "filmstrip.remove-from-collection" => Some("sharpr-bucket-symbolic"),
+        "filmstrip.remove-from-collection" => Some("sharpr-workbench-symbolic"),
         "filmstrip.compare" => Some("sharpr-compare-symbolic"),
-        "filmstrip.crop-copy" | "filmstrip.crop-phone" => Some("sharpr-crop-symbolic"),
         "filmstrip.export" => Some("sharpr-export-symbolic"),
         _ => None,
     };
@@ -73,18 +62,11 @@ fn menu_item(label: &str, action: &str, accel: Option<&str>) -> gio::MenuItem {
 struct ImageMenu<'a> {
     count: usize,
     guide: bool,
-    last_bucket: Option<&'a str>,
-    remove_bucket: Option<&'a str>,
-    /// At least one image can go into a workspace (Edit).
-    send_to_work: bool,
-    /// Every image is in a workspace already: the edit tools show (D66).
-    in_workspace: bool,
-    /// The label of the action that brings the image home, if it can.
-    home: Option<&'a str>,
-    assign_original: bool,
-    return_original: bool,
-    /// The bench to open and what it is called.
-    open_workbench: Option<(i64, String)>,
+    last_bench: Option<&'a str>,
+    /// The open bench, when every image is on it: Delete takes them off it.
+    remove_bench: Option<&'a str>,
+    /// In a search Delete moves to the trash, also on a bench.
+    searching: bool,
     comfy_presets: Vec<(String, String, bool)>,
 }
 
@@ -96,7 +78,6 @@ fn build_context_menu_model(context: ImageMenu<'_>) -> gio::Menu {
     // Everything that makes a new version of the image, in one place.
     let make = gio::Menu::new();
     let keep = gio::Menu::new();
-    let work = gio::Menu::new();
     let file = gio::Menu::new();
     let remove = gio::Menu::new();
     let add = |section: &gio::Menu, label: &str, action: &str, accel: Option<&str>| {
@@ -144,13 +125,7 @@ fn build_context_menu_model(context: ImageMenu<'_>) -> gio::Menu {
             Some("<Control><Shift>s"),
         ));
     }
-    // D66: outside a workspace, Edit and Export; inside, every tool flat.
-    let entries = crate::ui::image_menu::edit_entries(
-        n,
-        context.in_workspace,
-        context.send_to_work,
-        &context.comfy_presets,
-    );
+    let entries = crate::ui::image_menu::edit_entries(n, &context.comfy_presets);
     let presets = entries
         .iter()
         .filter(|entry| matches!(entry, crate::ui::image_menu::EditEntry::Preset { .. }))
@@ -161,13 +136,8 @@ fn build_context_menu_model(context: ImageMenu<'_>) -> gio::Menu {
         let text = label(entry, n);
         let item = match entry {
             EditEntry::Edit => menu_item(&text, "filmstrip.edit", accel(entry)),
-            EditEntry::Bench => menu_item(&text, "filmstrip.send-to-work", accel(entry)),
-            EditEntry::Crop => menu_item(&text, "filmstrip.crop-copy", accel(entry)),
-            EditEntry::CropPhone => menu_item(&text, "filmstrip.crop-phone", accel(entry)),
-            EditEntry::Duplicate => menu_item(&text, "filmstrip.duplicate", accel(entry)),
+            EditEntry::LinkVersion => menu_item(&text, "filmstrip.link-version", None),
             EditEntry::Export => menu_item(&text, "filmstrip.export", accel(entry)),
-            EditEntry::AsEditOf => menu_item(&text, "filmstrip.add-as-edit-of", None),
-            EditEntry::AddEdit => menu_item(&text, "filmstrip.add-external-edit", None),
             EditEntry::Preset { id, .. } => {
                 let item = gio::MenuItem::new(Some(&text), None);
                 item.set_action_and_target_value(
@@ -185,56 +155,23 @@ fn build_context_menu_model(context: ImageMenu<'_>) -> gio::Menu {
     }
     add(
         &keep,
-        "Add to Bucket…",
+        "Add to Bench…",
         "filmstrip.add-to-collection",
         Some("<Control>b"),
     );
-    if let Some(name) = context.last_bucket {
+    if let Some(name) = context.last_bench {
         keep.append_item(&menu_item(
             &format!("Add to {name}"),
-            "filmstrip.add-last-bucket",
+            "filmstrip.add-last-bench",
             Some("<Control><Shift>b"),
         ));
     }
-    if let Some(name) = context.remove_bucket {
+    if let Some(name) = context.remove_bench {
         keep.append_item(&menu_item(
-            &format!("Remove from {name}"),
+            &format!("Take off {name}"),
             "filmstrip.remove-from-collection",
-            None,
+            (!context.searching).then_some("Delete"),
         ));
-    }
-    if let Some(label) = context.home {
-        add(
-            &work,
-            label,
-            "filmstrip.send-home",
-            Some("<Control><Shift>p"),
-        );
-    }
-    if context.assign_original {
-        add(
-            &work,
-            "Assign to Original…",
-            "filmstrip.assign-original",
-            None,
-        );
-    }
-    if context.return_original {
-        add(
-            &work,
-            "Return Original & Discard Drafts",
-            "filmstrip.return-original",
-            None,
-        );
-    }
-    if let Some((id, name)) = context.open_workbench {
-        let item = menu_item(
-            &format!("Open on {name} ↗"),
-            "win.open-linked-workbench",
-            Some("<Control><Shift>o"),
-        );
-        item.set_action_and_target_value(Some("win.open-linked-workbench"), Some(&id.to_variant()));
-        work.append_item(&item);
     }
     let file_actions = gio::Menu::new();
     if single {
@@ -270,19 +207,31 @@ fn build_context_menu_model(context: ImageMenu<'_>) -> gio::Menu {
     );
     add(&file_actions, &copy, "filmstrip.copy-to-folder", None);
     add(&file_actions, &move_to, "filmstrip.move-to-folder", None);
+    if single {
+        add(
+            &file_actions,
+            "Duplicate",
+            "filmstrip.duplicate",
+            Some("<Control>d"),
+        );
+    }
     file.append_submenu(Some("File Actions"), &file_actions);
     let trash = if single {
         "Move to Trash".into()
     } else {
         format!("Move {n} to Trash")
     };
-    add(&remove, &trash, "filmstrip.trash", Some("Delete"));
+    let trash_key = if context.remove_bench.is_some() && !context.searching {
+        "<Shift>Delete"
+    } else {
+        "Delete"
+    };
+    add(&remove, &trash, "filmstrip.trash", Some(trash_key));
     for (title, section) in [
         (None, look),
         (None, make),
         (Some("ComfyUI"), preset_section),
         (None, keep),
-        (None, work),
         (None, file),
         (None, remove),
     ] {
@@ -334,7 +283,7 @@ mod imp {
         pub quiet_selection: Cell<u32>,
         pub trash_requested_cb: RefCell<Option<TrashRequestedCallback>>,
         pub add_to_collection_requested_cb: RefCell<Option<AddToCollectionRequestedCallback>>,
-        pub copy_requested_cb: RefCell<Option<CopyRequestedCallback>>,
+        pub export_requested_cb: RefCell<Option<ExportRequestedCallback>>,
         pub info_requested_cb: RefCell<Option<InfoRequestedCallback>>,
         pub action_selection_changed_cb: RefCell<Option<ActionSelectionChangedCallback>>,
         pub cut_paths: RefCell<std::collections::HashSet<PathBuf>>,
@@ -370,15 +319,6 @@ mod imp {
         /// membership so binding a row needs no database query.
         pub path_colors: RefCell<Option<HashMap<PathBuf, String>>>,
         pub path_colors_generation: Cell<u64>,
-        /// Whole-library search: how each shown image relates to Work.
-        pub search_cues: RefCell<HashMap<PathBuf, crate::model::browse::Cue>>,
-        /// Edit Bench: per-original version badge (`Original`, `Crop`,
-        /// `Upscale · from Crop`, `External`, …).
-        pub bench_cues: RefCell<HashMap<PathBuf, crate::model::browse::Cue>>,
-        /// Edit Bench subfolder filter strip (hidden outside Edit Bench).
-        pub bench_bar: gtk4::Box,
-        pub bench_chips_box: gtk4::Box,
-        pub bench_scroll: gtk4::ScrolledWindow,
         pub cached_index: RefCell<Option<Arc<crate::library_index::LibraryIndex>>>,
         pub last_scroll_value: Cell<f64>,
         pub last_buffer_scan_time: Cell<Option<std::time::Instant>>,
@@ -418,7 +358,7 @@ mod imp {
                 quiet_selection: Cell::new(0),
                 trash_requested_cb: RefCell::new(None),
                 add_to_collection_requested_cb: RefCell::new(None),
-                copy_requested_cb: RefCell::new(None),
+                export_requested_cb: RefCell::new(None),
                 info_requested_cb: RefCell::new(None),
                 action_selection_changed_cb: RefCell::new(None),
                 cut_paths: Default::default(),
@@ -447,17 +387,6 @@ mod imp {
                 bucket_collections: RefCell::new(Vec::new()),
                 path_colors: RefCell::new(None),
                 path_colors_generation: Cell::new(0),
-                search_cues: Default::default(),
-                bench_cues: Default::default(),
-                bench_bar: {
-                    let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-                    bar.set_widget_name("edit-bench-bar");
-                    bar.add_css_class("sharpr-bench-bar");
-                    bar.set_visible(false);
-                    bar
-                },
-                bench_chips_box: gtk4::Box::new(gtk4::Orientation::Horizontal, 4),
-                bench_scroll: gtk4::ScrolledWindow::new(),
                 cached_index: RefCell::new(None),
                 last_scroll_value: Cell::new(0.0),
                 last_buffer_scan_time: Cell::new(None),
@@ -820,23 +749,9 @@ impl FilmstripPane {
             badge.set_margin_bottom(5);
             badge.set_visible(false);
 
-            // Search's quiet note on how the image relates to Work (D55). It
-            // lies over the picture, so rows keep their height.
-            let cue = gtk4::Label::new(None);
-            cue.set_widget_name("search-cue");
-            cue.set_halign(gtk4::Align::Start);
-            cue.set_valign(gtk4::Align::Start);
-            cue.set_margin_start(5);
-            cue.set_margin_top(5);
-            cue.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-            cue.set_max_width_chars(20);
-            cue.add_css_class("filmstrip-search-cue");
-            cue.set_visible(false);
-
             overlay.set_child(Some(&picture));
             overlay.add_overlay(&index_label);
             overlay.add_overlay(&badge);
-            overlay.add_overlay(&cue);
 
             let filename_label = gtk4::Label::new(None);
             filename_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
@@ -882,7 +797,6 @@ impl FilmstripPane {
                 list_item.set_data("fs-picture", picture.clone());
                 list_item.set_data("fs-index-label", index_label.clone());
                 list_item.set_data("fs-badge", badge.clone());
-                list_item.set_data("fs-cue", cue.clone());
                 list_item.set_data("fs-filename-label", filename_label.clone());
                 list_item.set_data("fs-item-box", item_box.clone());
                 list_item.set_data("fs-row-box", row_box.clone());
@@ -954,7 +868,7 @@ impl FilmstripPane {
                     return;
                 };
                 if let Some(clicked_path) = list_item_path(&list_item) {
-                    widget.open_context_menu(&popover, clicked_path, true, false);
+                    widget.open_context_menu(&popover, clicked_path, true);
                 }
             });
 
@@ -1050,20 +964,6 @@ impl FilmstripPane {
                 }
             }
 
-            let cue = unsafe {
-                list_item
-                    .data::<gtk4::Label>("fs-cue")
-                    .map(|label| label.as_ref().clone())
-            };
-            if let (Some(label), Some(widget)) = (cue, widget_weak_bind.upgrade()) {
-                let search = widget.imp().search_cues.borrow();
-                if let Some(c) = search.get(&entry.path()) {
-                    show_cue(&label, Some(c));
-                } else {
-                    show_cue(&label, widget.imp().bench_cues.borrow().get(&entry.path()));
-                }
-            }
-
             filename_label.set_text(&entry.filename());
             index_label.set_text(&(list_item.position() + 1).to_string());
 
@@ -1139,12 +1039,6 @@ impl FilmstripPane {
                     .map(|p| p.as_ref().clone())
                 {
                     label.set_text("");
-                }
-                if let Some(label) = list_item
-                    .data::<gtk4::Label>("fs-cue")
-                    .map(|p| p.as_ref().clone())
-                {
-                    show_cue(&label, None);
                 }
                 if let Some(ib) = list_item
                     .data::<gtk4::Box>("fs-item-box")
@@ -1280,26 +1174,7 @@ impl FilmstripPane {
             .add_named(&imp.empty_view.root, Some("empty"));
         imp.empty_view.show(&imp.empty_state.borrow());
 
-        // One line of chips that the wheel moves sideways, with + in reach.
-        let bench_scroll = &imp.bench_scroll;
-        bench_scroll.set_policy(gtk4::PolicyType::External, gtk4::PolicyType::Never);
-        bench_scroll.set_hexpand(true);
-        bench_scroll.set_child(Some(&imp.bench_chips_box));
-        let wheel = gtk4::EventControllerScroll::new(
-            gtk4::EventControllerScrollFlags::BOTH_AXES
-                | gtk4::EventControllerScrollFlags::DISCRETE,
-        );
-        wheel.set_propagation_phase(gtk4::PropagationPhase::Capture);
-        let along = bench_scroll.hadjustment();
-        wheel.connect_scroll(move |_, dx, dy| {
-            along.set_value(along.value() + (dx + dy) * 48.0);
-            glib::Propagation::Stop
-        });
-        bench_scroll.add_controller(wheel);
-        imp.bench_bar.append(bench_scroll);
-
         imp.root_box.set_vexpand(true);
-        imp.root_box.append(&imp.bench_bar);
         imp.root_box.append(&imp.content_stack);
         imp.toolbar_view.append(&imp.root_box);
         if let Some(strip) = imp.selection_strip.borrow().as_ref() {
@@ -1515,27 +1390,21 @@ impl FilmstripPane {
         });
         group.add_action(&edit);
 
-        for (name, kind) in [
-            ("crop-copy", CopyKind::Crop),
-            ("crop-phone", CopyKind::CropPhone),
-            ("export", CopyKind::Export),
-        ] {
-            let action = gio::SimpleAction::new(name, None);
-            let w = self.downgrade();
-            action.connect_activate(move |_, _| {
-                let Some(widget) = w.upgrade() else { return };
-                let paths = widget.imp().menu_ctx.borrow().as_ref().map(|c| match kind {
-                    CopyKind::Crop | CopyKind::CropPhone => vec![c.clicked_path.clone()],
-                    CopyKind::Export => c.action_paths.clone(),
-                });
-                if let Some(paths) = paths {
-                    if let Some(cb) = widget.imp().copy_requested_cb.borrow().as_ref() {
-                        cb(kind, paths);
-                    }
-                }
-            });
-            group.add_action(&action);
-        }
+        let export = gio::SimpleAction::new("export", None);
+        let w = self.downgrade();
+        export.connect_activate(move |_, _| {
+            let Some(widget) = w.upgrade() else { return };
+            let paths = widget
+                .imp()
+                .menu_ctx
+                .borrow()
+                .as_ref()
+                .map(|c| c.action_paths.clone());
+            if let Some(paths) = paths {
+                widget.emit_export_requested(paths);
+            }
+        });
+        group.add_action(&export);
 
         let remove_collection = gio::SimpleAction::new("remove-from-collection", None);
         {
@@ -1612,107 +1481,6 @@ impl FilmstripPane {
         }
         group.add_action(&move_folder);
 
-        let send = gio::SimpleAction::new("send-to-work", None);
-        let weak = self.downgrade();
-        send.connect_activate(move |_, _| {
-            let Some(strip) = weak.upgrade() else { return };
-            let Some(window) = strip.root().and_downcast::<super::window::SharprWindow>() else {
-                return;
-            };
-            let paths = strip
-                .imp()
-                .menu_ctx
-                .borrow()
-                .as_ref()
-                .map(|context| context.action_paths.clone())
-                .unwrap_or_default();
-            window.request_send_paths(paths);
-        });
-        group.add_action(&send);
-
-        let send_home = gio::SimpleAction::new("send-home", None);
-        let weak = self.downgrade();
-        send_home.connect_activate(move |_, _| {
-            let Some(strip) = weak.upgrade() else { return };
-            let Some(window) = strip.root().and_downcast::<super::window::SharprWindow>() else {
-                return;
-            };
-            let paths = strip
-                .imp()
-                .menu_ctx
-                .borrow()
-                .as_ref()
-                .map(|context| context.action_paths.clone())
-                .unwrap_or_default();
-            window.request_send_home_paths(paths);
-        });
-        group.add_action(&send_home);
-
-        let assign_original = gio::SimpleAction::new("assign-original", None);
-        let weak = self.downgrade();
-        assign_original.connect_activate(move |_, _| {
-            let Some(strip) = weak.upgrade() else { return };
-            let Some(window) = strip.root().and_downcast::<super::window::SharprWindow>() else {
-                return;
-            };
-            let path = strip
-                .imp()
-                .menu_ctx
-                .borrow()
-                .as_ref()
-                .map(|context| context.clicked_path.clone());
-            if let Some(path) = path {
-                window.present_assign_original_sheet(path);
-            }
-        });
-        group.add_action(&assign_original);
-
-        for (name, run) in [
-            (
-                "add-as-edit-of",
-                SharprWindow::add_as_edit_of as fn(&SharprWindow, PathBuf),
-            ),
-            ("add-external-edit", SharprWindow::add_external_edit),
-        ] {
-            let action = gio::SimpleAction::new(name, None);
-            let weak = self.downgrade();
-            action.connect_activate(move |_, _| {
-                let Some(strip) = weak.upgrade() else { return };
-                let Some(window) = strip.root().and_downcast::<SharprWindow>() else {
-                    return;
-                };
-                let path = strip
-                    .imp()
-                    .menu_ctx
-                    .borrow()
-                    .as_ref()
-                    .map(|context| context.clicked_path.clone());
-                if let Some(path) = path {
-                    run(&window, path);
-                }
-            });
-            group.add_action(&action);
-        }
-
-        let return_original = gio::SimpleAction::new("return-original", None);
-        let weak = self.downgrade();
-        return_original.connect_activate(move |_, _| {
-            let Some(strip) = weak.upgrade() else { return };
-            let Some(window) = strip.root().and_downcast::<super::window::SharprWindow>() else {
-                return;
-            };
-            let path = strip
-                .imp()
-                .menu_ctx
-                .borrow()
-                .as_ref()
-                .map(|context| context.clicked_path.clone());
-            if let Some(path) = path {
-                window.request_return_original_for_path(path);
-            }
-        });
-        group.add_action(&return_original);
-
         let run_comfy =
             gio::SimpleAction::new("run-comfy-preset", Some(&String::static_variant_type()));
         let weak = self.downgrade();
@@ -1724,17 +1492,33 @@ impl FilmstripPane {
             let Some(preset_id) = param.and_then(|v| v.get::<String>()) else {
                 return;
             };
+            let paths = strip
+                .imp()
+                .menu_ctx
+                .borrow()
+                .as_ref()
+                .map(|context| context.action_paths.clone())
+                .unwrap_or_default();
+            window.request_run_comfy_preset(&preset_id, paths);
+        });
+        group.add_action(&run_comfy);
+
+        let link = gio::SimpleAction::new("link-version", None);
+        let weak = self.downgrade();
+        link.connect_activate(move |_, _| {
+            let Some(strip) = weak.upgrade() else { return };
             let path = strip
                 .imp()
                 .menu_ctx
                 .borrow()
                 .as_ref()
                 .map(|context| context.clicked_path.clone());
-            if let Some(path) = path {
-                window.request_run_comfy_preset(&preset_id, vec![path]);
+            let window = strip.root().and_downcast::<SharprWindow>();
+            if let (Some(window), Some(path)) = (window, path) {
+                window.link_as_version_of(path);
             }
         });
-        group.add_action(&run_comfy);
+        group.add_action(&link);
 
         let rename = gio::SimpleAction::new("rename", None);
         {
@@ -1772,7 +1556,7 @@ impl FilmstripPane {
         }
         group.add_action(&duplicate);
 
-        let repeat = gio::SimpleAction::new("add-last-bucket", None);
+        let repeat = gio::SimpleAction::new("add-last-bench", None);
         let weak = self.downgrade();
         repeat.connect_activate(move |_, _| {
             let Some(strip) = weak.upgrade() else { return };
@@ -1787,7 +1571,7 @@ impl FilmstripPane {
                 .root()
                 .and_downcast::<crate::ui::window::SharprWindow>()
             {
-                window.add_to_last_bucket(paths);
+                window.add_to_last_bench(paths);
             }
         });
         group.add_action(&repeat);
@@ -1918,131 +1702,6 @@ impl FilmstripPane {
 
     pub fn refresh_virtual(&self) {
         self.refresh();
-    }
-
-    /// The cues rows show as they are bound; set before the results are.
-    pub(crate) fn search_workbench_link(&self, path: &Path) -> Option<i64> {
-        self.imp()
-            .search_cues
-            .borrow()
-            .get(path)
-            .and_then(|cue| cue.linked_workbench)
-    }
-
-    pub fn set_search_cues(&self, cues: HashMap<PathBuf, crate::model::browse::Cue>) {
-        *self.imp().search_cues.borrow_mut() = cues;
-    }
-
-    pub fn set_bench_cues(&self, cues: HashMap<PathBuf, crate::model::browse::Cue>) {
-        *self.imp().bench_cues.borrow_mut() = cues;
-    }
-
-    pub fn clear_bench_ui(&self) {
-        self.imp().bench_cues.borrow_mut().clear();
-        let chips = &self.imp().bench_chips_box;
-        while let Some(child) = chips.first_child() {
-            chips.remove(&child);
-        }
-        self.imp().bench_bar.set_visible(false);
-    }
-
-    pub fn set_bench_subfolders(
-        &self,
-        subfolders: &[String],
-        active: Option<&str>,
-        on_select: impl Fn(Option<String>) + 'static,
-        on_add: impl Fn() + 'static,
-    ) {
-        let imp = self.imp();
-        let chips = &imp.bench_chips_box;
-        let mark = |chip: &gtk4::Button, is_active: bool| {
-            if is_active {
-                chip.add_css_class("active");
-            } else {
-                chip.remove_css_class("active");
-            }
-            chip.update_state(&[gtk4::accessible::State::Pressed(if is_active {
-                gtk4::AccessibleTristate::True
-            } else {
-                gtk4::AccessibleTristate::False
-            })]);
-        };
-        let names = || std::iter::once("All").chain(subfolders.iter().map(String::as_str));
-        let active_name = active.unwrap_or("All");
-        // Choosing a chip only moves the mark: the chip keeps the focus.
-        let shown: Vec<gtk4::Button> = if imp.bench_bar.is_visible() {
-            std::iter::successors(chips.first_child(), |chip| chip.next_sibling())
-                .filter_map(|chip| chip.downcast::<gtk4::Button>().ok())
-                .filter(|chip| chip.label().is_some())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        if !shown.is_empty() && shown.iter().filter_map(|chip| chip.label()).eq(names()) {
-            for chip in &shown {
-                mark(chip, chip.label().as_deref() == Some(active_name));
-            }
-            self.reveal_active_chip();
-            return;
-        }
-        while let Some(child) = chips.first_child() {
-            chips.remove(&child);
-        }
-        let on_select = Rc::new(on_select);
-        let make_chip = |label: &str, value: Option<String>, is_active: bool| {
-            let btn = gtk4::Button::with_label(label);
-            btn.add_css_class("flat");
-            btn.add_css_class("sharpr-bench-chip");
-            if label.chars().count() > 16 {
-                if let Some(text) = btn.child().and_downcast::<gtk4::Label>() {
-                    text.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-                    text.set_max_width_chars(16);
-                }
-                btn.set_tooltip_text(Some(label));
-            }
-            mark(&btn, is_active);
-            let cb = on_select.clone();
-            btn.connect_clicked(move |_| cb(value.clone()));
-            btn
-        };
-        chips.append(&make_chip("All", None, active.is_none()));
-        for name in subfolders {
-            chips.append(&make_chip(
-                name,
-                Some(name.clone()),
-                active.is_some_and(|a| a == name),
-            ));
-        }
-        let add_btn = gtk4::Button::from_icon_name("list-add-symbolic");
-        add_btn.add_css_class("flat");
-        add_btn.add_css_class("sharpr-bench-chip");
-        add_btn.set_tooltip_text(Some("Add Subfolder…"));
-        add_btn.update_property(&[gtk4::accessible::Property::Label("Add Subfolder")]);
-        add_btn.connect_clicked(move |_| on_add());
-        if let Some(old) = imp.bench_bar.last_child().and_downcast::<gtk4::Button>() {
-            imp.bench_bar.remove(&old);
-        }
-        imp.bench_bar.append(&add_btn);
-        imp.bench_bar.set_visible(true);
-        self.reveal_active_chip();
-    }
-
-    /// Scrolls the chip that is on into sight, once it has its place.
-    fn reveal_active_chip(&self) {
-        let weak = self.downgrade();
-        glib::idle_add_local_once(move || {
-            let Some(strip) = weak.upgrade() else { return };
-            let imp = strip.imp();
-            let chips = &imp.bench_chips_box;
-            let on = std::iter::successors(chips.first_child(), |chip| chip.next_sibling())
-                .find(|chip| chip.has_css_class("active"));
-            if let Some(place) = on.and_then(|chip| chip.compute_bounds(chips)) {
-                let (left, width) = (f64::from(place.x()), f64::from(place.width()));
-                imp.bench_scroll
-                    .hadjustment()
-                    .clamp_page(left, left + width);
-            }
-        });
     }
 
     /// Runs `change`, which adds rows to the store, without announcing the
@@ -2571,13 +2230,7 @@ impl FilmstripPane {
     }
 
     /// Shows the image menu for `clicked_path` from its row's popover.
-    fn open_context_menu(
-        &self,
-        popover: &gtk4::PopoverMenu,
-        anchor: PathBuf,
-        pointer: bool,
-        from_viewer: bool,
-    ) {
+    fn open_context_menu(&self, popover: &gtk4::PopoverMenu, anchor: PathBuf, pointer: bool) {
         let Some(win) = self.root().and_downcast::<SharprWindow>() else {
             return;
         };
@@ -2609,38 +2262,21 @@ impl FilmstripPane {
             .settings
             .last_bucket()
             .and_then(|id| state.collections.iter().find(|bucket| bucket.id == id));
-        let remove_bucket = match (&state.scope, &state.bucket_members) {
+        let remove_bench = match (&state.scope, &state.bucket_members) {
             (ViewScope::Collection(id), Some((cached_id, members)))
                 if id == cached_id && action_paths.iter().all(|path| members.contains(path)) =>
             {
-                state.collections.iter().find(|bucket| bucket.id == *id)
+                Some(state.bench_name(*id))
             }
             _ => None,
         };
-        let open_workbench = single
-            .then(|| win.image_workbench(first, from_viewer))
-            .flatten()
-            .map(|id| (id, win.workbench_label(id)));
-        let comfy_presets = if single {
-            win.comfy_menu_presets()
-        } else {
-            Vec::new()
-        };
-        let in_bench = single && matches!(win.work_path_kind(first), WorkPathKind::InWorkbench(_));
-        let assign_original = in_bench && win.can_assign_bench_original(first);
-        let return_original = in_bench && win.can_return_bench_original(first);
         popover.set_menu_model(Some(&build_context_menu_model(ImageMenu {
             count: action_paths.len(),
             guide,
-            last_bucket: last_bucket.map(|bucket| bucket.name.as_str()),
-            remove_bucket: remove_bucket.map(|bucket| bucket.name.as_str()),
-            send_to_work: action_paths.iter().any(|path| win.can_send_to_bench(path)),
-            in_workspace: action_paths.iter().all(|path| !win.can_send_to_bench(path)),
-            home: in_bench.then(|| win.home_label(first)),
-            assign_original,
-            return_original,
-            open_workbench,
-            comfy_presets,
+            last_bench: last_bucket.map(|bench| bench.name.as_str()),
+            remove_bench: remove_bench.as_deref(),
+            searching: win.browse_has_search(),
+            comfy_presets: win.comfy_menu_presets(),
         })));
         self.action_set_enabled("filmstrip.add-to-collection", state.library_index.is_some());
         *self.imp().menu_ctx.borrow_mut() = Some(MenuContext {
@@ -2697,7 +2333,7 @@ impl FilmstripPane {
         };
         let popover = &viewer.imp().image_menu;
         popover.set_pointing_to(Some(&gdk4::Rectangle::new(x as i32, y as i32, 1, 1)));
-        self.open_context_menu(popover, path, true, true);
+        self.open_context_menu(popover, path, true);
         true
     }
 
@@ -2712,7 +2348,7 @@ impl FilmstripPane {
             1,
             1,
         )));
-        self.open_context_menu(popover, path, false, true);
+        self.open_context_menu(popover, path, false);
         true
     }
 
@@ -2740,7 +2376,7 @@ impl FilmstripPane {
                 find_visible_item_popover(&self.imp().list_view, &self.imp().scroll, &candidate)
             {
                 let _ = item_box;
-                self.open_context_menu(&popover, candidate, false, false);
+                self.open_context_menu(&popover, candidate, false);
                 return true;
             }
         }
@@ -2751,8 +2387,14 @@ impl FilmstripPane {
         *self.imp().info_requested_cb.borrow_mut() = Some(Box::new(f));
     }
 
-    pub fn connect_copy_requested<F: Fn(CopyKind, Vec<PathBuf>) + 'static>(&self, f: F) {
-        *self.imp().copy_requested_cb.borrow_mut() = Some(Box::new(f));
+    pub fn connect_export_requested<F: Fn(Vec<PathBuf>) + 'static>(&self, f: F) {
+        *self.imp().export_requested_cb.borrow_mut() = Some(Box::new(f));
+    }
+
+    fn emit_export_requested(&self, paths: Vec<PathBuf>) {
+        if let Some(cb) = self.imp().export_requested_cb.borrow().as_ref() {
+            cb(paths);
+        }
     }
 
     /// Hands off the sort header/menu/actions so the window can install its
@@ -2841,20 +2483,18 @@ impl FilmstripPane {
     /// Returns the paths that should be acted on from a keyboard shortcut: the
     /// full multi-selection if more than one item is selected, otherwise the
     /// single currently focused image.
-    /// Opens the bucket picker for the current selection (Ctrl+B).
+    /// Opens the bench picker for the current selection (Ctrl+B).
     /// Opens export for the current selection (Ctrl+Shift+E).
     pub fn request_export_selection(&self) -> bool {
         let paths = self.selected_paths_for_action();
         if paths.is_empty() {
             return false;
         }
-        if let Some(cb) = self.imp().copy_requested_cb.borrow().as_ref() {
-            cb(CopyKind::Export, paths);
-        }
+        self.emit_export_requested(paths);
         true
     }
 
-    pub fn request_add_selection_to_bucket(&self) -> bool {
+    pub fn request_add_selection_to_bench(&self) -> bool {
         let paths = self.selected_paths_for_action();
         if paths.is_empty() {
             return false;
@@ -2863,8 +2503,8 @@ impl FilmstripPane {
         true
     }
 
-    /// Opens the bucket picker for `paths`, such as chosen search results.
-    pub fn request_add_paths_to_bucket(&self, paths: Vec<PathBuf>) {
+    /// Opens the bench picker for `paths`, such as chosen search results.
+    pub fn request_add_paths_to_bench(&self, paths: Vec<PathBuf>) {
         if !paths.is_empty() {
             self.emit_add_to_collection_requested(paths);
         }
@@ -3240,7 +2880,47 @@ impl FilmstripPane {
             })
         });
         if let Some(strip) = self.imp().selection_strip.borrow().as_ref() {
-            strip.show(count);
+            let presets = count.is_some_and(|count| count >= 2)
+                && self
+                    .root()
+                    .and_downcast::<SharprWindow>()
+                    .is_some_and(|win| !win.comfy_batch_presets().is_empty());
+            strip.show(count, presets);
+        }
+    }
+
+    /// Upscale in the strip: runs the preset, or asks which when there are
+    /// several.
+    fn upscale_selection(&self, button: &gtk4::Button) {
+        let Some(win) = self.root().and_downcast::<SharprWindow>() else {
+            return;
+        };
+        let paths = self.selected_paths_for_action();
+        let presets = win.comfy_batch_presets();
+        if let [(id, _)] = presets.as_slice() {
+            win.request_run_comfy_preset(id, paths);
+            return;
+        }
+        let content = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        let at = gdk4::Rectangle::new(0, 0, button.width(), button.height());
+        let popover = win.popover_at(&content, button, &at);
+        popover.add_css_class("menu");
+        for (id, label) in presets {
+            let text = gtk4::Label::new(Some(&label));
+            text.set_xalign(0.0);
+            let pick = gtk4::Button::new();
+            pick.set_child(Some(&text));
+            pick.add_css_class("flat");
+            let (win, popover, paths) = (win.downgrade(), popover.downgrade(), paths.clone());
+            pick.connect_clicked(move |_| {
+                if let Some(popover) = popover.upgrade() {
+                    popover.popdown();
+                }
+                if let Some(win) = win.upgrade() {
+                    win.request_run_comfy_preset(&id, paths.clone());
+                }
+            });
+            content.append(&pick);
         }
     }
 
@@ -3433,25 +3113,25 @@ impl EmptyView {
     }
 }
 
-/// The 26 px strip at the filmstrip's foot (D58): `N selected  Compare
-/// Ctrl+⇧C  Esc`, or `N  Compare  Esc` when narrow (Compare hides below 2;
-/// Table lives once in the filmstrip header bar). One set of buttons: only the
-/// text inside each gives way, so a screen reader meets each action once.
+/// The 26 px strip at the filmstrip's foot (D58, D70): `N selected  Upscale
+/// Export  Compare  Esc`, with the count alone when narrow. The three act on
+/// all N; they hide below 2, where the image's own menu has them.
 #[derive(Clone)]
 pub(crate) struct SelectionStrip {
     pub root: gtk4::Box,
     /// The count's long and short forms.
     pub count: crate::ui::adaptive::AdaptiveBin,
     counts: [gtk4::Label; 2],
+    /// Runs an AI preset; hidden while there is none that takes several.
+    upscale: gtk4::Button,
+    export: gtk4::Button,
     compare: gtk4::Button,
     clear: gtk4::Button,
-    /// Compare's text, with and without its key cap.
-    compare_caption: crate::ui::adaptive::AdaptiveBin,
 }
 
 impl SelectionStrip {
     fn new(filmstrip: &FilmstripPane) -> Self {
-        let root = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        let root = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
         root.add_css_class("sharpr-selection-strip");
         root.set_visible(false);
         let long = gtk4::Label::new(None);
@@ -3469,15 +3149,26 @@ impl SelectionStrip {
         count.set_hexpand(true);
         count.set_halign(gtk4::Align::Start);
         root.append(&count);
-        let compare_caption = crate::ui::adaptive::AdaptiveBin::new(&[
-            crate::ui::look::key_label("Compare", &crate::ui::keys::cap_of("compare.open"))
-                .upcast(),
-            gtk4::Label::new(Some("Compare")).upcast(),
-        ]);
-        let compare = gtk4::Button::new();
-        compare.add_css_class("flat");
-        compare.set_child(Some(&compare_caption));
-        compare.update_property(&[gtk4::accessible::Property::Label("Compare")]);
+        let button = |label: &str| {
+            let button = gtk4::Button::with_label(label);
+            button.add_css_class("flat");
+            button
+        };
+        let upscale = button("Upscale");
+        let weak = filmstrip.downgrade();
+        upscale.connect_clicked(move |button| {
+            if let Some(filmstrip) = weak.upgrade() {
+                filmstrip.upscale_selection(button);
+            }
+        });
+        let export = button("Export");
+        let weak = filmstrip.downgrade();
+        export.connect_clicked(move |_| {
+            if let Some(filmstrip) = weak.upgrade() {
+                filmstrip.request_export_selection();
+            }
+        });
+        let compare = button("Compare");
         compare.set_action_name(Some("win.compare"));
         let clear = gtk4::Button::new();
         clear.set_child(Some(&crate::ui::look::keycap("Esc")));
@@ -3490,20 +3181,22 @@ impl SelectionStrip {
                 filmstrip.clear_explicit_selection();
             }
         });
-        for button in [&compare, &clear] {
+        for button in [&upscale, &export, &compare, &clear] {
             root.append(button);
         }
         Self {
             root,
             count,
             counts: [long, short],
+            upscale,
+            export,
             compare,
             clear,
-            compare_caption,
         }
     }
 
-    fn show(&self, count: Option<usize>) {
+    /// `presets` says whether an AI preset can take several images.
+    fn show(&self, count: Option<usize>, presets: bool) {
         let Some(count) = count else {
             self.root.set_visible(false);
             return;
@@ -3519,43 +3212,43 @@ impl SelectionStrip {
         for label in &self.counts {
             label.set_tooltip_text(Some(&tooltip));
         }
+        self.upscale.set_visible(count >= 2 && presets);
+        self.export.set_visible(count >= 2);
         self.compare.set_visible(count >= 2);
         if count >= 2 {
-            self.compare.set_tooltip_text(Some(&format!(
-                "Compare the {count} selected images, two at a time (Ctrl+Shift+C)"
-            )));
+            for (button, name, tooltip) in [
+                (
+                    &self.upscale,
+                    "Upscale",
+                    format!("Upscale the {count} selected images. The results wait in Review"),
+                ),
+                (
+                    &self.export,
+                    "Export",
+                    format!("Export the {count} selected images (Ctrl+Shift+E)"),
+                ),
+                (
+                    &self.compare,
+                    "Compare",
+                    format!("Compare the {count} selected images, two at a time (Ctrl+Shift+C)"),
+                ),
+            ] {
+                button.set_tooltip_text(Some(&tooltip));
+                let spoken = format!("{name} {count}");
+                button.update_property(&[gtk4::accessible::Property::Label(&spoken)]);
+            }
         }
     }
 
-    /// The strip's buttons: Compare and Esc.
+    /// The strip's buttons: Upscale, Export, Compare and Esc.
     #[cfg_attr(not(test), allow(dead_code))] // The GTK tests use them.
-    pub(crate) fn shown_buttons(&self) -> [gtk4::Button; 2] {
-        [self.compare.clone(), self.clear.clone()]
-    }
-
-    /// Whether Compare shows its key cap now.
-    #[cfg_attr(not(test), allow(dead_code))] // The GTK tests read it.
-    pub(crate) fn shows_keycaps(&self) -> bool {
-        self.compare_caption.shown() == 0
+    pub(crate) fn shown_buttons(&self) -> [gtk4::Button; 4] {
+        [&self.upscale, &self.export, &self.compare, &self.clear].map(Clone::clone)
     }
 
     #[cfg_attr(not(test), allow(dead_code))] // The GTK tests read it.
     pub(crate) fn count_text(&self) -> String {
         self.counts[self.count.shown().min(1)].text().to_string()
-    }
-}
-
-fn show_cue(label: &gtk4::Label, cue: Option<&crate::model::browse::Cue>) {
-    if cue.is_none() && !label.is_visible() {
-        return;
-    }
-    label.set_visible(cue.is_some());
-    label.set_text(cue.map_or("", |cue| &cue.label));
-    label.set_tooltip_text(cue.map(|cue| cue.detail.as_str()));
-    if cue.is_some_and(|cue| cue.warning) {
-        label.add_css_class("warning-cue");
-    } else {
-        label.remove_css_class("warning-cue");
     }
 }
 

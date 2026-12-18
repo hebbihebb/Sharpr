@@ -1,9 +1,9 @@
-//! Bucket membership writes finish before success feedback, outside GTK.
+//! Bench membership writes finish before success feedback, outside GTK.
 use super::*;
 
 impl SharprWindow {
-    /// Share the bucket picker and writer between Browse and Table.
-    pub(super) fn pick_buckets_for_paths(
+    /// Share the bench picker and writer between Browse and Table.
+    pub(super) fn pick_benches_for_paths(
         &self,
         paths: Vec<PathBuf>,
         anchor: Option<(&gtk4::Widget, gdk4::Rectangle)>,
@@ -21,7 +21,7 @@ impl SharprWindow {
             }
             collections_for_sidebar(&state)
         };
-        // Clicking a bucket only ticks it; nothing is added until
+        // Clicking a bench only ticks it; nothing is added until
         // "Add", so a stray click can't add to the wrong one.
         // Look prototype: a compact picker at the pointer (I7).
         let heading = gtk4::Label::new(Some(&format!(
@@ -40,9 +40,9 @@ impl SharprWindow {
         let list_box = gtk4::ListBox::new();
         list_box.set_selection_mode(gtk4::SelectionMode::None);
 
-        // "New Bucket…" entry at top
+        // "New Bench…" entry at top
         let new_row = gtk4::ListBoxRow::new();
-        let new_label = gtk4::Label::new(Some("New Bucket\u{2026}"));
+        let new_label = gtk4::Label::new(Some("New Bench\u{2026}"));
         new_label.set_halign(gtk4::Align::Start);
         new_label.set_margin_top(8);
         new_label.set_margin_bottom(8);
@@ -50,7 +50,8 @@ impl SharprWindow {
         new_row.set_child(Some(&new_label));
         list_box.append(&new_row);
 
-        for (collection_id, label) in flatten_collection_paths(&collections) {
+        for bench in &collections {
+            let (collection_id, label) = (bench.id, bench.name.clone());
             let row = gtk4::ListBoxRow::new();
             unsafe {
                 row.set_data("collection-id", collection_id);
@@ -150,9 +151,9 @@ impl SharprWindow {
                 if let Some(popover) = popover_weak.upgrade() {
                     popover.popdown();
                 }
-                let (root, eb) = crate::ui::sheets::card(&win2, "New Bucket", 380);
+                let (root, eb) = crate::ui::sheets::card(&win2, "New Bench", 380);
                 let entry = gtk4::Entry::new();
-                entry.set_placeholder_text(Some("Bucket name"));
+                entry.set_placeholder_text(Some("Bench name"));
                 entry.set_activates_default(true);
                 eb.append(&entry);
 
@@ -178,13 +179,13 @@ impl SharprWindow {
                     }
                 });
                 let mut sheet =
-                    crate::ui::sheet_host::Sheet::new("new-bucket-with-paths", "New Bucket", &root);
+                    crate::ui::sheet_host::Sheet::new("new-bucket-with-paths", "New Bench", &root);
                 sheet.initial_focus = Some(entry.clone().upcast());
                 sheet.default_button = Some(create_btn);
                 win2.present_sheet(sheet);
                 return;
             }
-            // A bucket row only toggles its tick.
+            // A bench row only toggles its tick.
             if let Some(id) = coll_id {
                 if let Some((_, check)) = ticks.borrow().iter().find(|(i, _)| *i == id) {
                     check.set_active(!check.is_active());
@@ -210,7 +211,7 @@ impl SharprWindow {
         };
         let Some(index) = index else {
             self.add_receipt(crate::ui::receipt::Receipt::new(
-                "Bucket database is unavailable",
+                "The library database is unavailable",
             ));
             return;
         };
@@ -235,7 +236,7 @@ impl SharprWindow {
                             "collection.create.rollback.fail",
                             serde_json::json!({"error":rollback.to_string()})
                         );
-                        return Err(format!("{error}; bucket rollback failed: {rollback}"));
+                        return Err(format!("{error}; bench rollback failed: {rollback}"));
                     }
                     return Err(error);
                 }
@@ -265,53 +266,7 @@ impl SharprWindow {
                     )));
                 }
                 Err(error) => win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
-                    "Could not create bucket: {error}"
-                ))),
-            }
-        });
-    }
-
-    pub(super) fn reparent_collection(&self, id: i64, parent: Option<i64>) {
-        let (index, scope) = {
-            let state = self.imp().state.borrow();
-            (state.library_index.clone(), state.scope.clone())
-        };
-        let Some(index) = index else {
-            self.add_receipt(crate::ui::receipt::Receipt::new(
-                "Bucket database is unavailable",
-            ));
-            return;
-        };
-        let (tx, rx) = async_channel::bounded(1);
-        std::thread::spawn(move || {
-            let _ = tx.send_blocking(crate::buckets::reparent_bucket(&index, id, parent));
-        });
-        let weak = self.downgrade();
-        glib::MainContext::default().spawn_local(async move {
-            let Ok(result) = rx.recv().await else { return };
-            let Some(win) = weak.upgrade() else { return };
-            match result {
-                Ok(name) => {
-                    crate::bench_event!(
-                        "collection.reparent",
-                        serde_json::json!({"id":id,"parent":parent})
-                    );
-                    if let Some(refresh) =
-                        win.imp().refresh_sidebar_collections_cb.borrow().as_ref()
-                    {
-                        refresh();
-                    }
-                    if win.imp().state.borrow().scope == scope {
-                        if let ViewScope::Collection(active) = scope {
-                            win.refresh_current_bucket(active);
-                        }
-                    }
-                    win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
-                        "Moved bucket {name}"
-                    )));
-                }
-                Err(error) => win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
-                    "Could not move bucket: {error}"
+                    "Could not create the bench: {error}"
                 ))),
             }
         });
@@ -334,6 +289,7 @@ impl SharprWindow {
             return;
         };
         let count = paths.len();
+        let (taken, shown) = (paths.clone(), paths.clone());
         let settings = self.imp().state.borrow().settings.clone();
         let library_id = settings.active_library_id.clone();
         let (tx, rx) = async_channel::bounded(1);
@@ -345,7 +301,7 @@ impl SharprWindow {
                     .iter()
                     .any(|bucket| bucket.id == id)
                 {
-                    return Err("Bucket is no longer in this library".into());
+                    return Err("That bench is no longer in this library".into());
                 }
                 let paths = filter_paths_for_library(paths, &roots, &disabled);
                 if paths.len() != count {
@@ -368,7 +324,7 @@ impl SharprWindow {
                     .collection(id)
                     .map_err(|e| e.to_string())?
                     .map(|c| c.name)
-                    .unwrap_or_else(|| "bucket".into());
+                    .unwrap_or_else(|| "bench".into());
                 Ok((name, changed))
             })();
             let _ = tx.send_blocking(result);
@@ -395,14 +351,30 @@ impl SharprWindow {
                     {
                         win.refresh_current_bucket(id);
                     }
-                    win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
-                        "{} {count} images {} {name}",
-                        if remove { "Removed" } else { "Added" },
-                        if remove { "from" } else { "to" }
-                    )));
+                    let images = if count == 1 { "image" } else { "images" };
+                    let receipt = crate::ui::receipt::Receipt::new(&format!(
+                        "{} {count} {images} {} {name}",
+                        if remove { "Took" } else { "Added" },
+                        if remove { "off" } else { "to" }
+                    ));
+                    if remove {
+                        receipt.set_timeout(10);
+                        let weak = win.downgrade();
+                        receipt.add_action(
+                            "Undo",
+                            Some(crate::ui::receipt::ReceiptKey::Undo),
+                            move || {
+                                if let Some(win) = weak.upgrade() {
+                                    win.change_collection_tags(id, taken.clone(), false);
+                                }
+                            },
+                        );
+                    }
+                    win.bench_changed(id, &shown, remove);
+                    win.add_receipt(receipt);
                 }
                 Err(error) => win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
-                    "Could not update bucket: {error}"
+                    "Could not change the bench: {error}"
                 ))),
             }
         });
@@ -597,13 +569,13 @@ impl SharprWindow {
                 Ok(Some(offers)) if offers.is_empty() => {
                     if !once {
                         win.add_receipt(crate::ui::receipt::Receipt::new(
-                            "No tags are left to turn into buckets",
+                            "No tags are left to turn into benches",
                         ));
                     }
                 }
                 Ok(Some(offers)) if once => {
                     let receipt = crate::ui::receipt::Receipt::new(&format!(
-                        "Tags are retired. {} of your tags can become buckets",
+                        "Tags are retired. {} of your tags can become benches",
                         offers.len()
                     ));
                     receipt.set_timeout(0);
@@ -625,7 +597,7 @@ impl SharprWindow {
     }
 
     fn present_tag_offers(&self, offers: Vec<crate::buckets::TagOffer>) {
-        let (root, content) = crate::ui::sheets::card(self, "Turn Tags into Buckets", 460);
+        let (root, content) = crate::ui::sheets::card(self, "Turn Tags into Benches", 460);
         let desc = gtk4::Label::new(Some(
             "Tags are retired. Pick the tags to keep as buckets: each becomes a bucket \
              with the same images. The tags themselves are kept, unused.",
@@ -673,7 +645,7 @@ impl SharprWindow {
         let (footer, _, create) = crate::ui::sheets::footer(
             self,
             "Not Now",
-            Some(("Create Buckets", crate::ui::sheets::Tone::Suggested)),
+            Some(("Create Benches", crate::ui::sheets::Tone::Suggested)),
         );
         let create = create.expect("primary button");
         create.set_sensitive(false);
@@ -705,7 +677,7 @@ impl SharprWindow {
         }
 
         let mut sheet =
-            crate::ui::sheet_host::Sheet::new("tag-offers", "Turn Tags into Buckets", &root);
+            crate::ui::sheet_host::Sheet::new("tag-offers", "Turn Tags into Benches", &root);
         sheet.default_button = Some(create);
         self.present_sheet(sheet);
     }
@@ -773,7 +745,7 @@ impl SharprWindow {
             let message = if failed.is_empty() {
                 format!(
                     "Created {created} {}",
-                    if created == 1 { "bucket" } else { "buckets" }
+                    if created == 1 { "bench" } else { "benches" }
                 )
             } else {
                 format!("Created {created}; could not create {}", failed.join("; "))
