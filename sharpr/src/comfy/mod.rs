@@ -4,7 +4,7 @@
 //! - Opt-in LAN-only ComfyUI API client (`client.rs`, `ws.rs`, zero new crates)
 //! - API-format workflow preset discovery & 3-tier node patching (`preset.rs`)
 //! - Native 1:1 ROI cropping & CIE-Lab Laplacian pyramid stitching (`roi.rs`)
-//! - Atomic non-destructive Workbench publication via `export::Pending`
+//! - The result as PNG bytes; `crate::edit::queue` keeps it as a version
 
 pub mod client;
 pub mod preset;
@@ -20,7 +20,7 @@ use std::time::Duration;
 use image::{DynamicImage, ImageFormat, RgbImage};
 use serde_json::{json, Value};
 
-use crate::export::{decode_oriented, OutputFormat, Pending};
+use crate::export::{decode_oriented, OutputFormat};
 
 pub use client::{ComfyError, Endpoint};
 pub use preset::{discover_presets, Preset, PresetMode};
@@ -45,7 +45,6 @@ pub enum ProgressEvent {
     Step { node: String, value: u32, max: u32 },
     Downloading,
     Stitching,
-    Finished { output: PathBuf },
 }
 
 /// Default directory for user-exported ComfyUI API-format workflow presets:
@@ -103,7 +102,7 @@ pub struct RunGuard {
 }
 
 impl RunGuard {
-    fn check_not_disabled(&self, path: &Path) -> Result<(), ComfyError> {
+    pub fn check_not_disabled(&self, path: &Path) -> Result<(), ComfyError> {
         if self.disabled_folders.iter().any(|d| path.starts_with(d)) {
             return Err(ComfyError::Io(format!(
                 "Folder is disabled: {}",
@@ -128,50 +127,56 @@ impl RunGuard {
     }
 }
 
-/// Dispatches `source_path` (and optional full-resolution grayscale `mask_luma`)
-/// to a configured LAN ComfyUI preset and publishes the resulting PNG atomically
-/// into `<workbench_dir>/<preset.output_subfolder>/` via `export::Pending`.
-///
-/// Originals are strictly read-only and never modified.
+/// The old way, for the tests of the bridge: the result lands as a file in
+/// `<folder>/<preset.output_subfolder>/`.
 #[cfg(test)]
 pub fn run_preset(
     server_url: &str,
     preset: &Preset,
     source_path: &Path,
     mask_luma: Option<(&[u8], u32, u32)>,
-    workbench_dir: &Path,
+    folder: &Path,
     cancel: &Arc<AtomicBool>,
     on_progress: impl FnMut(ProgressEvent),
 ) -> Result<PathBuf, ComfyError> {
-    run_preset_guarded(
+    let png = run_preset_guarded(
         server_url,
         preset,
         source_path,
         mask_luma,
-        workbench_dir,
         &RunGuard::default(),
         cancel,
         on_progress,
-    )
+    )?;
+    let io = |e: std::io::Error| ComfyError::Io(e.to_string());
+    let folder = folder.join(&preset.output_subfolder);
+    std::fs::create_dir_all(&folder).map_err(io)?;
+    let stem = source_path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let output = folder.join(format!("{stem}-{}.png", preset.output_subfolder));
+    std::fs::write(&output, png).map_err(io)?;
+    Ok(output)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Runs `preset` on a configured LAN server with `source_path` (and an
+/// optional full-resolution grayscale `mask_luma`). Returns the result as a
+/// PNG; nothing on this machine is written.
 pub fn run_preset_guarded(
     server_url: &str,
     preset: &Preset,
     source_path: &Path,
     mask_luma: Option<(&[u8], u32, u32)>,
-    workbench_dir: &Path,
     guard: &RunGuard,
     cancel: &Arc<AtomicBool>,
     mut on_progress: impl FnMut(ProgressEvent),
-) -> Result<PathBuf, ComfyError> {
+) -> Result<Vec<u8>, ComfyError> {
     let endpoint = Endpoint::parse_lan(server_url)?;
     if cancel.load(Ordering::Relaxed) {
         return Err(ComfyError::Cancelled);
     }
     guard.check_not_disabled(source_path)?;
-    guard.check_not_disabled(workbench_dir)?;
     guard.check_source_stamp(source_path)?;
 
     on_progress(ProgressEvent::Uploading);
@@ -431,35 +436,7 @@ pub fn run_preset_guarded(
         return Err(ComfyError::Cancelled);
     }
 
-    let dest_dir = workbench_dir.join(&preset.output_subfolder);
-    guard.check_not_disabled(&dest_dir)?;
-    std::fs::create_dir_all(&dest_dir)
-        .map_err(|e| ComfyError::Io(format!("Cannot create {}: {e}", dest_dir.display())))?;
-
-    let stem_owned = stem.to_string();
-    let suffix_owned = preset.output_subfolder.clone();
-    let dir_owned = dest_dir.clone();
-    let mut pending = Pending::reserve(move |n| {
-        let name = if n == 0 {
-            format!("{stem_owned}-{suffix_owned}.png")
-        } else {
-            format!("{stem_owned}-{suffix_owned} ({}).png", n + 1)
-        };
-        dir_owned.join(name)
-    })
-    .map_err(|e| ComfyError::Io(e.to_string()))?;
-
-    pending
-        .write(&final_png_bytes)
-        .map_err(|e| ComfyError::Io(e.to_string()))?;
-    let output = pending
-        .publish()
-        .map_err(|e| ComfyError::Io(e.to_string()))?;
-
-    on_progress(ProgressEvent::Finished {
-        output: output.clone(),
-    });
-    Ok(output)
+    Ok(final_png_bytes)
 }
 
 /// One readable line from ComfyUI's `/prompt` rejection: the top-level message
@@ -716,103 +693,108 @@ pub(crate) mod tests {
         assert_eq!(untouched_max_diff, 0);
     }
 
-    #[test]
-    fn mock_comfy_server_end_to_end_full_image_and_atomic_publish() {
-        // Spin up a tiny local mock ComfyUI HTTP + WebSocket server on 127.0.0.1:0.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let out_png =
-            encode_rgb_png(&RgbImage::from_pixel(32, 32, image::Rgb([10, 120, 220]))).unwrap();
-        let out_png_srv = out_png.clone();
+    /// A ComfyUI on this machine whose every workflow doubles the picture.
+    pub(crate) struct FakeServer {
+        pub url: String,
+        /// The pictures it was sent, masks included.
+        pub received: Arc<std::sync::Mutex<Vec<RgbImage>>>,
+    }
 
-        let server = std::thread::spawn(move || {
-            let mut ws_stream: Option<std::net::TcpStream> = None;
-            for _ in 0..6 {
-                let Ok((mut s, _)) = listener.accept() else {
-                    break;
-                };
-                let mut req = Vec::new();
-                let mut buf = [0u8; 4096];
-                let mut content_len = 0usize;
-                let mut header_end = None;
-                loop {
-                    let n = s.read(&mut buf).unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    req.extend_from_slice(&buf[..n]);
-                    if header_end.is_none() {
-                        if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
-                            header_end = Some(pos + 4);
-                            let h = String::from_utf8_lossy(&req[..pos]);
-                            for line in h.lines() {
-                                if let Some((k, v)) = line.split_once(':') {
-                                    if k.eq_ignore_ascii_case("content-length") {
-                                        content_len = v.trim().parse().unwrap_or(0);
-                                    }
-                                }
-                            }
+    impl FakeServer {
+        pub fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let kept = received.clone();
+            std::thread::spawn(move || {
+                let mut socket: Option<std::net::TcpStream> = None;
+                let mut result = Vec::new();
+                let mut first = true;
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { return };
+                    let request = Self::request(&mut stream);
+                    let reply = |stream: &mut std::net::TcpStream, body: &[u8]| {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(body);
+                    };
+                    if request.starts_with(b"POST /upload/image") {
+                        let find =
+                            |what: &[u8]| request.windows(what.len()).position(|w| w == what);
+                        let (from, to) = (find(b"\x89PNG").unwrap(), find(b"IEND").unwrap() + 8);
+                        let image = image::load_from_memory(&request[from..to]).unwrap();
+                        let image = image.to_rgb8();
+                        if std::mem::take(&mut first) {
+                            let (w, h) = image.dimensions();
+                            let kind = image::imageops::FilterType::Nearest;
+                            let big = image::imageops::resize(&image, w * 2, h * 2, kind);
+                            result = encode_rgb_png(&big).unwrap();
                         }
-                    }
-                    if let Some(he) = header_end {
-                        if req.len() >= he + content_len {
-                            break;
-                        }
-                    }
-                }
-                let head = String::from_utf8_lossy(&req[..header_end.unwrap_or(req.len())]);
-                let first = head.lines().next().unwrap_or("");
-                if first.starts_with("POST /upload/image") {
-                    let body = br#"{"name":"uploaded.png","subfolder":""}"#;
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = s.write_all(resp.as_bytes());
-                    let _ = s.write_all(body);
-                } else if first.starts_with("GET /ws") {
-                    let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy\r\n\r\n";
-                    let _ = s.write_all(resp.as_bytes());
-                    ws_stream = Some(s);
-                } else if first.starts_with("POST /prompt") {
-                    let body = br#"{"prompt_id":"pid-1"}"#;
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = s.write_all(resp.as_bytes());
-                    let _ = s.write_all(body);
-                    // Send progress + executing(null) frames over WS
-                    if let Some(ref mut ws) = ws_stream {
-                        for msg in [
+                        kept.lock().unwrap().push(image);
+                        reply(&mut stream, br#"{"name":"uploaded.png","subfolder":""}"#);
+                    } else if request.starts_with(b"GET /ws") {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                              Connection: Upgrade\r\nSec-WebSocket-Accept: dummy\r\n\r\n",
+                        );
+                        socket = Some(stream);
+                    } else if request.starts_with(b"POST /prompt") {
+                        reply(&mut stream, br#"{"prompt_id":"pid-1"}"#);
+                        for message in [
                             r#"{"type":"progress","data":{"prompt_id":"pid-1","node":"2","value":1,"max":2}}"#,
                             r#"{"type":"executing","data":{"prompt_id":"pid-1","node":null}}"#,
                         ] {
-                            let b = msg.as_bytes();
-                            let _ = ws.write_all(&[0x81, b.len() as u8]);
-                            let _ = ws.write_all(b);
+                            if let Some(socket) = socket.as_mut() {
+                                let _ = socket.write_all(&[0x81, message.len() as u8]);
+                                let _ = socket.write_all(message.as_bytes());
+                            }
                         }
+                        first = true;
+                    } else if request.starts_with(b"GET /history/pid-1") {
+                        reply(
+                            &mut stream,
+                            br#"{"pid-1":{"outputs":{"45":{"images":[{"filename":"out.png","subfolder":"","type":"output"}]}}}}"#,
+                        );
+                    } else if request.starts_with(b"GET /view?") {
+                        reply(&mut stream, &result);
                     }
-                } else if first.starts_with("GET /history/pid-1") {
-                    let body = br#"{"pid-1":{"outputs":{"45":{"images":[{"filename":"out.png","subfolder":"","type":"output"}]}}}}"#;
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = s.write_all(resp.as_bytes());
-                    let _ = s.write_all(body);
-                } else if first.starts_with("GET /view?") {
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        out_png_srv.len()
-                    );
-                    let _ = s.write_all(resp.as_bytes());
-                    let _ = s.write_all(&out_png_srv);
-                    break;
+                }
+            });
+            Self { url, received }
+        }
+
+        /// One whole request, with its body.
+        fn request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 65536];
+            loop {
+                let n = stream.read(&mut buffer).unwrap_or(0);
+                request.extend_from_slice(&buffer[..n]);
+                let head = request.windows(4).position(|w| w == b"\r\n\r\n");
+                if let Some(head) = head {
+                    let length = String::from_utf8_lossy(&request[..head])
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, value)| value.trim().parse().ok())
+                        .unwrap_or(0);
+                    if request.len() >= head + 4 + length {
+                        return request;
+                    }
+                }
+                if n == 0 {
+                    return request;
                 }
             }
-        });
+        }
+    }
 
+    #[test]
+    fn a_preset_runs_end_to_end_and_leaves_the_picture_alone() {
+        let server = FakeServer::start();
         let dir = std::env::temp_dir().join(format!("sharpr-comfy-e2e-{}", client::random_u64()));
         std::fs::create_dir_all(dir.join("work/originals")).unwrap();
         let src = dir.join("work/originals/sample.png");
@@ -833,7 +815,7 @@ pub(crate) mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let mut saw_step = false;
         let out = run_preset(
-            &format!("http://127.0.0.1:{port}"),
+            &server.url,
             &preset,
             &src,
             None,
@@ -856,11 +838,11 @@ pub(crate) mod tests {
 
         assert!(saw_step);
         assert_eq!(out, dir.join("work/upscale/sample-upscale.png"));
-        assert_eq!(std::fs::read(&out).unwrap(), out_png);
+        assert_eq!(image::image_dimensions(&out).unwrap(), (32, 32));
+        assert_eq!(server.received.lock().unwrap().len(), 1);
         // Original untouched
         assert_eq!(std::fs::read(&src).unwrap(), src_bytes);
 
-        let _ = server.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

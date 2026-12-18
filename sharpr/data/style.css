@@ -629,6 +629,20 @@ window.sharpr .sharpr-empty-state.loading .sharpr-empty-title { color: var(--sha
 window.sharpr .sharpr-edit-canvas { color: var(--sharpr-canvas-bg); }
 window.sharpr .sharpr-edit-panel { background-color: var(--sharpr-sidebar-bg); box-shadow: inset 1px 0 var(--sharpr-hairline); }
 window.sharpr .sharpr-edit-group { padding: 12px 14px; }
+window.sharpr .sharpr-edit-section { box-shadow: inset 0 -1px var(--sharpr-hairline); }
+window.sharpr .sharpr-edit-section > .sharpr-edit-group { padding-top: 2px; }
+window.sharpr button.sharpr-edit-head { padding: 9px 14px; border-radius: 0; background: none; box-shadow: none; }
+window.sharpr button.sharpr-edit-head:hover { background-color: var(--sharpr-surface-hover); }
+window.sharpr .sharpr-version-row { background-color: var(--sharpr-sidebar-bg); box-shadow: inset 0 1px var(--sharpr-hairline); padding: 6px 8px; }
+window.sharpr button.sharpr-version-card { padding: 4px; }
+window.sharpr button.sharpr-version-card.active { box-shadow: inset 0 0 0 2px var(--sharpr-accent); }
+window.sharpr .sharpr-version-tag { color: var(--sharpr-text-2); font-size: 0.85em; }
+window.sharpr .sharpr-version-tag.new { color: var(--sharpr-accent); }
+window.sharpr .sharpr-review-foot { background-color: var(--sharpr-sidebar-bg); box-shadow: inset 0 1px var(--sharpr-hairline); padding: 8px 14px; }
+window.sharpr .sharpr-review-dot { min-width: 8px; min-height: 8px; background-color: var(--sharpr-surface-active); }
+window.sharpr .sharpr-review-dot.keep { background-color: var(--sharpr-accent); }
+window.sharpr .sharpr-review-dot.drop { background-color: var(--sharpr-danger, #c64a4a); }
+window.sharpr .sharpr-review-dot.here { box-shadow: 0 0 0 2px var(--sharpr-text); }
 window.sharpr .sharpr-edit-foot { padding: 12px 14px 14px; }
 window.sharpr .sharpr-edit-note { color: var(--sharpr-text-2); }
 window.sharpr .sharpr-edit-panel scale { padding: 4px 0; }

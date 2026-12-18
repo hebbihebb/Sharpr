@@ -194,6 +194,13 @@ impl SharprWindow {
     /// The pass itself. The sidebar walks on a worker; the index passes are
     /// the ones the services already coalesce and space out.
     pub(super) fn roots_changed(&self) {
+        if self.edit_session().is_some() {
+            // Mostly Sharpr's own saves. The strip still follows; listing
+            // every folder again waits until Edit closes.
+            self.imp().scope_pass_waits.set(true);
+            self.schedule_view_look(Duration::ZERO, true);
+            return;
+        }
         if let Some(sidebar) = self.imp().sidebar.borrow().clone() {
             sidebar.rescan_folders(self.app_state());
         }

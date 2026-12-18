@@ -310,7 +310,6 @@ impl SharprWindow {
         let here = self.browse_scope();
         self.browse_live()
             && self.crop_session().is_none()
-            && self.mask_session().is_none()
             && self.edit_session().is_none()
             && !self.imp().crop_preparing.get()
             && !text_input_has_focus(self.upcast_ref())

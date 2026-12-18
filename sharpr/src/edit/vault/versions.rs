@@ -131,7 +131,10 @@ impl Record {
             self.versions.push(version);
         }
         for version in &mut self.versions {
-            if version.is_undecided() {
+            let used = version.kept().is_some_and(|k| k.hash == next.base.hash)
+                && version.recipe == next.recipe
+                && matches!(version.standing, Standing::Review(_));
+            if version.is_undecided() || used {
                 version.standing = Standing::Decided;
             }
         }

@@ -15,11 +15,12 @@ pub enum Group {
     Replace,
     Edit,
     Crop,
-    Clean,
+    Paint,
+    Review,
 }
 
 impl Group {
-    pub const ALL: [Group; 10] = [
+    pub const ALL: [Group; 11] = [
         Group::Modes,
         Group::Browse,
         Group::Work,
@@ -29,7 +30,8 @@ impl Group {
         Group::Replace,
         Group::Edit,
         Group::Crop,
-        Group::Clean,
+        Group::Paint,
+        Group::Review,
     ];
 
     pub fn title(self) -> &'static str {
@@ -43,7 +45,8 @@ impl Group {
             Group::Replace => "Replace",
             Group::Edit => "Edit",
             Group::Crop => "Crop",
-            Group::Clean => "Clean",
+            Group::Paint => "Painting for the AI, in Edit",
+            Group::Review => "Review",
         }
     }
 }
@@ -57,8 +60,7 @@ pub enum Mode {
     Replace,
     Edit,
     Crop,
-    /// Mask Mode, whose bar reads CLEAN.
-    Clean,
+    Review,
 }
 
 /// The sheet's section order for `mode`: the mode's own sections first,
@@ -69,9 +71,9 @@ pub fn order(mode: Mode) -> Vec<Group> {
         Mode::Table => &[Group::Table, Group::Peek],
         Mode::Compare => &[Group::Compare],
         Mode::Replace => &[Group::Replace],
-        Mode::Edit => &[Group::Edit],
+        Mode::Edit => &[Group::Edit, Group::Paint],
         Mode::Crop => &[Group::Crop],
-        Mode::Clean => &[Group::Clean],
+        Mode::Review => &[Group::Review],
     };
     let mut order = first.to_vec();
     order.extend(Group::ALL.iter().filter(|group| !first.contains(group)));
@@ -542,18 +544,25 @@ pub static KEYS: &[Key] = &[
         "with Shift too to resize"
     ),
     key!("crop.center", "c", Crop, "Centre the selection"),
-    // Clean: painting a mask for a ComfyUI preset.
-    key!("clean.run", "Return", Clean, "Run the preset"),
-    key!("clean.cancel", "Escape", Clean, "Cancel"),
-    key!("clean.box", "r", Clean, "Box"),
-    key!("clean.brush", "b", Clean, "Brush"),
+    key!("edit.version", "v", Edit, "The next version", "Shift+V goes back"),
+    key!("paint.run", "Return", Paint, "Send it"),
+    key!("paint.cancel", "Escape", Paint, "Stop painting"),
+    key!("paint.box", "r", Paint, "Box"),
+    key!("paint.brush", "b", Paint, "Brush"),
     key!(
-        "clean.size",
+        "paint.size",
         "bracketleft|bracketright",
-        Clean,
+        Paint,
         "Smaller / larger brush"
     ),
-    key!("clean.undo", "<Control>z", Clean, "Undo the last stroke"),
+    key!("paint.undo", "<Control>z", Paint, "Undo the last stroke"),
+    key!("review.keep", "k", Review, "Keep, and on to the next"),
+    key!("review.drop", "x|Delete", Review, "Drop, and on to the next"),
+    key!("review.step", "Left|Right", Review, "Previous / next"),
+    key!("review.view", "s", Review, "Split or side by side"),
+    key!("review.zoom", "z", Review, "Whole picture or 100%"),
+    key!("review.save", "<Control>s", Review, "Save what is kept"),
+    key!("review.done", "Escape", Review, "Done; the answers stay"),
 ];
 
 /// The one line telling the two kinds of Undo apart.
@@ -723,7 +732,7 @@ mod tests {
         assert_eq!(order(Mode::Replace)[0], Group::Replace);
         assert_eq!(order(Mode::Edit)[0], Group::Edit);
         assert_eq!(order(Mode::Crop)[0], Group::Crop);
-        assert_eq!(order(Mode::Clean)[0], Group::Clean);
+        assert_eq!(order(Mode::Review)[0], Group::Review);
         assert_eq!(
             &order(Mode::Browse)[..3],
             &[Group::Modes, Group::Browse, Group::Work]
@@ -735,7 +744,7 @@ mod tests {
             Mode::Replace,
             Mode::Edit,
             Mode::Crop,
-            Mode::Clean,
+            Mode::Review,
         ] {
             let mut groups = order(mode);
             groups.sort();

@@ -28,6 +28,7 @@ use crate::ui::state::{AppState, CompareReturnTarget, ViewScope};
 use crate::ui::viewer::{ViewerPane, ZoomMode};
 
 mod add_edit;
+mod ai_queue;
 mod background_indexing;
 pub(crate) mod bench_edit;
 /// Scripted sessions for `tools/baseline.py`; never in a shipped build.
@@ -62,6 +63,7 @@ mod table_controller;
 mod table_workbench;
 mod tag_controller;
 pub(crate) mod transfer;
+mod versions;
 
 // ---------------------------------------------------------------------------
 // Shared application state (main thread only, Rc<RefCell<>>)
@@ -592,19 +594,19 @@ mod imp {
         pub search_strong: RefCell<Vec<PathBuf>>,
         /// The crop in progress in the viewer, if any (Phase 6).
         pub crop_session: RefCell<Option<crate::ui::crop_mode::CropSession>>,
-        pub mask_session: RefCell<Option<crate::ui::mask_mode::MaskSession>>,
         /// Edit mode, while it is open.
         pub edit_session: RefCell<Option<crate::ui::edit_mode::EditSession>>,
         /// A picture changed during an edit; the library passes it asks for
         /// wait until the edit closes.
         pub scope_pass_waits: Cell<bool>,
+        pub review_session: RefCell<Option<crate::ui::review_page::ReviewSession>>,
+        pub(super) version_notes: versions::VersionNotes,
+        pub(super) ai: ai_queue::AiQueue,
         /// Cached LAN ComfyUI presets loaded off the GTK main thread (D59).
         pub comfy_presets: RefCell<Vec<crate::comfy::Preset>>,
         /// Counts crop requests; a preview that arrives after another
         /// request, or after the image changed, is dropped.
         pub crop_request: Cell<u64>,
-        /// Counts mask-mode open requests to drop stale async previews.
-        pub mask_request: Cell<u64>,
         /// A crop's preview is being prepared.
         pub crop_preparing: Cell<bool>,
         /// The file-operations worker, started by the first file action.
@@ -694,12 +696,13 @@ mod imp {
                 search_status: RefCell::new(None),
                 search_strong: RefCell::new(Vec::new()),
                 crop_session: RefCell::new(None),
-                mask_session: RefCell::new(None),
                 edit_session: RefCell::new(None),
                 scope_pass_waits: Cell::new(false),
+                review_session: RefCell::new(None),
+                version_notes: Default::default(),
+                ai: Default::default(),
                 comfy_presets: RefCell::new(Vec::new()),
                 crop_request: Cell::new(0),
-                mask_request: Cell::new(0),
                 crop_preparing: Cell::new(false),
                 file_jobs: RefCell::new(None),
                 workbenches: Default::default(),
@@ -864,20 +867,11 @@ impl SharprWindow {
         self.imp().crop_session.borrow().clone()
     }
 
-    pub(crate) fn set_mask_session(&self, session: Option<crate::ui::mask_mode::MaskSession>) {
-        *self.imp().mask_session.borrow_mut() = session;
-    }
-
-    /// The ComfyUI mask session in progress, if any.
-    pub fn mask_session(&self) -> Option<crate::ui::mask_mode::MaskSession> {
-        self.imp().mask_session.borrow().clone()
-    }
-
     pub(crate) fn set_edit_session(&self, session: Option<crate::ui::edit_mode::EditSession>) {
         let closed = session.is_none();
         *self.imp().edit_session.borrow_mut() = session;
         if closed && self.imp().scope_pass_waits.take() {
-            self.library_scope_changed();
+            self.roots_changed();
         }
     }
 
@@ -1658,6 +1652,11 @@ impl SharprWindow {
         if self.app_state().borrow().bucket_migration_pending {
             return;
         }
+        // Indexing would slow the edit down; it follows when Edit closes.
+        if self.edit_session().is_some() {
+            self.imp().scope_pass_waits.set(true);
+            return;
+        }
         let Some(service) = self.imp().fingerprints.borrow().clone() else {
             return;
         };
@@ -1777,12 +1776,12 @@ impl SharprWindow {
     /// Which mode the Keys Sheet opens on.
     pub(crate) fn keys_mode(&self) -> crate::ui::keys::Mode {
         use crate::ui::keys::Mode;
-        if self.table_active() {
+        if self.review_session().is_some() {
+            Mode::Review
+        } else if self.table_active() {
             Mode::Table
         } else if self.edit_session().is_some() {
             Mode::Edit
-        } else if self.mask_session().is_some() {
-            Mode::Clean
         } else if self.crop_session().is_some() {
             Mode::Crop
         } else if is_comparing(self.upcast_ref()) {
@@ -4248,8 +4247,7 @@ impl SharprWindow {
         let Some(button) = self.imp().table_entry.borrow().clone() else {
             return;
         };
-        let live =
-            self.browse_live() && self.crop_session().is_none() && self.mask_session().is_none();
+        let live = self.browse_live() && self.crop_session().is_none();
         let searching = live && self.browse_has_search();
         let bench = (live && !searching)
             .then(|| self.selected_workbench())

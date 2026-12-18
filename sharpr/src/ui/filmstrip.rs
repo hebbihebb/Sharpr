@@ -1731,7 +1731,7 @@ impl FilmstripPane {
                 .as_ref()
                 .map(|context| context.clicked_path.clone());
             if let Some(path) = path {
-                window.request_run_comfy_preset(&preset_id, path);
+                window.request_run_comfy_preset(&preset_id, vec![path]);
             }
         });
         group.add_action(&run_comfy);

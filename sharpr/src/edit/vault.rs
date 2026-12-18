@@ -31,7 +31,8 @@ use crate::workbench::fs::{Directory, Mounts};
 mod handoff;
 mod versions;
 
-pub use handoff::{Handoff, Returned};
+pub use handoff::Handoff;
+use handoff::Returned;
 pub use versions::{Mark, Source, Standing, Version};
 
 pub const FOLDER: &str = "Sharpr Originals";
@@ -146,6 +147,10 @@ impl Record {
         .chain(self.versions.iter().filter_map(Version::kept))
     }
 
+    pub fn kept_file(&self, hash: &str) -> Option<&Kept> {
+        self.kept(hash)
+    }
+
     fn kept(&self, hash: &str) -> Option<&Kept> {
         self.all_kept().find(|kept| kept.hash == hash)
     }
@@ -256,7 +261,7 @@ struct Live {
     hash: String,
 }
 
-fn hash_bytes(bytes: &[u8]) -> String {
+pub fn hash_bytes(bytes: &[u8]) -> String {
     format!("{:032x}", twox_hash::XxHash3_128::oneshot(bytes))
 }
 
@@ -802,10 +807,16 @@ impl Vault {
             return Ok(live.bytes.clone());
         }
         let record = &found.record;
+        if hash == live.hash && record.kept(hash).is_some() {
+            return Ok(live.bytes.clone());
+        }
+        self.bytes_of(record, hash, mounts)
+    }
+
+    /// The bytes with this hash among everything kept for a picture and the
+    /// pictures linked to it.
+    fn bytes_of(&self, record: &Record, hash: &str, mounts: &Mounts) -> Result<Vec<u8>> {
         if let Some(kept) = record.kept(hash) {
-            if kept.hash == live.hash {
-                return Ok(live.bytes.clone());
-            }
             return self.read_kept(&self.open_folder(&record.id, mounts)?, kept);
         }
         for path in record.versions.iter().filter_map(Version::link) {
@@ -816,6 +827,14 @@ impl Vault {
             }
         }
         Err(SaveError::Changed)
+    }
+
+    /// [`Self::bytes_of`] by the record's id.
+    pub fn bytes(&self, id: &str, hash: &str) -> Result<Vec<u8>> {
+        let record = self
+            .record(id)
+            .ok_or_else(|| SaveError::Failed("The kept original is missing".into()))?;
+        self.bytes_of(&record, hash, &Mounts::read()?)
     }
 
     /// Saves `recipe`, applied to the picture with the hash `base`, over the

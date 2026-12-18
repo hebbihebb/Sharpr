@@ -212,6 +212,7 @@ impl SharprWindow {
             .borrow()
             .as_ref()
             .is_some_and(|banner| banner.shown.is_some())
+            || self.imp().version_notes.review.get() > 0
     }
 
     fn noticed(&self) -> Option<Finding> {

@@ -8,6 +8,12 @@
 //! an edit is ever dropped silently: leaving with unsaved changes asks in a
 //! line across the top, with no dialog.
 
+mod paint;
+mod tools;
+mod versions;
+
+pub use versions::Shown;
+
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -48,6 +54,9 @@ const ONE_CHANGE: Duration = Duration::from_millis(700);
 enum Next {
     Close,
     Show(PathBuf),
+    Version(Shown),
+    /// Another picture, wherever it is, and one of its versions.
+    Open(PathBuf, Option<String>),
     Quit,
 }
 
@@ -56,6 +65,8 @@ enum Next {
 pub enum Primary {
     Nothing,
     Save,
+    /// Puts a version in the folder.
+    Use,
     Restore,
     PhoneCopy,
     Copy,
@@ -82,17 +93,27 @@ enum Drag {
     Move(CropRect),
     Resize(Corner, CropRect),
     Pan(CropView),
+    /// Painting, from where it was pressed.
+    Paint((f64, f64)),
 }
 
 /// The picture being edited, once it has been read.
 struct Doc {
+    /// The base and recipe in it are those of the version shown.
     opened: RefCell<Opened>,
+    shown: RefCell<Shown>,
+    /// What is in the folder: the content it was made from and the recipe.
+    folder: RefCell<(String, Recipe)>,
+    /// What an earlier crop cut off isn't in this version.
+    baked: bool,
+    /// The untouched original, when the version shown isn't made from it.
+    original: RefCell<Option<(gdk4::Paintable, (u32, u32))>>,
     /// The upright size of what the recipe applies to.
     base: (u32, u32),
     image: RefCell<gdk4::Paintable>,
     full_requested: Cell<bool>,
     shape: Cell<Shape>,
-    /// The shape on disk.
+    /// The shape the version shown has, or the picture on disk.
     saved: Cell<Shape>,
     preset: Cell<CropPreset>,
     /// The ratio's other orientation.
@@ -134,6 +155,15 @@ impl Doc {
 
     fn changed(&self) -> bool {
         self.recipe() != self.saved.get().recipe(self.base)
+    }
+
+    /// Whether saving what the canvas shows would change the folder.
+    fn differs(&self) -> bool {
+        let folder = self.folder.borrow();
+        if self.opened.borrow().base_hash != folder.0 {
+            return true;
+        }
+        self.recipe() != Shape::from_recipe(&folder.1, self.base).recipe(self.base)
     }
 
     /// The selection shown: the crop, or what straightening leaves.
@@ -191,6 +221,8 @@ struct Panel {
     save_key: gtk4::Label,
     replace: gtk4::Button,
     copy: gtk4::Button,
+    keep: gtk4::Button,
+    remove: gtk4::Button,
     restore: gtk4::Button,
     name: gtk4::Label,
     size: gtk4::Label,
@@ -206,11 +238,19 @@ struct Panel {
 }
 
 struct Edit {
+    me: std::rc::Weak<Edit>,
     window: glib::WeakRef<SharprWindow>,
     vault: Arc<Vault>,
     root: gtk4::Box,
     canvas: GuideLayer,
     panel: Panel,
+    tools: tools::Tools,
+    row: versions::Row,
+    open_action: gio::SimpleAction,
+    /// Which version to show once the picture is read.
+    want: RefCell<Shown>,
+    paint: RefCell<Option<paint::Paint>>,
+    paint_next: RefCell<Option<(String, String)>>,
     path: RefCell<PathBuf>,
     doc: RefCell<Option<Rc<Doc>>>,
     /// Counts pictures opened, so a late read is dropped, also by the worker.
@@ -280,8 +320,23 @@ pub fn start(window: &SharprWindow, path: PathBuf, from: Start) {
         return;
     };
     let opener = gtk4::prelude::GtkWindowExt::focus(window).map(|focus| focus.downgrade());
-    let (root, canvas, controls, panel) = build();
-    let edit = Rc::new(Edit {
+    let Built {
+        root,
+        canvas,
+        controls,
+        panel,
+        tools,
+        row,
+        open_action,
+    } = build();
+    let edit = Rc::new_cyclic(|me| Edit {
+        me: me.clone(),
+        tools,
+        row,
+        open_action,
+        want: RefCell::default(),
+        paint: RefCell::default(),
+        paint_next: RefCell::default(),
         window: window.downgrade(),
         vault,
         root: root.clone(),
@@ -306,6 +361,7 @@ pub fn start(window: &SharprWindow, path: PathBuf, from: Start) {
         picture_notify: RefCell::new(None),
     });
     connect(&edit);
+    edit.connect_tools();
     let session = EditSession(edit.clone());
     viewer.set_crop_open(true);
     viewer.set_edit_margin(PANEL_WIDTH);
@@ -358,7 +414,17 @@ fn labelled(text: &str, key: &str) -> (gtk4::Button, gtk4::Label, gtk4::Label) {
     (button, label, cap)
 }
 
-fn build() -> (gtk4::Box, GuideLayer, ModeControls, Panel) {
+struct Built {
+    root: gtk4::Box,
+    canvas: GuideLayer,
+    controls: ModeControls,
+    panel: Panel,
+    tools: tools::Tools,
+    row: versions::Row,
+    open_action: gio::SimpleAction,
+}
+
+fn build() -> Built {
     let root = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     root.set_focusable(true);
     let stage = gtk4::Overlay::new();
@@ -367,7 +433,11 @@ fn build() -> (gtk4::Box, GuideLayer, ModeControls, Panel) {
     let canvas = GuideLayer::default();
     canvas.add_css_class("sharpr-edit-canvas");
     stage.set_child(Some(&canvas));
-    root.append(&stage);
+    let left = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    left.append(&stage);
+    let version_row = versions::Row::new();
+    left.append(&version_row.bar);
+    root.append(&left);
 
     // Over the picture: the unsaved line and what M shows.
     let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
@@ -408,19 +478,15 @@ fn build() -> (gtk4::Box, GuideLayer, ModeControls, Panel) {
     column.add_css_class("sharpr-edit-panel");
     column.set_size_request(PANEL_WIDTH, -1);
     column.set_hexpand(false);
-    let tools = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    tools.add_css_class("sharpr-edit-group");
-    let heading = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-    let title = gtk4::Label::new(Some("Shape"));
-    title.add_css_class("heading");
-    title.set_hexpand(true);
-    title.set_xalign(0.0);
-    heading.append(&title);
-    let reset = plain_button("Reset", "Back to the whole, untouched picture");
-    reset.add_css_class("flat");
+    let groups = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    let scroller = gtk4::ScrolledWindow::new();
+    scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    scroller.set_vexpand(true);
+    scroller.set_child(Some(&groups));
+    let shape_group = tools::Group::new("Shape", "edit-group-shape", true);
+    let tools = shape_group.body.clone();
+    let reset = plain_button("Reset shape", "Back to the whole, untouched picture");
     reset.set_widget_name("edit-reset");
-    heading.append(&reset);
-    tools.append(&heading);
 
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     row.add_css_class("linked");
@@ -458,6 +524,8 @@ fn build() -> (gtk4::Box, GuideLayer, ModeControls, Panel) {
         gio::SimpleAction::new_stateful("ratio", Some(glib::VariantTy::STRING), &"".to_variant());
     let actions = gio::SimpleActionGroup::new();
     actions.add_action(&more_action);
+    let open_action = gio::SimpleAction::new("open-in", Some(glib::VariantTy::STRING));
+    actions.add_action(&open_action);
     root.insert_action_group("edit", Some(&actions));
 
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
@@ -499,12 +567,17 @@ fn build() -> (gtk4::Box, GuideLayer, ModeControls, Panel) {
     size_note.set_max_width_chars(30);
     size_note.set_visible(false);
     tools.append(&size_note);
-    column.append(&tools);
+    tools.append(&reset);
+    let others = tools::Tools::new();
+    let all = [shape_group, others.ai.clone(), others.programs.clone()];
+    for group in &all {
+        groups.append(&group.root);
+    }
+    tools::one_at_a_time(&all, &column);
+    column.append(&scroller);
 
     let foot = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     foot.add_css_class("sharpr-edit-foot");
-    foot.set_vexpand(true);
-    foot.set_valign(gtk4::Align::End);
     let note = gtk4::Label::new(None);
     note.add_css_class("sharpr-edit-note");
     note.set_wrap(true);
@@ -515,7 +588,6 @@ fn build() -> (gtk4::Box, GuideLayer, ModeControls, Panel) {
     save.add_css_class("suggested-action");
     save.set_widget_name("edit-save");
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    row.set_homogeneous(true);
     let replace = plain_button(
         "Replace instead",
         "Save this shape over the picture itself; the original is kept",
@@ -528,7 +600,19 @@ fn build() -> (gtk4::Box, GuideLayer, ModeControls, Panel) {
         "Put back the picture exactly as it was before the first edit",
     );
     restore.set_widget_name("edit-restore");
+    let keep = plain_button(
+        "Keep as version",
+        "Put this aside without changing the picture in the folder",
+    );
+    keep.set_widget_name("edit-keep-version");
+    let remove = plain_button("Remove version", "The picture in the folder isn't touched");
+    remove.set_widget_name("edit-remove-version");
+    for button in [&replace, &keep, &remove, &copy] {
+        button.set_hexpand(true);
+    }
     row.append(&replace);
+    row.append(&keep);
+    row.append(&remove);
     row.append(&copy);
     for widget in [
         note.upcast_ref::<gtk4::Widget>(),
@@ -563,11 +647,14 @@ fn build() -> (gtk4::Box, GuideLayer, ModeControls, Panel) {
     for button in [&undo, &hold, &done] {
         controls.end.append(button);
     }
-    (
+    Built {
         root,
         canvas,
         controls,
-        Panel {
+        tools: others,
+        row: version_row,
+        open_action,
+        panel: Panel {
             ratios,
             more,
             more_action,
@@ -582,6 +669,8 @@ fn build() -> (gtk4::Box, GuideLayer, ModeControls, Panel) {
             save_key,
             replace,
             copy,
+            keep,
+            remove,
             restore,
             name,
             size,
@@ -595,7 +684,7 @@ fn build() -> (gtk4::Box, GuideLayer, ModeControls, Panel) {
             bar_save_label,
             tag,
         },
-    )
+    }
 }
 
 /// The descendant of `root` called `name`.
@@ -631,6 +720,16 @@ fn connect(edit: &Rc<Edit>) {
     click(&panel.save, |e| e.act(false));
     click(&panel.replace, |e| e.save_in_place());
     click(&panel.copy, |e| e.ask_copy());
+    click(&panel.keep, |e| e.keep_aside());
+    click(&panel.remove, |e| e.remove_version());
+    {
+        let weak = Rc::downgrade(edit);
+        edit.open_action.connect_activate(move |_, value| {
+            if let (Some(edit), Some(id)) = (weak.upgrade(), value.and_then(|v| v.str())) {
+                edit.open_in(id);
+            }
+        });
+    }
     click(&panel.restore, |e| e.restore());
     click(&panel.reset, |e| e.reset());
     click(&panel.turn, |e| e.turn_selection());
@@ -755,7 +854,9 @@ fn connect_canvas(edit: &Rc<Edit>) {
         let weak = Rc::downgrade(edit);
         gesture.connect_drag_end(move |_, _, _| {
             if let Some(edit) = weak.upgrade() {
-                edit.drag.set(None);
+                if let Some(Drag::Paint(_)) = edit.drag.take() {
+                    edit.paint_end();
+                }
             }
         });
         canvas.add_controller(gesture);
@@ -765,6 +866,9 @@ fn connect_canvas(edit: &Rc<Edit>) {
     motion.connect_motion(move |_, x, y| {
         if let Some(edit) = weak.upgrade() {
             edit.pointer.set(Some((x, y)));
+            if edit.paint.borrow().is_some() {
+                edit.canvas.queue_draw();
+            }
         }
     });
     let weak = Rc::downgrade(edit);
@@ -791,7 +895,11 @@ type Pixels = (u32, u32, Vec<u8>);
 
 /// What the worker reads about a picture before it can be edited.
 struct Read {
+    /// Its base and recipe are those of the version wanted.
     opened: Opened,
+    shown: Shown,
+    folder: (String, Recipe),
+    baked: bool,
     base: (u32, u32),
     /// The base's pixels, when the viewer shows something else.
     preview: Option<Pixels>,
@@ -799,6 +907,7 @@ struct Read {
 
 /// Where Sharpr would put a selection: the clean area and the subject.
 struct Hints {
+    original: Option<Pixels>,
     content: Option<(f64, f64, f64, f64)>,
     slides: Vec<((u32, u32), f64)>,
 }
@@ -831,6 +940,8 @@ impl Edit {
     fn load(self: &Rc<Self>, path: PathBuf, settle: Duration) {
         *self.path.borrow_mut() = path;
         self.doc.replace(None);
+        self.want.replace(Shown::Folder);
+        self.paint.replace(None);
         self.read(settle);
     }
 
@@ -849,6 +960,7 @@ impl Edit {
         let current = self.request.clone();
         let vault = self.vault.clone();
         let worker_path = path.clone();
+        let want = self.want.borrow().clone();
         std::thread::spawn(move || {
             let stale = || current.load(Ordering::Acquire) != request;
             std::thread::sleep(settle);
@@ -857,7 +969,10 @@ impl Edit {
                 return;
             }
             let read = (|| {
-                let opened = vault.open(&worker_path).map_err(|e| e.to_string())?;
+                let mut opened = vault.open(&worker_path).map_err(|e| e.to_string())?;
+                let folder = (opened.base_hash.clone(), opened.recipe.clone());
+                let (shown, baked) =
+                    choose_version(&vault, &mut opened, want).map_err(|e| e.to_string())?;
                 let base = crate::export::oriented_source_dimensions(&opened.base)
                     .map_err(|e| e.to_string())?;
                 let needs = opened.base != worker_path && !stale();
@@ -868,15 +983,27 @@ impl Edit {
                     .map(|image| preview(image, PREVIEW_EDGE));
                 Ok::<_, String>(Read {
                     opened,
+                    shown,
+                    folder,
+                    baked,
                     base,
                     preview,
                 })
             })();
             let base = read.as_ref().ok().map(|read| read.opened.base.clone());
+            // Only a version not made from the original needs it read too.
+            let original = read.as_ref().ok().and_then(|read| {
+                let record = read.opened.record.as_ref()?;
+                (record.original.hash != read.opened.base_hash)
+                    .then(|| vault.file(record, &record.original))
+            });
             let _ = tx.send_blocking(read);
             let Some(base) = base.filter(|_| !stale()) else {
                 return;
             };
+            let original = original
+                .and_then(|path| crate::export::decode_oriented(&path).ok())
+                .map(|image| preview(image, PREVIEW_EDGE));
             let found = crate::look_metrics::measure_path(&base).and_then(|l| l.content_frame());
             // Borders seen on the small picture are found exactly on the
             // full one.
@@ -896,8 +1023,13 @@ impl Edit {
                 full.as_ref(),
                 &CropPreset::ALL_RATIOS,
             );
-            let _ = hint_tx.send_blocking(Hints { content, slides });
+            let _ = hint_tx.send_blocking(Hints {
+                original,
+                content,
+                slides,
+            });
         });
+        let want = self.want.borrow().clone();
         let weak = Rc::downgrade(self);
         glib::MainContext::default().spawn_local(async move {
             let Ok(read) = rx.recv().await else { return };
@@ -910,6 +1042,13 @@ impl Edit {
                 };
                 match read {
                     Ok(read) => edit.show(read),
+                    Err(error) if edit.doc().is_some_and(|d| *d.shown.borrow() != want) => {
+                        // The picture is fine, only that version isn't.
+                        let shown = edit.doc().map(|doc| doc.shown.borrow().clone());
+                        edit.want.replace(shown.unwrap_or_default());
+                        edit.say(&error);
+                        edit.sync();
+                    }
                     Err(error) => {
                         let text = format!("This picture can't be edited: {error}");
                         if edit.unsaved() {
@@ -935,9 +1074,13 @@ impl Edit {
     fn show(self: &Rc<Self>, read: Read) {
         let Read {
             opened,
+            shown,
+            folder,
+            baked,
             base,
             preview,
         } = read;
+        self.want.replace(shown.clone());
         let unsaved = self
             .doc()
             .filter(|doc| doc.changed() && doc.copied.get() != Some(doc.shape.get()))
@@ -973,6 +1116,10 @@ impl Edit {
         };
         let doc = Rc::new(Doc {
             opened: RefCell::new(opened),
+            shown: RefCell::new(shown),
+            folder: RefCell::new(folder),
+            baked,
+            original: RefCell::new(None),
             base,
             image: RefCell::new(image),
             full_requested: Cell::new(false),
@@ -1033,10 +1180,17 @@ impl Edit {
         }
         self.sync();
         self.canvas.queue_draw();
+        if let Some((preset, label)) = self.paint_next.take() {
+            self.start_paint(&preset, &label);
+        }
     }
 
     fn take_hints(&self, hints: Hints) {
         let Some(doc) = self.doc() else { return };
+        if let Some(pixels) = hints.original {
+            let size = (pixels.0, pixels.1);
+            doc.original.replace(Some((texture(pixels), size)));
+        }
         doc.content
             .set(hints.content.map(|c| CropRect::framed(doc.base, c, None)));
         *doc.slides.borrow_mut() = hints.slides;
@@ -1080,6 +1234,9 @@ impl Edit {
 
     /// Chooses a ratio. With `toggle`, choosing the one in use removes it.
     fn choose(&self, preset: CropPreset, toggle: bool) {
+        if self.paint.borrow().is_some() {
+            return;
+        }
         let Some(doc) = self.doc().filter(|_| !self.busy.get()) else {
             self.start.set(Start {
                 preset: Some(preset),
@@ -1155,7 +1312,7 @@ impl Edit {
 
     /// Landscape to portrait and back, for the chosen ratio.
     fn turn_selection(&self) {
-        let Some(doc) = self.editable() else { return };
+        let Some(doc) = self.shapeable() else { return };
         let shape = doc.shape.get();
         let (preset, turned) = (doc.preset.get(), !doc.turned.get());
         let Some((rect, ratio)) = shape.rect.zip(preset.ratio(turned)) else {
@@ -1179,7 +1336,7 @@ impl Edit {
     }
 
     fn rotate(&self, clockwise: bool) {
-        let Some(doc) = self.editable() else { return };
+        let Some(doc) = self.shapeable() else { return };
         self.before(&doc, Change::Once);
         // The ratio's numbers turn with the picture.
         if doc.preset.get().can_turn() {
@@ -1189,13 +1346,13 @@ impl Edit {
     }
 
     fn flip(&self) {
-        let Some(doc) = self.editable() else { return };
+        let Some(doc) = self.shapeable() else { return };
         self.before(&doc, Change::Once);
         self.apply(&doc, doc.shape.get().flipped(doc.base));
     }
 
     fn straighten(&self, angle: f64) {
-        let Some(doc) = self.editable() else { return };
+        let Some(doc) = self.shapeable() else { return };
         // Whole tenths, with a little pull towards level.
         let angle = (angle.clamp(-STRAIGHTEN, STRAIGHTEN) * 10.0).round() / 10.0;
         if angle == doc.shape.get().angle {
@@ -1207,7 +1364,7 @@ impl Edit {
     }
 
     fn reset(&self) {
-        let Some(doc) = self.editable() else { return };
+        let Some(doc) = self.shapeable() else { return };
         if doc.shape.get() == Shape::default() {
             return;
         }
@@ -1234,7 +1391,7 @@ impl Edit {
 
     /// Moves or resizes the selection a step, as Crop's arrows do.
     fn nudge(&self, dx: i32, dy: i32, resize: bool, big: bool) {
-        let Some(doc) = self.editable() else { return };
+        let Some(doc) = self.shapeable() else { return };
         let shape = doc.shape.get();
         let Some(start) = shape.rect else { return };
         let dims = shape.dims(doc.base);
@@ -1266,7 +1423,7 @@ impl Edit {
     }
 
     fn centre(&self) {
-        let Some(doc) = self.editable() else { return };
+        let Some(doc) = self.shapeable() else { return };
         let shape = doc.shape.get();
         let Some(rect) = shape.rect else { return };
         let (w, h) = shape.dims(doc.base);
@@ -1283,7 +1440,7 @@ impl Edit {
     }
 
     fn step_back(&self, forward: bool) {
-        let Some(doc) = self.editable() else { return };
+        let Some(doc) = self.shapeable() else { return };
         let (from, to) = if forward {
             (&doc.redo, &doc.undo)
         } else {
@@ -1302,6 +1459,11 @@ impl Edit {
         doc.preset.set(snap.preset);
         doc.turned.set(snap.turned);
         self.apply(&doc, snap.shape);
+    }
+
+    /// The picture, when its shape can change: not while painting on it.
+    fn shapeable(&self) -> Option<Rc<Doc>> {
+        self.editable().filter(|_| self.paint.borrow().is_none())
     }
 
     fn editable(&self) -> Option<Rc<Doc>> {
@@ -1348,6 +1510,10 @@ impl Edit {
     }
 
     fn drag_begin(&self, (px, py): (f64, f64), pan: bool) {
+        if !pan && self.paint.borrow().is_some() {
+            self.paint_begin((px, py));
+            return;
+        }
         let Some(doc) = self.editable() else { return };
         let selection = doc.shape.get().rect.filter(|_| !pan);
         let drag = selection.and_then(|rect| {
@@ -1375,6 +1541,10 @@ impl Edit {
     }
 
     fn drag_update(&self, dx: f64, dy: f64) {
+        if let Some(Drag::Paint((x, y))) = self.drag.get() {
+            self.paint_to((x + dx, y + dy));
+            return;
+        }
         let Some(doc) = self.editable() else { return };
         let dims = doc.shape.get().dims(doc.base);
         let size = canvas_size(&self.canvas);
@@ -1391,7 +1561,7 @@ impl Edit {
                 self.canvas.queue_draw();
                 return;
             }
-            None => return,
+            Some(Drag::Paint(_)) | None => return,
         };
         // One drag is one step back, however long it takes.
         if let Some((Change::Drag, _)) = doc.last_change.get() {
@@ -1416,8 +1586,12 @@ impl Edit {
         layer::fill(snapshot, (ground[0], ground[1], ground[2], 1.0), all);
         let image = doc.image.borrow().clone();
         if self.peek.get() {
-            let (ox, oy, scale) = CropView::fit(doc.base).placement(doc.base, size);
-            let (w, h) = (f64::from(doc.base.0), f64::from(doc.base.1));
+            let (image, whole) = match doc.original.borrow().as_ref() {
+                Some((original, whole)) => (original.clone(), *whole),
+                None => (image, doc.base),
+            };
+            let (ox, oy, scale) = CropView::fit(whole).placement(whole, size);
+            let (w, h) = (f64::from(whole.0), f64::from(whole.1));
             draw_image(snapshot, &image, (ox, oy, w * scale, h * scale));
             snapshot.pop();
             return;
@@ -1451,17 +1625,19 @@ impl Edit {
             };
             layer::dim(snapshot, around, frame);
             let (x, y, w, h) = frame;
-            for i in 1..3 {
+            let painting = self.paint.borrow().is_some();
+            for i in 1..if painting { 1 } else { 3 } {
                 let f = f64::from(i) / 3.0;
                 for line in [(x + w * f - 0.5, y, 1.0, h), (x, y + h * f - 0.5, w, 1.0)] {
                     layer::fill(snapshot, crate::palette::CROP_GRID, line);
                 }
             }
             layer::outline(snapshot, crate::palette::CROP_EDGE, frame, 2.0);
-            if shape.rect.is_some() {
+            if shape.rect.is_some() && !painting {
                 layer::handles(snapshot, frame);
             }
         }
+        self.draw_paint(snapshot, &doc);
         snapshot.pop();
         let held = image.intrinsic_width().max(1) as u32;
         let device = f64::from(self.canvas.scale_factor().max(1));
@@ -1533,7 +1709,7 @@ impl Edit {
         let Some(doc) = self.doc() else {
             return Primary::Nothing;
         };
-        if !doc.changed() || doc.copied.get() == Some(doc.shape.get()) {
+        if !doc.differs() || doc.copied.get() == Some(doc.shape.get()) {
             return Primary::Nothing;
         }
         let opened = doc.opened.borrow();
@@ -1543,12 +1719,16 @@ impl Edit {
         if self.phone_folder().is_some() && self.is_phone(&doc) {
             return Primary::PhoneCopy;
         }
-        let back = opened
+        let original = opened
             .record
             .as_ref()
-            .is_some_and(|r| r.head.base == r.original && !opened.changed_outside);
-        if back && doc.recipe().is_identity() {
+            .is_some_and(|r| opened.base_hash == r.original.hash);
+        if original && doc.recipe().is_identity() {
             Primary::Restore
+        } else if opened.base_hash != doc.folder.borrow().0
+            || matches!(*doc.shown.borrow(), Shown::Version(_))
+        {
+            Primary::Use
         } else {
             Primary::Save
         }
@@ -1580,7 +1760,7 @@ impl Edit {
                 }
             }
             Primary::Busy => {}
-            Primary::Save | Primary::Restore => self.save_in_place(),
+            Primary::Save | Primary::Use | Primary::Restore => self.save_in_place(),
             Primary::PhoneCopy => self.save_phone_copy(),
             Primary::Copy => self.ask_copy(),
         }
@@ -1603,6 +1783,8 @@ impl Edit {
         let name = file_name(&self.path());
         let title = if self.primary() == Primary::Restore {
             format!("Original of {name} restored")
+        } else if self.primary() == Primary::Use {
+            format!("{name} uses this version now. Original kept")
         } else {
             format!("Saved {name}. Original kept")
         };
@@ -1668,6 +1850,16 @@ impl Edit {
             self.go(next);
             return;
         }
+        if let Some(window) = self.window.upgrade() {
+            window.versions_changed();
+        }
+        let head = (
+            saved.record.head.base.hash.clone(),
+            saved.record.head.recipe.clone(),
+        );
+        self.want.replace(Shown::Folder);
+        doc.shown.replace(Shown::Folder);
+        doc.folder.replace(head);
         if doc.opened.borrow().base_hash != saved.record.head.base.hash {
             self.load(self.path(), Duration::ZERO);
             return;
@@ -1856,6 +2048,13 @@ impl Edit {
         match next {
             Next::Close => self.close(),
             Next::Show(path) => self.show_in_strip(&path),
+            Next::Version(shown) => self.show_version(shown),
+            Next::Open(path, version) => {
+                self.close();
+                if let Some(window) = self.window.upgrade() {
+                    window.edit_version(path, version);
+                }
+            }
             Next::Quit => {
                 self.close();
                 if let Some(window) = self.window.upgrade() {
@@ -1975,7 +2174,7 @@ impl Edit {
         };
         let saves = matches!(
             self.primary(),
-            Primary::Save | Primary::Restore | Primary::PhoneCopy
+            Primary::Save | Primary::Use | Primary::Restore | Primary::PhoneCopy
         );
         if let Some(doc) = self.doc().filter(|_| saves) {
             if doc.shape.get().rect.is_some() && doc.preset.get() != CropPreset::Free {
@@ -2023,6 +2222,10 @@ impl Edit {
 
     /// Brings every control in line with the edit.
     fn sync(&self) {
+        if let Some(me) = self.me.upgrade() {
+            me.sync_row();
+            me.sync_tools();
+        }
         self.syncing.set(true);
         let panel = &self.panel;
         let path = self.path();
@@ -2032,7 +2235,10 @@ impl Edit {
         let doc = self.doc();
         let primary = self.primary();
         let busy = primary == Primary::Busy;
-        panel.tools.set_sensitive(doc.is_some() && !busy);
+        let painting = self.paint.borrow().is_some();
+        panel
+            .tools
+            .set_sensitive(doc.is_some() && !busy && !painting);
         let folder = path.parent().map(file_name).unwrap_or_default();
         let mut phone = false;
         let mut refused = None;
@@ -2075,7 +2281,10 @@ impl Edit {
             panel.straighten.set_value(shape.angle);
             panel
                 .degrees
-                .set_text(&format!("{:+.1}°", shape.angle).replace("+0.0", "0.0"));
+                .set_text(&match format!("{:+.1}°", shape.angle).as_str() {
+                    "+0.0°" | "-0.0°" => "0.0°".to_string(),
+                    angle => angle.to_string(),
+                });
             panel.reset.set_sensitive(shape != Shape::default());
             let (w, h) = shape.output(doc.base);
             panel.size.set_text(&format!("{w}×{h}"));
@@ -2086,6 +2295,13 @@ impl Edit {
                 height: h,
             };
             let note = cropping.then(|| resolution_note(preset, out)).flatten();
+            let note = note.or_else(|| {
+                (doc.baked && cropping).then(|| {
+                    "Cropping trims this version. To reframe, start from Original and run the AI \
+                     again."
+                        .to_string()
+                })
+            });
             panel.size_note.set_visible(note.is_some());
             panel.size_note.set_text(note.as_deref().unwrap_or(""));
             let opened = doc.opened.borrow();
@@ -2115,6 +2331,8 @@ impl Edit {
             )
         } else if primary == Primary::Restore {
             format!("Puts the original back in {folder}.")
+        } else if primary == Primary::Use {
+            format!("Puts this version in {folder}. What is there now stays in the row.")
         } else if matches!(primary, Primary::Save | Primary::Busy) {
             format!("Updates the picture in {folder}. The original is kept.")
         } else if kept {
@@ -2127,6 +2345,7 @@ impl Edit {
         panel.note.set_text(&note);
         let label = match primary {
             Primary::Nothing | Primary::Save => "Save",
+            Primary::Use => "Use this version",
             Primary::Restore => "Restore original",
             Primary::PhoneCopy => "Save phone copy",
             Primary::Copy => "Save copy…",
@@ -2137,11 +2356,19 @@ impl Edit {
         panel.save_key.set_visible(!busy);
         panel
             .save
-            .set_sensitive(!matches!(primary, Primary::Nothing | Primary::Busy));
+            .set_sensitive(!matches!(primary, Primary::Nothing | Primary::Busy) && !painting);
         panel
             .save
             .update_property(&[gtk4::accessible::Property::Label(label)]);
         panel.replace.set_visible(phone);
+        let changed = doc.as_ref().is_some_and(|doc| doc.changed());
+        let spare = doc.as_ref().is_some_and(|doc| {
+            matches!(*doc.shown.borrow(), Shown::Version(_)) && primary == Primary::Use
+        });
+        panel
+            .keep
+            .set_visible(!phone && changed && refused.is_none() && !busy);
+        panel.remove.set_visible(!phone && !changed && spare);
         // The big button already is this one.
         panel.copy.set_visible(primary != Primary::Copy);
         panel.copy.set_sensitive(doc.is_some() && !busy);
@@ -2170,7 +2397,38 @@ fn keep_receipts_off_the_panel(window: &SharprWindow, editing: bool) {
         } else {
             margin - PANEL_WIDTH
         });
+        line.lift(if editing { versions::ROW_HEIGHT } else { 0 });
     }
+}
+
+/// Points `opened` at the version wanted. Returns what that is, and whether
+/// what an earlier crop cut off is missing from it.
+fn choose_version(
+    vault: &Vault,
+    opened: &mut Opened,
+    want: Shown,
+) -> Result<(Shown, bool), SaveError> {
+    let Some(record) = opened.record.clone() else {
+        return Ok((Shown::Folder, false));
+    };
+    let folder = (opened.base_hash.clone(), opened.recipe.clone());
+    match &want {
+        Shown::Folder => {}
+        Shown::Original => {
+            opened.base = vault.file(&record, &record.original);
+            opened.base_hash = record.original.hash.clone();
+            opened.recipe = Recipe::default();
+        }
+        Shown::Version(version) => {
+            let found = vault.open_version(&record.id, version)?;
+            (opened.base, opened.base_hash, opened.recipe) = found;
+        }
+    }
+    let baked = record
+        .shown()
+        .any(|v| v.baked && v.kept().is_some_and(|k| k.hash == opened.base_hash));
+    let here = (&opened.base_hash, &opened.recipe) == (&folder.0, &folder.1);
+    Ok((if here { Shown::Folder } else { want }, baked))
 }
 
 fn file_name(path: &Path) -> String {
@@ -2214,6 +2472,9 @@ impl EditSession {
                 }
                 K::e if shift && !alt => edit.ask_copy(),
                 K::e if !alt => edit.leave(Next::Close),
+                K::z if !alt && edit.paint.borrow().is_some() => {
+                    edit.paint_with(|paint| drop(paint.ops.pop()));
+                }
                 K::z if !alt => edit.step_back(shift),
                 K::g if shift && !alt => edit.choose(CropPreset::Wide, false),
                 K::g if alt && !shift => edit.choose(CropPreset::Phone, false),
@@ -2241,6 +2502,9 @@ impl EditSession {
                 return false;
             }
             let cropping = edit.doc().is_some_and(|d| d.shape.get().rect.is_some());
+            if edit.paint.borrow().is_some() {
+                return true;
+            }
             if cropping {
                 edit.nudge(dx, dy, shift, alt);
             } else if dy != 0 && !shift && !alt {
@@ -2253,12 +2517,27 @@ impl EditSession {
         if alt {
             return false;
         }
+        let painting = edit.paint.borrow().is_some();
+        if painting {
+            match lower {
+                K::Return | K::KP_Enter | K::space | K::KP_Space if on_button => return false,
+                K::Escape => edit.stop_paint(),
+                K::Return | K::KP_Enter => edit.run_paint(),
+                K::r => edit.paint_with(|p| p.brush = paint::Brush::Box),
+                K::b => edit.paint_with(|p| p.brush = paint::Brush::Brush),
+                K::bracketleft => edit.paint_with(|p| p.radius = (p.radius - 8.0).max(8.0)),
+                K::bracketright => edit.paint_with(|p| p.radius = (p.radius + 8.0).min(200.0)),
+                _ => return false,
+            }
+            return true;
+        }
         match lower {
             K::Escape if edit.pending.borrow().is_some() && !edit.busy.get() => edit.keep_editing(),
             K::Escape => edit.leave(Next::Close),
             K::Page_Up | K::KP_Page_Up => edit.step(-1),
             K::Page_Down | K::KP_Page_Down => edit.step(1),
             K::m => edit.show_original(true),
+            K::v => edit.next_version(shift),
             K::f => edit.choose(CropPreset::Free, true),
             K::d => edit.choose(CropPreset::Wide, true),
             K::p => edit.choose(CropPreset::Phone, true),
@@ -2305,6 +2584,7 @@ impl EditSession {
         if edit.path.borrow().as_path() != path || edit.busy.get() || edit.closed.get() {
             return;
         }
+        edit.want.replace(Shown::Folder);
         edit.read(Duration::ZERO);
     }
 
@@ -2353,6 +2633,18 @@ impl EditSession {
         self.0.drag_begin(from, false);
         self.0.drag_update(by.0, by.1);
         self.0.drag.set(None);
+    }
+
+    /// Paints from a point of the canvas, while an AI preset waits for it.
+    pub fn paint_stroke(&self, from: (f64, f64), by: (f64, f64)) {
+        self.0.drag_begin(from, false);
+        self.0.drag_update(by.0, by.1);
+        self.0.drag.set(None);
+        self.0.paint_end();
+    }
+
+    pub fn add_files(&self, files: Vec<PathBuf>) {
+        self.0.add_files(files);
     }
 
     /// Clicks the control called `name`.

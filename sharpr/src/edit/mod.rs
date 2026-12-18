@@ -6,6 +6,8 @@
 
 pub mod copy;
 pub mod format;
+pub mod mask;
+pub mod queue;
 pub mod recipe;
 pub mod shape;
 pub mod vault;

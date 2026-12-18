@@ -16,6 +16,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
+/// The gap under the line.
+const FOOT: i32 = 12;
 /// Seconds a receipt stays when nobody says otherwise.
 const DEFAULT_SECONDS: u32 = 5;
 
@@ -199,7 +201,7 @@ impl ReceiptLine {
         bar.add_css_class("sharpr-receipt");
         bar.set_halign(gtk4::Align::Center);
         bar.set_valign(gtk4::Align::End);
-        bar.set_margin_bottom(12);
+        bar.set_margin_bottom(FOOT);
         bar.set_margin_start(16);
         bar.set_margin_end(16);
         bar.set_visible(false);
@@ -243,6 +245,11 @@ impl ReceiptLine {
     /// The overlay child to place over the bottom of the viewer.
     pub fn widget(&self) -> &gtk4::Box {
         &self.0.bar
+    }
+
+    /// Keeps the line clear of `height` pixels of controls at the foot.
+    pub fn lift(&self, height: i32) {
+        self.0.bar.set_margin_bottom(FOOT + height);
     }
 
     /// Shows `receipt` above any older live one.

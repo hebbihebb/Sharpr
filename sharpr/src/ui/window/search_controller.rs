@@ -2434,7 +2434,10 @@ impl SharprWindow {
 
         let outside_bar = gtk4::Revealer::new();
         outside_bar.set_transition_type(gtk4::RevealerTransitionType::SlideDown);
-        outside_bar.set_child(Some(&self.build_outside_notice()));
+        let notices = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        notices.append(&self.build_outside_notice());
+        notices.append(&self.build_review_line());
+        outside_bar.set_child(Some(&notices));
         viewer_toolbar.append(&outside_bar);
 
         *self.imp().search_chips.borrow_mut() = Some(search_chips);

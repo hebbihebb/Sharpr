@@ -8,7 +8,19 @@ impl SharprWindow {
             let state = state.borrow();
             if !state.bucket_migration_pending {
                 if let Some(vault) = state.originals.clone() {
-                    std::thread::spawn(move || vault.recover());
+                    let (tx, rx) = async_channel::bounded(1);
+                    std::thread::spawn(move || {
+                        vault.recover();
+                        vault.clear_dropped();
+                        let _ = tx.send_blocking(());
+                    });
+                    let weak = self.downgrade();
+                    glib::MainContext::default().spawn_local(async move {
+                        let _ = rx.recv().await;
+                        if let Some(window) = weak.upgrade() {
+                            window.start_versions();
+                        }
+                    });
                 }
                 return;
             }
@@ -87,6 +99,7 @@ impl SharprWindow {
                 // A save that was cut off is finished or undone first.
                 if let Some(vault) = originals {
                     notices.extend(vault.recover());
+                    vault.clear_dropped();
                     if result.is_ok() {
                         crate::edit::update_index(&vault, &index);
                     }
@@ -143,6 +156,7 @@ impl SharprWindow {
                 }
                 window.library_scope_changed();
                 window.refresh_workbenches();
+                window.start_versions();
             });
         });
     }

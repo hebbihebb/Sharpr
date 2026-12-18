@@ -402,14 +402,16 @@ fn edit_shapes_phone_copies_and_unsupported_pictures() {
     edit.key_released(gdk4::Key::m);
     edit.click("edit-reset");
 
-    // WebP can't be saved in place yet; a copy can.
+    // A WebP is saved in place like the others.
     f.choose(&f.paths[3]);
     f.wait(&edit, || edit.path() == f.paths[3]);
     f.press(gdk4::Key::d);
-    assert_eq!(edit.primary(), Primary::Copy);
-    assert!(!edit.note().is_empty());
-    f.shot("1440-webp");
-    edit.click("edit-reset");
+    assert_eq!(edit.primary(), Primary::Save);
+    let rect = edit.shape().rect.unwrap();
+    f.ctrl(gdk4::Key::s);
+    f.wait(&edit, || size(&f.paths[3]) == (rect.width, rect.height));
+    edit.click("edit-restore");
+    f.wait(&edit, || size(&f.paths[3]) == (640, 480));
 
     // It fits a small window, where the strip may be folded away.
     f.window.set_default_size(1024, 600);
@@ -495,5 +497,235 @@ fn parked_originals_are_put_back_from_the_startup_offer() {
     );
     assert_eq!(std::fs::read(a).unwrap(), original);
     assert!(parked().is_empty() && settled());
+    f.window.close();
+}
+
+/// A server that doubles pictures, with one preset that runs on its own and
+/// one that is painted on first.
+fn ai_server(f: &Fixture) -> crate::comfy::tests::FakeServer {
+    let server = crate::comfy::tests::FakeServer::start();
+    let presets = crate::comfy::presets_dir().unwrap();
+    std::fs::create_dir_all(&presets).unwrap();
+    std::fs::write(
+        presets.join("upscale.json"),
+        r#"{"24": {"class_type": "LoadImage", "inputs": {"image": "x.png"}},
+            "45": {"class_type": "SaveImage", "inputs": {"images": ["24", 0]}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        presets.join("logo.json"),
+        r#"{"1": {"class_type": "LoadImage", "inputs": {"image": "a.png"}, "_meta": {"title": "SHARPR_INPUT"}},
+            "2": {"class_type": "LoadImageMask", "inputs": {"image": "m.png"}, "_meta": {"title": "SHARPR_MASK"}},
+            "45": {"class_type": "SaveImage", "inputs": {"images": ["1", 0]}, "_meta": {"title": "SHARPR_OUTPUT"}}}"#,
+    )
+    .unwrap();
+    {
+        let state = f.window.app_state();
+        let state = state.borrow();
+        state.settings.set_workbench_bridge_enabled(true);
+        state.settings.set_workbench_bridge_url(&server.url);
+    }
+    f.window.refresh_comfy_presets_async();
+    pump_until(|| f.window.comfy_presets_shown().len() == 2);
+    server
+}
+
+#[test]
+#[ignore = "requires isolated GSettings/data directories and a graphical session"]
+fn edit_versions_come_from_the_ai_files_and_other_programs() {
+    let f = fixture("edit-versions");
+    let server = ai_server(&f);
+    let [a, b, ..] = &f.paths[..] else { panic!() };
+    let original = std::fs::read(a).unwrap();
+    let vault = f.window.app_state().borrow().originals.clone().unwrap();
+    let edit = f.open(a);
+    assert!(!edit.shows("edit-versions"), "one picture has no row");
+
+    // An upscale of what the canvas shows is a version; the folder waits.
+    f.press(gdk4::Key::d);
+    let rect = edit.shape().rect.unwrap();
+    let (cw, ch) = (rect.width, rect.height);
+    f.ctrl(gdk4::Key::s);
+    f.wait(&edit, || size(a) == (cw, ch));
+    let cropped = std::fs::read(a).unwrap();
+    edit.click("edit-group-ai");
+    edit.click("edit-ai-upscale");
+    f.wait(&edit, || edit.primary() == Primary::Use);
+    assert_eq!(std::fs::read(a).unwrap(), cropped);
+    assert_eq!(server.received.lock().unwrap()[0].dimensions(), (cw, ch));
+    assert!(edit.shows("edit-versions"));
+    let record = || vault.all().into_iter().find(|r| r.path == *a).unwrap();
+    assert_eq!(record().undecided().count(), 1);
+    f.shot("1440-versions");
+    // Cropping it says what that means.
+    f.press(gdk4::Key::f);
+    f.press(gdk4::Key::m);
+    f.shot("1440-version-hold");
+    edit.key_released(gdk4::Key::m);
+    edit.click("edit-reset");
+
+    // Used, it is in the folder, and what was there is in the row.
+    f.ctrl(gdk4::Key::s);
+    f.wait(&edit, || size(a) == (cw * 2, ch * 2));
+    assert_eq!(edit.primary(), Primary::Nothing);
+    assert_eq!(record().undecided().count(), 0);
+    assert_eq!(record().shown().count(), 2);
+    f.ctrl(gdk4::Key::z);
+    f.wait(&edit, || std::fs::read(a).unwrap() == cropped);
+    assert_eq!(record().undecided().count(), 1);
+
+    // V goes through them; unsaved changes are asked about first.
+    f.press(gdk4::Key::v);
+    f.wait(&edit, || edit.primary() != Primary::Nothing);
+    f.press(gdk4::Key::h);
+    f.press(gdk4::Key::v);
+    assert!(edit.asking());
+    edit.click("edit-unsaved-keep");
+    // Kept aside instead of saved.
+    let before = record().shown().count();
+    edit.click("edit-keep-version");
+    f.wait(&edit, || record().shown().count() == before + 1);
+    assert!(!edit.asking() && edit.shows("edit-remove-version"));
+    assert_eq!(std::fs::read(a).unwrap(), cropped);
+    edit.click("edit-remove-version");
+    f.wait(&edit, || {
+        record().shown().count() == before && edit.primary() == Primary::Nothing
+    });
+
+    // Painted over, only what is in the crop is sent, with its mask.
+    let sent = server.received.lock().unwrap().len();
+    f.press(gdk4::Key::h);
+    edit.click("edit-ai-logo");
+    let (x, y, w, h) = edit.selection_on_canvas().unwrap();
+    edit.paint_stroke((x + w / 4.0, y + h / 4.0), (w / 4.0, h / 4.0));
+    f.press(gdk4::Key::b);
+    edit.paint_stroke((x + w * 0.7, y + h * 0.7), (w * 0.1, 0.0));
+    f.shot("1440-paint");
+    f.press(gdk4::Key::Return);
+    f.wait(&edit, || record().undecided().count() == 2);
+    f.press(gdk4::Key::h);
+    {
+        let received = server.received.lock().unwrap();
+        let (image, mask) = (&received[sent], &received[sent + 1]);
+        assert_eq!(image.dimensions(), (cw, ch));
+        assert_eq!(mask.dimensions(), (cw, ch));
+        assert_eq!(mask.get_pixel(cw * 3 / 8, ch * 3 / 8).0, [255; 3]);
+        assert_eq!(mask.get_pixel(20, 20).0, [0; 3]);
+        assert_eq!(mask.get_pixel(cw * 3 / 4, ch * 7 / 10).0, [255; 3]);
+    }
+
+    // A picture of the library is linked, any other file copied.
+    let outside = f.root.join("from-phone.png");
+    image::RgbImage::from_pixel(100, 80, image::Rgb([200, 30, 30]))
+        .save(&outside)
+        .unwrap();
+    let before = record().shown().count();
+    edit.add_files(vec![b.clone(), outside.clone()]);
+    f.wait(&edit, || record().shown().count() == before + 2);
+    let record_now = record();
+    let links: Vec<_> = record_now.shown().filter_map(|v| v.link()).collect();
+    assert_eq!(links, [b]);
+    std::fs::remove_file(&outside).unwrap();
+    f.shot("1440-many-versions");
+
+    // What another program saves turns up by itself.
+    let copy = vault.hand_off(a, "Krita", &original).unwrap();
+    f.window.watch_open_copies();
+    image::RgbImage::from_pixel(90, 90, image::Rgb([30, 200, 30]))
+        .save(&copy)
+        .unwrap();
+    f.wait(&edit, || f.receipt().starts_with("Krita saved"));
+    f.wait(&edit, || edit.shows("edit-group-programs"));
+    edit.click("edit-group-programs");
+    f.shot("1440-programs");
+    assert!(b.exists() && std::fs::read(a).unwrap() == cropped);
+    f.press(gdk4::Key::Escape);
+
+    // It is still all there another time, and the original too.
+    let edit = f.open(a);
+    assert!(edit.shows("edit-versions"));
+    edit.click("edit-restore");
+    f.wait(&edit, || std::fs::read(a).unwrap() == original);
+    f.window.set_default_size(1024, 600);
+    settle(300);
+    f.shot("1024-versions");
+    f.press(gdk4::Key::Escape);
+    f.window.close();
+}
+
+#[test]
+#[ignore = "requires isolated GSettings/data directories and a graphical session"]
+fn a_batch_waits_in_the_review_until_it_is_saved() {
+    let f = fixture("edit-batch");
+    let server = ai_server(&f);
+    let before: Vec<_> = f.paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    let vault = f.window.app_state().borrow().originals.clone().unwrap();
+    pump_until(|| {
+        f.window
+            .request_run_comfy_preset("upscale", f.paths.clone());
+        true
+    });
+    let waiting = || {
+        let all = vault.all();
+        let versions = all.iter().flat_map(|r| &r.versions);
+        versions
+            .filter(|v| matches!(v.standing, crate::edit::vault::Standing::Review(_)))
+            .count()
+    };
+    pump_until(|| waiting() == 4);
+    pump_until(|| f.receipt().contains("4 pictures ready"));
+    assert_eq!(server.received.lock().unwrap().len(), 4);
+    for (path, bytes) in f.paths.iter().zip(&before) {
+        assert_eq!(&std::fs::read(path).unwrap(), bytes);
+    }
+    settle(300);
+    f.shot("1440-review-line");
+
+    f.window.open_version_review();
+    pump_until(|| f.window.review_session().is_some_and(|r| r.ready()));
+    let review = f.window.review_session().unwrap();
+    assert_eq!(review.counts(), (0, 4));
+    f.shot("1440-review");
+    f.press(gdk4::Key::k);
+    f.press(gdk4::Key::x);
+    f.press(gdk4::Key::k);
+    assert_eq!(review.counts(), (3, 4));
+    // The answers stay for another day.
+    f.press(gdk4::Key::Escape);
+    assert!(f.window.review_session().is_none() && f.window.browse_live());
+    settle(300);
+    f.window.open_version_review();
+    pump_until(|| f.window.review_session().is_some_and(|r| r.ready()));
+    let review = f.window.review_session().unwrap();
+    assert_eq!(review.counts(), (3, 4));
+    f.shot("1440-review-answered");
+    f.ctrl(gdk4::Key::s);
+    pump_until(|| review.counts().1 == 1 && review.ready());
+    let grown = || f.paths.iter().filter(|p| size(p) == (1280, 960)).count();
+    assert_eq!((grown(), waiting()), (2, 1));
+    f.press(gdk4::Key::Escape);
+
+    // Undo takes all of it back, files and answers.
+    let line = f.window.receipt_line().unwrap();
+    assert!(line.activate_key(crate::ui::receipt::ReceiptKey::Undo));
+    pump_until(|| waiting() == 4);
+    for (path, bytes) in f.paths.iter().zip(&before) {
+        assert_eq!(&std::fs::read(path).unwrap(), bytes);
+    }
+
+    // A server that is off keeps the queue.
+    {
+        let state = f.window.app_state();
+        let state = state.borrow();
+        state
+            .settings
+            .set_workbench_bridge_url("http://127.0.0.1:9");
+    }
+    let two = f.paths[..2].to_vec();
+    f.window.request_run_comfy_preset("upscale", two);
+    pump_until(|| f.receipt().contains("doesn't answer. 2 pictures waiting"));
+    let queue = || crate::edit::queue::Queue::load(vault.root()).jobs.len();
+    pump_until(|| queue() == 2);
+    f.shot("1440-queue-waits");
     f.window.close();
 }
