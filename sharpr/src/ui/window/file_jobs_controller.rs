@@ -900,7 +900,18 @@ impl SharprWindow {
         );
     }
 
+    #[cfg(test)]
     pub(super) fn send_home(&self, request: crate::workbench::SendHomeRequest) {
+        self.send_home_then(request, None);
+    }
+
+    /// Sends a winner home. `added` is the kept-back notice of the edit, which
+    /// no longer applies once the edit has gone.
+    pub(super) fn send_home_then(
+        &self,
+        request: crate::workbench::SendHomeRequest,
+        added: Option<super::bench_edit::HeldReceipt>,
+    ) {
         if self
             .without_pending(vec![request.winner.clone()])
             .is_empty()
@@ -911,7 +922,10 @@ impl SharprWindow {
         self.queue_file_job(
             Job::SendHome(Box::new(request)),
             title,
-            |win, mut report| {
+            move |win, mut report| {
+                if let Some(added) = added.filter(|_| report.sent_home.is_some()) {
+                    added.forget();
+                }
                 let moved = report
                     .done
                     .iter()

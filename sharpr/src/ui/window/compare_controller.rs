@@ -202,12 +202,11 @@ impl SharprWindow {
     /// Back to browsing, with `survivors` selected and the first one shown,
     /// or handed to whoever opened Compare (`compare_then`).
     pub fn exit_compare_mode(&self, survivors: Vec<PathBuf>) {
+        // Later, so "Use This Edit…" can take it first.
         let weak = self.downgrade();
         glib::idle_add_local_once(move || {
-            let Some(window) = weak.upgrade() else { return };
-            let receipt = window.imp().workbenches.after_compare.take();
-            if let Some(receipt) = receipt {
-                window.add_receipt(receipt);
+            if let Some(window) = weak.upgrade() {
+                drop(window.imp().workbenches.after_compare.take());
             }
         });
         let target = {

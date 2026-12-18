@@ -286,10 +286,6 @@ impl SharprWindow {
             return;
         }
         let scope = self.workbench_scope();
-        if let Err(error) = scope.validate() {
-            self.add_receipt(Receipt::new(&error));
-            return;
-        }
         // The Table stays only for an edit of an image on its own workspace.
         let stays = match &target {
             EditTarget::Original(original) => self

@@ -1840,7 +1840,33 @@ fn an_edit_from_another_program_joins_its_original_and_goes_home_under_its_name(
         .unwrap();
     assert_eq!(lineage.root_original_path, staged);
     // And never the wrong way round.
-    assert!(add(&staged, &EditTarget::Original(loose.edit)).is_err());
+    assert!(add(&staged, &EditTarget::Original(loose.edit.clone())).is_err());
+
+    // Another original, or an edit of one, is copied: assigned in place, it
+    // would be trashed as a draft when this original is returned.
+    let bench = owning_bench(&f.index, &f.scope, &staged).unwrap().unwrap();
+    let other = bench.folder.path.join("originals/other.png");
+    for taken in [&other, &loose.edit] {
+        let before = f.index.edit_lineage_for_output(taken).unwrap();
+        let target = if taken == &other { &staged } else { &other };
+        let copied = add(taken, &EditTarget::Original(target.clone())).unwrap();
+        assert_ne!(&copied.edit, taken);
+        assert!(taken.is_file());
+        assert_eq!(f.index.edit_lineage_for_output(taken).unwrap(), before);
+    }
+
+    // A disabled folder in the workspace is off limits, also by symlink.
+    let hidden = bench.folder.path.join("hidden");
+    fs::create_dir(&hidden).unwrap();
+    fs::write(hidden.join("h.png"), b"hidden").unwrap();
+    std::os::unix::fs::symlink(hidden.join("h.png"), f.base.join("alias.png")).unwrap();
+    let mut scope = f.scope.clone();
+    scope.disabled.push(hidden.clone());
+    for path in [hidden.join("h.png"), f.base.join("alias.png")] {
+        let target = EditTarget::Original(staged.clone());
+        assert!(add_edit(&f.index, &f.tags, &scope, &path, &target, &copy_in).is_err());
+        assert!(f.index.edit_lineage_for_output(&path).unwrap().is_none());
+    }
 }
 
 #[test]
@@ -1862,7 +1888,16 @@ fn a_refused_edit_changes_nothing() {
     add(&f.scope, &original, &target, &copy_in);
     let outside = f.base.join("outside.png");
     fs::write(&outside, b"outside").unwrap();
-    add(&f.scope, &edit, &EditTarget::Original(outside), &copy_in);
+    add(
+        &f.scope,
+        &edit,
+        &EditTarget::Original(outside.clone()),
+        &copy_in,
+    );
+    // Nor one that only looks like it is in the library.
+    let alias = original.with_file_name("alias.png");
+    std::os::unix::fs::symlink(&outside, &alias).unwrap();
+    add(&f.scope, &edit, &EditTarget::Original(alias), &copy_in);
     let mut disabled = f.scope.clone();
     disabled.disabled = vec![original.parent().unwrap().to_path_buf()];
     add(&disabled, &edit, &target, &copy_in);

@@ -4622,10 +4622,17 @@ fn an_external_edit_is_compared_and_takes_its_originals_place() {
     page.handle_key(gdk4::Key::Right, gdk4::ModifierType::empty());
     assert_eq!(page.survivors(), std::slice::from_ref(&placed));
     pump_until(|| mapped_button("Use This Edit…").is_some());
-    settle(150);
+    settle(600);
     screenshot(&window, &shots.join("use-this-edit.png"));
     mapped_button("Use This Edit…").unwrap().emit_clicked();
     let send_home = crate::ui::window::workbench_sidebar::SEND_HOME;
+    pump_until(|| work_sheet(&window, send_home).is_some_and(|card| card.is_mapped()));
+    // Cancelled, the edit can still be taken back.
+    assert!(notice().is_none());
+    window.close_sheet();
+    pump_until(|| notice().is_some_and(|shown| shown.title().starts_with("Added")));
+    window.receipt_line().unwrap().dismiss_all();
+    window.request_use_edit(placed.clone());
     pump_until(|| work_sheet(&window, send_home).is_some_and(|card| card.is_mapped()));
     let sheet = work_sheet(&window, send_home).unwrap();
     let filename = find_widgets::<gtk4::Entry>(sheet.upcast_ref()).remove(0);
@@ -4692,6 +4699,8 @@ fn an_external_edit_is_compared_and_takes_its_originals_place() {
         crate::workbench::EditTarget::Original(staged.clone()),
     );
     pump_until(comparing);
+    page.handle_key(gdk4::Key::Right, gdk4::ModifierType::empty());
+    assert!(mapped_button("Use This Edit…").is_some());
     page.close();
     pump_until(|| window.table_active());
     pump_until(|| table.page.canvas.with_board(|board| board.len()) == Some(3));

@@ -11,6 +11,43 @@ use crate::model::browse::Cue;
 use crate::ui::receipt::{Receipt, ReceiptKey};
 use crate::workbench::{Sent, Workbench};
 
+/// The notice of an added edit (D67), with its Undo, kept back while Compare
+/// or Send Home is open over it. It shows when dropped, however they end, so
+/// its Undo is never lost, unless `forget` says it no longer applies.
+pub(super) struct HeldReceipt {
+    window: glib::WeakRef<SharprWindow>,
+    receipt: Option<Receipt>,
+}
+
+impl HeldReceipt {
+    fn new(window: &SharprWindow, receipt: Receipt) -> Self {
+        Self {
+            window: window.downgrade(),
+            receipt: Some(receipt),
+        }
+    }
+
+    /// The edit has gone home, which has an Undo of its own.
+    pub(super) fn forget(mut self) {
+        self.receipt = None;
+    }
+}
+
+impl Drop for HeldReceipt {
+    fn drop(&mut self) {
+        let Some(receipt) = self.receipt.take() else {
+            return;
+        };
+        let window = self.window.clone();
+        // Dropped anywhere, also under a borrow: shown from the main loop.
+        glib::idle_add_local_once(move || {
+            if let Some(window) = window.upgrade() {
+                window.add_receipt(receipt);
+            }
+        });
+    }
+}
+
 /// A bench's images as its view lists them.
 #[derive(Default)]
 pub(super) struct BenchView {
@@ -375,34 +412,28 @@ impl SharprWindow {
         let shown = result.filter(|_| {
             (follow.is_none() || follow == viewed) && self.may_show_edit(&from, &bench)
         });
-        let on_table = from == ViewScope::Table && self.table_for_action().is_some();
-        let comparing = compare.is_some() && (shown.is_some() || on_table);
-        if let Some(path) = shown {
-            self.destination_changed();
-            self.refresh_workbenches();
-            self.show_on_bench_then(bench, path, move |win| {
-                if let Some((original, edit)) = compare.filter(|_| win.browse_live()) {
-                    win.enter_compare_mode(vec![original, edit]);
+        // Added from the workspace's own Table, and that one is still open.
+        let on_table = from == ViewScope::Table
+            && self.table_for_action().is_some()
+            && self
+                .table_browse_scope()
+                .and_then(|scope| self.opened_workbench(&scope))
+                .is_some_and(|open| open.id == bench.id);
+        let compare = compare.filter(|_| shown.is_some() || on_table);
+        if let Some(path) = created
+            .first()
+            .filter(|_| shown.is_none() && !receipt.has_action())
+            .cloned()
+        {
+            let weak = self.downgrade();
+            let bench = bench.clone();
+            receipt.add_action("Open", Some(ReceiptKey::Open), move || {
+                if let Some(win) = weak.upgrade().filter(|win| win.browse_live()) {
+                    win.show_on_bench(bench.clone(), path.clone());
                 }
             });
-        } else {
-            // Added from the workspace's own Table, which stays underneath.
-            if let Some((original, edit)) = compare.filter(|_| on_table) {
-                self.table_files_arrived(vec![edit.clone()]);
-                self.enter_compare_mode(vec![original, edit]);
-            }
-            let left: Vec<PathBuf> = moved.iter().map(|sent| sent.original.clone()).collect();
-            self.drop_paths_from_view(&left);
-            self.refresh_workbench_after_job();
-            if let Some(path) = created.first().filter(|_| !receipt.has_action()).cloned() {
-                let weak = self.downgrade();
-                receipt.add_action("Open", Some(ReceiptKey::Open), move || {
-                    if let Some(win) = weak.upgrade().filter(|win| win.browse_live()) {
-                        win.show_on_bench(bench.clone(), path.clone());
-                    }
-                });
-            }
         }
+        let left: Vec<PathBuf> = moved.iter().map(|sent| sent.original.clone()).collect();
         if !created.is_empty() || !moved.is_empty() {
             let weak = self.downgrade();
             let undo = RefCell::new(Some((from, created, moved, workspace)));
@@ -414,31 +445,61 @@ impl SharprWindow {
                 }
             });
         }
-        if comparing {
-            self.add_receipt_after_compare(receipt);
+        let Some(path) = shown else {
+            if let Some((original, edit)) = compare {
+                self.know_added_edit(&bench, &original, &edit);
+                self.table_files_arrived(vec![edit.clone()]);
+                self.compare_added(original, edit, HeldReceipt::new(self, receipt));
+            } else {
+                self.add_receipt(receipt);
+            }
+            self.drop_paths_from_view(&left);
+            self.refresh_workbench_after_job();
+            return;
+        };
+        self.destination_changed();
+        self.refresh_workbenches();
+        if let Some((original, edit)) = compare {
+            // Dropped with this callback, and so shown, if the workspace
+            // cannot open or the user goes elsewhere first.
+            let undo = HeldReceipt::new(self, receipt);
+            self.show_on_bench_then(bench, path, move |win| {
+                if win.browse_live() {
+                    win.compare_added(original, edit, undo);
+                }
+            });
         } else {
+            self.show_on_bench(bench, path);
             self.add_receipt(receipt);
         }
     }
 
-    /// Shows `receipt` once Compare, about to open, closes again; or soon, if
-    /// it does not open after all.
-    fn add_receipt_after_compare(&self, receipt: Receipt) {
-        let waiting = &self.imp().workbenches.after_compare;
-        if let Some(earlier) = waiting.replace(Some(receipt)) {
-            self.add_receipt(earlier);
-        }
-        let weak = self.downgrade();
-        glib::timeout_add_local_once(std::time::Duration::from_secs(2), move || {
-            let Some(win) = weak.upgrade() else { return };
-            if win.browse_scope() == ViewScope::Compare {
-                return;
-            }
-            let receipt = win.imp().workbenches.after_compare.take();
-            if let Some(receipt) = receipt {
-                win.add_receipt(receipt);
-            }
+    /// Notes a fresh edit's original before the workspace is read again, so
+    /// Compare over its Table can offer "Use This Edit…" at once.
+    fn know_added_edit(&self, bench: &Workbench, original: &Path, edit: &Path) {
+        let mut known = self.imp().workbenches.lineage_map.borrow_mut();
+        let root = known.get(original).map_or_else(
+            || original.to_path_buf(),
+            |made| made.root_original_path.clone(),
+        );
+        known.entry(edit.to_path_buf()).or_insert(EditLineage {
+            output_path: edit.to_path_buf(),
+            parent_path: original.to_path_buf(),
+            root_original_path: root,
+            workbench_id: bench.id,
+            op_label: "External edit".into(),
+            created_at: i64::MAX,
         });
+    }
+
+    /// Opens an added edit beside its original in Compare; `undo` waits until
+    /// Compare closes, and shows at once if it does not open.
+    fn compare_added(&self, original: PathBuf, edit: PathBuf, undo: HeldReceipt) {
+        self.enter_compare_mode(vec![original, edit]);
+        if self.browse_scope() == ViewScope::Compare {
+            let earlier = self.imp().workbenches.after_compare.replace(Some(undo));
+            drop(earlier);
+        }
     }
 
     /// Takes an edit back: what it made goes to the trash, the original it

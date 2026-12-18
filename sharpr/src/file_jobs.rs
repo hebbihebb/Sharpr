@@ -459,7 +459,8 @@ pub fn run(
                     report.cancelled = true;
                     break;
                 }
-                let outcome = stores().and_then(|(index, tags)| {
+                let ready = scope.validate().and_then(|()| stores());
+                let outcome = ready.and_then(|(index, tags)| {
                     let added = workbench::add_edit(&index, &tags, &scope, &edit, &target, &copy);
                     match added {
                         Ok(added) => {

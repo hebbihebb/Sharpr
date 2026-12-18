@@ -32,7 +32,7 @@ pub(super) struct Controller {
     /// They have not just arrived when the folders are listed again.
     unlisted: RefCell<HashSet<PathBuf>>,
     /// Structural lineage rows for the open Edit Bench (`output_path -> EditLineage`).
-    lineage_map: RefCell<HashMap<PathBuf, EditLineage>>,
+    pub(super) lineage_map: RefCell<HashMap<PathBuf, EditLineage>>,
     /// Staged origin records (`bench_original_path -> WorkbenchOrigin`).
     origin_map: RefCell<HashMap<PathBuf, WorkbenchOrigin>>,
     refresh_running: Cell<bool>,
@@ -48,7 +48,7 @@ pub(super) struct Controller {
     pub(super) open_error: RefCell<Option<(i64, String)>>,
     /// The notice of an edit that opened in Compare, with its Undo: shown
     /// once Compare closes, since it would cover Compare's own buttons.
-    pub(super) after_compare: RefCell<Option<crate::ui::receipt::Receipt>>,
+    pub(super) after_compare: RefCell<Option<super::bench_edit::HeldReceipt>>,
 }
 
 pub(super) fn select_scope(list: &gtk4::ListBox, scope: &ViewScope) {
@@ -672,21 +672,22 @@ impl SharprWindow {
             .or_else(|| self.opened_workbench(&self.table_browse_scope()?))
     }
 
-    /// Whether Compare may offer `path` in its original's place (D67): an
-    /// image in a workspace that is not simply the original itself.
+    /// Whether Compare may offer `path` in its original's place (D67): only
+    /// an image recorded as made from an original. Nothing is guessed from
+    /// names here, as plain Send Home may.
     pub(super) fn can_use_edit(&self, path: &Path) -> bool {
-        let staged = path
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|folder| folder == "originals");
-        matches!(self.work_path_kind(path), WorkPathKind::InWorkbench(_))
-            && (!staged
-                || self
-                    .imp()
-                    .workbenches
-                    .lineage_map
-                    .borrow()
-                    .contains_key(path))
+        if !matches!(self.work_path_kind(path), WorkPathKind::InWorkbench(_)) {
+            return false;
+        }
+        let control = &self.imp().workbenches;
+        let known = control.lineage_map.borrow();
+        let Some(root) = known.get(path).map(|made| &made.root_original_path) else {
+            return false;
+        };
+        // An original on another drive never moved in, so it has no origin.
+        root != path
+            && (control.origin_map.borrow().contains_key(root)
+                || !matches!(self.work_path_kind(root), WorkPathKind::InWorkbench(_)))
     }
 
     /// The opened Workbench `scope` names. Table Mode covers the window's
@@ -1525,19 +1526,23 @@ impl SharprWindow {
     }
 
     pub(crate) fn request_send_home_paths(&self, paths: Vec<PathBuf>) {
-        self.request_send_home_as(paths, false);
+        self.request_send_home_as(paths, false, None);
     }
 
     /// Send Home for an edit chosen in Compare (D67), with the original's
     /// name already ticked.
     pub(super) fn request_use_edit(&self, edit: PathBuf) {
-        // Send Home has an Undo of its own; undoing the adding under it
-        // would look for an image that has gone home.
-        self.imp().workbenches.after_compare.take();
-        self.request_send_home_as(vec![edit], true);
+        // Shown again unless the edit does go home.
+        let added = self.imp().workbenches.after_compare.take();
+        self.request_send_home_as(vec![edit], true, added);
     }
 
-    fn request_send_home_as(&self, paths: Vec<PathBuf>, original_name: bool) {
+    fn request_send_home_as(
+        &self,
+        paths: Vec<PathBuf>,
+        original_name: bool,
+        added: Option<super::bench_edit::HeldReceipt>,
+    ) {
         let from_table = self.table_for_action().is_some();
         if !from_table && !self.browse_live() {
             return;
@@ -1585,7 +1590,7 @@ impl SharprWindow {
                     return;
                 }
                 match result {
-                    Ok(plan) => win.present_send_home_sheet(plan, expected, original_name),
+                    Ok(plan) => win.present_send_home_sheet(plan, expected, original_name, added),
                     Err(error) => win.add_receipt(crate::ui::receipt::Receipt::new(&error)),
                 }
             },
@@ -1696,6 +1701,7 @@ impl SharprWindow {
             ));
             return;
         };
+        let origins = self.imp().workbenches.origin_map.borrow().clone();
         let drafts: Vec<PathBuf> = self
             .imp()
             .workbenches
@@ -1703,6 +1709,8 @@ impl SharprWindow {
             .borrow()
             .values()
             .filter(|lin| lin.root_original_path == root_bench_path)
+            // Another image's original is never a draft of this one.
+            .filter(|lin| !origins.contains_key(&lin.output_path))
             .map(|lin| lin.output_path.clone())
             .collect();
         self.return_original_and_discard_drafts(wb, root_bench_path, drafts);
@@ -1713,6 +1721,7 @@ impl SharprWindow {
         plan: workbench::SendHomePlan,
         scope: workbench::Scope,
         take_original_name: bool,
+        added: Option<super::bench_edit::HeldReceipt>,
     ) {
         // The Edit Bench of D65 (an old Work folder) copies its winner home.
         let is_edit_bench = plan.workbench.folder.path == scope.root
@@ -1933,6 +1942,8 @@ impl SharprWindow {
         let field = entry.clone();
         let keep_both_btn = keep_both.clone();
         let chosen_dest_submit = chosen_dest.clone();
+        let added = Rc::new(RefCell::new(added));
+        let added_on_send = added.clone();
         send.connect_clicked(move |_| {
             let Some(win) = weak.upgrade() else {
                 return;
@@ -1963,14 +1974,15 @@ impl SharprWindow {
                 use_original_name: original_name.is_active(),
                 original_stamp: plan.original_stamp,
             };
+            let added = added_on_send.take();
             sheet.close();
             if is_edit_bench {
                 win.copy_winner_home(request);
             } else {
-                win.send_home(request);
+                win.send_home_then(request, added);
             }
         });
-        sheet.present(&send, Some(entry.upcast_ref()));
+        sheet.present_then(&send, Some(entry.upcast_ref()), move || drop(added.take()));
     }
 }
 
@@ -2020,12 +2032,23 @@ impl WorkSheet {
     /// Opens the form. `default` is pressed by Enter; `focus` (or the first
     /// field) takes the keyboard.
     pub(super) fn present(&self, default: &gtk4::Button, focus: Option<&gtk4::Widget>) {
+        self.present_then(default, focus, || {});
+    }
+
+    /// As `present`; `closed` runs once the form has closed, however it does.
+    fn present_then(
+        &self,
+        default: &gtk4::Button,
+        focus: Option<&gtk4::Widget>,
+        closed: impl FnOnce() + 'static,
+    ) {
         let Some(window) = self.window.upgrade() else {
             return;
         };
         let mut sheet = crate::ui::sheet_host::Sheet::new(self.name, &self.title, &self.body);
         sheet.initial_focus = focus.cloned();
         sheet.default_button = Some(default.clone());
+        sheet.on_closed = Some(Box::new(closed));
         window.present_sheet(sheet);
     }
 }

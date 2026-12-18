@@ -54,6 +54,9 @@ pub fn add_edit(
     if !crate::model::LibraryManager::is_image(edit) || !edit.is_file() {
         return Err("Choose an image file".to_string().into());
     }
+    if in_disabled(scope, edit)? {
+        return Err(format!("{} is inside a disabled folder", edit.display()).into());
+    }
     let original = match target {
         EditTarget::Original(path) => Some(path.clone()),
         EditTarget::Workspace(bench) => sole_original(index, bench)?,
@@ -75,6 +78,7 @@ pub fn add_edit(
     }
     scope
         .library_root(&original)
+        .and_then(|_| really_in_library(scope, &original))
         .map_err(|_| "Choose an original in an enabled library folder".to_string())?;
     if same_file(edit, &original)? {
         return Err("An image cannot be an edit of itself".to_string().into());
@@ -84,9 +88,15 @@ pub fn add_edit(
         return Err("That image was made from this one".to_string().into());
     }
 
-    // Both in one workspace already: only the connection is missing.
+    // Both in one workspace already: only the connection is missing. An image
+    // that is an original itself, or already belongs to another image, is
+    // copied like any other: it would otherwise become one of this original's
+    // drafts, which go to the trash when the original is returned.
     if let Some(bench) = owning_bench(index, scope, &original)? {
-        if owning_bench(index, scope, edit)?.is_some_and(|other| other.id == bench.id) {
+        if owning_bench(index, scope, edit)?.is_some_and(|other| other.id == bench.id)
+            && index.edit_lineage_for_output(edit).map_err(text)?.is_none()
+            && !is_original(index, &bench, edit)?
+        {
             let root = index.edit_lineage_for_output(&original).map_err(text)?;
             let root = root.map_or_else(|| original.clone(), |made| made.root_original_path);
             index
@@ -137,6 +147,43 @@ pub fn add_edit(
             prune_workspace(scope, &staged.workbench);
             Err(error.into())
         }
+    }
+}
+
+/// Whether `bench` holds `path` as an original, whatever folder it is in.
+fn is_original(index: &LibraryIndex, bench: &Workbench, path: &Path) -> Result<bool, String> {
+    let origins = index.workbench_origins(bench.id).map_err(text)?;
+    Ok(path.starts_with(bench.folder.path.join("originals"))
+        || origins
+            .iter()
+            .any(|origin| bench.folder.path.join(&origin.relative_path) == path))
+}
+
+/// Whether `path`, or the file a symlink there leads to, is in a disabled
+/// folder.
+fn in_disabled(scope: &Scope, path: &Path) -> Result<bool, String> {
+    let real = path.canonicalize().map_err(text)?;
+    Ok(scope.disabled.iter().any(|folder| {
+        path.starts_with(folder)
+            || folder
+                .canonicalize()
+                .is_ok_and(|folder| real.starts_with(folder))
+    }))
+}
+
+/// Refuses a path that only looks like it is in the library: a symlink out
+/// of it, or into a disabled folder.
+fn really_in_library(scope: &Scope, path: &Path) -> Result<(), String> {
+    let real = path.canonicalize().map_err(text)?;
+    let inside = scope
+        .library_roots
+        .iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .any(|root| real.starts_with(root));
+    if inside && !in_disabled(scope, path)? {
+        Ok(())
+    } else {
+        Err(format!("{} is outside the library", path.display()))
     }
 }
 
