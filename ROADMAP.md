@@ -36,7 +36,7 @@ A brief states **Goal** (what must work), **Done when** (the evidence that ends 
 Optional. Pick something up when work touches that area, or the user asks.
 
 - **AVIF and HEIC sizes** (October 19): files whose folder has not been opened have no stored size, so resolution filters and the Library Overview miss them. The header reader (`metadata/exif.rs`) returns none for these formats.
-- **One guide-and-crop tool** (user idea, October 17; D38): whether the 16:9 guide and Crop Copy become a single tool, perhaps with 21:9 or 4:3. Decide after more use.
+- **One guide-and-crop tool** (user idea, October 17; D38): whether the 16:9 guide and Crop Copy become a single tool (crop itself now has aspect presets, portrait/landscape turning, and Crop for Phone under D68). Decide after more use.
 - **glycin 4** (December 7): it allows the system call x265 needs, so HEIC could be written inside the sandbox again (remove `prepare::encoder_sandbox`), and it may retire some `deny.toml` ignores. It also changes the viewer's decoder, so it needs its own benchmark (D56).
 
 ### Considered, Not Planned
