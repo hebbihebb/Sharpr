@@ -1,6 +1,6 @@
 # Sharpr Roadmap
 
-This is the only roadmap. `CURRENT_TASKS.md` tracks the active work. When a milestone finishes, summarize it in `docs/archive/history.md` and delete it from this file. Phases 0–10 and Work Order items 1–54 (including item 37, Libadwaita removal; item 52, Desktop refinement; item 53, Edit Bench; item 54, Edit Workspaces) are finished or set aside (items 21 and 24 are under Considered, Not Planned). Item 51 (the D58 performance check) was dropped on December 13: later work replaced the code it would have measured. Their summaries are in `docs/archive/history.md` and their full text is in git history.
+This is the only roadmap. `CURRENT_TASKS.md` tracks the active work. When a milestone finishes, summarize it in `docs/archive/history.md` and delete it from this file. Phases 0–10 and Work Order items 1–57 (including item 37, Libadwaita removal; item 52, Desktop refinement; item 53, Edit Bench; item 54, Edit Workspaces) are finished or set aside (items 21 and 24 are under Considered, Not Planned). Item 51 (the D58 performance check) was dropped on December 13: later work replaced the code it would have measured. Their summaries are in `docs/archive/history.md` and their full text is in git history.
 
 ## Direction
 
@@ -11,7 +11,7 @@ The product vision, firm requirements, workflows, UX principles, non-goals, and 
 - **Edit & prepare:** in-place Edit mode (`Ctrl+E`, D69/D70) keeping untouched originals in `Pictures/Sharpr Originals` with Restore and Undo; PNG, JPEG and WebP in place, AVIF/JXL via `Save copy…`; versions; light, colour and sharpening on trial; batch export (`Ctrl+Shift+E`), real detail (D48), and Replace with upgrade (D49).
 - **Curate & iterate:** purely virtual Benches (`Undecided` + named benches for manual sorting in Table mode, linking, editing, and comparing — never moving files physically on disk, D70), plus opt-in LAN ComfyUI upscaling/logo removal (D59) and Krita/GIMP round-trips.
 - **Hand off:** heavy image work stays in external tools.
-- **Next:** the user's trial of Edit Redesign Steps 2–5 (Work Order items 55–58). Optional ideas are in the Backlog.
+- **Next:** the verdict on the light and colour trial (Work Order item 58, January 1, 2027). Optional ideas are in the Backlog.
 
 ## Architecture Decision: Continue, Refactor Where Touched, No V2
 
@@ -29,10 +29,7 @@ A brief states **Goal** (what must work), **Done when** (the evidence that ends 
 
 | # | Task |
 | --- | --- |
-| 55 | **Edit Redesign Step 2 — versions, WebP in place, AI presets and other programs in Edit (D69, D70).** Built on `feature/edit-versions`; awaiting the user's acceptance. |
-| 56 | **Edit Redesign Step 3 — batch upscale queue, selection bar and Review (D69, D70).** Built on the same branch; awaiting acceptance. |
-| 57 | **Edit Redesign Step 4 — virtual benches and saved searches (D69, D70).** Built on the same branch; awaiting acceptance. Retires the Edit Bench on disk; its tables and folders stay. |
-| 58 | **Edit Redesign Step 5 — light, colour and sharpening (D69).** Built on the same branch. A two-week trial starts with acceptance: the user then keeps it or it is removed (`edit/look.rs`, `ui/edit_mode/look.rs`, `ui/window/look_paste.rs`). |
+| 58 | **Light, colour and sharpening (D69): on trial until January 1, 2027.** Accepted December 18 and on `main`. On that date the user keeps it or it is removed (`edit/look.rs`, `ui/edit_mode/look.rs`, `ui/window/look_paste.rs`). |
 
 How they work is in `docs/reference/benches.md`; the plan they follow is `docs/research/edit-redesign/report.html`.
 

@@ -285,3 +285,10 @@ Accepted by the user and merged into `main` (`8326e49`..`6d65c35`):
 - **Edit Workspaces (D66, Work Order item 54, `0e77ed2`..`9629e03`):** one workspace per original under `~/Pictures/Sharpr Edits/`, flat in-workspace menus, cover-grid Edit Bench overview, 7 Astra review findings fixed, 114/114 baseline metrics ok. Superseded by the virtual-bench Edit Redesign (D69/D70).
 - **Add as Edit of… (D67) and Crop Presets & Crop for Phone (D68, `1d13b7c`..`7aee393`):** external-edit linking, multi-cover Table sessions, `16:9 | Phone | Free | More ▾` aspect presets, `X` orientation turn, and Galaxy S25 `Crop for Phone…` (`Ctrl+Alt+G`).
 - **Edit Redesign Step 1 (D69, `e52de57`..`499370f`):** in-place Edit mode (`Ctrl+E`) with Shape tools (crop, turn, flip, straighten), atomic in-place Save for PNG and JPEG keeping untouched originals in `Pictures/Sharpr Originals`, `Restore original`, `Undo` receipt, `Save phone copy` / `Save copy…`, and startup **Put back** for untouched parked originals. Pre-build adversarial reviews by Astra and Neon; post-build Astra review (12 findings) all fixed with tests. `./check.sh` 557/557, 5/5 Edit/crop GTK tests, 15/15 vault tests on btrfs, 114/114 gigabyte baseline metrics ok.
+
+## December 18: edit redesign (D69, D70, Work Order items 55–58)
+
+- Accepted in two parts on the same day. Step one: Edit mode saves a picture in place and keeps its original in `Pictures/Sharpr Originals`. Steps two to five: a version row, WebP in place, AI presets and other programs in Edit; a batch upscale queue with Review; virtual benches and saved searches; light, colour and sharpening on a two-week trial.
+- It retired buckets on screen, nested buckets, the Edit Bench on disk, workspaces, Send Home, Crop Copy and mask mode: about 24,000 lines out, 10,000 in. Their tables and folders stay.
+- Moving originals to edit them had caused most of the confusing commands. Pictures never move now.
+- The planned second-model review of steps two to five did not happen (T3 refused to delegate); the lead's own review found three small faults, fixed before acceptance.
