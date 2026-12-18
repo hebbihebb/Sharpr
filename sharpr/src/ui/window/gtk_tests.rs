@@ -1441,6 +1441,9 @@ fn export_formats_run_in_the_background() {
     std::fs::create_dir_all(&out).unwrap();
     for response in [gtk4::ResponseType::Cancel, gtk4::ResponseType::Accept] {
         button(&dialog, "Choose…").emit_clicked();
+        let picker = active_sheet(&window).unwrap();
+        assert_ne!(picker, dialog);
+        button(&picker, "Browse filesystem…").emit_clicked();
         pump_until(|| native_chooser().is_some());
         let chooser = native_chooser().unwrap();
         if response == gtk4::ResponseType::Accept {
@@ -1455,6 +1458,10 @@ fn export_formats_run_in_the_background() {
         chooser.response(response);
         pump_until(|| !chooser.is_visible());
         settle(200);
+        if response == gtk4::ResponseType::Cancel {
+            assert_eq!(active_sheet(&window).as_ref(), Some(&picker));
+            window.close_sheet();
+        }
         assert!(
             active_sheet(&window).as_ref() == Some(&dialog) && dialog.is_mapped(),
             "the same export sheet must stay mapped after the chooser: {response:?}"

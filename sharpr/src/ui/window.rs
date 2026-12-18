@@ -676,6 +676,11 @@ glib::wrapper! {
         @implements gio::ActionGroup, gio::ActionMap, gtk4::Accessible, gtk4::Buildable, gtk4::ConstraintTarget, gtk4::Native, gtk4::Root, gtk4::ShortcutManager;
 }
 
+pub(super) fn routing_folder_labels(path: &Path, roots: &[PathBuf]) -> Option<(String, String)> {
+    let mut crumbs = location::folder_crumbs(path, roots);
+    Some((crumbs.pop()?.label, location::trail_text(&crumbs)))
+}
+
 impl SharprWindow {
     pub fn new(app: &gtk4::Application) -> Self {
         app.set_accels_for_action("win.show-help-overlay", &["<Control>question"]);
@@ -686,17 +691,123 @@ impl SharprWindow {
         self.imp().state.clone()
     }
 
+    pub(crate) fn record_recent_folder(&self, dir: &Path) {
+        let mut state = self.imp().state.borrow_mut();
+        let recent = &mut state.recent_routing_folders;
+        recent.retain(|path| path != dir);
+        recent.insert(0, dir.to_owned());
+        recent.truncate(12);
+    }
+
+    pub(crate) fn recent_routing_folders(&self) -> Vec<PathBuf> {
+        let mut paths = {
+            let state = self.imp().state.borrow();
+            let mut paths = state.recent_routing_folders.clone();
+            paths.extend(state.settings.webp_export.dir.clone());
+            paths
+        };
+        paths.extend(
+            self.recent_places()
+                .into_iter()
+                .filter_map(|place| match place {
+                    location::Place::Folder(path) => Some(path),
+                    location::Place::Bench(_) => None,
+                }),
+        );
+        let mut seen = std::collections::HashSet::new();
+        paths.retain(|path| seen.insert(path.clone()));
+        paths
+    }
+
+    pub(crate) fn listed_routing_folders(&self) -> Vec<PathBuf> {
+        self.imp()
+            .sidebar
+            .borrow()
+            .as_ref()
+            .map(SidebarPane::listed_folders)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn prompt_folder_for(
+        &self,
+        title: &str,
+        accept_label: &str,
+        current_folder: Option<PathBuf>,
+        on_pick: impl FnOnce(PathBuf) + 'static,
+    ) {
+        crate::ui::folder_picker::present(self, title, accept_label, current_folder, on_pick);
+    }
+
+    pub(crate) fn route_staged_to_folder_prompt(
+        &self,
+        source_path: PathBuf,
+        candidate: crate::edit::staging::StagedCandidate,
+        title: &str,
+    ) {
+        use crate::ui::receipt::{Receipt, ReceiptKey};
+        let weak = self.downgrade();
+        self.prompt_folder_for(
+            title,
+            "Save",
+            source_path.parent().map(Path::to_owned),
+            move |dir| {
+                let Some(win) = weak.upgrade() else { return };
+                let disabled = win.write_exclusions();
+                let (tx, rx) = async_channel::bounded(1);
+                std::thread::spawn(move || {
+                    let result = crate::edit::staging::route_staged_to_folder(
+                        &source_path,
+                        &candidate,
+                        &dir,
+                        &|| disabled.check([source_path.as_path(), dir.as_path()]),
+                    );
+                    let _ = tx.send_blocking(result);
+                });
+                glib::MainContext::default().spawn_local(async move {
+                    let result = rx
+                        .recv()
+                        .await
+                        .unwrap_or_else(|_| Err("Save stopped unexpectedly".into()));
+                    let Some(win) = weak.upgrade() else { return };
+                    let path = match result {
+                        Ok(path) => path,
+                        Err(error) => {
+                            win.add_receipt(Receipt::new(&format!("Save failed: {error}")));
+                            return;
+                        }
+                    };
+                    win.show_new_files(vec![path.clone()], |_| {});
+                    win.destination_changed();
+                    let folder = path.parent().unwrap_or(&path);
+                    let receipt = Receipt::new(&format!(
+                        "Saved {} in {}",
+                        path.file_name().unwrap_or_default().to_string_lossy(),
+                        folder
+                            .file_name()
+                            .unwrap_or(folder.as_os_str())
+                            .to_string_lossy()
+                    ));
+                    receipt.set_timeout(10);
+                    receipt.add_action("Undo", Some(ReceiptKey::Undo), move || {
+                        if let Some(win) = weak.upgrade() {
+                            win.trash_paths(vec![path.clone()]);
+                        }
+                    });
+                    win.add_receipt(receipt);
+                });
+            },
+        );
+    }
+
     pub(super) fn prompt_transfer_to_folder(&self, paths: Vec<PathBuf>, moving: bool) {
         let win_weak = self.downgrade();
-        let dialog = gtk4::FileDialog::new();
-        dialog.set_title(if moving {
-            "Move to Folder"
+        let (title, accept) = if moving {
+            ("Move to Folder", "Move")
         } else {
-            "Copy to Folder"
-        });
-        dialog.select_folder(Some(self), None::<&gio::Cancellable>, move |result| {
-            let Ok(file) = result else { return };
-            let Some(dest_dir) = file.path() else { return };
+            ("Copy to Folder", "Copy")
+        };
+        let current = self.imp().state.borrow().library.current_folder.clone();
+        self.prompt_folder_for(title, accept, current, move |dest_dir| {
             let Some(win) = win_weak.upgrade() else {
                 return;
             };

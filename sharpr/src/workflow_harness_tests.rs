@@ -206,12 +206,36 @@ fn workflow_compare_transition_is_allowed_from_edit_mode() {
 /// into `gtk4::FileDialog`.
 #[test]
 fn workflow_folder_routing_uses_in_app_sharpr_library_picker() {
-    let window_src = include_str!("ui/window.rs");
-    let uses_raw_os_dialog_for_transfer = window_src.contains(
-        "fn prompt_transfer_to_folder(&self, paths: Vec<PathBuf>, moving: bool) {\n        let win_weak = self.downgrade();\n        let dialog = gtk4::FileDialog::new();",
+    use crate::ui::folder_picker::FolderPickerModel;
+    let roots = [PathBuf::from("/Library")];
+    let disabled = [roots[0].join("Private")];
+    let recent = roots[0].join("Nature/Alps");
+    let picker = FolderPickerModel::new(
+        vec![
+            roots[0].join("Wallpapers/Landscapes"),
+            disabled[0].clone(),
+            recent.clone(),
+        ],
+        vec![disabled[0].join("Secret"), recent.clone()],
+        &roots,
+        &disabled,
+        None,
     );
-    assert!(
-        !uses_raw_os_dialog_for_transfer,
-        "Baseline prompt_transfer_to_folder drops directly into GNOME gtk4::FileDialog instead of an in-app Sharpr library folder picker"
-    );
+    let all = picker.search("");
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].path, recent);
+    assert!(all[0].is_recent);
+    assert_eq!(picker.search("wall land")[0].name, "Landscapes");
+    assert_eq!(picker.search("nature/alps")[0].path, recent);
+    assert!(FolderPickerModel::new(vec![], vec![], &roots, &disabled, None).is_empty());
+
+    let transfer = include_str!("ui/window.rs")
+        .split_once("fn prompt_transfer_to_folder(")
+        .unwrap()
+        .1
+        .split_once("\n    }")
+        .unwrap()
+        .0;
+    assert!(transfer.contains("self.prompt_folder_for("));
+    assert!(!transfer.contains("FileDialog"));
 }

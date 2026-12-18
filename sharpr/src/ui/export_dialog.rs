@@ -173,16 +173,18 @@ pub fn present(window: &SharprWindow, sources: Vec<PathBuf>) {
             let Some(window) = window.upgrade() else {
                 return;
             };
-            let chooser = gtk4::FileDialog::new();
-            chooser.set_initial_folder(Some(&gio::File::for_path(&*folder.borrow())));
+            let current = folder.borrow().clone();
             let folder = folder.clone();
             let show = show.clone();
-            chooser.select_folder(Some(&window), None::<&gio::Cancellable>, move |result| {
-                if let Some(path) = result.ok().and_then(|file| file.path()) {
+            window.prompt_folder_for(
+                "Choose Export Folder",
+                "Use Folder",
+                Some(current),
+                move |path| {
                     *folder.borrow_mut() = path;
                     show();
-                }
-            });
+                },
+            );
         });
     }
 

@@ -9,6 +9,7 @@ pub mod crop_view;
 pub mod edit_mode;
 pub mod export_dialog;
 pub mod filmstrip;
+pub mod folder_picker;
 mod fonts;
 pub mod guide_layer;
 pub mod help_window;
