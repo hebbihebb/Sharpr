@@ -2,6 +2,7 @@
 //! keep a selection valid while the picture is turned, flipped, straightened
 //! and dragged. Pure geometry, so it is tested without GTK.
 
+use super::look::Look;
 use super::recipe::{Frame, Recipe};
 use crate::export::{reduce_aspect, CropRect};
 
@@ -14,6 +15,8 @@ pub struct Shape {
     pub angle: f64,
     /// The selection in pixels of the turned picture, if there is one.
     pub rect: Option<CropRect>,
+    /// Travels with the shape, so one undo history and one save cover both.
+    pub look: Look,
 }
 
 type Size = (u32, u32);
@@ -34,6 +37,7 @@ impl Shape {
             turns: recipe.turns % 4,
             angle: recipe.angle,
             rect,
+            look: recipe.look,
         }
     }
 
@@ -51,6 +55,7 @@ impl Shape {
             flip: self.flip,
             turns: self.turns,
             angle: self.angle,
+            look: self.look,
             crop: self
                 .rect
                 .filter(|rect| self.angle != 0.0 || *rect != whole)
@@ -60,6 +65,14 @@ impl Shape {
                     width: f64::from(rect.width) / f64::from(w),
                     height: f64::from(rect.height) / f64::from(h),
                 }),
+        }
+    }
+
+    /// Without its light and colour.
+    pub fn outline(&self) -> Self {
+        Self {
+            look: Look::default(),
+            ..*self
         }
     }
 
@@ -88,6 +101,7 @@ impl Shape {
                 x: w - r.x - r.width,
                 ..r
             }),
+            look: self.look,
         }
     }
 
@@ -265,6 +279,10 @@ mod tests {
                     turns,
                     angle,
                     rect: None,
+                    look: Look {
+                        warmth: 20,
+                        ..Default::default()
+                    },
                 };
                 let shape = Shape {
                     rect: shape.placed((16, 9), None, |_| 0.3, BASE),

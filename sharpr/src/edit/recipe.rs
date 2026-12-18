@@ -1,12 +1,15 @@
 //! What the user did to a picture, as numbers that can be replayed from the
 //! kept original on every save, so a JPEG is never re-compressed twice.
 //!
-//! Order: flip, quarter turns clockwise, straighten about the centre, crop.
+//! Order: flip, quarter turns clockwise, straighten about the centre, crop,
+//! light and colour.
 //! The crop is in fractions of the turned picture's frame.
 
 use image::{DynamicImage, ImageBuffer, Pixel, Primitive};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+
+use super::look::Look;
 
 pub const MAX_ANGLE: f64 = 45.0;
 
@@ -39,11 +42,17 @@ pub struct Recipe {
     pub angle: f64,
     #[serde(default)]
     pub crop: Option<Frame>,
+    #[serde(default, skip_serializing_if = "Look::is_untouched")]
+    pub look: Look,
 }
 
 impl Recipe {
     pub fn is_identity(&self) -> bool {
-        !self.flip && self.turns.is_multiple_of(4) && self.angle == 0.0 && self.crop.is_none()
+        !self.flip
+            && self.turns.is_multiple_of(4)
+            && self.angle == 0.0
+            && self.crop.is_none()
+            && self.look.is_untouched()
     }
 
     /// The size of the picture after the turns, before straighten and crop.
@@ -101,6 +110,7 @@ impl Recipe {
         if numbers.iter().any(|n| !n.is_finite())
             || self.turns > 3
             || self.angle.abs() > MAX_ANGLE
+            || !self.look.is_valid()
             || frame.width <= 0.0
             || frame.height <= 0.0
             || frame.x < -1e-6
@@ -108,7 +118,7 @@ impl Recipe {
             || frame.x + frame.width > 1.0 + 1e-6
             || frame.y + frame.height > 1.0 + 1e-6
         {
-            return Err("The crop is outside the picture".into());
+            return Err("This edit has numbers that can't be used".into());
         }
         if self.angle == 0.0 {
             return Ok(());
@@ -132,6 +142,11 @@ impl Recipe {
 
     /// Renders the recipe from `base`, which is already upright.
     pub fn render(&self, base: &DynamicImage) -> Result<DynamicImage, String> {
+        let shaped = self.shape(base)?;
+        self.look.apply(shaped, base.width().max(base.height()))
+    }
+
+    fn shape(&self, base: &DynamicImage) -> Result<DynamicImage, String> {
         let size = (base.width(), base.height());
         self.check(size)?;
         let mut image = std::borrow::Cow::Borrowed(base);
@@ -313,6 +328,7 @@ mod tests {
                 width: 0.5,
                 height: 0.5,
             }),
+            look: Look::default(),
         };
         let expected = base.fliph().rotate90().crop_imm(10, 6, 20, 30);
         assert_eq!(recipe.output((60, 40)), (20, 30));
@@ -438,5 +454,27 @@ mod tests {
                 "green leaked in from transparent pixels: {p:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_recipe_from_before_light_and_colour_reads_and_writes_the_same() {
+        let old = r#"{"flip":false,"turns":1,"angle":0.0,"crop":null}"#;
+        let recipe: Recipe = serde_json::from_str(old).unwrap();
+        assert!(recipe.look.is_untouched());
+        assert_eq!(serde_json::to_string(&recipe).unwrap(), old);
+        let look = Look {
+            warmth: 20,
+            ..Default::default()
+        };
+        let recipe = Recipe {
+            look,
+            ..Default::default()
+        };
+        assert!(!recipe.is_identity());
+        let text = serde_json::to_string(&recipe).unwrap();
+        assert_eq!(serde_json::from_str::<Recipe>(&text).unwrap(), recipe);
+        let wrong = text.replace("20", "120");
+        let wrong: Recipe = serde_json::from_str(&wrong).unwrap();
+        assert!(wrong.render(&picture()).is_err());
     }
 }

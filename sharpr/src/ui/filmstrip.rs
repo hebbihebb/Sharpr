@@ -68,6 +68,8 @@ struct ImageMenu<'a> {
     /// In a search Delete moves to the trash, also on a bench.
     searching: bool,
     comfy_presets: Vec<(String, String, bool)>,
+    /// The pictures copied light and colour can go on.
+    look_paths: Option<String>,
 }
 
 fn build_context_menu_model(context: ImageMenu<'_>) -> gio::Menu {
@@ -125,7 +127,11 @@ fn build_context_menu_model(context: ImageMenu<'_>) -> gio::Menu {
             Some("<Control><Shift>s"),
         ));
     }
-    let entries = crate::ui::image_menu::edit_entries(n, &context.comfy_presets);
+    let entries = crate::ui::image_menu::edit_entries(
+        n,
+        &context.comfy_presets,
+        context.look_paths.is_some(),
+    );
     let presets = entries
         .iter()
         .filter(|entry| matches!(entry, crate::ui::image_menu::EditEntry::Preset { .. }))
@@ -138,6 +144,12 @@ fn build_context_menu_model(context: ImageMenu<'_>) -> gio::Menu {
             EditEntry::Edit => menu_item(&text, "filmstrip.edit", accel(entry)),
             EditEntry::LinkVersion => menu_item(&text, "filmstrip.link-version", None),
             EditEntry::Export => menu_item(&text, "filmstrip.export", accel(entry)),
+            EditEntry::PasteLook => {
+                let item = gio::MenuItem::new(Some(&text), None);
+                let paths = context.look_paths.clone().unwrap_or_default();
+                item.set_action_and_target_value(Some("win.paste-look"), Some(&paths.to_variant()));
+                item
+            }
             EditEntry::Preset { id, .. } => {
                 let item = gio::MenuItem::new(Some(&text), None);
                 item.set_action_and_target_value(
@@ -2277,6 +2289,13 @@ impl FilmstripPane {
             remove_bench: remove_bench.as_deref(),
             searching: win.browse_has_search(),
             comfy_presets: win.comfy_menu_presets(),
+            look_paths: win.imp().copied_look.get().map(|_| {
+                action_paths
+                    .iter()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }),
         })));
         self.action_set_enabled("filmstrip.add-to-collection", state.library_index.is_some());
         *self.imp().menu_ctx.borrow_mut() = Some(MenuContext {

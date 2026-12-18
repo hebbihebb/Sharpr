@@ -453,6 +453,71 @@ fn edit_shapes_phone_copies_and_unsupported_pictures() {
     f.window.close();
 }
 
+/// Light and colour: a live preview, one undo step per drag, saved from the
+/// original each time, and pasted on other pictures with one Undo.
+#[test]
+#[ignore = "requires isolated GSettings/data directories and a graphical session"]
+fn edit_light_and_colour_is_shown_saved_and_pasted() {
+    let f = fixture("edit-look");
+    let before: Vec<_> = f.paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    let read = |path: &Path| image::open(path).unwrap().into_rgb8();
+    let edit = f.open(&f.paths[0]);
+    edit.click("edit-group-shape");
+    edit.click("edit-group-look");
+    f.shot("look-plain");
+    for value in [10.0, 25.0, 60.0] {
+        edit.slide("brightness", value);
+    }
+    edit.slide("warmth", 40.0);
+    edit.slide("sharpen", 50.0);
+    pump_until(|| edit.look_is_shown());
+    assert_eq!(edit.primary(), Primary::Save);
+    f.shot("look-set");
+    for _ in 0..3 {
+        f.ctrl(gdk4::Key::z);
+    }
+    assert!(edit.shape().look.is_untouched(), "three drags, three steps");
+    assert_eq!(edit.primary(), Primary::Nothing);
+
+    edit.slide("brightness", 60.0);
+    let shift = gdk4::ModifierType::CONTROL_MASK | gdk4::ModifierType::SHIFT_MASK;
+    f.key(gdk4::Key::c, shift);
+    f.press(gdk4::Key::d);
+    f.ctrl(gdk4::Key::s);
+    f.wait(&edit, || f.receipt().starts_with("Saved a.png"));
+    assert_eq!(edit.shape().look.brightness, 60);
+    let saved = read(&f.paths[0]);
+    assert_eq!(saved.width() * 9, saved.height() * 16);
+    f.press(gdk4::Key::Escape);
+    settle(200);
+
+    let others = f.paths[1..].to_vec();
+    f.window.paste_look_on(others.clone());
+    pump_until(|| f.receipt().starts_with("Pasted light and colour on 3"));
+    for (path, old) in others.iter().zip(&before[1..]) {
+        let old = image::load_from_memory(old).unwrap().into_rgb8();
+        assert!(read(path)[(20, 20)][1] > old[(20, 20)][1] + 15, "{path:?}");
+    }
+    f.shot("look-pasted");
+    // It is the same edit as one made by hand, from the kept original.
+    let edit = f.open(&f.paths[1]);
+    assert_eq!(edit.shape().look.brightness, 60);
+    assert_eq!(edit.primary(), Primary::Nothing);
+    f.press(gdk4::Key::Escape);
+    settle(200);
+    let line = f.window.receipt_line().unwrap();
+    let undo = line
+        .buttons()
+        .into_iter()
+        .find(|b| button_text(b) == "Undo");
+    undo.unwrap().emit_clicked();
+    pump_until(|| f.receipt().contains("as before"));
+    for (path, old) in others.iter().zip(&before[1..]) {
+        assert_eq!(&std::fs::read(path).unwrap(), old);
+    }
+    f.window.close();
+}
+
 /// A server that doubles pictures, with one preset that runs on its own and
 /// one that is painted on first.
 fn ai_server(f: &Fixture) -> crate::comfy::tests::FakeServer {

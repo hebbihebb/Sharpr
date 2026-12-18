@@ -42,6 +42,7 @@ mod go_to;
 mod library_root;
 mod link_version;
 mod location;
+mod look_paste;
 pub(crate) mod mode_header;
 mod picture_edit;
 mod rename_sheet;
@@ -543,6 +544,8 @@ mod imp {
         pub scope_pass_waits: Cell<bool>,
         pub review_session: RefCell<Option<crate::ui::review_page::ReviewSession>>,
         pub(super) version_notes: versions::VersionNotes,
+        /// Light and colour copied in Edit, for other pictures.
+        pub(crate) copied_look: Cell<Option<crate::edit::look::Look>>,
         pub(super) ai: ai_queue::AiQueue,
         /// Cached LAN ComfyUI presets loaded off the GTK main thread (D59).
         pub comfy_presets: RefCell<Vec<crate::comfy::Preset>>,
@@ -633,6 +636,7 @@ mod imp {
                 scope_pass_waits: Cell::new(false),
                 review_session: RefCell::new(None),
                 version_notes: Default::default(),
+                copied_look: Cell::new(None),
                 ai: Default::default(),
                 comfy_presets: RefCell::new(Vec::new()),
                 file_jobs: RefCell::new(None),
@@ -2390,6 +2394,7 @@ impl SharprWindow {
 
         self.setup_saved_searches(&sidebar);
         self.setup_comfy_actions();
+        self.setup_look_paste();
 
         self.setup_transfers();
 

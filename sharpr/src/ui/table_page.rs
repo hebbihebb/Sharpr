@@ -618,7 +618,7 @@ impl TablePage {
                 if let Some(win) = canvas.root().and_downcast::<super::window::SharprWindow>() {
                     use crate::ui::image_menu::{accel, edit_entries, label, EditEntry};
                     let presets = win.comfy_menu_presets();
-                    let entries = edit_entries(count, &presets);
+                    let entries = edit_entries(count, &presets, win.has_copied_look());
                     let edit = gio::Menu::new();
                     let comfy = gio::Menu::new();
                     let flat = presets.len() <= crate::ui::image_menu::FLAT_PRESETS;
@@ -632,6 +632,19 @@ impl TablePage {
                                 append(&edit, &text, "win.table-link-version", accel)
                             }
                             EditEntry::Export => append(&edit, &text, "win.table-export", accel),
+                            EditEntry::PasteLook => {
+                                let target = paths
+                                    .iter()
+                                    .map(|p| p.to_string_lossy().into_owned())
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                let item = gio::MenuItem::new(Some(&text), None);
+                                item.set_action_and_target_value(
+                                    Some("win.paste-look"),
+                                    Some(&target.to_variant()),
+                                );
+                                edit.append_item(&item);
+                            }
                             EditEntry::Preset { id, .. } => {
                                 let target = std::iter::once(id.clone())
                                     .chain(paths.iter().map(|p| p.to_string_lossy().into_owned()))

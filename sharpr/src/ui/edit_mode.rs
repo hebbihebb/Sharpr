@@ -8,6 +8,7 @@
 //! an edit is ever dropped silently: leaving with unsaved changes asks in a
 //! line across the top, with no dialog.
 
+mod look;
 mod paint;
 mod tools;
 mod versions;
@@ -34,7 +35,7 @@ use crate::ui::crop_mode::{
 };
 use crate::ui::crop_view::{self, CropView};
 use crate::ui::guide_layer::GuideLayer;
-use crate::ui::look;
+use crate::ui::look as style;
 use crate::ui::receipt::{Receipt, ReceiptKey};
 use crate::ui::window::mode_header::ModeControls;
 use crate::ui::window::{SharprWindow, SidePanels};
@@ -86,6 +87,8 @@ enum Change {
     Drag,
     Nudge,
     Straighten,
+    /// A light or colour slider.
+    Look(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -111,6 +114,7 @@ struct Doc {
     /// The upright size of what the recipe applies to.
     base: (u32, u32),
     image: RefCell<gdk4::Paintable>,
+    toned: look::Toned,
     full_requested: Cell<bool>,
     shape: Cell<Shape>,
     /// The shape the version shown has, or the picture on disk.
@@ -245,6 +249,7 @@ struct Edit {
     canvas: GuideLayer,
     panel: Panel,
     tools: tools::Tools,
+    tones: look::Tones,
     row: versions::Row,
     open_action: gio::SimpleAction,
     /// Which version to show once the picture is read.
@@ -326,12 +331,14 @@ pub fn start(window: &SharprWindow, path: PathBuf, from: Start) {
         controls,
         panel,
         tools,
+        tones,
         row,
         open_action,
     } = build();
     let edit = Rc::new_cyclic(|me| Edit {
         me: me.clone(),
         tools,
+        tones,
         row,
         open_action,
         want: RefCell::default(),
@@ -407,7 +414,7 @@ fn labelled(text: &str, key: &str) -> (gtk4::Button, gtk4::Label, gtk4::Label) {
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     row.set_halign(gtk4::Align::Center);
     let label = gtk4::Label::new(Some(text));
-    let cap = look::keycap(key);
+    let cap = style::keycap(key);
     row.append(&label);
     row.append(&cap);
     button.set_child(Some(&row));
@@ -420,6 +427,7 @@ struct Built {
     controls: ModeControls,
     panel: Panel,
     tools: tools::Tools,
+    tones: look::Tones,
     row: versions::Row,
     open_action: gio::SimpleAction,
 }
@@ -452,7 +460,7 @@ fn build() -> Built {
     bar_save.add_css_class("suggested-action");
     let discard = plain_button("Discard", "Leave without saving these changes");
     discard.set_widget_name("edit-unsaved-discard");
-    let keep = look::key_button("Keep editing", "Esc");
+    let keep = style::key_button("Keep editing", "Esc");
     keep.set_widget_name("edit-unsaved-keep");
     for widget in [
         bar_label.upcast_ref::<gtk4::Widget>(),
@@ -569,7 +577,13 @@ fn build() -> Built {
     tools.append(&size_note);
     tools.append(&reset);
     let others = tools::Tools::new();
-    let all = [shape_group, others.ai.clone(), others.programs.clone()];
+    let tones = look::Tones::new();
+    let all = [
+        shape_group,
+        tones.group.clone(),
+        others.ai.clone(),
+        others.programs.clone(),
+    ];
     for group in &all {
         groups.append(&group.root);
     }
@@ -626,7 +640,7 @@ fn build() -> Built {
     root.append(&column);
 
     let controls = ModeControls::new();
-    controls.start.append(&look::mode_word("EDIT"));
+    controls.start.append(&style::mode_word("EDIT"));
     let name = gtk4::Label::new(None);
     name.add_css_class("sharpr-mode-source");
     name.set_ellipsize(pango::EllipsizeMode::Middle);
@@ -636,12 +650,12 @@ fn build() -> Built {
     size.add_css_class("sharpr-mode-meta");
     size.add_css_class("numeric");
     controls.center.append(&size);
-    let undo = look::key_button("Undo", "Ctrl+Z");
+    let undo = style::key_button("Undo", "Ctrl+Z");
     undo.set_focus_on_click(false);
-    let hold = look::key_button("Hold for original", "M");
+    let hold = style::key_button("Hold for original", "M");
     hold.set_widget_name("edit-hold");
     hold.set_focus_on_click(false);
-    let done = look::key_button("Done", "Esc");
+    let done = style::key_button("Done", "Esc");
     done.set_widget_name("edit-done");
     done.set_focus_on_click(false);
     for button in [&undo, &hold, &done] {
@@ -652,6 +666,7 @@ fn build() -> Built {
         canvas,
         controls,
         tools: others,
+        tones,
         row: version_row,
         open_action,
         panel: Panel {
@@ -822,6 +837,7 @@ fn connect(edit: &Rc<Edit>) {
     if let Some(word) = named(edit.root.upcast_ref(), "edit-straighten-word") {
         word.add_controller(double);
     }
+    edit.connect_look();
     connect_canvas(edit);
 }
 
@@ -1122,6 +1138,7 @@ impl Edit {
             original: RefCell::new(None),
             base,
             image: RefCell::new(image),
+            toned: look::Toned::default(),
             full_requested: Cell::new(false),
             shape: Cell::new(shape),
             saved: Cell::new(shape),
@@ -1141,7 +1158,7 @@ impl Edit {
         // An untouched picture keeps the viewer's zoom; a saved crop, or a
         // ratio to place, is shown whole.
         let start = self.start.take();
-        let viewer_view = (start.preset.is_none() && shape == Shape::default())
+        let viewer_view = (start.preset.is_none() && shape.outline() == Shape::default())
             .then(|| {
                 let viewer = self.window.upgrade()?.imp_viewer()?;
                 let zoomed = viewer.imp().zoom_mode.get() != crate::ui::viewer::ZoomMode::Fit;
@@ -1152,7 +1169,7 @@ impl Edit {
         self.view.set(CropView::fit(shape.dims(base)));
         self.doc.replace(Some(doc));
         // An edited picture already has the shape the user chose.
-        if let Some(preset) = start.preset.filter(|_| shape == Shape::default()) {
+        if let Some(preset) = start.preset.filter(|_| shape.outline() == Shape::default()) {
             self.choose(preset, false);
             if let Some(doc) = self.doc() {
                 doc.undo.borrow_mut().clear();
@@ -1365,13 +1382,20 @@ impl Edit {
 
     fn reset(&self) {
         let Some(doc) = self.shapeable() else { return };
-        if doc.shape.get() == Shape::default() {
+        let look = doc.shape.get().look;
+        if doc.shape.get().outline() == Shape::default() {
             return;
         }
         self.before(&doc, Change::Once);
         doc.preset.set(CropPreset::Free);
         doc.turned.set(false);
-        self.apply(&doc, Shape::default());
+        self.apply(
+            &doc,
+            Shape {
+                look,
+                ..Shape::default()
+            },
+        );
     }
 
     fn set_rect(&self, doc: &Doc, rect: CropRect, change: Change) {
@@ -1596,6 +1620,7 @@ impl Edit {
             snapshot.pop();
             return;
         }
+        let image = self.toned(&doc);
         let shape = doc.shape.get();
         let dims = shape.dims(doc.base);
         let (ox, oy, scale) = self.view(&doc).placement(dims, size);
@@ -2236,9 +2261,9 @@ impl Edit {
         let primary = self.primary();
         let busy = primary == Primary::Busy;
         let painting = self.paint.borrow().is_some();
-        panel
-            .tools
-            .set_sensitive(doc.is_some() && !busy && !painting);
+        let ready = doc.is_some() && !busy && !painting;
+        panel.tools.set_sensitive(ready);
+        self.sync_look(ready);
         let folder = path.parent().map(file_name).unwrap_or_default();
         let mut phone = false;
         let mut refused = None;
@@ -2285,7 +2310,9 @@ impl Edit {
                     "+0.0°" | "-0.0°" => "0.0°".to_string(),
                     angle => angle.to_string(),
                 });
-            panel.reset.set_sensitive(shape != Shape::default());
+            panel
+                .reset
+                .set_sensitive(shape.outline() != Shape::default());
             let (w, h) = shape.output(doc.base);
             panel.size.set_text(&format!("{w}×{h}"));
             let out = CropRect {
@@ -2476,6 +2503,8 @@ impl EditSession {
                     edit.paint_with(|paint| drop(paint.ops.pop()));
                 }
                 K::z if !alt => edit.step_back(shift),
+                K::c if shift && !alt => edit.copy_look(),
+                K::v if shift && !alt => edit.paste_look(),
                 K::g if shift && !alt => edit.choose(CropPreset::Wide, false),
                 K::g if alt && !shift => edit.choose(CropPreset::Phone, false),
                 K::Return | K::KP_Enter if !alt => edit.save_and_next(),

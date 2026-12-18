@@ -520,6 +520,8 @@ pub static KEYS: &[Key] = &[
         Edit,
         "Undo a change, or the last save while its receipt shows"
     ),
+    key!("edit.look-copy", "<Control><Shift>c", Edit, "Copy light and colour"),
+    key!("edit.look-paste", "<Control><Shift>v", Edit, "Paste light and colour"),
     key!("edit.redo", "<Control><Shift>z", Edit, "Redo"),
     key!("edit.version", "v", Edit, "The next version", "Shift+V goes back"),
     key!("paint.run", "Return", Paint, "Send it"),

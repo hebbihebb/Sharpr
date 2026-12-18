@@ -14,6 +14,8 @@ pub(crate) enum EditEntry {
     },
     /// The image was edited elsewhere: connect it to its original (D70).
     LinkVersion,
+    /// Light and colour copied in Edit.
+    PasteLook,
     Export,
 }
 
@@ -21,8 +23,13 @@ pub(crate) enum EditEntry {
 pub(crate) const FLAT_PRESETS: usize = 8;
 
 /// The edit entries for `count` images. `presets` are `(id, label, asks for
-/// painting)`; those that need painting work on one image only.
-pub(crate) fn edit_entries(count: usize, presets: &[(String, String, bool)]) -> Vec<EditEntry> {
+/// painting)`; those that need painting work on one image only. `look` says
+/// whether light and colour were copied.
+pub(crate) fn edit_entries(
+    count: usize,
+    presets: &[(String, String, bool)],
+    look: bool,
+) -> Vec<EditEntry> {
     let single = count == 1;
     let mut entries = Vec::new();
     if single {
@@ -41,6 +48,9 @@ pub(crate) fn edit_entries(count: usize, presets: &[(String, String, bool)]) -> 
                 },
             }),
     );
+    if look {
+        entries.push(EditEntry::PasteLook);
+    }
     if single {
         entries.push(EditEntry::LinkVersion);
     }
@@ -54,6 +64,8 @@ pub(crate) fn label(entry: &EditEntry, count: usize) -> String {
         EditEntry::Edit => "Edit".into(),
         EditEntry::Preset { label, .. } => label.clone(),
         EditEntry::LinkVersion => "Link as Version of…".into(),
+        EditEntry::PasteLook if count > 1 => format!("Paste Light and Colour · {count}"),
+        EditEntry::PasteLook => "Paste Light and Colour".into(),
         EditEntry::Export if count > 1 => format!("Export {count}…"),
         EditEntry::Export => "Export…".into(),
     }
@@ -64,7 +76,7 @@ pub(crate) fn accel(entry: &EditEntry) -> Option<&'static str> {
     match entry {
         EditEntry::Edit => Some("<Control>e"),
         EditEntry::Export => Some("<Control><Shift>e"),
-        EditEntry::Preset { .. } | EditEntry::LinkVersion => None,
+        EditEntry::Preset { .. } | EditEntry::LinkVersion | EditEntry::PasteLook => None,
     }
 }
 
@@ -79,7 +91,7 @@ mod tests {
             ("fix".into(), "Clean Up".into(), true),
         ];
         let labels = |count| -> Vec<String> {
-            edit_entries(count, &presets)
+            edit_entries(count, &presets, false)
                 .iter()
                 .map(|entry| label(entry, count))
                 .collect()
@@ -95,5 +107,9 @@ mod tests {
             ]
         );
         assert_eq!(labels(3), ["Upscale 4K · 3", "Export 3…"]);
+        assert_eq!(
+            edit_entries(3, &[], true),
+            [EditEntry::PasteLook, EditEntry::Export]
+        );
     }
 }
