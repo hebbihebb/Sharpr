@@ -1,5 +1,9 @@
 # Current Tasks
 
+## Proposed: edit redesign (`docs/edit-redesign`, not accepted yet)
+
+Report with a working prototype: `docs/research/edit-redesign/report.html`. It proposes an in-place Edit mode, Save that keeps the original with Restore, and an Edit Bench of copies on the canvas. If accepted it replaces D51, D65, D66 and D67 and the "originals are never modified" rule. Where they differ, the report wins over the two supporting studies beside it. No code has changed.
+
 ## Crop Presets & Crop for Phone (D68): accepted by the user December 18, on `main`
 
 Upgraded Crop Mode with `16:9 | Phone | Free | More ▾` (16:10, 21:9, 3:2, 4:3, 1:1), portrait/landscape orientation turning (`X`, `sharpr-turn-symbolic`), and **Crop for Phone…** (`Ctrl+Alt+G`) targeting Galaxy S25 (19.5:9 = 6:13 portrait / 13:6 landscape; 1080×2340) with subject-aware framing, content-box awareness, resolution cautions, and `Phone Crop` Edit Bench lineage. Review (GPT-6.3 Astra, Medium, read-only): 6 findings, all fixed. Checks on gigabyte: `./check.sh` clean (524 unit tests) and 10/10 crop/guide/shortcut GTK tests pass.
