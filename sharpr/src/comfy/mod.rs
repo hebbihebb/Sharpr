@@ -1,4 +1,4 @@
-//! Zero-UI ComfyUI API Workbench Bridge (D59).
+//! The bridge to the user's own ComfyUI server (D59).
 //!
 //! GTK-free module implementing:
 //! - Opt-in LAN-only ComfyUI API client (`client.rs`, `ws.rs`, zero new crates)

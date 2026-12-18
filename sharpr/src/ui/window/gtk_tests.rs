@@ -8263,7 +8263,13 @@ fn user_guide_tables_wrap_at_minimum_size() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(text.contains("for Linux") && !text.contains("GNOME"));
-    for heading in ["Edit Bench", "Table Mode", "Peek", "Replace Originals"] {
+    for heading in [
+        "Benches",
+        "Versions",
+        "Table Mode",
+        "Peek",
+        "Replace Originals",
+    ] {
         assert!(text.lines().any(|line| line == heading), "{heading}");
     }
     screenshot(&window, &root.parent().unwrap().join("guide-1024.png"));

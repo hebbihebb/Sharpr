@@ -133,7 +133,7 @@ impl BarState {
     }
 }
 
-/// Optional cues supplied by the view or Workbench. Zero dimensions mean unknown.
+/// Optional cues supplied by the view or bench. Zero dimensions mean unknown.
 #[derive(Clone, Default)]
 pub struct CardMeta {
     pub resolution: (u32, u32),
@@ -630,7 +630,7 @@ impl TableCanvas {
             .map(|s| f(&s.session.board, s.session.camera))
     }
 
-    /// Called after every possible board change (Workbench persistence
+    /// Called after every possible board change (a bench's persistence
     /// debounces its saves on it).
     pub fn set_edit_handler(&self, handler: Option<Rc<dyn Fn()>>) {
         self.imp().edit_handler.replace(handler);
@@ -662,7 +662,7 @@ impl TableCanvas {
         }
     }
 
-    /// Updates the cues of every card, e.g. `ORIG` once the Workbench's
+    /// Updates the cues of every card, e.g. `ORIG` once the bench's
     /// origins have been read.
     pub fn update_meta(&self, mut f: impl FnMut(&Path, &mut CardMeta)) {
         if let Some(state) = self.imp().state.borrow_mut().as_mut() {
@@ -674,7 +674,7 @@ impl TableCanvas {
         self.queue_draw();
     }
 
-    /// Puts back a Workbench's saved layout and camera. Returns the cards
+    /// Puts back a bench's saved layout and camera. Returns the cards
     /// that had no saved place, which leave the board for the Arrived tray.
     pub fn apply_saved(&self, layout: SavedLayout, camera: Camera) -> Vec<(PathBuf, CardMeta)> {
         let mut out = Vec::new();
@@ -1589,49 +1589,6 @@ impl TableCanvas {
         }
     }
 
-    /// Places edits Sharpr made beside the image each came from (the first
-    /// of its `parents` on the board: its parent, then its original), and
-    /// returns the ones none of whose sources is on the board. An edit of
-    /// an edit placed in the same call finds its parent too.
-    pub fn place_beside(
-        &self,
-        items: Vec<(PathBuf, CardMeta, Vec<PathBuf>)>,
-    ) -> Vec<(PathBuf, CardMeta)> {
-        let (placed, rest) = {
-            let mut guard = self.imp().state.borrow_mut();
-            let Some(state) = guard.as_mut() else {
-                return items.into_iter().map(|(p, m, _)| (p, m)).collect();
-            };
-            let mut pending = items;
-            let mut placed = 0;
-            loop {
-                let before = pending.len();
-                pending.retain(|(path, meta, parents)| {
-                    let done = parents.iter().any(|parent| {
-                        state
-                            .session
-                            .place_beside(path.clone(), parent, meta.clone())
-                    });
-                    !done
-                });
-                placed += before - pending.len();
-                if pending.len() == before || pending.is_empty() {
-                    break;
-                }
-            }
-            (
-                placed,
-                pending.into_iter().map(|(p, m, _)| (p, m)).collect(),
-            )
-        };
-        if placed > 0 {
-            self.queue_draw();
-            self.edited();
-            self.refresh_files();
-        }
-        rest
-    }
-
     pub fn add_copy(&self, source: &Path, path: PathBuf, size: (u32, u32)) {
         if let Some(state) = self.imp().state.borrow_mut().as_mut() {
             state.session.add_copy(source, path, size);
@@ -1856,37 +1813,6 @@ impl BoardSession {
         self.failures.remove(&id);
         self.file_stamps.remove(&id);
         Some(id)
-    }
-
-    /// Puts `path`, an edit Sharpr made of `parent`, beside it on the board
-    /// (in its pile). False when `parent` is not on the board.
-    pub fn place_beside(&mut self, path: PathBuf, parent: &Path, meta: CardMeta) -> bool {
-        let Some(parent_id) = self
-            .board
-            .id_for(parent)
-            .filter(|&id| self.board.is_live(id))
-        else {
-            return false;
-        };
-        match self.board.id_for(&path) {
-            Some(id) if self.board.is_live(id) => {}
-            Some(id) => {
-                self.board.place_beside(id, parent_id);
-                let old = self.meta[id as usize].subfolder.take();
-                self.meta[id as usize] = CardMeta {
-                    subfolder: meta.subfolder.or(old),
-                    ..meta
-                };
-                self.failures.remove(&id);
-                self.file_stamps.remove(&id);
-            }
-            None => {
-                let resolution = meta.resolution;
-                self.board.add_copy(parent_id, path, resolution);
-                self.meta.push(meta);
-            }
-        }
-        true
     }
 
     pub fn add_copy(&mut self, source: &Path, path: PathBuf, resolution: (u32, u32)) {

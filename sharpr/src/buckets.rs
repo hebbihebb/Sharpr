@@ -7,10 +7,11 @@
 //! a complete fingerprint pass, `drop_missing` removes the ones that cannot
 //! come back (decision D42); until then they are counted.
 //!
-//! A bucket shows its own members plus every member of its sub-buckets.
-//! Adding to a sub-bucket doesn't add to the parent's own list; removing
-//! from a bucket removes from it and its sub-buckets. Tags are no longer
-//! written. Until the one-time migration (`migrate`), membership lived in
+//! On screen a bucket is a bench (D70), one flat list. Buckets could be
+//! inside each other once, and an older library still has them so until
+//! `flatten` runs at start: such a bucket shows its own members plus every
+//! member of its sub-buckets, and removing from it removes from both. Tags are
+//! no longer written. Until the one-time migration (`migrate`), it lived in
 //! tags, and those rows are kept untouched.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1158,6 +1159,57 @@ mod tests {
 
         f.index.delete_collection(iceland).unwrap();
         assert!(f.index.bucket_members(&[iceland]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn nested_buckets_come_out_with_everything_they_showed() {
+        let f = Fixture::migrated("flatten");
+        let backups = f.root.join("backups");
+        let top = f.bucket("Trips", None);
+        let middle = f.bucket("Iceland", Some(top));
+        let deep = f.bucket("Fjords", Some(middle));
+        let other = f.bucket("Blue", None);
+        for (bucket, name) in [
+            (top, "a.jpg"),
+            (middle, "b.jpg"),
+            (deep, "c.jpg"),
+            (other, "d.jpg"),
+        ] {
+            add_to_bucket(&f.index, bucket, &[f.image(name)]).unwrap();
+        }
+        // On both already, and a file that is away: neither is lost.
+        add_to_bucket(&f.index, deep, &[f.root.join("a.jpg")]).unwrap();
+        let away = f.image("away.jpg");
+        add_to_bucket(&f.index, deep, std::slice::from_ref(&away)).unwrap();
+        std::fs::remove_file(&away).unwrap();
+
+        let all = [top, middle, deep, other];
+        let sorted = |id| {
+            let mut paths = f.shows(id);
+            paths.sort();
+            paths
+        };
+        let before = all.map(sorted);
+        assert_eq!(flatten(&f.index, &backups).unwrap(), 2);
+        assert_eq!(all.map(sorted), before);
+        let collections = f.index.list_collections().unwrap();
+        assert!(collections.iter().all(|c| c.parent_id.is_none()));
+        assert!(f.index.bucket_members(&[top]).unwrap().len() == 4);
+        let copies = || {
+            std::fs::read_dir(&backups)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("before-flat"))
+                .count()
+        };
+        assert_eq!(copies(), 1);
+
+        // Once out, taking a picture off one bench leaves the others alone,
+        // and the next start has nothing to do.
+        remove_from_bucket(&f.index, deep, &[f.root.join("c.jpg")]).unwrap();
+        assert!(f.shows(top).contains(&f.root.join("c.jpg")));
+        assert_eq!(flatten(&f.index, &backups).unwrap(), 0);
+        assert_eq!(copies(), 1);
     }
 
     #[test]

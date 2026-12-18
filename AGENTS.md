@@ -10,17 +10,17 @@ Project-specific instructions for Sharpr (shared workflow, Single-Pick Validatio
 4. `docs/reference/architecture.md`: modules, threading, persistence, and invariants. Read before any non-trivial change.
 5. `docs/reference/development.md`: build, run, test, verification, packaging, and native launcher.
 6. `docs/reference/design.md` and `docs/reference/ui-gtk.md`: read before UI work.
-7. `docs/reference/workbenches.md`: Workbenches and Table Mode (D50–D57). Read before working on them.
+7. `docs/reference/benches.md`: benches, versions and the Table (D50–D58, D69, D70). Read before working on them.
 
 `README.md` is for GitHub readers; `docs/archive/` is historical only. Precedence: this file → `product.md` → `ROADMAP.md`. Product decisions change only with user approval and a decision-log entry.
 
 ## Product & Scope
 
-Sharpr is a fast, offline Linux app for finding, curating, and preparing wallpaper-grade images (Rust, GTK4, SQLite, pure GTK4, dark-only per D46, with its own darkroom-instrument standard per D58). Preserve the viewer, filmstrip navigation, folders, and fingerprint-keyed buckets.
+Sharpr is a fast, offline Linux app for finding, curating, and preparing wallpaper-grade images (Rust, GTK4, SQLite, pure GTK4, dark-only per D46, with its own darkroom-instrument standard per D58). Preserve the viewer, filmstrip navigation, folders, and benches whose members follow the file's content.
 
-- **Established:** viewer, filmstrip, folders, multi-root libraries, fingerprint buckets, visual search (`src/visual_search/`), Show Similar, typed filters, Compare, duplicates, Crop Copy & batch export (PNG default, explicit WebP/Original, D47), JPEG XL/AVIF/HEIC decoding, explicit trash with Undo.
-- **Retired:** manual tags (D1; UI removed in Phase 5; `tags.sqlite3` rows stay intact and follow renames/moves; Main menu → Help → Library Maintenance → "Turn Tags into Buckets…"), quality views (replaced by resolution filters), Resize Copy, Survey (D43). Add no tag UI.
-- **Removed, do not reintroduce:** Tasks/queues/pipelines/generation history; AI upscaling/enhancement/tagging; remote processing backends (sole exception: the opt-in LAN ComfyUI Workbench bridge, D59); model downloaders; rotate/flip pixel editing; metadata write-back; full-editor features; import workflow; saved searches; batch rename; splash screen; scripting.
+- **Established:** viewer, filmstrip, folders, multi-root libraries, benches (virtual, fingerprint-keyed; `buckets` in code), saved searches, Edit mode with versions, visual search (`src/visual_search/`), Show Similar, typed filters, Compare, duplicates, batch export (PNG default, explicit WebP/Original, D47), JPEG XL/AVIF/HEIC decoding, explicit trash with Undo.
+- **Retired:** manual tags (D1; UI removed in Phase 5; `tags.sqlite3` rows stay intact and follow renames/moves; Main menu → Help → Library Maintenance → "Turn Tags into Benches…"), quality views (replaced by resolution filters), Resize Copy, Survey (D43), and the Edit Bench on disk with its workspaces, Send Home, Crop Copy and mask mode (D70: pictures never move; their tables stay). Add no tag UI.
+- **Removed, do not reintroduce:** pipelines and generation history; built-in AI models and AI tagging; remote processing backends (sole exception: the opt-in LAN ComfyUI bridge and its queue, D59, D70); model downloaders; metadata write-back; layers, healing and other full-editor features; import workflow; batch rename; splash screen; scripting.
 
 ## Invariants
 
@@ -28,7 +28,7 @@ Sharpr is a fast, offline Linux app for finding, curating, and preparing wallpap
 - **User data survives every change.** `~/.local/share/sharpr/` and `~/.config/sharpr/` are irreplaceable. Schema changes are additive; never drop or rewrite legacy tables/keys. Retiring UI never deletes data (sole exception: confirm-first auto-tag cleanup, D17). Back up and verify counts before any migration. Tests use temporary dirs, never real data.
 - **Filmstrip stays responsive.** Never block the GTK main thread with decoding, scanning, header reads, hashing, SQLite bulk work, model calls, or exports. Keep visible-thumbnail priority and generation counters. Wrap/extend the thumbnail scheduler; never rewrite it.
 - **Disabled folders are excluded** from every scan, index, search, view, and write path.
-- **Folders are the source of truth.** Caches, thumbnails, dimensions, hashes, and vectors are rebuildable; tags and bucket membership are user data.
+- **Folders are the source of truth.** Caches, thumbnails, dimensions, hashes, and vectors are rebuildable; tags, bench membership, saved searches and `Pictures/Sharpr Originals` are user data.
 - **Offline only.** No runtime network calls, downloads, or external inference. Two exceptions: the loopback `llama-server` child process managed by Sharpr for visual search (D23/D24, user-installed models), and the ComfyUI bridge, off by default and limited to loopback and private LAN addresses (D59).
 - **No generated tags.** Suggested pile labels on the sorting canvas are not tags (D54).
 - **No regressions (D56).** No change may degrade current performance or abilities; prove large features with research and a prototype first.

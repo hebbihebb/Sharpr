@@ -255,9 +255,9 @@ pub fn present(window: &SharprWindow) {
             "{} {} · {} in them",
             count(stats.buckets),
             if stats.buckets == 1 {
-                "bucket"
+                "bench"
             } else {
-                "buckets"
+                "benches"
             },
             images(stats.bucket_images)
         ));
@@ -449,7 +449,7 @@ fn confirm_rebuild(window: &SharprWindow) {
         "Rebuild the Visual Search Index?",
         "Every image's search data is deleted and indexed again: about 20 minutes on a \
          graphics card, or several hours on the processor. Searches match file names until \
-         indexing catches up. Buckets, fingerprints, and images are not touched.",
+         indexing catches up. Benches, fingerprints, and images are not touched.",
         "Cancel",
         Some(("Rebuild", Tone::Destructive)),
         move || {

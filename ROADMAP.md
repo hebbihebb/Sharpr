@@ -7,11 +7,11 @@ This is the only roadmap. `CURRENT_TASKS.md` tracks the active work. When a mile
 The product vision, firm requirements, workflows, UX principles, non-goals, and decision log are in `docs/reference/product.md`. In brief: Sharpr is a fast, offline app for finding, curating, and preparing wallpaper-grade images.
 
 - **Keep:** the filmstrip, viewer, folders, and GTK4 Table Mode sorting canvas (with piles, zoom, and layouts).
-- **Find:** visual search, typed filters, and (in Step 4) Saved Searches replacing subject-collection buckets (D70).
-- **Edit & prepare:** in-place Edit mode (`Ctrl+E`, D69/D70) keeping untouched originals in `Pictures/Sharpr Originals` with Restore and Undo; PNG and JPEG in place now, WebP in Step 2, AVIF/JXL via `Save copy…`; batch export (`Ctrl+Shift+E`), real detail (D48), and Replace with upgrade (D49).
+- **Find:** visual search, typed filters, and Saved Searches (D70).
+- **Edit & prepare:** in-place Edit mode (`Ctrl+E`, D69/D70) keeping untouched originals in `Pictures/Sharpr Originals` with Restore and Undo; PNG, JPEG and WebP in place, AVIF/JXL via `Save copy…`; versions; light, colour and sharpening on trial; batch export (`Ctrl+Shift+E`), real detail (D48), and Replace with upgrade (D49).
 - **Curate & iterate:** purely virtual Benches (`Undecided` + named benches for manual sorting in Table mode, linking, editing, and comparing — never moving files physically on disk, D70), plus opt-in LAN ComfyUI upscaling/logo removal (D59) and Krita/GIMP round-trips.
 - **Hand off:** heavy image work stays in external tools.
-- **Next:** Edit Redesign Steps 2–5 (Work Order items 55–58). Optional ideas are in the Backlog.
+- **Next:** the user's trial of Edit Redesign Steps 2–5 (Work Order items 55–58). Optional ideas are in the Backlog.
 
 ## Architecture Decision: Continue, Refactor Where Touched, No V2
 
@@ -29,17 +29,19 @@ A brief states **Goal** (what must work), **Done when** (the evidence that ends 
 
 | # | Task |
 | --- | --- |
-| 55 | **Edit Redesign Step 2 — Versions, WebP in-place Save, AI & External Editors (D69, D70).** Add the version row in Edit mode; extend in-place Save to **WebP** (AVIF and JXL stay `Save copy…`); defer `llama-server` visual re-indexing and self-triggered `root_watch` rescans while Edit mode is open; integrate ComfyUI presets and logo painting directly into Edit mode (with a warning before cropping a baked upscale); add Krita/GIMP round-trips (`Overwrite/Export or drop here`), dropping external files onto the version row, and right-click **Link as version of…** (virtual link, no files moved); stop Edit from moving originals anywhere on disk. Plan: `docs/research/edit-redesign/report.html`. |
-| 56 | **Edit Redesign Step 3 — Batch Upscale Queue & Fast Review (D69, D70).** Add a batch upscale queue, a Browse multi-selection bar (`Upscale N`, `Export N`, `Compare N`) for clearing backlogs like Needs Upscale, and a fast Review screen with a named review line (batch results stay in Review rather than flooding `Undecided`). |
-| 57 | **Edit Redesign Step 4 — Virtual Benches & Saved Searches (D69, D70).** Replace subject buckets with **Saved Searches** in the sidebar; make **Benches** purely virtual collections (`Undecided` inbox + named benches for manual sorting in Table mode with remembered layouts, linking, editing, and comparing — never moving files on disk); keep Table drag-onto-card = **stack into a Pile**; `Delete` removes bench membership (with Undo) rather than trashing on disk; carry over existing buckets cleanly (flat list, stable IDs, explicit `undecided` flag); retire old Edit Bench moving/workspace commands (no extra migration UI for test-only parked originals). |
-| 58 | **Edit Redesign Step 5 — Light, Colour & Sharpening (Trial, D69).** Add live-preview tone/colour/sharpening sliders with copy-settings across pictures on a two-week trial; remove if unused. |
+| 55 | **Edit Redesign Step 2 — versions, WebP in place, AI presets and other programs in Edit (D69, D70).** Built on `feature/edit-versions`; awaiting the user's acceptance. |
+| 56 | **Edit Redesign Step 3 — batch upscale queue, selection bar and Review (D69, D70).** Built on the same branch; awaiting acceptance. |
+| 57 | **Edit Redesign Step 4 — virtual benches and saved searches (D69, D70).** Built on the same branch; awaiting acceptance. Retires the Edit Bench on disk; its tables and folders stay. |
+| 58 | **Edit Redesign Step 5 — light, colour and sharpening (D69).** Built on the same branch. A two-week trial starts with acceptance: the user then keeps it or it is removed (`edit/look.rs`, `ui/edit_mode/look.rs`, `ui/window/look_paste.rs`). |
+
+How they work is in `docs/reference/benches.md`; the plan they follow is `docs/research/edit-redesign/report.html`.
 
 ## Backlog
 
 Optional. Pick something up when work touches that area, or the user asks.
 
 - **AVIF and HEIC sizes** (October 19): files whose folder has not been opened have no stored size, so resolution filters and the Library Overview miss them. The header reader (`metadata/exif.rs`) returns none for these formats.
-- **One guide-and-crop tool** (user idea, October 17; D38): whether the 16:9 guide and Crop Copy become a single tool (crop itself now has aspect presets, portrait/landscape turning, and Crop for Phone under D68). Decide after more use.
+- **One guide-and-crop tool** (user idea, October 17; D38): whether the 16:9 guide and the crop in Edit become a single tool. Decide after more use.
 - **glycin 4** (December 7): it allows the system call x265 needs, so HEIC could be written inside the sandbox again (remove `prepare::encoder_sandbox`), and it may retire some `deny.toml` ignores. It also changes the viewer's decoder, so it needs its own benchmark (D56).
 
 ### Considered, Not Planned
@@ -49,7 +51,7 @@ Ideas weighed and set aside, with the reason, so they aren't proposed again with
 - **Tuning Find Copies** (Work Order item 12, October 19). Dropped by the user: it works well enough, and tuning needs hand-picked missed and false examples.
 - **Non-UTF-8 file names** (Work Order item 24). Dropped by the user, December 8: low value, and it would need an additive byte column beside every text path column.
 
-- **Work Strip** (a strip under the viewer showing the image's Workbench). Dropped December 13: the Table and the Workbench link in the readout cover it.
+- **Work Strip** (a strip under the viewer showing the image's Workbench). Dropped December 13; the version row in Edit (D70) now does what it was for.
 - **Learning the user's taste from Wallslæd.** Dropped December 13: Wallslæd records no view or skip history to learn from.
 - **"Open in Sharpr" in Wallslæd's menu.** Dropped December 13: it would reopen D34 (Sharpr is library-only).
 - **Replace with upgrade across drives** (D49). Dropped December 13: such pairs are skipped safely, and copy-then-trash would need its own safety design.

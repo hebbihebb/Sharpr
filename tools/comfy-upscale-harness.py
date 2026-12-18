@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verification harness for Sharpr's ComfyUI Workbench Bridge presets (D59).
+"""Verification harness for Sharpr's ComfyUI bridge presets (D59).
 
 Replays the exact request sequence of `sharpr/src/comfy/{client,mod,preset}.rs`
 against a live ComfyUI server and checks each output:

@@ -8,9 +8,9 @@ Sharpr is a fast, offline Linux app for finding, curating, and preparing wallpap
 
 - **Browse:** real folders, in a fast filmstrip and viewer.
 - **Find:** describe images in words (visual search) and add exact format, resolution, and aspect filters.
-- **Keep:** hand-curated buckets that survive files being moved outside Sharpr.
-- **Prepare:** non-destructive crop and batch export; PNG by default, with WebP and Original format choices (D47).
-- **Hand off:** generation, enhancement, and upscaling stay in external tools, which work through ordinary folders.
+- **Keep:** saved searches for subjects, and benches for pictures sorted by hand, which survive files being moved outside Sharpr (D70).
+- **Prepare:** edit a picture where it is, with its original always kept (D69): crop, turn, light and colour, versions; batch export to PNG by default, with WebP and Original (D47).
+- **Hand off:** generation and upscaling run on the user's own ComfyUI server or in external programs, and come back as versions of the picture (D59, D70).
 
 ## Requirements By Firmness
 
@@ -18,52 +18,51 @@ Sharpr is a fast, offline Linux app for finding, curating, and preparing wallpap
 | --- | --- | --- |
 | An original is never lost (D69) | Start typing anywhere to search, plus Ctrl+F | Visual search: EmbeddingGemma 2 against alternatives |
 | Filmstrip and viewer stay fast | Filter words typed in the search box become chips | Retiring tags, which depends on visual search passing |
-| Buckets, including nesting with inheritance | Current folder first, with an explicit scope switch | The in-app visual-search trial |
-| Bucket membership survives moves and renames made outside Sharpr | Pairwise Compare with A/B, split, and zoom lock | |
-| Tag and bucket data are never silently deleted | Info panel; only resolution and buckets always visible | |
+| Benches: virtual, the picture can be anywhere (D70) | Current folder first, with an explicit scope switch | The in-app visual-search trial |
+| Bench membership survives moves and renames made outside Sharpr | Pairwise Compare with A/B, split, and zoom lock | Light, colour and sharpening (D69, two-week trial) |
+| Tag and bench data are never silently deleted | Info panel; only resolution and benches always visible | |
 | Disabled folders are respected; the app is offline | PNG by default for crop and export; WebP and Original remain choices (D47) | |
 
 ## Workflows
 
-1. **Find.** Type words and filter words (`mountains 4k png 16:9`) while in a folder or bucket. Broaden the scope explicitly if needed. Select the good results and add them to a bucket.
-2. **Curate.** Buckets are both long-term collections and short-lived project staging. Creating a bucket from a selection, adding to it, removing from it, and deleting it must all be quick, and none of these touch files.
+1. **Find.** Type words and filter words (`mountains 4k png 16:9`) while in a folder or bench. Broaden the scope explicitly if needed. Save the search to have it in the sidebar, or put the good results on a bench.
+2. **Sort.** A bench gathers pictures that belong together for the user's own reasons. Creating one, adding, taking off and deleting are quick and never touch files. Put it on the Table, stack piles, compare.
 3. **Prepare a wallpaper.**
-   - Find the image and crop a 16:9 copy.
-   - Copy it into your own working folder, with subfolders such as `edit/`, `diffusion/`, and `upscale/`, and use external tools there.
-   - To compare versions across those subfolders, gather them in a temporary bucket and open Compare.
+   - Press Ctrl+E on the picture, choose a shape, save. It stays in its folder; the original is kept.
+   - Run an upscaler, or open a copy in Krita or GIMP: results return as versions in the row under the picture. Choose one, or leave it on Undecided for later.
+   - For many pictures, mark them and press Upscale, then go through the results in Review.
    - Batch-export to the Wallpapers folder, defaulting to PNG with WebP or Original available (D47).
-   - After an external upscale, select the upgraded images (or their folder or bucket) and choose Replace Originals With These…: review each pair in Compare, then confirm, and each upgrade takes its original's place, name and buckets while the original goes to the trash with Undo (D49).
+   - For upscales that already sit in a folder of their own, choose Replace Originals From This Folder…: review each pair in Compare, then confirm, and each upgrade takes its original's place, name and benches while the original goes to the trash with Undo (D49).
 4. **Clean up.**
    - Find exact copies, resized or converted copies of the same picture, images below 4K, and images that look upscaled (`upscaled`, D48; `4k upscaled` is fake 4K).
    - Replace a low-resolution original with its external upgrade (D49).
    - Keep the best copy, usually the highest resolution, and trash the rest after confirming.
-   - *Planned (D50–D55):* Workbenches in `~/Pictures/Work/` and the Table Mode canvas take over the working-folder steps above; see `docs/reference/workbenches.md`.
 5. **View.** Double-click for fullscreen. There is no slideshow; the desktop screensaver does that.
 
 ## UX Principles
 
 1. **Browsing never waits.** Nothing may stall the filmstrip or viewer.
-2. **Current scope first.** Search and filters apply to the current folder or bucket, and broadening is an explicit action.
+2. **Current scope first.** Search and filters apply to the current folder or bench, and broadening is an explicit action.
 3. **One search box.** Words go to search; recognized filter words (formats, resolutions, aspects) become removable chips. An ambiguous word becomes a chip you can turn back into text.
-4. **Search finds; buckets keep.** No saved searches or smart collections.
+4. **Search finds; benches hold.** A saved search is run again each time; a bench holds exactly what the user put there (D70).
 5. **Honest results.** Show index coverage and match strength. Never present weak "closest available" matches as real ones.
-6. **Quiet interface.** Only resolution with format (plus a below-4K hint) and bucket membership are always visible. Everything else lives in an Info panel opened from a key or the context menu.
-7. **Explicit actions.** Nothing destructive happens without confirmation. Dismissing an image from Compare, or deleting a bucket, never touches files.
+6. **Quiet interface.** Only resolution with format (plus a below-4K hint) and bench membership are always visible. Everything else lives in an Info panel opened from a key or the context menu.
+7. **Explicit actions.** Nothing destructive happens without confirmation. Dismissing an image from Compare, or deleting a bench, never touches files.
 8. **External tools do the heavy work.** Sharpr makes moving images between folders smooth.
 
 ## Non-Goals
 
 - tags as a user-facing concept, once visual search passes
-- saved or smart searches
+- benches that fill themselves, other than Undecided
 - a hiding or exclusion feature
-- version trees, preferred-version hiding, or hidden managed storage (D50 allows only Workbench links)
+- version trees or preferred-version hiding; versions are one flat row per picture, and originals sit in a visible folder (D69)
 - slideshow
 - further investment in multiple libraries; existing library data keeps working
-- bucket import/export
-- JPEG XL or AVIF output, target file sizes, and upscaling (viewing JPEG XL stays)
+- bench import/export
+- JPEG XL or AVIF output, target file sizes, and built-in upscaling (viewing JPEG XL stays; presets run on the user's own server, D59)
 - detecting crops or near-identical variants as duplicates
 - detecting blur or artifacts (D48's single, explained real-detail estimate is the one narrow exception: it is not a blur, artifact or quality score)
-- processing queues or job history
+- job history, or queues other than the one for the AI server (D70)
 - Space as the search shortcut
 - a V2 rewrite (see `ROADMAP.md`)
 
@@ -152,4 +151,4 @@ Removed features listed in `AGENTS.md` stay removed.
 | D67 | 2026-12-18 | Approved by the user (workflow research by GPT-6.3 Astra, suggestion B). Extends D65/D66 to images edited in another program. **Add as Edit of…** on the edit (sheet with the closest library images from the Replace Originals matcher, or **Choose File…**) and **Add External Edit…** on the original both *copy* the edit into the original's workspace (`edited/`, lineage `External edit`), staging the original there first if needed. The added file itself is never moved or changed, and one original can have several edits. The pair then opens in Compare; with only the edit left, **Use This Edit…** opens Send Home with the original's name already chosen. Undo takes back the copy and the staging. Pasting copied files into a workspace copies them in (linked when the workspace has exactly one original) instead of moving the source; Cut and dragging onto the Edit Bench still move. Two or more covers chosen on the overview open together on one session board. |
 | D68 | 2026-12-18 | Approved by the user (UI designed with Claude Opus 5.5). Extends Crop Copy (D28, D38, D62, D63, D66) with aspect presets, portrait/landscape orientation turning, and **Crop for Phone…** (`Ctrl+Alt+G`) targeting Galaxy S25 (19.5:9, exact 6:13 portrait / 13:6 landscape; 1080×2340). Crop Mode's top bar holds `16:9 | Phone | Free | More ▾` plus a Turn button (`X`, swapping portrait/landscape without rotating pixels; `16:9` reads `9:16` when turned). `More ▾` offers `16:10 Laptop` (8:5), `21:9 Ultrawide` (43:18, exact for 3440×1440), `3:2 Photo`, `4:3 Tablet`, and `1:1 Square`. In-workspace image and Table card menus gain flat `Crop for Phone…` right under `Crop Copy…` (outside-workspace menus stay D66/D67). Crop Copy still opens on 16:9 (or the 16:9 guide, or a detected content box); Crop for Phone opens at Fit on portrait 6:13 inside any detected content box, ignoring the 16:9 guide. Switching shapes frames the subject automatically (precomputed off-thread) until the user moves or resizes the selection, after which switches centre the new shape around the current centre. Readout cautions `Below 4K` for 16:9/9:16 and `Galaxy S25 will enlarge this N.N×` for Phone above 1.25×. Nothing is remembered across sessions; Phone saves record `Phone Crop` lineage in `cropped/`. Viewer `Ctrl+G` stays 16:9. |
 | D69 | 2026-12-18 | Approved by the user (`docs/research/edit-redesign/report.html`; adversarial review by GPT-6.3 Astra and Gemini 4 Neon before any code). **Replaces "originals are never modified"** with "an original is never lost", and replaces the D66 rule that editing moves a picture to the Edit Bench. Step one of five. **Edit** (`Ctrl+E`) opens an Edit mode around the picture: the filmstrip stays, a panel on the right holds Shape (16:9, Phone, Free, More, turn, flip, straighten ±15°). **Save** (`Ctrl+S`) changes the picture in its own folder and keeps the original in `Pictures/Sharpr Originals`; a saved crop can be changed later from the whole original; **Restore original** puts the exact file back. A phone shape saves a copy to `Wallpapers for Phone`, with Replace instead beside it. Leaving unsaved changes asks in a line, not a dialog. In-place Save covers PNG and JPEG first; other formats, animations, CMYK and pictures with a motion clip save a copy. Export moves to `Ctrl+Shift+E`. The Edit Bench, its crops and the Table keep working as before until step four; the old "Edit" that moved a picture there is now **Put on Edit Bench**. Originals parked on the bench with no finished edit are offered back to their folders once. |
-| D70 | 2026-12-18 | Approved by the user after accepting Step 1 and reviewing the pre-build audits. Refines Edit Redesign Steps 2–5: (1) **Saved Searches** replace subject-collection buckets, while **Benches** are purely virtual collections (images never move physically on disk) comprising `Undecided` plus named benches for manual sorting in Table mode (with remembered layouts), linking, editing in Edit mode, and comparing in Compare mode; existing buckets carry over as named benches and `Delete` removes bench membership (with Undo) rather than trashing on disk. (2) **Table card-on-card drop stays stack into a Pile**; linking existing pictures as versions uses right-click → **Link as version of…** or dropping onto Edit mode's version row (virtual link, no files moved). (3) **WebP** gets in-place Save in Step 2 (AVIF and JPEG XL remain `Save copy…`). (4) Background visual re-indexing (`llama-server`) and self-triggered `root_watch` rescans are deferred while Edit mode is open. (5) No extra migration or review-list UI for remaining test-only parked originals on the old Edit Bench. |
+| D70 | 2026-12-18 | Approved by the user after accepting Step 1 and reviewing the pre-build audits. Refines Edit Redesign Steps 2–5: (1) **Saved Searches** replace subject-collection buckets, while **Benches** are purely virtual collections (images never move physically on disk) comprising `Undecided` plus named benches for manual sorting in Table mode (with remembered layouts), linking, editing in Edit mode, and comparing in Compare mode; existing buckets carry over as named benches and `Delete` removes bench membership (with Undo) rather than trashing on disk. (2) **Table card-on-card drop stays stack into a Pile**; linking existing pictures as versions uses right-click → **Link as version of…** or dropping onto Edit mode's version row (virtual link, no files moved). (3) **WebP** gets in-place Save in Step 2 (AVIF and JPEG XL remain `Save copy…`). (4) Background visual re-indexing (`llama-server`) and self-triggered `root_watch` rescans are deferred while Edit mode is open. (5) No extra migration or review-list UI for remaining test-only parked originals on the old Edit Bench. Implementation notes (Claude Opus 5.5): nested buckets come out as separate benches, each keeping what it showed, after a backup; the Edit Bench commands, workspaces, Send Home, Crop Copy and mask mode are removed, while their folders and tables stay as they are; a linked version counts as decided; batch results wait in Review, not on Undecided; **Delete** takes off a bench and **Shift+Delete** trashes; light and colour can be copied to other pictures, each saved from its kept original with one Undo. |

@@ -7,16 +7,17 @@
     <p>
       Sharpr is a fast, offline app for finding, curating and preparing
       wallpaper-grade images from a large local collection. Folders are the
-      source of truth, and Sharpr never modifies your original files.
+      source of truth, and the original of every picture you edit is kept.
     </p>
     <ul>
       <li>Browse real folders in a fast filmstrip and a large viewer.</li>
       <li>Find images by describing them in words, with an optional local model, plus format, resolution and aspect filters.</li>
-      <li>Keep favourites in nested buckets that survive files being moved outside Sharpr.</li>
+      <li>Save searches, and gather pictures on benches that survive files being moved outside Sharpr.</li>
       <li>Compare selections, and find exact, resized and converted copies.</li>
-      <li>Crop a copy and batch-export lossless or lossy WebP.</li>
+      <li>Crop, straighten and adjust a picture where it is, keep several versions, and go back to the original at any time.</li>
+      <li>Batch-export to PNG or WebP.</li>
     </ul>
-    <p>Sharpr makes no network connections.</p>
+    <p>Sharpr makes no network connections, except to an AI server on your own network if you set one up.</p>
   </description>
   <url type="homepage">https://github.com/hebbihebb/Sharpr</url>
   <url type="bugtracker">https://github.com/hebbihebb/Sharpr/issues</url>

@@ -1,20 +1,22 @@
 # Current Tasks
 
-## Edit redesign, step one (D69, D70): accepted by the user December 18, on `main`
+## Edit redesign, steps two to five (D69, D70): built, awaiting the user's trial
 
-Report with a working prototype: `docs/research/edit-redesign/report.html` (accepted December 18; refined by D70). Work Order items: **Step 1** crop, safe Save, Restore (done, on `main`) · **55 (Step 2)** versions, WebP in-place Save, edit-time index deferral, ComfyUI/logo painting & Krita/GIMP in Edit mode (next) · **56 (Step 3)** batch upscale queue & fast review · **57 (Step 4)** virtual Benches (`Undecided` + named benches, drag stays Pile) & Saved Searches · **58 (Step 5)** light, colour and sharpening on trial. Where they differ, D70 → `report.html` wins over the two studies beside it.
+Branch `feature/edit-versions`, Work Order items 55–58. How it works: `docs/reference/benches.md`. Plan: `docs/research/edit-redesign/report.html`; where they differ, D70 wins.
 
-Reviewed before any code by GPT-6.3 Astra (data safety, 12 findings) and Gemini 4 Neon (workflow, 14 findings). Those touching step one are built in: verify after the swap, a synced record on disk, recovery by real hashes, outside changes kept, Restore from the first day, the question before unsaved changes are left, one worker when stepping. Left for later steps: WebP in-place Save, edit-time visual-index deferral, baked-upscale warning (Step 2); named review line & Browse selection bar (Step 3); explicit `undecided` flag and stable IDs when buckets become virtual benches (Step 4). No extra migration UI for remaining test-only parked originals.
+- [x] **Step 2:** version row, WebP in place, AI presets and painting in Edit, Krita/GIMP and dropped files as versions, Link as Version of…
+- [x] **Step 3:** batch upscale queue, selection bar, Review
+- [x] **Step 4:** virtual benches with Undecided, saved searches; the Edit Bench on disk retired
+- [x] **Step 5:** light, colour and sharpening, copied across pictures
+- [x] docs and in-app guide
+- [ ] final checks (see below)
+- [ ] the user's acceptance, then merge to `main`
+- [ ] two weeks after acceptance: keep or remove the light and colour sliders
 
-- [x] save core with kept originals  - [x] Edit mode  - [x] parked originals offered back  - [x] review + baseline  - [x] user acceptance
+## Recently accepted on `main`
 
-In place: PNG and JPEG (WebP in Step 2; JPEG XL and AVIF save a copy). Code review (GPT-6.3 Astra, Medium, read-only): 12 findings, all verified and fixed with tests. Checks on gigabyte: `./check.sh` clean (557/557 unit tests), 5/5 Edit mode/parked-originals/crop GTK tests pass, 15/15 vault tests pass on btrfs. Baseline on gigabyte against `main` (`34a28b8`), 5 warm-idle + 5 cold-idle runs: 114/114 metrics within limits (`startup_folder_ms` 309 → 280 ms warm, 330 → 316 ms cold; `thumbnail_scroll_p95_ms` 361 → 349 ms cold; `blank_visible_rows` 0; `stalls_startup_count` 0).
-
-## Recently accepted on `main` (ready to archive)
-
-- **Crop Presets & Crop for Phone (D68):** `16:9 | Phone | Free | More ▾`, orientation turning (`X`), and Galaxy S25 `Crop for Phone…` (`Ctrl+Alt+G`).
-- **Add as Edit of… (D67):** external-edit linking, multi-cover Table sessions, and Return Original from Table.
-- **Edit Workspaces (D66, item 54):** archived to `docs/archive/history.md`; superseded by the virtual-bench Edit Redesign (D69/D70).
+- **December 18:** Edit redesign step one (D69): crop, safe Save, Restore original, kept originals.
+- **December 18:** Crop presets and Crop for Phone (D68); Add as Edit of… (D67); Edit Workspaces (D66). D66 and D67 are superseded by steps two to four.
 
 ## Performance
 

@@ -1,8 +1,8 @@
-# ComfyUI Workbench Bridge presets
+# ComfyUI bridge presets
 
 The presets the LAN ComfyUI bridge (D59) runs on gigabyte. Copy a pair
 (`<name>.api.json` + `<name>.preset.json`) into `~/.config/sharpr/comfy-workflows/`;
-each pair becomes one entry under **Work** in the image and Table menus. Sharpr
+each pair becomes one button in Edit and one entry in the image and Table menus. Sharpr
 has no per-backend code: adding or switching an upscaler is a file copy.
 
 | Preset | Menu label | Stage | Server needs |
@@ -63,8 +63,7 @@ shift and tile drift, and samples peak device VRAM. Run it on gigabyte:
   --preset tools/comfy-workflows/kandinsky_imagesr_4k.api.json --out /tmp/harness
 ```
 
-Sharpr's own live tests run every preset in a folder through the real bridge.
+Sharpr's own live test runs every preset in a folder through the real bridge.
 `live_comfy_presets_end_to_end` also checks how a missing model, a missing
-node and an unreachable server fail. `comfy_upscales_land_on_the_edit_bench_live`
-runs the upscalers from the window and finds their results on the Edit Bench.
+node and an unreachable server fail.
 See `docs/reference/development.md`.

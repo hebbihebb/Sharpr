@@ -89,7 +89,7 @@ impl SharprWindow {
                 .iter()
                 .find(|c| c.id == bucket_id)
                 .map(|c| c.name.clone())
-                .unwrap_or_else(|| "bucket".into());
+                .unwrap_or_else(|| "This bench".into());
             (
                 st.library_index.clone(),
                 st.settings.library_roots(),

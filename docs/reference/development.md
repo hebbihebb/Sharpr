@@ -101,11 +101,12 @@ cargo nextest run --run-ignored ignored-only -E 'test(gtk_tests)'
 
 ### Live ComfyUI checks
 
-The bridge presets live in `tools/comfy-workflows/` (see its README for the 4K contract and the server state they need). Three checks run against the LAN server and stay out of the normal suite:
+The bridge presets live in `tools/comfy-workflows/` (see its README for the 4K contract and the server state they need). Two checks run against the LAN server and stay out of the normal suite:
 
 - `tools/comfy-upscale-harness.py` replays Sharpr's request sequence for four input sizes and reports size, aspect, colour shift, tile drift, time and peak VRAM. Run it on gigabyte with ComfyUI's venv.
 - `comfy::tests::live_comfy_presets_end_to_end` runs every preset in `SHARPR_COMFY_TEST_PRESETS` on `SHARPR_COMFY_TEST_IMAGE` through `run_preset`. It holds `upscaled` presets to the 4K contract and checks that a missing model, a missing node and an unreachable server fail with a clear message.
-- `gtk_tests::comfy_upscales_land_on_the_edit_bench_live` runs each upscaler from the window, one after another on the same original, and finds both results in its Edit Bench workspace. It skips unless `SHARPR_COMFY_TEST_URL` is also set.
+
+The GTK tests for Edit's AI presets and the batch Review use a small pretend server, so they need no ComfyUI.
 
 ```bash
 tools/gigabyte.sh -- bash -ec '
@@ -115,7 +116,7 @@ tools/gigabyte.sh -- bash -ec '
   export SHARPR_COMFY_TEST_URL=http://192.168.8.104:8188 SHARPR_COMFY_TEST_PRESETS="$PWD/../tools/comfy-workflows"
   export SHARPR_COMFY_TEST_IMAGE=/path/on/gigabyte/to/a/photo.png
   python3 ../tools/gtk-offscreen.py -- cargo nextest run --run-ignored ignored-only --no-capture \
-    -E "test(live_comfy_presets_end_to_end) | test(comfy_upscales_land_on_the_edit_bench_live)"
+    -E "test(live_comfy_presets_end_to_end)"
 '
 ```
 
@@ -250,9 +251,9 @@ These events are useful for checking responsiveness:
 - `thumbnail.apply` (includes `worker_ms`)
 - `filmstrip.thumbnail_schedule`
 
-`sidebar.buckets_refresh` is logged for each update of the bucket list: buckets visited, rows created, moved, removed and updated, stylesheet loads, and `duration_us`.
+`sidebar.buckets_refresh` is logged for each update of the bench list: rows visited, rows created, moved, removed and updated, stylesheet loads, and `duration_us`.
 
-To compare two builds at 1,000 buckets, run the `bucket_refresh_benchmark_report` GTK test in release mode on gigabyte, with the isolated setup under "Remote builds on gigabyte" and this command. It prints how long each refresh holds the main loop and how long until it is painted:
+To compare two builds at 1,000 benches, run the `bucket_refresh_benchmark_report` GTK test in release mode on gigabyte, with the isolated setup under "Remote builds on gigabyte" and this command. It prints how long each refresh holds the main loop and how long until it is painted:
 
 ```bash
 env CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
