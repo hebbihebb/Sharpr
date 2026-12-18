@@ -109,6 +109,16 @@ pub fn rename_no_replace_at(
     }
 }
 
+/// Whether the file was deleted or moved away, as opposed to being on a drive
+/// that isn't connected: its folder is there, with something in it.
+pub fn is_gone(path: &Path) -> bool {
+    !path.exists()
+        && path
+            .parent()
+            .and_then(|folder| std::fs::read_dir(folder).ok())
+            .is_some_and(|mut entries| entries.next().is_some())
+}
+
 /// Swaps two names in one folder atomically: at every moment each name holds
 /// one of the two complete files. Fails where the drive can't do it.
 pub fn exchange_at(dir: std::os::fd::RawFd, a: &Path, b: &Path) -> std::io::Result<()> {

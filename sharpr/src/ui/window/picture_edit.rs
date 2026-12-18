@@ -90,12 +90,15 @@ impl SharprWindow {
                 move |vault, path| vault.undo(path, &hash, generation),
                 move |window, result| {
                     let name = shown.file_name().unwrap_or_default().to_string_lossy();
-                    let text = match result {
-                        Ok(_) => format!("{name} is back as it was"),
+                    let text = match &result {
+                        Ok(Saved { notice, .. }) => {
+                            let more = notice.as_ref().map(|n| format!(". {n}"));
+                            format!("{name} is back as it was{}", more.unwrap_or_default())
+                        }
                         Err(error) => format!("{name}: {error}"),
                     };
                     window.add_receipt(Receipt::new(&text));
-                    if let Some(edit) = window.edit_session() {
+                    if let Some(edit) = window.edit_session().filter(|_| result.is_ok()) {
                         edit.reload(&shown);
                     }
                 },

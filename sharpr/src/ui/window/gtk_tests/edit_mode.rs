@@ -298,6 +298,51 @@ fn edit_asks_before_unsaved_changes_are_left() {
     assert!(!window_shortcut(&f.window, "<Control>d"));
     settle(200);
     assert!(a.exists() && edit.ready());
+
+    // Ctrl+S with nothing to save does nothing.
+    f.ctrl(gdk4::Key::s);
+    assert!(edit.ready() && !edit.asking());
+
+    // A ratio chosen after turning doesn't make the turn a suggestion.
+    f.press(gdk4::Key::bracketright);
+    f.press(gdk4::Key::d);
+    f.press(gdk4::Key::Escape);
+    assert!(edit.asking() && f.window.edit_session().is_some());
+    edit.click("edit-unsaved-save");
+    pump_until(|| f.window.edit_session().is_none());
+    assert_ne!(std::fs::read(a).unwrap(), before[0]);
+
+    // Undo of a save under newer changes keeps them, also while the picture
+    // is being read again.
+    let edit = f.open(b);
+    f.press(gdk4::Key::h);
+    f.ctrl(gdk4::Key::s);
+    f.wait(&edit, || f.receipt().starts_with("Saved b.jpg"));
+    let saved = std::fs::read(b).unwrap();
+    f.press(gdk4::Key::bracketright);
+    let turned = edit.shape();
+    let line = f.window.receipt_line().unwrap();
+    assert!(line.activate_key(crate::ui::receipt::ReceiptKey::Undo));
+    pump_until(|| std::fs::read(b).unwrap() != saved);
+    f.choose(c);
+    assert!(edit.asking());
+    edit.click("edit-unsaved-keep");
+    f.wait(&edit, || f.receipt().contains("back as it was"));
+    assert_eq!((edit.path(), edit.shape()), (b.clone(), turned));
+
+    // Changed by another program: nothing is saved over it, the shape stays,
+    // and the next Save works on the picture as it is now.
+    let other = std::fs::read(a).unwrap();
+    let stranger = image::RgbImage::from_pixel(640, 480, image::Rgb([9, 99, 9]));
+    stranger.save(b).unwrap();
+    let outside = std::fs::read(b).unwrap();
+    f.ctrl(gdk4::Key::s);
+    f.wait(&edit, || f.receipt().contains("changed by something else"));
+    assert_eq!(std::fs::read(b).unwrap(), outside);
+    assert_eq!(edit.shape(), turned);
+    f.ctrl(gdk4::Key::s);
+    f.wait(&edit, || f.receipt().starts_with("Saved b.jpg"));
+    assert_eq!(std::fs::read(a).unwrap(), other);
     f.press(gdk4::Key::Escape);
     f.window.close();
     pump_until(|| !f.window.is_visible());
@@ -444,7 +489,10 @@ fn parked_originals_are_put_back_from_the_startup_offer() {
         .emit_clicked();
     pump_until(|| f.window.imp().file_jobs_pending.borrow().is_empty());
     let said = f.receipt();
-    assert!(said.starts_with("1 original is back in its folder"), "{said}");
+    assert!(
+        said.starts_with("1 original is back in its folder"),
+        "{said}"
+    );
     assert_eq!(std::fs::read(a).unwrap(), original);
     assert!(parked().is_empty() && settled());
     f.window.close();

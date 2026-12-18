@@ -9,6 +9,8 @@ use crate::export::{OutputFormat, Pending, ResizeError};
 pub struct Copy<'a> {
     /// What the recipe applies to.
     pub base: &'a Path,
+    /// Its content when the edit was made; nothing else is copied.
+    pub hash: &'a str,
     pub recipe: &'a Recipe,
     pub format: OutputFormat,
     /// The wanted file. A taken name gets a number; nothing is replaced.
@@ -22,6 +24,12 @@ pub fn write(
 ) -> Result<(PathBuf, (u32, u32)), String> {
     check()?;
     let text = |e: ResizeError| e.to_string();
+    let unchanged = || match crate::fingerprint::hash_file(copy.base) {
+        Ok(hash) if hash == copy.hash => Ok(()),
+        Ok(_) => Err("the picture was changed by something else".to_string()),
+        Err(error) => Err(error.to_string()),
+    };
+    unchanged()?;
     let bytes = std::fs::read(copy.base).map_err(|e| e.to_string())?;
     let same_kind = format::inspect(&bytes).ok().filter(|kind| {
         copy.format == OutputFormat::Original
@@ -43,6 +51,7 @@ pub fn write(
             .map_err(text)?;
         (encoded, size)
     };
+    unchanged()?;
     let folder = copy.target.parent().ok_or("No folder was chosen")?;
     std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     let target = copy.target.clone();
@@ -98,6 +107,7 @@ mod tests {
         let target = dir.join("phone/lake-phone.jpg");
         let copy = Copy {
             base: &source,
+            hash: &crate::fingerprint::hash_file(&source).unwrap(),
             recipe: &recipe,
             format: format_for(&target, &source).unwrap(),
             target: target.clone(),
@@ -132,6 +142,9 @@ mod tests {
             }
         };
         assert_eq!(write(&refused, &stop).unwrap_err(), "disabled");
+        // Another picture of the same size under the same name.
+        std::fs::write(&source, jpeg(&pixels(80, 40), 3)).unwrap();
+        assert!(write(&refused, &ok).unwrap_err().contains("changed"));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
         std::fs::write(dir.join("a.png"), png(&pixels(4, 4))).unwrap();
         std::fs::remove_dir_all(dir).unwrap();

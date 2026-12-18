@@ -343,10 +343,13 @@ impl LibraryIndex {
             .unwrap_or_default()
             .into_iter()
             .filter(|(twin, size, modified)| {
-                // A cached fingerprint counts only while the file is unchanged.
+                // A cached fingerprint counts only while the file is unchanged,
+                // or can't be looked at because its drive isn't there.
                 twin != path
-                    && std::fs::metadata(twin)
-                        .is_ok_and(|m| crate::fingerprint::file_stamp(&m) == (*size, *modified))
+                    && match std::fs::metadata(twin) {
+                        Ok(m) => crate::fingerprint::file_stamp(&m) == (*size, *modified),
+                        Err(_) => !crate::file_ops::is_gone(twin),
+                    }
             })
             .map(|(twin, _, _)| twin)
             .collect();
@@ -387,8 +390,9 @@ impl LibraryIndex {
                 }
             } else {
                 keep(path, to)?;
-                // The member was this picture under an earlier name.
-                if !row.last_path.exists() && twins.is_empty() {
+                // The member was this picture under an earlier name. One on a
+                // drive that isn't there stays a member.
+                if crate::file_ops::is_gone(&row.last_path) && twins.is_empty() {
                     tx.execute(
                         "DELETE FROM bucket_members WHERE collection_id = ?1 AND last_path = ?2",
                         params![row.collection_id, path_to_string(&row.last_path)],
@@ -1115,6 +1119,31 @@ mod tests {
             [(a.clone(), "old".into()), (b, "old".into())]
         );
         assert_eq!(members(unknown), [(a, "old".into())]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_picture_on_a_drive_that_is_not_there_stays_in_its_bucket() {
+        let (index, _tags, root) = relocation_fixture();
+        let here = root.join("here.png");
+        std::fs::write(&here, b"same").unwrap();
+        let away = root.join("drive/away.png");
+        let empty = root.join("mount");
+        std::fs::create_dir(&empty).unwrap();
+        let unmounted = empty.join("away.png");
+        let id = index.ensure_output_collection("birds").unwrap();
+        let rows = [&away, &unmounted].map(|p| (p.clone(), Some("old".to_string())));
+        index.add_bucket_members(id, &rows).unwrap();
+        index.record_picture_edit(&here, "old", "new").unwrap();
+        let members = index.bucket_members(&[id]).unwrap();
+        for (path, hash) in [(&here, "new"), (&away, "old"), (&unmounted, "old")] {
+            assert!(
+                members
+                    .iter()
+                    .any(|m| m.last_path == *path && m.fingerprint.as_deref() == Some(hash)),
+                "{members:?}"
+            );
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

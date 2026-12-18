@@ -1952,6 +1952,12 @@ fn parked_originals_go_home_and_their_edits_still_can() {
     let parked = parked_originals(&f.index, &f.scope).unwrap();
     let homes: Vec<_> = parked.iter().map(|p| p.home.clone()).collect();
     assert_eq!(homes, originals[..2]);
+    // A file that took the original's place on the bench is not it.
+    fs::write(&parked[1].path, b"painted over").unwrap();
+    assert!(bring_home(&f.index, &f.tags, &f.scope, &parked[1]).is_err());
+    assert_eq!(fs::read(&parked[1].path).unwrap(), b"painted over");
+    assert!(!originals[1].exists());
+    fs::write(&parked[1].path, b"hill.jpg").unwrap();
     for original in &parked {
         bring_home(&f.index, &f.tags, &f.scope, original).unwrap();
         assert!(!original.path.exists());

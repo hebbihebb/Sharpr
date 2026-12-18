@@ -7,8 +7,10 @@
 //! power cut [`Vault::recover`] decides from the actual files what happened.
 //!
 //! Another program can write to a picture at any moment and no lock prevents
-//! that. So a save swaps names in one step, then looks at what it displaced.
-//! Anything unexpected is kept and reported, never overwritten or put back.
+//! that. So a save waits for nobody to have the picture open for writing,
+//! swaps names in one step, then looks at what it displaced. Anything
+//! unexpected is kept and reported, never overwritten or put back. Sharpr
+//! only removes files it made itself, under names nothing else can have.
 
 use std::collections::HashMap;
 use std::fs::{File, Metadata};
@@ -28,6 +30,7 @@ use crate::workbench::fs::{Directory, Mounts};
 
 pub const FOLDER: &str = "Sharpr Originals";
 const RECORD: &str = "record.json";
+const CANT_REPLACE: &str = "This drive can't replace a picture safely. Save a copy instead.";
 const README: &str = "README.txt";
 const README_TEXT: &str = "Sharpr keeps the original of every picture you edit here.\n\n\
 Each folder belongs to one picture. \"original\" is the picture exactly as it was\n\
@@ -69,10 +72,17 @@ pub struct Previous {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Pending {
+    /// Makes every name this save uses its own (see [`unique`]).
+    tag: String,
+    next: State,
+}
+
+impl Pending {
     /// In the picture's own folder: the new file before the swap, the
     /// displaced one after it.
-    temp: String,
-    next: State,
+    fn temp(&self) -> PathBuf {
+        format!(".sharpr-{}.tmp", self.tag).into()
+    }
 }
 
 /// A change of content the library index still has to learn about.
@@ -104,16 +114,36 @@ impl Record {
         self.head.hash == self.original.hash
     }
 
-    fn kept(&self, hash: &str) -> Option<&Kept> {
+    fn all_kept(&self) -> impl Iterator<Item = &Kept> {
         [
             Some(&self.original),
             Some(&self.head.base),
             self.previous.as_ref().map(|p| &p.kept),
             self.previous.as_ref().map(|p| &p.state.base),
+            self.pending.as_ref().map(|p| &p.next.base),
         ]
         .into_iter()
         .flatten()
-        .find(|kept| kept.hash == hash)
+    }
+
+    fn kept(&self, hash: &str) -> Option<&Kept> {
+        self.all_kept().find(|kept| kept.hash == hash)
+    }
+
+    /// Whether every file it names can only be in its own folder, whatever
+    /// happened to the record.
+    fn is_sound(&self) -> bool {
+        self.v == 1
+            && self.all_kept().all(|kept| {
+                let mut parts = Path::new(&kept.file).components();
+                matches!(parts.next(), Some(std::path::Component::Normal(_)))
+                    && parts.next().is_none()
+                    && kept.file != RECORD
+            })
+            && self
+                .pending
+                .as_ref()
+                .is_none_or(|p| p.tag.len() == 16 && p.tag.bytes().all(|b| b.is_ascii_hexdigit()))
     }
 }
 
@@ -174,6 +204,7 @@ pub struct Opened {
     pub hash: String,
     /// The file the recipe applies to: the kept one, or the picture itself.
     pub base: PathBuf,
+    pub base_hash: String,
     pub recipe: Recipe,
     pub record: Option<Record>,
     /// The picture changed outside Sharpr since the last save here.
@@ -187,8 +218,19 @@ pub struct Vault {
     records: Mutex<Option<HashMap<String, Record>>>,
 }
 
+/// What is known about a picture.
+struct Found {
+    record: Record,
+    /// It was changed outside Sharpr since the last save.
+    changed: bool,
+    /// The record is of a picture that may be on a drive that isn't there,
+    /// so it stays with that one and this picture gets its own.
+    elsewhere: bool,
+}
+
 /// The picture's own folder and file, checked to be safe to replace.
 struct Live {
+    file: File,
     dir: Directory,
     name: PathBuf,
     meta: Metadata,
@@ -198,6 +240,62 @@ struct Live {
 
 fn hash_bytes(bytes: &[u8]) -> String {
     format!("{:032x}", twox_hash::XxHash3_128::oneshot(bytes))
+}
+
+/// Letters and numbers no other save and no other program uses for a name.
+fn unique(seed: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut id = hash_bytes(format!("{seed}\0{now}\0{seq}\0{}", std::process::id()).as_bytes());
+    id.truncate(16);
+    id
+}
+
+/// Whether some program has this file open for writing. What it has yet to
+/// write would be lost with the file, so such a file is never removed.
+/// Fails on drives that can't tell.
+fn being_written(file: &File) -> Result<bool> {
+    const F_SETSIG: libc::c_int = 10;
+    let fd = file.as_raw_fd();
+    // SAFETY: plain calls on an open descriptor. The kernel grants a read
+    // lease only while nobody has the file open for writing. It is given back
+    // at once; should somebody open the file in between, the signal for that
+    // is one programs ignore.
+    unsafe {
+        libc::fcntl(fd, F_SETSIG, libc::SIGURG);
+        if libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) == 0 {
+            libc::fcntl(fd, libc::F_SETLEASE, libc::F_UNLCK);
+            return Ok(false);
+        }
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::EAGAIN) => Ok(true),
+        _ => Err(SaveError::Failed(CANT_REPLACE.into())),
+    }
+}
+
+/// Gives a program that is writing to `name` a moment to finish.
+fn wait_for_writer(dir: &Directory, name: &Path) -> Result<()> {
+    let file = match dir.open_file(name) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    for _ in 0..if cfg!(test) { 2 } else { 20 } {
+        if !being_written(&file)? {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err(SaveError::Failed(
+        "Another program is still writing to this picture. Nothing is lost: \
+         Sharpr keeps its version too, once it is done."
+            .into(),
+    ))
 }
 
 fn hash_in(dir: &Directory, name: &Path) -> std::io::Result<Option<String>> {
@@ -256,6 +354,7 @@ fn open_live(path: &Path, mounts: &Mounts) -> Result<Live> {
     }
     Ok(Live {
         hash: hash_bytes(&bytes),
+        file,
         dir,
         name,
         meta,
@@ -263,21 +362,28 @@ fn open_live(path: &Path, mounts: &Mounts) -> Result<Live> {
     })
 }
 
-/// Writes a new file, flushes it and reads it back.
+/// Writes a new file, flushes it and reads it back. Never replaces one, and
+/// leaves nothing half-written unless the power goes.
 fn write_verified(dir: &Directory, name: &Path, bytes: &[u8], like: Option<&Live>) -> Result<()> {
     let mut file = dir.create_file_exclusive(name)?;
-    file.write_all(bytes)?;
-    if let Some(live) = like {
-        file.set_permissions(live.meta.permissions())?;
-        copy_attributes(&live.dir.open_file(&live.name)?, &file);
+    let written = (|| {
+        file.write_all(bytes)?;
+        if let Some(live) = like {
+            file.set_permissions(live.meta.permissions())?;
+            copy_attributes(&live.file, &file);
+        }
+        file.sync_all()?;
+        if hash_in(dir, name)?.as_deref() != Some(&hash_bytes(bytes)) {
+            return Err(SaveError::Failed(
+                "The drive didn't store the file correctly. Nothing was changed.".into(),
+            ));
+        }
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = dir.unlink(name);
     }
-    file.sync_all()?;
-    if hash_in(dir, name)?.as_deref() != Some(&hash_bytes(bytes)) {
-        return Err(SaveError::Failed(
-            "The drive didn't store the file correctly. Nothing was changed.".into(),
-        ));
-    }
-    Ok(())
+    written
 }
 
 /// Carries over the user's own extended attributes (ratings and tags from
@@ -348,7 +454,7 @@ impl Vault {
                 let name = entry.file_name();
                 match serde_json::from_slice::<Record>(&text) {
                     // The folder name is how files are found, so it must agree.
-                    Ok(record) if record.v == 1 && name.to_str() == Some(&record.id) => {
+                    Ok(record) if record.is_sound() && name.to_str() == Some(&record.id) => {
                         found.insert(record.id.clone(), record);
                     }
                     _ => eprintln!("[edit] unreadable record in {}", entry.path().display()),
@@ -368,51 +474,86 @@ impl Vault {
     }
 
     /// The record of the picture at `path` with this content. A record
-    /// follows its picture when it was moved or renamed. The flag is true
-    /// when the picture was changed outside Sharpr since the last save.
-    fn find(records: &HashMap<String, Record>, path: &Path, hash: &str) -> Option<(Record, bool)> {
+    /// follows its picture when it was moved or renamed.
+    fn find(&self, records: &HashMap<String, Record>, path: &Path, hash: &str) -> Option<Found> {
+        // The user may have deleted the folder since it was read.
+        let exists = |r: &&Record| self.root.join(&r.id).join(RECORD).is_file();
         let same = |r: &&Record| r.head.hash == hash;
-        if let Some(record) = records.values().filter(same).find(|r| r.path == path) {
-            return Some((record.clone(), false));
+        let found = |record: &Record| Found {
+            record: record.clone(),
+            changed: false,
+            elsewhere: false,
+        };
+        let here = records.values().filter(|r| r.path == path);
+        if let Some(record) = here.clone().filter(same).find(exists) {
+            return Some(found(record));
         }
-        if let Some(record) = records.values().filter(same).find(|r| !r.path.exists()) {
-            let mut record = record.clone();
-            record.path = path.into();
-            return Some((record, false));
+        let missing: Vec<&Record> = records
+            .values()
+            .filter(same)
+            .filter(|r| !r.path.exists())
+            .filter(exists)
+            .collect();
+        // Two different originals can give the same picture. Then nothing
+        // says which one this is, and a wrong original is worse than none.
+        if let Some(record) = missing
+            .iter()
+            .max_by_key(|r| r.modified)
+            .filter(|r| missing.iter().all(|m| m.original.hash == r.original.hash))
+        {
+            let mut found = found(record);
+            found.elsewhere = !crate::file_ops::is_gone(&record.path);
+            found.record.path = path.into();
+            return Some(found);
         }
         // The newest record of this place, when its picture isn't elsewhere.
-        records
-            .values()
-            .filter(|r| r.path == path)
+        here.filter(exists)
             .max_by_key(|r| r.modified)
-            .map(|record| (record.clone(), true))
+            .map(|record| Found {
+                changed: true,
+                ..found(record)
+            })
     }
 
-    /// Reads a picture for Edit mode. Writes nothing.
+    /// Reads a picture for Edit mode. Writes nothing, except to finish an
+    /// interrupted save.
     pub fn open(&self, path: &Path) -> Result<Opened> {
         let mounts = Mounts::read()?;
-        let (hash, refusal) = match open_live(path, &mounts) {
+        let mut guard = self.records();
+        let records = guard.as_mut().unwrap();
+        self.settle(records, path, &mounts)?;
+        let (hash, mut refusal) = match open_live(path, &mounts) {
             Ok(live) => (live.hash, format::inspect(&live.bytes).err()),
             Err(SaveError::Failed(why)) => (crate::fingerprint::hash_file(path)?, Some(why)),
             Err(other) => return Err(other),
         };
-        let found = Self::find(self.records().as_ref().unwrap(), path, &hash);
-        let changed_outside = found.as_ref().is_some_and(|(_, changed)| *changed);
-        let record = found.map(|(record, _)| record);
-        let from_base = record
-            .as_ref()
-            .filter(|_| !changed_outside)
-            .map(|r| (self.file(r, &r.head.base), r.head.recipe.clone()))
-            .filter(|(base, _)| base.is_file());
-        let (base, recipe) = from_base.unwrap_or_else(|| (path.into(), Recipe::default()));
-        Ok(Opened {
+        let found = self.find(records, path, &hash);
+        let changed_outside = found.as_ref().is_some_and(|found| found.changed);
+        let record = found.map(|found| found.record);
+        let mut opened = Opened {
+            base: path.into(),
+            base_hash: hash.clone(),
+            recipe: Recipe::default(),
             hash,
-            base,
-            recipe,
-            record,
+            record: None,
             changed_outside,
-            refusal,
-        })
+            refusal: None,
+        };
+        if let Some(record) = record.as_ref().filter(|_| !changed_outside) {
+            let base = self.file(record, &record.head.base);
+            if base.is_file() {
+                opened.base = base;
+                opened.base_hash = record.head.base.hash.clone();
+                opened.recipe = record.head.recipe.clone();
+            } else {
+                refusal = refusal.or(Some(
+                    "The kept original of this picture is missing. Save a copy instead.".into(),
+                ));
+            }
+        }
+        opened.record = record;
+        opened.refusal = refusal;
+        Ok(opened)
     }
 
     pub fn file(&self, record: &Record, kept: &Kept) -> PathBuf {
@@ -443,23 +584,29 @@ impl Vault {
         record: &Record,
     ) -> Result<()> {
         let text = serde_json::to_vec_pretty(record).map_err(|e| e.to_string())?;
-        let temp = folder.pinned().join("record.json.new");
-        let mut file = File::create(&temp)?;
+        // Always a new file: a leftover of this name is only a name, and
+        // writing through it could reach whatever it is linked to.
+        let temp = Path::new("record.json.new");
+        match folder.unlink(temp) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        let mut file = folder.create_file_exclusive(temp)?;
         file.write_all(&text)?;
         file.sync_all()?;
-        std::fs::rename(&temp, folder.pinned().join(RECORD))?;
+        std::fs::rename(folder.pinned().join(temp), folder.pinned().join(RECORD))?;
         folder.sync()?;
         records.insert(record.id.clone(), record.clone());
         Ok(())
     }
 
-    /// Makes the folder for a picture's first edit and keeps its original.
-    fn keep_original(
+    /// Makes a new folder here with these files in it.
+    fn new_folder(
         &self,
         path: &Path,
-        live: &Live,
+        files: &[(&Kept, &[u8])],
         mounts: &Mounts,
-    ) -> Result<(Directory, Record)> {
+    ) -> Result<(Directory, String)> {
         if !self.root.is_dir() {
             std::fs::create_dir_all(&self.root)?;
             if let Some(parent) = self.root.parent() {
@@ -479,27 +626,38 @@ impl Vault {
             .chars()
             .take(60)
             .collect();
-        let now = std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let unique = hash_bytes(format!("{}\0{now}\0{}", path.display(), live.hash).as_bytes());
-        let id = format!("{stem}-{}", &unique[..8]);
+        let id = format!("{stem}-{}", &unique(&path.to_string_lossy())[..8]);
         root.mkdir(Path::new(&id))?;
         let folder = root.child(Path::new(&id))?;
+        let filled = files
+            .iter()
+            .try_for_each(|(kept, bytes)| {
+                write_verified(&folder, Path::new(&kept.file), bytes, None)
+            })
+            .and_then(|()| Ok(folder.sync()?))
+            .and_then(|()| Ok(root.sync()?));
+        if let Err(error) = filled {
+            for (kept, _) in files {
+                let _ = folder.unlink(Path::new(&kept.file));
+            }
+            root.remove_empty(&folder);
+            return Err(error);
+        }
+        Ok((folder, id))
+    }
+
+    /// Makes the folder for a picture's first edit and keeps its original.
+    fn keep_original(
+        &self,
+        path: &Path,
+        live: &Live,
+        mounts: &Mounts,
+    ) -> Result<(Directory, Record)> {
         let original = Kept {
             file: format!("original.{}", extension(path)),
             hash: live.hash.clone(),
         };
-        let kept = write_verified(&folder, Path::new(&original.file), &live.bytes, None);
-        if let Err(error) = kept
-            .and_then(|()| Ok(folder.sync()?))
-            .and_then(|()| Ok(root.sync()?))
-        {
-            let _ = folder.unlink(Path::new(&original.file));
-            root.remove_empty(&folder);
-            return Err(error);
-        }
+        let (folder, id) = self.new_folder(path, &[(&original, &live.bytes)], mounts)?;
         let record = Record {
             v: 1,
             id,
@@ -515,36 +673,81 @@ impl Vault {
         Ok((folder, record))
     }
 
+    /// A folder of its own for a copy of a picture that may still exist.
+    fn share_original(&self, record: &Record, mounts: &Mounts) -> Result<(Directory, Record)> {
+        let from = self.open_folder(&record.id, mounts)?;
+        let mut files: Vec<(&Kept, Vec<u8>)> = Vec::new();
+        let bases = [&record.original, &record.head.base];
+        let previous = record.previous.as_ref().map(|p| &p.state.base);
+        for kept in bases.into_iter().chain(previous) {
+            if files.iter().all(|(have, _)| have.file != kept.file) {
+                files.push((kept, self.read_kept(&from, kept)?));
+            }
+        }
+        let files: Vec<(&Kept, &[u8])> = files.iter().map(|(k, b)| (*k, b.as_slice())).collect();
+        let (folder, id) = self.new_folder(&record.path, &files, mounts)?;
+        let record = Record {
+            id,
+            previous: None,
+            pending: None,
+            changes: Vec::new(),
+            ..record.clone()
+        };
+        Ok((folder, record))
+    }
+
+    /// Keeps `live` for good, under a name of its own.
+    fn keep_base(folder: &Directory, path: &Path, live: &Live) -> Result<Kept> {
+        for n in 1.. {
+            let number = if n == 1 {
+                String::new()
+            } else {
+                format!("-{n}")
+            };
+            let file = format!("base-{}{number}.{}", &live.hash[..8], extension(path));
+            let name = Path::new(&file);
+            match hash_in(folder, name)? {
+                Some(hash) if hash != live.hash => continue,
+                Some(_) => {}
+                None => {
+                    write_verified(folder, name, &live.bytes, None)?;
+                    folder.sync()?;
+                }
+            }
+            return Ok(Kept {
+                file,
+                hash: live.hash.clone(),
+            });
+        }
+        unreachable!("some number is free")
+    }
+
     /// The record to save onto, with everything the save needs already kept.
     fn prepare(
         &self,
-        records: &HashMap<String, Record>,
+        found: Option<Found>,
         path: &Path,
         live: &Live,
         mounts: &Mounts,
     ) -> Result<(Directory, Record)> {
-        let Some((mut record, changed)) = Self::find(records, path, &live.hash) else {
+        let Some(found) = found else {
             return self.keep_original(path, live, mounts);
         };
+        if found.elsewhere {
+            return self.share_original(&found.record, mounts);
+        }
+        let mut record = found.record;
         let folder = self.open_folder(&record.id, mounts)?;
-        if changed {
+        if found.changed {
             // Someone else's work is never reproducible from a recipe, so it
             // is kept for good and edits continue from it.
-            let kept = match record.kept(&live.hash) {
-                Some(kept) => kept.clone(),
-                None => {
-                    let kept = Kept {
-                        file: format!("base-{}.{}", &live.hash[..8], extension(path)),
-                        hash: live.hash.clone(),
-                    };
-                    let name = Path::new(&kept.file);
-                    if hash_in(&folder, name)?.as_deref() != Some(&kept.hash) {
-                        let _ = folder.unlink(name);
-                        write_verified(&folder, name, &live.bytes, None)?;
-                        folder.sync()?;
-                    }
+            let kept = match record.kept(&live.hash).cloned() {
+                Some(kept)
+                    if hash_in(&folder, Path::new(&kept.file))?.as_ref() == Some(&live.hash) =>
+                {
                     kept
                 }
+                _ => Self::keep_base(&folder, path, live)?,
             };
             record.head = State::untouched(&kept);
             record.modified = record.modified.max(file_stamp(&live.meta).1);
@@ -552,9 +755,10 @@ impl Vault {
         Ok((folder, record))
     }
 
-    /// Saves `recipe` over the picture, keeping its original. `expected` is
-    /// the content the edit was made from ([`Opened::hash`]).
-    pub fn save(&self, path: &Path, expected: &str, recipe: &Recipe) -> Result<Saved> {
+    /// Saves `recipe` over the picture, keeping its original. `expected` and
+    /// `base` are what the edit was made from ([`Opened::hash`] and
+    /// [`Opened::base_hash`]).
+    pub fn save(&self, path: &Path, expected: &str, base: &str, recipe: &Recipe) -> Result<Saved> {
         let mounts = Mounts::read()?;
         let mut guard = self.records();
         let records = guard.as_mut().unwrap();
@@ -564,10 +768,18 @@ impl Vault {
             return Err(SaveError::Changed);
         }
         // Make the whole new picture before touching any file.
-        let known = Self::find(records, path, &live.hash).filter(|(_, changed)| !changed);
-        let base = match &known {
-            Some((record, _)) if record.head.base.hash != live.hash => {
-                self.read_kept(&self.open_folder(&record.id, &mounts)?, &record.head.base)?
+        let found = self.find(records, path, &live.hash);
+        let kept = found
+            .as_ref()
+            .filter(|found| !found.changed)
+            .map(|found| (&found.record, &found.record.head.base));
+        // The same numbers on another picture would be another edit.
+        if base != kept.map_or(&live.hash, |(_, kept)| &kept.hash) {
+            return Err(SaveError::Changed);
+        }
+        let base = match kept {
+            Some((record, kept)) if kept.hash != live.hash => {
+                self.read_kept(&self.open_folder(&record.id, &mounts)?, kept)?
             }
             _ => live.bytes.clone(),
         };
@@ -581,7 +793,7 @@ impl Vault {
         if hash == live.hash {
             return Err(SaveError::Unchanged);
         }
-        let (folder, record) = self.prepare(records, path, &live, &mounts)?;
+        let (folder, record) = self.prepare(found, path, &live, &mounts)?;
         let next = State {
             hash,
             base: record.head.base.clone(),
@@ -625,14 +837,16 @@ impl Vault {
         if live.hash != expected {
             return Err(SaveError::Changed);
         }
-        let (known, _) = Self::find(records, path, &live.hash)
+        let found = self
+            .find(records, path, &live.hash)
             .ok_or_else(|| SaveError::Failed("No original is kept for this picture".into()))?;
-        let (next, kept) = choose(&known)?;
+        let known = &found.record;
+        let (next, kept) = choose(known)?;
         if next.hash == live.hash {
             return Err(SaveError::Unchanged);
         }
         let bytes = self.read_kept(&self.open_folder(&known.id, &mounts)?, &kept)?;
-        let (folder, record) = self.prepare(records, path, &live, &mounts)?;
+        let (folder, record) = self.prepare(Some(found), path, &live, &mounts)?;
         self.publish(records, &folder, record, &live, next, &bytes)
     }
 
@@ -647,17 +861,13 @@ impl Vault {
         bytes: &[u8],
     ) -> Result<Saved> {
         cut()?;
-        let temp = format!(
-            ".sharpr-{}-{}.tmp",
-            &hash_bytes(record.id.as_bytes())[..8],
-            record.generation + 1
-        );
-        record.pending = Some(Pending {
-            temp: temp.clone(),
+        let pending = Pending {
+            tag: unique(&record.id),
             next,
-        });
+        };
+        let temp = &pending.temp();
+        record.pending = Some(pending);
         Self::write_record(folder, records, &record)?;
-        let temp = Path::new(&temp);
         let attempt = (|| {
             cut()?;
             write_verified(&live.dir, temp, bytes, Some(live))?;
@@ -672,6 +882,11 @@ impl Vault {
             record.modified = modified;
             cut()?;
             live.dir.verify(&Mounts::read()?)?;
+            if being_written(&live.file)? {
+                return Err(SaveError::Failed(
+                    "Another program is writing to this picture. Nothing was saved.".into(),
+                ));
+            }
             let now = live.dir.entry(&live.name)?;
             if file_stamp(&now) != file_stamp(&live.meta) || now.ino() != live.meta.ino() {
                 return Err(SaveError::Changed);
@@ -681,9 +896,9 @@ impl Vault {
             live.dir
                 .exchange(temp, &live.name)
                 .map_err(|e| match e.raw_os_error() {
-                    Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => SaveError::Failed(
-                        "This drive can't replace a picture safely. Save a copy instead.".into(),
-                    ),
+                    Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => {
+                        SaveError::Failed(CANT_REPLACE.into())
+                    }
                     _ => e.into(),
                 })?;
             cut()?;
@@ -724,7 +939,14 @@ impl Vault {
                 notice: None,
             });
         };
-        let temp = Path::new(&pending.temp);
+        let temp = &pending.temp();
+        if temp == name {
+            return Err(SaveError::Failed(
+                "The record of this save is damaged".into(),
+            ));
+        }
+        // A file that was swapped out may still be open elsewhere.
+        wait_for_writer(dir, temp)?;
         let here = hash_in(dir, name)?;
         let displaced = hash_in(dir, temp)?;
         let new = pending.next.hash.as_str();
@@ -732,8 +954,8 @@ impl Vault {
         let generation = record.generation + 1;
         let ext = extension(&record.path);
         // Where a displaced picture goes; the names survive a second run.
-        let undo = format!("previous-{generation}.{ext}");
-        let found = format!("found-{generation}.{ext}");
+        let undo = format!("previous-{generation}-{}.{ext}", pending.tag);
+        let found = format!("found-{generation}-{}.{ext}", pending.tag);
 
         let swapped = match (here.as_deref(), displaced.as_deref()) {
             (Some(here), _) if here == new => true,
@@ -822,9 +1044,12 @@ impl Vault {
         // Only the last state before a save stays, and only files Sharpr can
         // make again from the base are ever removed.
         if let Some(outgoing) = outgoing {
-            let file = outgoing.kept.file;
-            if file.starts_with("previous-") && record.kept(&outgoing.kept.hash).is_none() {
-                let _ = folder.unlink(Path::new(&file));
+            let file = Path::new(&outgoing.kept.file);
+            if outgoing.kept.file.starts_with("previous-")
+                && record.kept(&outgoing.kept.hash).is_none()
+                && hash_in(folder, file).is_ok_and(|hash| hash == Some(outgoing.kept.hash))
+            {
+                let _ = folder.unlink(file);
             }
         }
         Ok(Saved { record, notice })
@@ -906,7 +1131,8 @@ impl Vault {
 }
 
 /// Moves a displaced file into the picture's folder here, also from another
-/// drive: copied, flushed and read back before the source goes.
+/// drive: copied, flushed and read back before the source goes. Nothing is
+/// ever replaced; `kept.file` is a name only this save uses.
 fn stash(from: &Directory, name: &Path, folder: &Directory, kept: &Kept) -> Result<()> {
     let target = Path::new(&kept.file);
     if hash_in(folder, target)?.as_deref() == Some(&kept.hash) {
@@ -920,20 +1146,24 @@ fn stash(from: &Directory, name: &Path, folder: &Directory, kept: &Kept) -> Resu
             return Ok(());
         }
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}
-        // Left half-written by an interrupted copy.
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => folder.unlink(target)?,
         Err(e) => return Err(e.into()),
     }
     let mut bytes = Vec::new();
     from.open_file(name)?.read_to_end(&mut bytes)?;
-    cut()?;
-    write_verified(folder, target, &bytes, None)?;
-    folder.sync()?;
     if hash_bytes(&bytes) != kept.hash {
         return Err(SaveError::Failed(
             "A file changed while it was being kept".into(),
         ));
     }
+    cut()?;
+    // The real name appears only once the file is complete.
+    let part = PathBuf::from(format!("{}.part", kept.file));
+    if folder.entry(&part).is_ok() {
+        folder.unlink(&part)?;
+    }
+    write_verified(folder, &part, &bytes, None)?;
+    folder.rename(&part, folder, target)?;
+    folder.sync()?;
     from.unlink(name)?;
     Ok(())
 }
@@ -983,6 +1213,14 @@ mod tests {
     use super::super::format::tests::{jpeg, pixels, png};
     use super::super::recipe::Frame;
     use super::*;
+
+    impl Vault {
+        /// Saves an edit made from what is there now.
+        fn save_now(&self, path: &Path, expected: &str, recipe: &Recipe) -> Result<Saved> {
+            let base = self.open(path)?.base_hash;
+            self.save(path, expected, &base, recipe)
+        }
+    }
 
     struct Place(PathBuf);
 
@@ -1047,7 +1285,7 @@ mod tests {
         assert!(opened.record.is_none() && opened.refusal.is_none());
         assert!(!vault.root().exists(), "looking writes nothing");
 
-        let saved = vault.save(&path, &opened.hash, &crop(0.25)).unwrap();
+        let saved = vault.save_now(&path, &opened.hash, &crop(0.25)).unwrap();
         assert!(saved.notice.is_none());
         let first = std::fs::read(&path).unwrap();
         assert_eq!(format::decode(&first).unwrap().width(), 40);
@@ -1066,7 +1304,7 @@ mod tests {
             (opened.base.as_path(), &opened.recipe),
             (kept.as_path(), &crop(0.25))
         );
-        let saved = vault.save(&path, &opened.hash, &crop(0.0)).unwrap();
+        let saved = vault.save_now(&path, &opened.hash, &crop(0.0)).unwrap();
         let fresh = format::encode(
             &original,
             &crop(0.0)
@@ -1126,7 +1364,7 @@ mod tests {
                 let mut generation = 0;
                 if action != "first" {
                     generation = vault
-                        .save(&path, &hash(&path), &crop(0.1))
+                        .save_now(&path, &hash(&path), &crop(0.1))
                         .unwrap()
                         .record
                         .generation;
@@ -1139,7 +1377,7 @@ mod tests {
                 let run = |vault: &Vault| match action {
                     "restore" => vault.restore(&path, &hash(&path)),
                     "undo" => vault.undo(&path, &hash(&path), generation),
-                    _ => vault.save(&path, &hash(&path), &crop(0.4)),
+                    _ => vault.save_now(&path, &hash(&path), &crop(0.4)),
                 };
                 CUT_AFTER.set(Some(stages));
                 let result = run(&vault);
@@ -1220,7 +1458,7 @@ mod tests {
                     }),
                 )));
                 let vault = place.vault();
-                let result = vault.save(&path, &expected, &crop(0.2));
+                let result = vault.save_now(&path, &expected, &crop(0.2));
                 let ran = AT_CUT.with_borrow_mut(|hook| hook.take().is_none());
                 place.vault().recover();
                 let mut files = vec![path.clone()];
@@ -1244,6 +1482,206 @@ mod tests {
         }
     }
 
+    /// Another program opened the picture before or during the save and
+    /// writes to it afterwards.
+    #[test]
+    fn a_program_still_writing_never_loses_its_version() {
+        let stranger = png(&pixels(21, 21));
+        for action in ["first", "second"] {
+            for stage in 0..9 {
+                let place = Place::new(&format!("writer-{action}-{stage}"));
+                let path = place.picture("lake.png", &png(&pixels(60, 30)));
+                let vault = place.vault();
+                if action == "second" {
+                    vault.save_now(&path, &hash(&path), &crop(0.1)).unwrap();
+                }
+                let expected = hash(&path);
+                let open = std::rc::Rc::new(std::cell::RefCell::new(None));
+                let (target, writer) = (path.clone(), open.clone());
+                AT_CUT.set(Some((
+                    stage,
+                    Box::new(move || {
+                        // Not truncated: nothing shows until it writes.
+                        let file = File::options().write(true).open(&target).unwrap();
+                        writer.replace(Some(file));
+                    }),
+                )));
+                let result = vault.save_now(&path, &expected, &crop(0.2));
+                AT_CUT.set(None);
+                let Some(mut file) = open.take() else {
+                    assert!(result.is_ok(), "{result:?}");
+                    continue;
+                };
+                file.set_len(0).unwrap();
+                file.write_all(&stranger).unwrap();
+                drop(file);
+                let vault = place.vault();
+                vault.recover();
+                let record = vault.all().pop();
+                let kept = record.iter().flat_map(|r| {
+                    std::fs::read_dir(vault.root().join(&r.id))
+                        .unwrap()
+                        .map(|e| e.unwrap().path())
+                });
+                let alive = kept
+                    .chain([path.clone()])
+                    .any(|f| std::fs::read(f).unwrap() == stranger);
+                assert!(alive, "{action} {stage}: {result:?}");
+                assert!(place.leftovers().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn files_sharpr_did_not_make_are_never_removed_or_written_through() {
+        let place = Place::new("foreign");
+        let original = png(&pixels(60, 30));
+        let path = place.picture("lake.png", &original);
+        let vault = place.vault();
+        let saved = vault.save_now(&path, &hash(&path), &crop(0.1)).unwrap();
+        let folder = vault.root().join(&saved.record.id);
+        // A leftover name that leads to the original.
+        let temp = folder.join("record.json.new");
+        std::fs::hard_link(folder.join("original.png"), &temp).unwrap();
+        vault.save_now(&path, &hash(&path), &crop(0.2)).unwrap();
+        std::os::unix::fs::symlink("original.png", &temp).unwrap();
+        vault.save_now(&path, &hash(&path), &crop(0.3)).unwrap();
+        assert_eq!(
+            std::fs::read(folder.join("original.png")).unwrap(),
+            original
+        );
+
+        // Outside versions, one of them edited since it was kept.
+        let outside = png(&pixels(33, 33));
+        std::fs::write(&path, &outside).unwrap();
+        vault.save_now(&path, &hash(&path), &crop(0.1)).unwrap();
+        let record = vault.all().pop().unwrap();
+        let base = vault.file(&record, &record.head.base);
+        let painted = png(&pixels(34, 34));
+        std::fs::write(&base, &painted).unwrap();
+        std::fs::write(&path, png(&pixels(35, 35))).unwrap();
+        vault.save_now(&path, &hash(&path), &crop(0.1)).unwrap();
+        // And the last state before a save, edited where it is kept.
+        let record = vault.all().pop().unwrap();
+        let previous = vault.file(&record, &record.previous.as_ref().unwrap().kept);
+        vault.save_now(&path, &hash(&path), &crop(0.2)).unwrap();
+        let record = vault.all().pop().unwrap();
+        let last = vault.file(&record, &record.previous.as_ref().unwrap().kept);
+        std::fs::write(&last, b"mine now").unwrap();
+        std::fs::write(&path, &outside).unwrap();
+        for x in [0.1, 0.2, 0.3] {
+            vault.save_now(&path, &hash(&path), &crop(x)).unwrap();
+        }
+        assert_eq!(std::fs::read(&base).unwrap(), painted);
+        assert_eq!(std::fs::read(&last).unwrap(), b"mine now");
+        assert!(previous.exists(), "kept for good: {previous:?}");
+        let record = vault.all().pop().unwrap();
+        assert_eq!(
+            std::fs::read(vault.file(&record, &record.head.base)).unwrap(),
+            outside
+        );
+    }
+
+    #[test]
+    fn a_damaged_record_names_no_other_file() {
+        let place = Place::new("tampered");
+        let path = place.picture("lake.png", &png(&pixels(60, 30)));
+        let vault = place.vault();
+        CUT_AFTER.set(Some(1));
+        let _ = vault.save_now(&path, &hash(&path), &crop(0.1));
+        CUT_AFTER.set(None);
+        let record = vault.all().pop().unwrap();
+        let file = vault.root().join(&record.id).join(RECORD);
+        let text = std::fs::read_to_string(&file).unwrap();
+        let tag = &record.pending.as_ref().unwrap().tag;
+        for (from, to) in [
+            (tag.as_str(), "../../../walls/a"),
+            ("original.png", "../../../walls/lake.png"),
+            ("original.png", "record.json"),
+        ] {
+            std::fs::write(&file, text.replace(from, to)).unwrap();
+            assert!(place.vault().all().is_empty(), "{to}");
+        }
+        std::fs::write(&file, text).unwrap();
+        assert_eq!(place.vault().all().len(), 1);
+    }
+
+    #[test]
+    fn a_wrong_original_is_never_offered() {
+        let place = Place::new("ambiguous");
+        // The same once cropped, not the same before.
+        let mut other = pixels(60, 30);
+        let middle = pixels(60, 30);
+        other.put_pixel(0, 0, image::Rgb([1, 2, 3]));
+        let a = place.picture("a.png", &png(&middle));
+        let b = place.picture("b.png", &png(&other));
+        let vault = place.vault();
+        for path in [&a, &b] {
+            vault.save_now(path, &hash(path), &crop(0.25)).unwrap();
+        }
+        assert_eq!(hash(&a), hash(&b));
+        assert_ne!(vault.all()[0].original.hash, vault.all()[1].original.hash);
+        let moved = a.with_file_name("moved.png");
+        std::fs::rename(&a, &moved).unwrap();
+        std::fs::remove_file(&b).unwrap();
+        assert!(vault.open(&moved).unwrap().record.is_none());
+        assert!(vault.restore(&moved, &hash(&moved)).is_err());
+    }
+
+    #[test]
+    fn a_copy_never_takes_the_original_of_a_picture_on_another_drive() {
+        let place = Place::new("offline");
+        let original = png(&pixels(60, 30));
+        let path = place.picture("lake.png", &original);
+        let vault = place.vault();
+        vault.save_now(&path, &hash(&path), &crop(0.1)).unwrap();
+        let copy = place.0.join("copy.png");
+        std::fs::copy(&path, &copy).unwrap();
+        let unplugged = place.0.join("unplugged");
+        std::fs::rename(place.0.join("walls"), &unplugged).unwrap();
+        let saved = vault.save_now(&copy, &hash(&copy), &crop(0.2)).unwrap();
+        vault
+            .undo(&copy, &hash(&copy), saved.record.generation)
+            .unwrap();
+        vault.save_now(&copy, &hash(&copy), &crop(0.3)).unwrap();
+        std::fs::rename(&unplugged, place.0.join("walls")).unwrap();
+        for picture in [&path, &copy] {
+            let vault = place.vault();
+            vault.restore(picture, &hash(picture)).unwrap();
+            assert_eq!(std::fs::read(picture).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn an_edit_is_only_saved_on_the_picture_it_was_made_from() {
+        let place = Place::new("base");
+        let path = place.picture("lake.png", &png(&pixels(60, 30)));
+        let vault = place.vault();
+        let now = hash(&path);
+        vault.save_now(&path, &now, &crop(0.1)).unwrap();
+        let edited = hash(&path);
+        // As if opened without knowing the original.
+        assert_eq!(
+            vault.save(&path, &edited, &edited, &crop(0.2)).unwrap_err(),
+            SaveError::Changed
+        );
+        vault.save(&path, &edited, &now, &crop(0.2)).unwrap();
+    }
+
+    #[test]
+    fn a_deleted_folder_means_a_fresh_start() {
+        let place = Place::new("deleted");
+        let path = place.picture("lake.png", &png(&pixels(60, 30)));
+        let vault = place.vault();
+        vault.save_now(&path, &hash(&path), &crop(0.1)).unwrap();
+        let edited = std::fs::read(&path).unwrap();
+        std::fs::remove_dir_all(vault.root()).unwrap();
+        assert!(vault.open(&path).unwrap().record.is_none());
+        vault.save_now(&path, &hash(&path), &crop(0.1)).unwrap();
+        vault.restore(&path, &hash(&path)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), edited);
+    }
+
     #[test]
     fn a_change_made_before_saving_stops_the_save() {
         let place = Place::new("conflict");
@@ -1253,7 +1691,7 @@ mod tests {
         let other = png(&pixels(10, 10));
         std::fs::write(&path, &other).unwrap();
         assert_eq!(
-            vault.save(&path, &opened.hash, &crop(0.2)).unwrap_err(),
+            vault.save_now(&path, &opened.hash, &crop(0.2)).unwrap_err(),
             SaveError::Changed
         );
         assert_eq!(std::fs::read(&path).unwrap(), other);
@@ -1266,12 +1704,12 @@ mod tests {
         let original = png(&pixels(60, 30));
         let path = place.picture("lake.png", &original);
         let vault = place.vault();
-        let saved = vault.save(&path, &hash(&path), &crop(0.2)).unwrap();
+        let saved = vault.save_now(&path, &hash(&path), &crop(0.2)).unwrap();
         let moved = path.with_file_name("river.png");
         std::fs::rename(&path, &moved).unwrap();
         let opened = vault.open(&moved).unwrap();
         assert_eq!(opened.record.unwrap().id, saved.record.id);
-        vault.save(&moved, &opened.hash, &crop(0.3)).unwrap();
+        vault.save_now(&moved, &opened.hash, &crop(0.3)).unwrap();
         // A copy is another picture: it must not take over the record.
         let copy = path.with_file_name("copy.png");
         std::fs::copy(&moved, &copy).unwrap();
@@ -1292,7 +1730,7 @@ mod tests {
                 opened.refusal.as_ref().unwrap().contains(word),
                 "{opened:?}"
             );
-            let error = vault.save(path, &opened.hash, &crop(0.2)).unwrap_err();
+            let error = vault.save_now(path, &opened.hash, &crop(0.2)).unwrap_err();
             assert!(error.to_string().contains(word), "{error}");
         };
         let link = path.with_file_name("link.png");
@@ -1313,11 +1751,11 @@ mod tests {
         let place = Place::new("damaged");
         let path = place.picture("lake.png", &png(&pixels(60, 30)));
         let vault = place.vault();
-        let saved = vault.save(&path, &hash(&path), &crop(0.2)).unwrap();
+        let saved = vault.save_now(&path, &hash(&path), &crop(0.2)).unwrap();
         let edited = std::fs::read(&path).unwrap();
         std::fs::write(vault.file(&saved.record, &saved.record.original), b"junk").unwrap();
         assert!(vault.restore(&path, &hash(&path)).is_err());
-        assert!(vault.save(&path, &hash(&path), &crop(0.3)).is_err());
+        assert!(vault.save_now(&path, &hash(&path), &crop(0.3)).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), edited);
     }
 
@@ -1338,7 +1776,10 @@ mod tests {
             )
         };
         drop(file);
-        place.vault().save(&path, &hash(&path), &crop(0.2)).unwrap();
+        place
+            .vault()
+            .save_now(&path, &hash(&path), &crop(0.2))
+            .unwrap();
         let file = File::open(&path).unwrap();
         assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o640);
         if set == 0 {

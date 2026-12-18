@@ -100,6 +100,9 @@ struct Doc {
     /// The selection was placed by Sharpr, not by the user: re-placing it is
     /// fine, and leaving without saving loses nothing.
     untouched: Cell<bool>,
+    /// The user changed something before Sharpr placed the selection, so
+    /// leaving does lose something.
+    by_hand: Cell<bool>,
     /// Its place is Sharpr's choice too, rather than the 16:9 guide's.
     placed: Cell<bool>,
     /// The shape last written to a separate file; leaving it loses nothing.
@@ -212,8 +215,6 @@ struct Edit {
     doc: RefCell<Option<Rc<Doc>>>,
     /// Counts pictures opened, so a late read is dropped, also by the worker.
     request: Arc<AtomicU64>,
-    /// Unsaved changes to put back once the picture has been read again.
-    carried: RefCell<Option<(String, Snap)>>,
     /// How to start the next picture.
     start: Cell<Start>,
     failed: RefCell<Option<String>>,
@@ -289,7 +290,6 @@ pub fn start(window: &SharprWindow, path: PathBuf, from: Start) {
         path: RefCell::new(path.clone()),
         doc: RefCell::new(None),
         request: Arc::new(AtomicU64::new(0)),
-        carried: RefCell::new(None),
         start: Cell::new(from),
         failed: RefCell::new(None),
         drag: Cell::new(None),
@@ -826,15 +826,22 @@ impl Edit {
         self.path.borrow().clone()
     }
 
-    /// Reads `path` on a worker after `settle` of quiet. Until then the
-    /// viewer underneath shows the picture as usual.
+    /// Edits `path`, read after `settle` of quiet. Until then the viewer
+    /// underneath shows the picture as usual.
     fn load(self: &Rc<Self>, path: PathBuf, settle: Duration) {
-        let request = self.request.fetch_add(1, Ordering::AcqRel) + 1;
-        *self.path.borrow_mut() = path.clone();
+        *self.path.borrow_mut() = path;
         self.doc.replace(None);
+        self.read(settle);
+    }
+
+    /// Reads the picture on a worker. An edit of it already here goes on
+    /// meanwhile, and what isn't saved is carried over.
+    fn read(self: &Rc<Self>, settle: Duration) {
+        let request = self.request.fetch_add(1, Ordering::AcqRel) + 1;
+        let path = self.path();
         self.failed.replace(None);
         self.drag.set(None);
-        self.peek.set(false);
+        self.show_original(false);
         self.sync();
         self.canvas.queue_draw();
         let (tx, rx) = async_channel::bounded(1);
@@ -904,8 +911,14 @@ impl Edit {
                 match read {
                     Ok(read) => edit.show(read),
                     Err(error) => {
-                        edit.failed
-                            .replace(Some(format!("This picture can't be edited: {error}")));
+                        let text = format!("This picture can't be edited: {error}");
+                        if edit.unsaved() {
+                            // Still here, to save as a copy or try again.
+                            edit.say(&text);
+                        } else {
+                            edit.doc.replace(None);
+                            edit.failed.replace(Some(text));
+                        }
                         edit.sync();
                     }
                 }
@@ -925,6 +938,11 @@ impl Edit {
             base,
             preview,
         } = read;
+        let unsaved = self
+            .doc()
+            .filter(|doc| doc.changed() && doc.copied.get() != Some(doc.shape.get()))
+            .map(|doc| (doc.base, doc.snap()));
+        self.drag.set(None);
         let shape = Shape::from_recipe(&opened.recipe, base);
         // A saved crop opens on the ratio it has.
         let (preset, turned) = shape
@@ -963,6 +981,7 @@ impl Edit {
             preset: Cell::new(preset),
             turned: Cell::new(turned),
             untouched: Cell::new(true),
+            by_hand: Cell::new(false),
             placed: Cell::new(true),
             copied: Cell::new(None),
             content: Cell::new(None),
@@ -1001,10 +1020,11 @@ impl Edit {
                 }
             }
         }
-        // The picture was read again under unsaved changes: they still fit
-        // if they were made on the same original.
-        if let (Some((hash, snap)), Some(doc)) = (self.carried.take(), self.doc()) {
-            if base_hash(&doc.opened.borrow()) == hash && snap.shape != shape {
+        // The picture was read again under unsaved changes.
+        if let (Some((size, snap)), Some(doc)) = (unsaved, self.doc()) {
+            if size != base {
+                self.say("The picture has another size now, so the unsaved shape was dropped");
+            } else if snap.shape != shape {
                 self.before(&doc, Change::Once);
                 doc.preset.set(snap.preset);
                 doc.turned.set(snap.turned);
@@ -1114,6 +1134,8 @@ impl Edit {
             return;
         };
         let chosen = doc.snap();
+        doc.by_hand
+            .set(doc.changed() && (doc.by_hand.get() || !doc.untouched.get()));
         doc.preset.set(before.preset);
         doc.turned.set(before.turned);
         self.before(&doc, Change::Once);
@@ -1552,7 +1574,8 @@ impl Edit {
     fn act(self: &Rc<Self>, leaving: bool) {
         match self.primary() {
             Primary::Nothing => {
-                if let Some(next) = self.pending.take().filter(|_| leaving) {
+                let next = if leaving { self.pending.take() } else { None };
+                if let Some(next) = next {
                     self.go(next);
                 }
             }
@@ -1565,9 +1588,13 @@ impl Edit {
 
     fn save_in_place(self: &Rc<Self>) {
         let Some(doc) = self.editable() else { return };
-        let (expected, refused) = {
+        let (expected, base, refused) = {
             let opened = doc.opened.borrow();
-            (opened.hash.clone(), opened.refusal.is_some())
+            (
+                opened.hash.clone(),
+                opened.base_hash.clone(),
+                opened.refusal.is_some(),
+            )
         };
         if refused {
             return;
@@ -1580,7 +1607,7 @@ impl Edit {
             format!("Saved {name}. Original kept")
         };
         self.write(title, move |vault, path| {
-            vault.save(path, &expected, &recipe)
+            vault.save(path, &expected, &base, &recipe)
         });
     }
 
@@ -1620,8 +1647,12 @@ impl Edit {
                     receipt.set_timeout(0);
                     window.add_receipt(receipt);
                     if let Some(edit) = edit {
-                        // The edit stays as it was, to try again.
+                        // The edit stays as it was, to try again, on the
+                        // picture as it is now.
                         edit.keep_editing();
+                        if error == SaveError::Changed {
+                            edit.read(Duration::ZERO);
+                        }
                     }
                 }
             }
@@ -1637,9 +1668,7 @@ impl Edit {
             self.go(next);
             return;
         }
-        let same_base = doc.opened.borrow().hash == saved.record.head.base.hash
-            || doc.opened.borrow().base == self.vault.file(&saved.record, &saved.record.head.base);
-        if !same_base {
+        if doc.opened.borrow().base_hash != saved.record.head.base.hash {
             self.load(self.path(), Duration::ZERO);
             return;
         }
@@ -1647,12 +1676,14 @@ impl Edit {
             let mut opened = doc.opened.borrow_mut();
             opened.hash = saved.record.head.hash.clone();
             opened.base = self.vault.file(&saved.record, &saved.record.head.base);
+            opened.base_hash = saved.record.head.base.hash.clone();
             opened.recipe = saved.record.head.recipe.clone();
             opened.changed_outside = false;
             opened.record = Some(saved.record);
         }
         let shape = Shape::from_recipe(&doc.opened.borrow().recipe, doc.base);
         doc.saved.set(shape);
+        doc.by_hand.set(false);
         doc.undo.borrow_mut().clear();
         doc.redo.borrow_mut().clear();
         if shape != doc.shape.get() {
@@ -1705,9 +1736,14 @@ impl Edit {
             let Some(edit) = weak.upgrade().filter(|e| !e.closed.get()) else {
                 return;
             };
-            match result.ok().and_then(|file| file.path()) {
-                Some(target) => edit.write_copy(target),
-                None => edit.keep_editing(),
+            let target = result.ok().and_then(|file| file.path());
+            // The answer is about the picture it was asked for.
+            let same = edit.doc().is_some_and(|now| Rc::ptr_eq(&now, &doc));
+            match target {
+                Some(target) if same => edit.write_copy(target),
+                Some(_) => edit.say("The picture changed meanwhile, so no copy was made"),
+                None if same => edit.keep_editing(),
+                None => {}
             }
         });
     }
@@ -1742,13 +1778,18 @@ impl Edit {
         self.busy.set(true);
         self.sync();
         let disabled = window.write_exclusions();
-        let (base, shape) = (doc.opened.borrow().base.clone(), doc.shape.get());
+        let shape = doc.shape.get();
+        let (base, hash) = {
+            let opened = doc.opened.borrow();
+            (opened.base.clone(), opened.base_hash.clone())
+        };
         let recipe = doc.recipe();
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
             let check = || disabled.check([folder.as_path()]);
             let copy = crate::edit::copy::Copy {
                 base: &base,
+                hash: &hash,
                 recipe: &recipe,
                 format,
                 target,
@@ -1790,7 +1831,9 @@ impl Edit {
 
     fn unsaved(&self) -> bool {
         self.doc().is_some_and(|doc| {
-            doc.changed() && !doc.untouched.get() && doc.copied.get() != Some(doc.shape.get())
+            doc.changed()
+                && (doc.by_hand.get() || !doc.untouched.get())
+                && doc.copied.get() != Some(doc.shape.get())
         })
     }
 
@@ -2137,14 +2180,6 @@ fn file_name(path: &Path) -> String {
         .into_owned()
 }
 
-/// What the recipe applies to: the kept original, or the picture itself.
-fn base_hash(opened: &Opened) -> String {
-    match &opened.record {
-        Some(record) if !opened.changed_outside => record.head.base.hash.clone(),
-        _ => opened.hash.clone(),
-    }
-}
-
 fn copy_receipt(window: &SharprWindow, output: &Path) {
     let folder = output.parent().map(file_name).unwrap_or_default();
     let receipt = Receipt::new(&format!("Saved {} in {folder}", file_name(output)));
@@ -2173,7 +2208,10 @@ impl EditSession {
         let lower = key.to_lower();
         if ctrl {
             match lower {
-                K::s if !shift && !alt => edit.act(edit.pending.borrow().is_some()),
+                K::s if !shift && !alt => {
+                    let leaving = edit.pending.borrow().is_some();
+                    edit.act(leaving);
+                }
                 K::e if shift && !alt => edit.ask_copy(),
                 K::e if !alt => edit.leave(Next::Close),
                 K::z if !alt => edit.step_back(shift),
@@ -2267,12 +2305,7 @@ impl EditSession {
         if edit.path.borrow().as_path() != path || edit.busy.get() || edit.closed.get() {
             return;
         }
-        let carried = edit
-            .doc()
-            .filter(|_| edit.unsaved())
-            .map(|doc| (base_hash(&doc.opened.borrow()), doc.snap()));
-        edit.carried.replace(carried);
-        edit.load(path.into(), Duration::ZERO);
+        edit.read(Duration::ZERO);
     }
 
     pub fn choose(&self, preset: CropPreset) {
@@ -2287,7 +2320,12 @@ impl EditSession {
 #[cfg(test)]
 impl EditSession {
     pub fn ready(&self) -> bool {
-        self.0.doc().is_some_and(|doc| doc.hinted.get()) && !self.0.busy.get()
+        !self.0.busy.get()
+            && self.0.doc().is_some_and(|doc| {
+                // Not while it is being read again.
+                let now = crate::fingerprint::hash_file(&self.path());
+                doc.hinted.get() && now.is_ok_and(|hash| hash == doc.opened.borrow().hash)
+            })
     }
 
     pub fn shape(&self) -> Shape {

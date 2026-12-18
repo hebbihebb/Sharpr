@@ -333,18 +333,19 @@ pub fn return_original_from_bench(
     workbench: &crate::workbench::Workbench,
     bench_original_path: &Path,
 ) -> Result<ReturnedOriginal, String> {
-    return_original(index, tags, scope, workbench, bench_original_path, false)
+    return_original(index, tags, scope, workbench, bench_original_path, None)
 }
 
-/// With `keep_record`, the bench still knows where the original lives, so
-/// edits left on it can follow it home by name.
+/// For Put back, `parked` is whether the bench keeps its record of where the
+/// original lives, so edits left on it can follow it home by name. Nobody
+/// looks at each picture then, so only the untouched original is moved.
 fn return_original(
     index: &LibraryIndex,
     tags: &TagDatabase,
     scope: &Scope,
     workbench: &crate::workbench::Workbench,
     bench_original_path: &Path,
-    keep_record: bool,
+    parked: Option<bool>,
 ) -> Result<ReturnedOriginal, String> {
     let scope = &scope.at(&workbench.folder.path);
     let mounts = Mounts::read().map_err(text)?;
@@ -381,6 +382,9 @@ fn return_original(
         return Err(CROSS_DRIVE.into());
     }
     let fingerprint = crate::fingerprint::hash_open_file(open).map_err(text)?;
+    if parked.is_some() && fingerprint != origin.original_fingerprint {
+        return Err("It was changed on the Edit Bench, so it isn't the original any more".into());
+    }
     match dest_dir.entry(dest_name) {
         Ok(_) => {
             return Err(format!(
@@ -403,7 +407,7 @@ fn return_original(
         &fingerprint,
         true,
         |tx| {
-            if keep_record {
+            if parked == Some(true) {
                 return Ok(());
             }
             tx.execute(
@@ -481,7 +485,14 @@ pub fn bring_home(
         return Err("It has changed since it was found, so it was left where it is".into());
     }
     let keep = holds_other_files(&parked.workbench.folder.path, &parked.path, 0);
-    return_original(index, tags, scope, &parked.workbench, &parked.path, keep)
+    return_original(
+        index,
+        tags,
+        scope,
+        &parked.workbench,
+        &parked.path,
+        Some(keep),
+    )
 }
 
 fn holds_other_files(folder: &Path, except: &Path, depth: usize) -> bool {
