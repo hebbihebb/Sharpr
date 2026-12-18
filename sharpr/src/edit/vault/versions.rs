@@ -186,6 +186,29 @@ impl Vault {
         Ok((record, result))
     }
 
+    /// Keep the staged base and replay any remaining edits through the usual
+    /// undoable swap. The caller supplies the hash seen when editing began.
+    pub fn save_staged_bytes(
+        &self,
+        path: &Path,
+        expected: &str,
+        bytes: &[u8],
+        recipe: Option<&Recipe>,
+        label: &str,
+    ) -> Result<Saved> {
+        let record = self.begin(path)?;
+        if record.head.hash != expected {
+            return Err(SaveError::Changed);
+        }
+        self.add_version(&record.id, label, bytes, Standing::Decided)?;
+        self.save(
+            path,
+            expected,
+            &hash_bytes(bytes),
+            recipe.unwrap_or(&Recipe::default()),
+        )
+    }
+
     /// Adds a finished picture as a version. Returns the version's id.
     pub fn add_version(
         &self,

@@ -61,7 +61,7 @@ pub fn write(
     pending.publish().map(|path| (path, size)).map_err(text)
 }
 
-fn numbered(target: &Path, suffix: u32) -> PathBuf {
+pub(super) fn numbered(target: &Path, suffix: u32) -> PathBuf {
     if suffix == 0 {
         return target.to_path_buf();
     }

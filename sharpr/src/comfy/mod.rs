@@ -170,14 +170,99 @@ pub fn run_preset_guarded(
     mask_luma: Option<(&[u8], u32, u32)>,
     guard: &RunGuard,
     cancel: &Arc<AtomicBool>,
+    on_progress: impl FnMut(ProgressEvent),
+) -> Result<Vec<u8>, ComfyError> {
+    run(
+        server_url,
+        preset,
+        Input::File(source_path),
+        mask_luma,
+        guard,
+        cancel,
+        on_progress,
+    )
+}
+
+/// The name is only an upload hint. The optional path is for folder policy only.
+#[allow(clippy::too_many_arguments)]
+pub fn run_preset_from_bytes(
+    server_url: &str,
+    preset: &Preset,
+    source_name: &str,
+    source_bytes: &[u8],
+    mask_luma: Option<(&[u8], u32, u32)>,
+    guard_path: Option<&Path>,
+    guard: &RunGuard,
+    cancel: &Arc<AtomicBool>,
+    on_progress: impl FnMut(ProgressEvent),
+) -> Result<Vec<u8>, ComfyError> {
+    if let Some(path) = guard_path {
+        guard.check_not_disabled(path)?;
+    }
+    run(
+        server_url,
+        preset,
+        Input::Memory(Path::new(source_name), source_bytes),
+        mask_luma,
+        guard,
+        cancel,
+        on_progress,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Input<'a> {
+    File(&'a Path),
+    Memory(&'a Path, &'a [u8]),
+}
+
+impl Input<'_> {
+    fn decode(self) -> Result<DynamicImage, ComfyError> {
+        match self {
+            Self::File(path) => decode_oriented(path)
+                .map_err(|e| ComfyError::Io(format!("Failed decoding {}: {e}", path.display()))),
+            Self::Memory(_, bytes) => crate::edit::format::decode(bytes).map_err(ComfyError::Io),
+        }
+    }
+
+    fn png(self, image: &DynamicImage) -> Result<Vec<u8>, ComfyError> {
+        match self {
+            Self::File(path) => OutputFormat::Png
+                .encode(path, image, true, 100)
+                .map_err(|e| ComfyError::Io(e.to_string())),
+            Self::Memory(_, bytes) => {
+                crate::edit::format::png_like(bytes, image).map_err(ComfyError::Io)
+            }
+        }
+    }
+}
+
+fn run(
+    server_url: &str,
+    preset: &Preset,
+    input: Input<'_>,
+    mask_luma: Option<(&[u8], u32, u32)>,
+    guard: &RunGuard,
+    cancel: &Arc<AtomicBool>,
     mut on_progress: impl FnMut(ProgressEvent),
 ) -> Result<Vec<u8>, ComfyError> {
     let endpoint = Endpoint::parse_lan(server_url)?;
     if cancel.load(Ordering::Relaxed) {
         return Err(ComfyError::Cancelled);
     }
-    guard.check_not_disabled(source_path)?;
-    guard.check_source_stamp(source_path)?;
+    let source_path = match input {
+        Input::File(path) => {
+            guard.check_not_disabled(path)?;
+            guard.check_source_stamp(path)?;
+            path
+        }
+        Input::Memory(name, _) => name,
+    };
+    if let Some((pixels, w, h)) = mask_luma {
+        if w == 0 || h == 0 || (w as usize).checked_mul(h as usize) != Some(pixels.len()) {
+            return Err(ComfyError::Preset("Invalid mask dimensions".into()));
+        }
+    }
 
     on_progress(ProgressEvent::Uploading);
 
@@ -190,11 +275,29 @@ pub fn run_preset_guarded(
 
     let (full_decoded_for_stitch, roi_box, uploaded_image, uploaded_mask) = match preset.mode {
         PresetMode::FullImage => {
-            let img_bytes = prepare_upload_png_bytes(source_path)?;
+            let converted;
+            let img_bytes = match input {
+                Input::File(path) => {
+                    converted = prepare_upload_png_bytes(path)?;
+                    converted.as_slice()
+                }
+                Input::Memory(_, bytes)
+                    if matches!(
+                        image::guess_format(bytes),
+                        Ok(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP)
+                    ) =>
+                {
+                    bytes
+                }
+                Input::Memory(..) => {
+                    converted = input.png(&input.decode()?)?;
+                    converted.as_slice()
+                }
+            };
             let up_img = client::upload_image_png(
                 &endpoint,
                 &format!("sharpr_{token}_{stem}.png"),
-                &img_bytes,
+                img_bytes,
             )?;
             let up_mask = if preset.bindings.mask_node.is_some() {
                 let (m_bytes, mw, mh) = mask_luma
@@ -220,9 +323,7 @@ pub fn run_preset_guarded(
         PresetMode::RoiInpaint => {
             let (m_bytes, mw, mh) = mask_luma
                 .ok_or_else(|| ComfyError::Preset("ROI inpaint preset requires a mask".into()))?;
-            let decoded = decode_oriented(source_path).map_err(|e| {
-                ComfyError::Io(format!("Failed decoding {}: {e}", source_path.display()))
-            })?;
+            let decoded = input.decode()?;
             if decoded.width() != mw || decoded.height() != mh {
                 return Err(ComfyError::Preset(format!(
                     "Mask size ({mw}x{mh}) does not match image size ({}x{})",
@@ -408,10 +509,7 @@ pub fn run_preset_guarded(
             } else {
                 DynamicImage::ImageRgb8(stitched)
             };
-            // Reuse Sharpr's D47 PNG encoder to preserve source ICC/cICP/gamma chunks!
-            OutputFormat::Png
-                .encode(source_path, &dyn_img, true, 100)
-                .map_err(|e| ComfyError::Io(format!("Failed encoding stitched PNG: {e}")))?
+            input.png(&dyn_img)?
         }
         _ => {
             // Validate output image bytes; if ComfyUI returned non-PNG (e.g. JPEG/WebP),
@@ -425,9 +523,7 @@ pub fn run_preset_guarded(
                 let decoded = image::load_from_memory(&img_bytes).map_err(|e| {
                     ComfyError::Protocol(format!("Invalid output image from ComfyUI: {e}"))
                 })?;
-                OutputFormat::Png
-                    .encode(source_path, &decoded, true, 100)
-                    .map_err(|e| ComfyError::Io(format!("Failed encoding output PNG: {e}")))?
+                input.png(&decoded)?
             }
         }
     };
@@ -436,7 +532,12 @@ pub fn run_preset_guarded(
         return Err(ComfyError::Cancelled);
     }
 
-    Ok(final_png_bytes)
+    match input {
+        Input::File(_) => Ok(final_png_bytes),
+        Input::Memory(_, bytes) => {
+            crate::edit::format::with_profile_of(bytes, final_png_bytes).map_err(ComfyError::Io)
+        }
+    }
 }
 
 /// One readable line from ComfyUI's `/prompt` rejection: the top-level message

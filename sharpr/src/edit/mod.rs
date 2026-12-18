@@ -11,6 +11,9 @@ pub mod mask;
 pub mod queue;
 pub mod recipe;
 pub mod shape;
+// Slice 1 is exercised by tests until the Edit and Compare controllers adopt it.
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod staging;
 pub mod vault;
 
 use crate::library_index::LibraryIndex;
