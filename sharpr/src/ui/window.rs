@@ -1675,10 +1675,26 @@ impl SharprWindow {
             });
         }
 
+        self.connect_is_active_notify(|win| {
+            if !win.is_active() {
+                if let Some(edit) = win.edit_session() {
+                    edit.release_pan();
+                }
+            }
+        });
         let state_close = state.clone();
         self.connect_close_request(move |win| {
             // Unsaved changes get their question first, and a save its end.
             if win.edit_session().is_some_and(|edit| !edit.may_quit()) {
+                if is_comparing(win.upcast_ref()) {
+                    let page = win.imp().compare_page.borrow().clone();
+                    if let Some(page) = page {
+                        page.close();
+                    }
+                    if let Some(edit) = win.edit_session() {
+                        edit.focus_question();
+                    }
+                }
                 return glib::Propagation::Stop;
             }
             if let Some(src) = win.imp().settings_save_source.borrow_mut().take() {

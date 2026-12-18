@@ -2035,6 +2035,7 @@ fn compare_shows_captions_and_errors_in_the_image() {
     );
     assert!(!captions[1].resolution.has_css_class("marked"));
     assert!(captions[0].root.is_visible() && captions[1].root.is_visible());
+    page.imp().mode_buttons.borrow()[0].set_active(true);
     assert_eq!(captions[0].root.halign(), gtk4::Align::Start);
     assert_eq!(captions[1].root.halign(), gtk4::Align::End);
     assert!(
@@ -2042,7 +2043,6 @@ fn compare_shows_captions_and_errors_in_the_image() {
         "pan and zoom reach the canvas"
     );
 
-    page.imp().mode_buttons.borrow()[0].set_active(true);
     // The broken file on the right: its error shows in its half, and only
     // its Keep stands down.
     page.choose(Side::Right, 2);

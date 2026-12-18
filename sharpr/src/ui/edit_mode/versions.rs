@@ -30,6 +30,7 @@ pub(super) struct Card {
     pub shown: Shown,
     pub label: String,
     pub undecided: bool,
+    linked: bool,
     pub in_folder: bool,
     base: PathBuf,
     /// What its thumbnail shows: the content and the recipe.
@@ -90,6 +91,7 @@ pub(super) fn cards(
         shown,
         label: label.into(),
         undecided: false,
+        linked: false,
         base,
         key: key(hash, recipe),
         recipe: recipe.clone(),
@@ -112,6 +114,7 @@ pub(super) fn cards(
         let shown = Shown::Version(version.id.clone());
         let mut card = card(shown, &version.label, base, &hash, &version.recipe);
         card.undecided = version.is_undecided();
+        card.linked = version.link().is_some();
         cards.push(card);
     }
     if cards.iter().all(|card| !card.in_folder) {
@@ -157,6 +160,7 @@ impl Edit {
                     shown: Shown::Original,
                     label: "Original".into(),
                     undecided: false,
+                    linked: false,
                     in_folder: true,
                     base: self.path(),
                     key: stack.original().buffer.hash.clone(),
@@ -168,6 +172,7 @@ impl Edit {
                     shown: Shown::Staged(c.id.clone()),
                     label: c.provenance.badge(),
                     undecided: false,
+                    linked: false,
                     in_folder: false,
                     base: PathBuf::new(),
                     key: c.id.clone(),
@@ -343,17 +348,15 @@ impl Edit {
                     preview: None,
                 });
                 if let Some(d) = self.doc() {
-                    let original = self.previews.borrow()["original"].clone();
-                    d.original.replace(Some((
-                        original.upcast(),
-                        self.staging
-                            .borrow()
-                            .as_ref()
-                            .unwrap()
-                            .original()
-                            .buffer
-                            .dimensions,
-                    )));
+                    if let (Some(original), Some(stack)) = (
+                        self.previews.borrow().get("original"),
+                        self.staging.borrow().as_ref(),
+                    ) {
+                        d.original.replace(Some((
+                            original.clone().upcast(),
+                            stack.original().buffer.dimensions,
+                        )));
+                    }
                     d.hinted.set(true);
                 }
                 return;
@@ -648,11 +651,14 @@ impl EditSession {
 
 impl Edit {
     pub(super) fn compare_versions(self: &Rc<Self>) {
-        use crate::ui::compare_item::CompareCandidate;
+        use crate::ui::compare_item::{CompareCandidate, CompareSource};
         let Some(win) = self.window.upgrade() else {
             return;
         };
-        if self.editable().is_none() || win.has_modal_sheet() {
+        if !EditSession(self.clone()).can_compare()
+            || self.editable().is_none()
+            || win.has_modal_sheet()
+        {
             return;
         }
         let cards = self.row.listed.borrow().clone();
@@ -668,14 +674,24 @@ impl Edit {
         let disabled = win.write_exclusions();
         std::thread::spawn(move || {
             let work = || -> Result<_, String> {
-                let mut versions = vec![];
+                let mut all = Vec::new();
                 for card in cards
                     .into_iter()
                     .filter(|c| !matches!(c.shown, Shown::Staged(_)))
                 {
                     disabled.check([origin.as_path(), card.base.as_path()])?;
+                    if card.linked {
+                        all.push(CompareCandidate::new(
+                            CompareSource::File(card.base),
+                            Provenance::Linked { label: card.label },
+                        ));
+                        continue;
+                    }
                     if let Some(c) = original.as_ref().filter(|_| card.shown == Shown::Original) {
-                        versions.push(c.clone());
+                        all.extend(CompareCandidate::from_staged(
+                            &origin,
+                            std::slice::from_ref(c),
+                        ));
                         continue;
                     }
                     let buffer = StagedBuffer::from_bytes(
@@ -687,16 +703,18 @@ impl Edit {
                     } else {
                         Provenance::Inferred { badge: card.label }
                     };
-                    versions.push(StagedCandidate {
-                        id: card.key,
-                        parent_id: None,
-                        provenance,
-                        buffer,
-                        recipe: card.recipe,
-                        is_disk_backed: true,
-                    });
+                    all.extend(CompareCandidate::from_staged(
+                        &origin,
+                        &[StagedCandidate {
+                            id: card.key,
+                            parent_id: None,
+                            provenance,
+                            buffer,
+                            recipe: card.recipe,
+                            is_disk_backed: true,
+                        }],
+                    ));
                 }
-                let mut all = CompareCandidate::from_staged(&origin, &versions);
                 all.append(&mut items);
                 Ok(all)
             };
@@ -712,7 +730,8 @@ impl Edit {
             };
             match result {
                 Ok(items)
-                    if !win.has_modal_sheet()
+                    if EditSession(edit.clone()).can_compare()
+                        && !win.has_modal_sheet()
                         && win.app_state().borrow().scope
                             != crate::ui::state::ViewScope::Compare =>
                 {

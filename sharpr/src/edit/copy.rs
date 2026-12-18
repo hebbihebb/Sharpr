@@ -52,11 +52,46 @@ pub fn write(
         (encoded, size)
     };
     unchanged()?;
+    publish(copy, check, &encoded, size)
+}
+
+pub fn write_stage(
+    copy: &Copy<'_>,
+    source: &Path,
+    buffer: &super::staging::StagedBuffer,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<(PathBuf, (u32, u32)), String> {
+    check()?;
+    let png = copy.format == OutputFormat::Png
+        || (copy.format == OutputFormat::Original
+            && source
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("png")));
+    if png && copy.recipe.is_identity() {
+        let bytes = buffer.png(copy.recipe)?;
+        return publish(copy, check, &bytes, buffer.dimensions);
+    }
+    let image = copy.recipe.render(&format::decode(&buffer.bytes)?)?;
+    let size = (image.width(), image.height());
+    let encoded = copy
+        .format
+        .encode(source, &image, true, 100)
+        .map_err(|e| e.to_string())?;
+    publish(copy, check, &encoded, size)
+}
+
+fn publish(
+    copy: &Copy<'_>,
+    check: &dyn Fn() -> Result<(), String>,
+    encoded: &[u8],
+    size: (u32, u32),
+) -> Result<(PathBuf, (u32, u32)), String> {
+    let text = |e: ResizeError| e.to_string();
     let folder = copy.target.parent().ok_or("No folder was chosen")?;
     std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     let target = copy.target.clone();
     let mut pending = Pending::reserve(move |suffix| numbered(&target, suffix)).map_err(text)?;
-    pending.write(&encoded).map_err(text)?;
+    pending.write(encoded).map_err(text)?;
     check()?;
     pending.publish().map(|path| (path, size)).map_err(text)
 }

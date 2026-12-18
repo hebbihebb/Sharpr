@@ -112,7 +112,7 @@ pub struct CompareCandidate {
     pub filename: String,
 }
 impl CompareCandidate {
-    fn new(source: CompareSource, provenance: Provenance) -> Self {
+    pub(super) fn new(source: CompareSource, provenance: Provenance) -> Self {
         Self {
             filename: source.display_filename(),
             source,

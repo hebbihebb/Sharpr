@@ -60,21 +60,25 @@ fn folder(path: &Path) -> Option<Cow<'_, str>> {
 
 fn recognized(name: &str) -> Option<Provenance> {
     let key = name.to_lowercase();
-    let badge = if key.contains("logo") || key.contains("cleaned") {
+    let has = |word: &str| {
+        key.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|part| part == word)
+    };
+    let badge = if has("logo") || has("cleaned") || has("clean") {
         "Logo Removed"
-    } else if key.contains("kandinsky") {
+    } else if has("kandinsky") {
         "Upscaled · Kandinsky"
-    } else if key.contains("seedvr") {
+    } else if has("seedvr") || has("seedvr2") {
         "Upscaled · SeedVR2"
-    } else if key.contains("upscal") {
+    } else if has("upscale") || has("upscaled") {
         "Upscaled"
-    } else if key.contains("phone") {
+    } else if has("phone") {
         "Phone Crop"
-    } else if key.contains("crop") {
+    } else if has("crop") || has("cropped") {
         "Cropped"
-    } else if key.contains("edited") {
+    } else if has("edited") {
         return Some(Provenance::ShapeEdit);
-    } else if key.contains("original") {
+    } else if has("original") {
         return Some(Provenance::Original);
     } else {
         return None;
@@ -258,6 +262,7 @@ impl StagingStack {
     pub fn active(&self) -> &StagedCandidate {
         self.get(&self.active_id).unwrap_or_else(|| self.original())
     }
+    #[cfg(test)]
     pub fn active_id(&self) -> &str {
         &self.active_id
     }
@@ -281,6 +286,7 @@ impl StagingStack {
     pub fn candidates(&self) -> &[StagedCandidate] {
         &self.candidates
     }
+    #[cfg(test)]
     pub fn staged_count(&self) -> usize {
         self.candidates.iter().filter(|c| !c.is_disk_backed).count()
     }
@@ -310,12 +316,14 @@ impl StagingStack {
         }
         true
     }
+    #[cfg(test)]
     pub fn discard_all_staged(&mut self) -> usize {
         let before = self.candidates.len();
         self.candidates.retain(|c| c.is_disk_backed);
         self.active_id = ORIGINAL.into();
         before - self.candidates.len()
     }
+    #[cfg(test)]
     pub fn chain_summary(&self, id: &str) -> String {
         let mut current = self.get(id);
         let mut labels = Vec::new();
@@ -555,6 +563,13 @@ mod tests {
         assert!(received[2].pixels().any(|p| p[0] == 255));
         assert_eq!(files(&library), 0);
         assert_eq!(files(&vault), 0);
+    }
+
+    #[test]
+    fn provenance_requires_whole_words() {
+        for path in ["saxophone.jpg", "iPhone/sunset.jpg"] {
+            assert_ne!(Provenance::from_path(Path::new(path)).badge(), "Phone Crop");
+        }
     }
 
     #[test]

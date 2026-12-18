@@ -239,7 +239,7 @@ impl Edit {
         self.sync_inspection();
         self.canvas.queue_draw();
     }
-    fn previous(&self) -> Option<(gdk4::Paintable, String)> {
+    fn previous(&self) -> Option<(gdk4::Paintable, String, (u32, u32))> {
         let c = self.active_stage()?;
         let stack = self.staging.borrow();
         let prev = stack.as_ref()?.previous_of(&c.id)?;
@@ -249,19 +249,20 @@ impl Edit {
         Some((
             self.previews.borrow().get(&prev.id)?.clone().upcast(),
             prev.provenance.badge(),
+            prev.buffer.dimensions,
         ))
     }
-    pub(super) fn reference(&self, d: &Doc) -> gdk4::Paintable {
+    pub(super) fn reference(&self, d: &Doc) -> (gdk4::Paintable, (u32, u32)) {
         if self.inspect.reference.get() == CompareRef::Previous {
-            if let Some((p, _)) = self.previous() {
-                return p;
+            if let Some((p, _, size)) = self.previous() {
+                return (p, size);
             }
         }
         d.original
             .borrow()
             .as_ref()
-            .map(|(p, _)| p.clone())
-            .unwrap_or_else(|| d.image.borrow().clone())
+            .cloned()
+            .unwrap_or_else(|| (d.image.borrow().clone(), d.base))
     }
     pub(super) fn sync_inspection(&self) {
         let i = &self.inspect;
@@ -298,7 +299,7 @@ impl Edit {
         self.syncing.set(was);
         let label = prev
             .filter(|_| previous)
-            .map(|(_, label)| label)
+            .map(|(_, label, _)| label)
             .unwrap_or_else(|| "Original".into());
         i.left.set_text(&label);
         self.panel.tag.set_text(&label);
@@ -375,4 +376,26 @@ impl Edit {
         };
         self.canvas.set_cursor_from_name(cursor());
     }
+}
+
+pub(super) fn fit_reference(frame: (f64, f64, f64, f64), size: (u32, u32)) -> (f64, f64, f64, f64) {
+    let (x, y, w, h) = frame;
+    let (rw, rh) = (f64::from(size.0), f64::from(size.1));
+    let scale = (w / rw).min(h / rh);
+    let (width, height) = (rw * scale, rh * scale);
+    (x + (w - width) / 2., y + (h - height) / 2., width, height)
+}
+
+#[test]
+fn reference_preserves_aspect_and_pan() {
+    let frame = (-52., 13., 1280., 960.);
+    assert_eq!(fit_reference(frame, (640, 480)), frame);
+    assert_eq!(
+        fit_reference((0., 0., 480., 640.), (640, 480)),
+        (0., 140., 480., 360.)
+    );
+    assert_eq!(
+        fit_reference((0., 0., 1950., 900.), (1600, 900)),
+        (175., 0., 1600., 900.)
+    );
 }

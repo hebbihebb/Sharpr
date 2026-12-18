@@ -82,11 +82,13 @@ impl SharprWindow {
         let Some(edit) = self.edit_session() else {
             return false;
         };
-        if !edit_compare_allowed(
-            paths.len(),
-            self.has_modal_sheet(),
-            is_comparing(self.upcast_ref()),
-        ) {
+        if !edit.can_compare()
+            || !edit_compare_allowed(
+                paths.len(),
+                self.has_modal_sheet(),
+                is_comparing(self.upcast_ref()),
+            )
+        {
             return false;
         }
         let include = paths.contains(&edit.path());
@@ -322,6 +324,9 @@ impl SharprWindow {
                     "Save Winner to Folder",
                 ),
                 WinnerAction::UseAsOriginal(expected) => {
+                    if candidate.is_disk_backed && candidate.recipe.is_identity() {
+                        return;
+                    }
                     let Some(hash) = self
                         .edit_session()
                         .and_then(|edit| edit.compare_expected_hash(&path))
@@ -367,7 +372,7 @@ impl SharprWindow {
         match action {
             WinnerAction::SaveToFolder | WinnerAction::UseAsOriginal(_) => {}
             WinnerAction::CopyFiles => {
-                let _ = self.copy_files(vec![path], false);
+                let _ = self.copy_files_direct(vec![path], false);
             }
             WinnerAction::CopyToFolder | WinnerAction::MoveToFolder => {
                 let moving = matches!(action, WinnerAction::MoveToFolder);
@@ -379,7 +384,7 @@ impl SharprWindow {
             }
             WinnerAction::AddToBench => {
                 if let Some(strip) = self.imp().filmstrip.borrow().as_ref() {
-                    let _ = strip.request_add_selection_to_bench();
+                    strip.request_add_paths_to_bench(vec![path]);
                 }
             }
             WinnerAction::Reveal => crate::ui::filmstrip::reveal_in_file_manager(&path),

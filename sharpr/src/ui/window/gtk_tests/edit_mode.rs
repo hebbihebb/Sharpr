@@ -877,3 +877,56 @@ fn workflow_end_to_end_edit_stage_pan_compare_and_route() {
     assert!(edit.staged_items().is_empty());
     f.window.close();
 }
+
+#[test]
+#[ignore = "requires isolated GSettings/data directories and a graphical session"]
+fn edit_late_take_zoom_save_and_copy_preserve_siblings() {
+    let f = fixture("edit-live-stack");
+    let _server = ai_server(&f);
+    let a = &f.paths[0];
+    let edit = f.open(a);
+    edit.click("edit-ai-upscale");
+    assert!(!f.window.compare_from_edit(f.paths[..2].to_vec()));
+    f.wait(&edit, || edit.staged_items().len() == 1);
+    edit.append_late_take();
+    f.wait(&edit, || edit.image_width() == 3000);
+    assert!(f.window.compare_from_edit(f.paths[..2].to_vec()));
+    f.window.close();
+    pump_until(|| edit.asking() && f.window.app_state().borrow().scope != ViewScope::Compare);
+    edit.click("edit-unsaved-save");
+    f.wait(&edit, || edit.asking() && edit.staged_items().len() == 1);
+    assert_eq!(size(a), (3000, 300));
+    edit.click("edit-unsaved-save");
+    assert_eq!(edit.primary(), Primary::Use);
+    let target = f.root.join("copy.png");
+    edit.copy_take(target.clone());
+    pump_until(|| f.window.edit_session().is_none());
+    assert_eq!(size(&target), (1280, 960));
+    assert_eq!(size(a), (3000, 300));
+}
+
+#[test]
+#[ignore = "requires isolated GSettings/data directories and a graphical session"]
+fn edit_steps_clear_explicit_marks() {
+    use gdk4::Key as K;
+    let f = fixture("edit-steps");
+    let edit = f.open(&f.paths[0]);
+    let strip = f.window.imp().filmstrip.borrow().clone().unwrap();
+    let mark = || {
+        strip.select_all();
+        assert!(strip.selected_paths_for_action().len() > 1);
+    };
+    mark();
+    f.press(K::Page_Down);
+    f.wait(&edit, || edit.path() == f.paths[1]);
+    mark();
+    f.press(K::bracketright);
+    f.ctrl(K::Return);
+    f.wait(&edit, || edit.path() == f.paths[2]);
+    mark();
+    f.press(K::bracketright);
+    f.press(K::Page_Down);
+    edit.click("edit-unsaved-discard");
+    f.wait(&edit, || edit.path() == f.paths[3]);
+    f.window.close();
+}

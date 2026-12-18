@@ -233,7 +233,13 @@ impl SharprWindow {
 
     pub(crate) fn copy_files(&self, paths: Vec<PathBuf>, cut: bool) -> bool {
         // Table cards can be copied or cut too.
-        if !(self.browse_live() || self.table_for_action().is_some()) || paths.is_empty() {
+        if !(self.browse_live() || self.table_for_action().is_some()) {
+            return false;
+        }
+        self.copy_files_direct(paths, cut)
+    }
+    pub(super) fn copy_files_direct(&self, paths: Vec<PathBuf>, cut: bool) -> bool {
+        if paths.is_empty() {
             return false;
         }
         if let Some(strip) = self.imp().filmstrip.borrow().as_ref() {

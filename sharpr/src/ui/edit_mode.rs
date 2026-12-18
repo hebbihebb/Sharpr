@@ -627,7 +627,10 @@ fn build() -> Built {
         "Save this shape over the picture itself; the original is kept",
     );
     replace.set_widget_name("edit-replace");
-    let copy = plain_button("Save to Folder…", "Make a separate file (Ctrl+Shift+E)");
+    let copy = plain_button(
+        "Save to Folder…",
+        "Save PNG here or use Ctrl+Shift+E for a custom name and format",
+    );
     copy.set_widget_name("edit-copy");
     let restore = plain_button(
         "Restore original",
@@ -757,7 +760,7 @@ fn connect(edit: &Rc<Edit>) {
     let panel = &edit.panel;
     click(&panel.save, |e| e.act(false));
     click(&panel.replace, |e| e.save_in_place());
-    click(&panel.copy, |e| e.ask_copy());
+    click(&panel.copy, |e| e.ask_folder());
     click(&panel.keep, |e| e.keep_aside());
     click(&panel.remove, |e| e.remove_version());
     {
@@ -1156,7 +1159,12 @@ impl Edit {
             .unwrap_or((CropPreset::Free, false));
         // Empty until the viewer has the picture.
         let image = match (&shown, preview) {
-            (Shown::Staged(id), _) => self.previews.borrow()[id].clone().upcast(),
+            (Shown::Staged(id), _) => {
+                let Some(image) = self.previews.borrow().get(id).cloned() else {
+                    return;
+                };
+                image.upcast()
+            }
             (_, Some(pixels)) => texture(pixels),
             (_, None) => gdk4::Paintable::new_empty(base.0 as i32, base.1 as i32),
         };
@@ -1675,12 +1683,13 @@ impl Edit {
                 divider
             };
             snapshot.push_clip(&layer::graphene((0., 0., bound, size.1)));
-            let reference = self.reference(&doc);
-            draw_image(snapshot, &reference, (ox - self.offset(), oy, fw, fh));
+            let (reference, ref_size) = self.reference(&doc);
+            let (rx, ry, rw, rh) = inspection::fit_reference((ox, oy, fw, fh), ref_size);
+            draw_image(snapshot, &reference, (rx - self.offset(), ry, rw, rh));
             snapshot.pop();
             if self.peek.get() && self.offset() > 0. {
                 snapshot.push_clip(&layer::graphene((divider, 0., divider, size.1)));
-                draw_image(snapshot, &reference, (ox, oy, fw, fh));
+                draw_image(snapshot, &reference, (rx, ry, rw, rh));
                 snapshot.pop();
             }
             if self.peek.get() {
@@ -1776,11 +1785,36 @@ impl Edit {
     }
 
     fn load_full(self: &Rc<Self>, doc: &Rc<Doc>) {
+        let shown = doc.shown.borrow().clone();
+        let request = self.request.load(Ordering::Acquire);
+        let epoch = self.request.clone();
+        enum Source {
+            Staged(Arc<Vec<u8>>),
+            Disk(PathBuf),
+        }
+        let source = match &shown {
+            Shown::Staged(id) => {
+                let Some(c) = self
+                    .staging
+                    .borrow()
+                    .as_ref()
+                    .and_then(|s| s.get(id))
+                    .cloned()
+                else {
+                    return;
+                };
+                Source::Staged(c.buffer.bytes)
+            }
+            _ => Source::Disk(doc.opened.borrow().base.clone()),
+        };
         doc.full_requested.set(true);
         let (tx, rx) = async_channel::bounded(1);
-        let base = doc.opened.borrow().base.clone();
         std::thread::spawn(move || {
-            if let Ok(image) = crate::export::decode_oriented(&base) {
+            let image = match source {
+                Source::Staged(bytes) => crate::edit::format::decode(&bytes).ok(),
+                Source::Disk(path) => crate::export::decode_oriented(&path).ok(),
+            };
+            if let Some(image) = image {
                 let _ = tx.send_blocking(preview(image, u32::MAX));
             }
         });
@@ -1788,6 +1822,9 @@ impl Edit {
         glib::MainContext::default().spawn_local(async move {
             let Ok(pixels) = rx.recv().await else { return };
             if let (Some(doc), Some(canvas)) = (weak.upgrade(), canvas.upgrade()) {
+                if epoch.load(Ordering::Acquire) != request || *doc.shown.borrow() != shown {
+                    return;
+                }
                 doc.image.replace(texture(pixels));
                 canvas.queue_draw();
             }
@@ -1885,7 +1922,7 @@ impl Edit {
             Primary::Busy => {}
             Primary::Save | Primary::Use | Primary::Restore => self.save_in_place(),
             Primary::PhoneCopy => self.save_phone_copy(),
-            Primary::Copy => self.ask_copy(),
+            Primary::Copy => self.ask_folder(),
         }
     }
 
@@ -1977,6 +2014,16 @@ impl Edit {
         });
     }
 
+    // A version switch stays within this picture and retains its other takes.
+    fn finished_destination(&self) -> Option<Next> {
+        if self.staging.borrow().is_some()
+            && !matches!(*self.pending.borrow(), Some(Next::Version(_)))
+        {
+            return None;
+        }
+        self.pending.take()
+    }
+
     /// The picture on disk is now what the canvas shows.
     fn saved(self: &Rc<Self>, saved: Saved) {
         if let Some(c) = self
@@ -1986,12 +2033,8 @@ impl Edit {
             self.drop_stage(&c.id);
         }
         let Some(doc) = self.doc() else { return };
-        if let Some(next) = self.pending.take() {
-            if !matches!(next, Next::Version(_)) {
-                self.clear_stages();
-            }
-            // On disk now, so there is nothing left to ask about.
-            doc.saved.set(doc.shape.get());
+        doc.saved.set(doc.shape.get());
+        if let Some(next) = self.finished_destination() {
             self.go(next);
             return;
         }
@@ -2048,16 +2091,12 @@ impl Edit {
         self.write_copy(folder.join(format!("{stem}-phone-{w}x{h}.{extension}")));
     }
 
-    /// Asks where a separate file goes; its name chooses the format.
-    fn ask_copy(self: &Rc<Self>) {
+    /// The library picker routes a PNG in one step.
+    fn ask_folder(self: &Rc<Self>) {
         let (Some(doc), Some(window)) = (self.editable(), self.window.upgrade()) else {
             return;
         };
         let path = self.path();
-        if let Some(c) = self.active_stage() {
-            window.route_staged_to_folder_prompt(path, c, "Save to Folder");
-            return;
-        }
         let (w, h) = doc.shape.get().output(doc.base);
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();
         let target = format!("{stem}-{w}x{h}.png");
@@ -2075,6 +2114,43 @@ impl Edit {
                 }
             },
         );
+    }
+
+    /// Ctrl+Shift+E lets the filename choose the format.
+    fn ask_copy(self: &Rc<Self>) {
+        let (Some(doc), Some(window)) = (self.editable(), self.window.upgrade()) else {
+            return;
+        };
+        let path = self.path();
+        let phone = self.is_phone(&doc).then(|| self.phone_folder()).flatten();
+        let folder = phone.unwrap_or_else(|| {
+            let saved = window.app_state().borrow().settings.webp_export.dir.clone();
+            super::export_dialog::remembered_folder(&window, saved)
+        });
+        let (w, h) = doc.shape.get().output(doc.base);
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let extension = path
+            .extension()
+            .map_or("png".into(), |e| e.to_string_lossy().into_owned());
+        let chooser = gtk4::FileDialog::new();
+        chooser.set_title("Save a copy (.png, .webp or the picture's own type)");
+        chooser.set_initial_folder(Some(&gio::File::for_path(folder)));
+        chooser.set_initial_name(Some(&format!("{stem}-{w}x{h}.{extension}")));
+        let weak = Rc::downgrade(self);
+        chooser.save(Some(&window), None::<&gio::Cancellable>, move |result| {
+            let Some(edit) = weak.upgrade().filter(|e| !e.closed.get()) else {
+                return;
+            };
+            let target = result.ok().and_then(|file| file.path());
+            // The answer is about the picture it was asked for.
+            let same = edit.doc().is_some_and(|now| Rc::ptr_eq(&now, &doc));
+            match target {
+                Some(target) if same => edit.write_copy(target),
+                Some(_) => edit.say("The picture changed meanwhile, so no copy was made"),
+                None if same => edit.keep_editing(),
+                None => {}
+            }
+        });
     }
 
     fn write_copy(self: &Rc<Self>, target: PathBuf) {
@@ -2108,6 +2184,8 @@ impl Edit {
         self.sync();
         let disabled = window.write_exclusions();
         let shape = doc.shape.get();
+        let staged = self.active_stage();
+        let staged_id = staged.as_ref().map(|c| c.id.clone());
         let (base, hash) = {
             let opened = doc.opened.borrow();
             (opened.base.clone(), opened.base_hash.clone())
@@ -2123,7 +2201,11 @@ impl Edit {
                 format,
                 target,
             };
-            let _ = tx.send_blocking(crate::edit::copy::write(&copy, &check));
+            let result = match staged {
+                Some(c) => crate::edit::copy::write_stage(&copy, &path, &c.buffer, &check),
+                None => crate::edit::copy::write(&copy, &check),
+            };
+            let _ = tx.send_blocking(result);
         });
         let weak = Rc::downgrade(self);
         glib::MainContext::default().spawn_local(async move {
@@ -2140,9 +2222,15 @@ impl Edit {
                     copy_receipt(&window, &output);
                     if let Some(edit) = edit {
                         doc.copied.set(Some(shape));
-                        edit.sync();
-                        if let Some(next) = edit.pending.take() {
+                        if let Some(id) = &staged_id {
+                            edit.drop_stage(id);
+                        }
+                        if let Some(next) = edit.finished_destination() {
                             edit.go(next);
+                        } else if staged_id.is_some() {
+                            edit.show_version(Shown::Folder);
+                        } else {
+                            edit.sync();
                         }
                     }
                 }
@@ -2244,6 +2332,7 @@ impl Edit {
         let strip = window.imp().filmstrip.borrow().clone();
         let index = window.app_state().borrow().library.index_of_path(path);
         if let (Some(strip), Some(index)) = (strip, index) {
+            strip.set_action_selection_to_path(path);
             strip.navigate_to(index);
         }
         self.root.grab_focus();
@@ -2549,9 +2638,13 @@ impl Edit {
             .set_sensitive(ready && refused.is_none() && primary != Primary::Restore);
         let asking = self.pending.borrow().is_some() && !busy && self.unsaved();
         if asking {
-            panel
-                .bar_label
-                .set_text(&format!("{name} has unsaved changes"));
+            if self.staging.borrow().is_some() && self.active_stage().is_none() {
+                panel.bar_label.set_text("Other staged takes are unsaved");
+            } else {
+                panel
+                    .bar_label
+                    .set_text(&format!("{name} has unsaved changes"));
+            }
         }
         panel.bar.set_visible(asking);
         self.sync_inspection();
@@ -2624,6 +2717,16 @@ fn copy_receipt(window: &SharprWindow, output: &Path) {
 }
 
 impl EditSession {
+    pub(crate) fn focus_question(&self) {
+        if self.0.panel.bar.is_visible() {
+            self.0.panel.bar_save.grab_focus();
+        }
+    }
+    pub(crate) fn release_pan(&self) {
+        if self.0.inspect.space.replace(false) {
+            self.0.cursor();
+        }
+    }
     pub(crate) fn winner_saved(&self, path: &Path, id: &str, hash: &str) {
         let edit = &self.0;
         if edit.path() != path {

@@ -54,6 +54,8 @@ impl Edit {
         let recipe = doc.recipe();
         let stack = self.staging.borrow().clone();
         let first = stack.is_none();
+        let request = self.request.load(Ordering::Acquire);
+        let source = path.clone();
         let id = preset.to_owned();
         let stop = cancel.clone();
         let (tx, rx) = async_channel::bounded(1);
@@ -104,7 +106,7 @@ impl Edit {
                         },
                     )
                     .map_err(|e| e.to_string())?;
-                let pixels = preview(format::decode(&stack.active().buffer.bytes)?, u32::MAX);
+                let pixels = preview(format::decode(&stack.active().buffer.bytes)?, PREVIEW_EDGE);
                 let original = first
                     .then(|| {
                         format::decode(&stack.original().buffer.bytes)
@@ -127,9 +129,17 @@ impl Edit {
             edit.staged_busy.take();
             if cancel.load(Ordering::Acquire) {
                 edit.say("Cancelled");
-            } else if edit.doc().is_some_and(|d| Rc::ptr_eq(&d, &doc)) {
+            } else if !edit.closed.get()
+                && edit.request.load(Ordering::Acquire) == request
+                && edit.path() == source
+                && edit.doc().is_some_and(|d| Rc::ptr_eq(&d, &doc))
+            {
                 match result {
                     Ok((stack, id, pixels, original)) => {
+                        let Some(id) = edit.append_result(&stack, &id, first) else {
+                            edit.sync();
+                            return;
+                        };
                         if let Some(pixels) = original {
                             edit.previews
                                 .borrow_mut()
@@ -138,7 +148,7 @@ impl Edit {
                         edit.previews
                             .borrow_mut()
                             .insert(id.clone(), texture(pixels).downcast().unwrap());
-                        edit.staging.replace(Some(stack));
+
                         edit.show_version(Shown::Staged(id));
                     }
                     Err(e) => edit.say(&e),
@@ -153,10 +163,28 @@ impl Edit {
         true
     }
 
+    fn append_result(&self, worker: &StagingStack, id: &str, first: bool) -> Option<String> {
+        let result = worker.get(id)?;
+        let parent = worker.previous_of(id)?;
+        let mut staging = self.staging.borrow_mut();
+        if first && staging.is_none() {
+            *staging = Some(StagingStack::new(
+                self.path(),
+                worker.original().buffer.clone(),
+            ));
+        }
+        let live = staging.as_mut()?;
+        if parent.is_disk_backed && live.get(&parent.id).is_none() {
+            live.select_disk(parent.buffer.clone(), parent.provenance.badge());
+        }
+        Some(live.stage(&parent.id, result.provenance.clone(), result.buffer.clone()))
+    }
     pub(super) fn drop_stage(&self, id: &str) -> Shown {
         self.previews.borrow_mut().remove(id);
         let mut staging = self.staging.borrow_mut();
-        let stack = staging.as_mut().unwrap();
+        let Some(stack) = staging.as_mut() else {
+            return Shown::Original;
+        };
         let parent = stack
             .previous_of(id)
             .filter(|p| !p.is_disk_backed)
@@ -171,6 +199,13 @@ impl Edit {
     }
 }
 impl EditSession {
+    pub(crate) fn can_compare(&self) -> bool {
+        if self.0.busy.get() {
+            self.0.say("Wait for the current run to finish first");
+            return false;
+        }
+        true
+    }
     pub(crate) fn staged_items(&self) -> Vec<CompareCandidate> {
         let mut items: Vec<_> = self
             .0
@@ -187,5 +222,41 @@ impl EditSession {
             }
         }
         CompareCandidate::from_staged(&self.path(), &items)
+    }
+}
+
+#[cfg(test)]
+impl EditSession {
+    pub fn append_late_take(&self) {
+        let edit = &self.0;
+        let mut worker = edit.staging.borrow().clone().unwrap();
+        let image = image::RgbImage::new(3000, 300);
+        let bytes = crate::edit::format::tests::png(&image);
+        let buffer = StagedBuffer::from_bytes(bytes, "PNG").unwrap();
+        let next = worker.stage("original", Provenance::ShapeEdit, buffer.clone());
+        // Another take appeared after the worker took its snapshot.
+        let other = edit.staging.borrow_mut().as_mut().unwrap().stage(
+            "original",
+            Provenance::ShapeEdit,
+            buffer.clone(),
+        );
+        let id = edit.append_result(&worker, &next, false).unwrap();
+        assert_ne!(id, other);
+        assert_eq!(edit.staging.borrow().as_ref().unwrap().staged_count(), 3);
+        edit.drop_stage(&other);
+        let pixels = preview(format::decode(&buffer.bytes).unwrap(), PREVIEW_EDGE);
+        edit.previews
+            .borrow_mut()
+            .insert(id.clone(), texture(pixels).downcast().unwrap());
+        edit.show_version(Shown::Staged(id));
+        assert_eq!(self.image_width(), PREVIEW_EDGE as i32);
+        edit.set_zoom(true);
+    }
+
+    pub fn image_width(&self) -> i32 {
+        self.0.doc().unwrap().image.borrow().intrinsic_width()
+    }
+    pub fn copy_take(&self, path: PathBuf) {
+        self.0.write_copy(path);
     }
 }

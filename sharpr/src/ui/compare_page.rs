@@ -488,6 +488,12 @@ impl ComparePage {
                 let staged = candidate.source.staged_candidate().is_some();
                 imp.disk_actions.set_visible(!staged);
                 imp.staged_actions.set_visible(staged);
+                imp.use_original.set_visible(
+                    candidate
+                        .source
+                        .staged_candidate()
+                        .is_some_and(|c| !c.is_disk_backed || !c.recipe.is_identity()),
+                );
                 let place = winner_folder_display(winner);
                 let text = match (place.as_deref(), actions_on) {
                     _ if staged => format!("Winner · {}", candidate.badge()),
@@ -1023,6 +1029,7 @@ mod imp {
         pub grid_cells: [gtk4::Box; MAX_COMPARE_SLOTS],
         pub disk_actions: gtk4::Box,
         pub staged_actions: gtk4::Box,
+        pub use_original: gtk4::Button,
         pub keep_bar: gtk4::Box,
         /// In the Keep bar's place once one image is left: location + actions.
         pub last_bar: gtk4::Box,
@@ -1084,6 +1091,7 @@ mod imp {
                 }),
                 disk_actions: gtk4::Box::new(gtk4::Orientation::Horizontal, 6),
                 staged_actions: gtk4::Box::new(gtk4::Orientation::Horizontal, 6),
+                use_original: gtk4::Button::with_label("Use as Original"),
                 keep_bar: gtk4::Box::new(gtk4::Orientation::Horizontal, 0),
                 last_bar: gtk4::Box::new(gtk4::Orientation::Horizontal, 10),
                 last_line: gtk4::Label::new(Some("Last image left · Done (Esc) keeps it selected")),
@@ -1441,11 +1449,13 @@ fn build(page: &ComparePage) {
     }
     actions.append(&imp.disk_actions);
     actions.append(&imp.staged_actions);
-    for (label, action) in [
-        ("Save Winner to Folder…", WinnerAction::SaveToFolder),
-        ("Use as Original", WinnerAction::UseAsOriginal(None)),
+    for (button, action) in [
+        (
+            gtk4::Button::with_label("Save Winner to Folder…"),
+            WinnerAction::SaveToFolder,
+        ),
+        (imp.use_original.clone(), WinnerAction::UseAsOriginal(None)),
     ] {
-        let button = gtk4::Button::with_label(label);
         let weak = page.downgrade();
         button.connect_clicked(move |_| {
             if let Some(page) = weak.upgrade() {
