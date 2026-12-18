@@ -439,6 +439,9 @@ pub struct AppState {
     pub sort_order: SortOrder,
     pub library_index: Option<Arc<LibraryIndex>>,
     pub library_index_error: Option<String>,
+    /// The kept originals of edited pictures, unless there is no Pictures
+    /// folder to keep them in.
+    pub originals: Option<Arc<crate::edit::vault::Vault>>,
     pub tags: Option<Arc<crate::tags::TagDatabase>>,
     pub tags_error: Option<String>,
     /// Set when moving bucket membership out of tags failed (Phase 4); the
@@ -505,6 +508,9 @@ impl AppState {
                 (None, Some(message))
             }
         };
+        // A test that edits brings its own folder; none may reach a real one.
+        let originals = (!cfg!(test))
+            .then(|| Arc::new(crate::edit::vault::Vault::new(AppSettings::originals_dir())));
         // The window starts the backed-up membership upgrade on a worker
         // after construction. No bulk backups or member probes run here.
         let bucket_migration_pending = library_index.is_some();
@@ -517,6 +523,7 @@ impl AppState {
             sort_order: SortOrder::default(),
             library_index,
             library_index_error,
+            originals,
             tags,
             tags_error,
             bucket_migration_error,

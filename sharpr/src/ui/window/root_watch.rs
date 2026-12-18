@@ -197,7 +197,7 @@ impl SharprWindow {
         if let Some(sidebar) = self.imp().sidebar.borrow().clone() {
             sidebar.rescan_folders(self.app_state());
         }
-        self.library_scope_changed();
+        self.library_files_changed();
         self.refresh_table_files();
         self.schedule_view_look(Duration::ZERO, true);
     }
@@ -532,7 +532,7 @@ impl SharprWindow {
                 }
             }
             window.refresh_table_files();
-            window.library_scope_changed();
+            window.library_files_changed();
         });
     }
 

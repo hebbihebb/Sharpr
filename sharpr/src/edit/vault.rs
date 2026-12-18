@@ -329,11 +329,6 @@ impl Vault {
         }
     }
 
-    /// In the user's Pictures folder, or `None` without one.
-    pub fn default_root() -> Option<PathBuf> {
-        dirs::picture_dir().map(|p| p.join(FOLDER))
-    }
-
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -949,10 +944,14 @@ fn cut() -> Result<()> {
     Ok(())
 }
 
+/// The stage to stop at, and what happens there.
+#[cfg(test)]
+type Cut = (usize, Box<dyn FnMut()>);
+
 #[cfg(test)]
 thread_local! {
     static CUT_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-    static AT_CUT: std::cell::RefCell<Option<(usize, Box<dyn FnMut()>)>> =
+    static AT_CUT: std::cell::RefCell<Option<Cut>> =
         const { std::cell::RefCell::new(None) };
 }
 

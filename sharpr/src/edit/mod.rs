@@ -4,8 +4,10 @@
 //! The picture never leaves its folder. `vault` keeps the original in
 //! `Pictures/Sharpr Originals`, and swaps a finished file into place.
 
+pub mod copy;
 pub mod format;
 pub mod recipe;
+pub mod shape;
 pub mod vault;
 
 use crate::library_index::LibraryIndex;

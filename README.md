@@ -27,13 +27,14 @@ Sharpr is built for collections of thousands of downloaded images, generated art
   - **Real detail:** In the background, Sharpr estimates how much detail an image actually holds (`Real detail ≈ 1920×1080 · looks upscaled`). Type `4k upscaled` to spot fake 4K images, or sort by Real Detail.
   - **Find Copies…:** Finds exact copies plus resized or converted copies of the same picture (leaving crops and variants alone), marks the highest resolution to keep, lets you Compare groups, and moves checked extras to the system trash with confirmation and Undo.
   - **Replace Originals:** Right-click a folder or bucket of external upscales in the sidebar to match each upgrade against its original, review every pair in Compare (`R` Replace, `S` Skip, `B` Keep Both), and swap them into place on confirmation with buckets, Wallslæd `Relink`, trash, and Undo.
-- **16:9 Guide, Crop Copy & parallel Batch Export.** Toggle a movable, resizable **16:9 Guide** (`Ctrl+G`) over the viewer, then open **Crop Copy** (`Ctrl+Shift+G`) with full zoom/pan starting from the guide. Both find an off-centre subject, and crops of images with bars or borders start on the content. **Export** (`Ctrl+E`) runs 4-way in parallel with optional **Fit Within** downscaling (never upscaling). Both default to **PNG** (preserving 8/16-bit depth and compatible ICC profiles), with explicit **WebP** (lossless or lossy) and **Original** format choices.
+- **Edit in place, with the original kept.** Press `Ctrl+E` on any picture to crop, turn, flip or straighten it without leaving the filmstrip, and `Ctrl+S` to save. The picture stays in its folder; its untouched original goes to `Pictures/Sharpr Originals`, so a crop can be changed again later and **Restore original** brings back the exact file. PNG and JPEG save in place; other formats save a copy.
+- **16:9 Guide & parallel Batch Export.** Toggle a movable, resizable **16:9 Guide** (`Ctrl+G`) over the viewer, then crop from it (`Ctrl+Shift+G`) with full zoom/pan. Both find an off-centre subject, and crops of images with bars or borders start on the content. **Export** (`Ctrl+Shift+E`) runs 4-way in parallel with optional **Fit Within** downscaling (never upscaling). Both default to **PNG** (preserving 8/16-bit depth and compatible ICC profiles), with explicit **WebP** (lossless or lossy) and **Original** format choices.
 - **Broad format support & quiet darkroom UI.** Views JPEG, PNG, WebP, JPEG XL, AVIF, HEIC/HEIF, GIF, TIFF, BMP, and ICO. Dark-only neutral canvas with a hover-to-expand Info readout (`Ctrl+I`), extension-safe Rename (`F2`), a monospace **Receipt Line** at the foot of the viewer with live `Undo` (`Ctrl+Z`) and `Open` (`Ctrl+Shift+O`), and a searchable, mode-aware **Keys Sheet** (`Ctrl+?`).
 
 ## Guarantees
 
 - **Private and offline.** Sharpr never downloads models and makes no network calls, with one exception you must turn on yourself: the ComfyUI bridge, which talks only to a server on your own computer or local network. Visual search runs `llama-server` as a managed local child process bound to loopback only, from files you install yourself.
-- **Originals are never modified.** Every crop, export, or duplicate creates a new, uniquely named file and never overwrites an existing one. Deleting only moves files to the system trash on explicit action, with Undo.
+- **An original is never lost.** Saving an edit first keeps the untouched file in `Pictures/Sharpr Originals`, checks it, and only then swaps in the new one; nothing there is ever cleaned up for you. Every export, copy or duplicate creates a new, uniquely named file and never overwrites an existing one. Deleting only moves files to the system trash on explicit action, with Undo.
 - **Folders remain the source of truth.** Caches, thumbnails, real-detail estimates, and visual vectors are rebuildable; your files and folders stay ordinary files on disk.
 
 ## Requirements
@@ -102,8 +103,9 @@ Press **`Ctrl+?`** anywhere to open the searchable, mode-aware Keys Sheet. Highl
 | `Ctrl+Shift+S` | Show Similar |
 | `Ctrl+Shift+W` / `Ctrl+Shift+P` | Send to Edit Bench / Copy Winner Home |
 | `Ctrl+Shift+O` | Open the image's or receipt's bench |
-| `Ctrl+G` / `Ctrl+Shift+G` | Toggle 16:9 guide / Crop Copy |
-| `Ctrl+E` | Batch Export selection |
+| `Ctrl+G` / `Ctrl+Shift+G` | Toggle 16:9 guide / Edit with a 16:9 crop |
+| `Ctrl+E` | Edit the picture: crop, turn, straighten, save in place |
+| `Ctrl+Shift+E` | Batch Export selection |
 | `Ctrl+C` / `Ctrl+Alt+C` | Copy the image / copy files |
 | `Ctrl+X` / `Ctrl+V` | Cut files (to move within Sharpr) / paste files |
 | `Ctrl+I` | Pin Info readout |

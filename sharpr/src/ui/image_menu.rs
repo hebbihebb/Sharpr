@@ -6,8 +6,10 @@
 /// One edit entry; each menu maps it to its own action.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EditEntry {
-    /// Moves the images into fresh workspaces on the Edit Bench.
+    /// Edits the picture where it is, in Edit mode.
     Edit,
+    /// Moves the images into fresh workspaces on the Edit Bench.
+    Bench,
     Crop,
     CropPhone,
     Duplicate,
@@ -37,9 +39,12 @@ pub(crate) fn edit_entries(
     presets: &[(String, String, bool)],
 ) -> Vec<EditEntry> {
     let mut entries = Vec::new();
+    if count == 1 {
+        entries.push(EditEntry::Edit);
+    }
     if !in_workspace {
         if can_edit {
-            entries.push(EditEntry::Edit);
+            entries.push(EditEntry::Bench);
         }
         if count == 1 {
             entries.extend([EditEntry::AsEditOf, EditEntry::AddEdit]);
@@ -68,8 +73,9 @@ pub(crate) fn edit_entries(
 /// The entry's label for `count` images.
 pub(crate) fn label(entry: &EditEntry, count: usize) -> String {
     match entry {
-        EditEntry::Edit if count > 1 => format!("Edit {count}"),
         EditEntry::Edit => "Edit".into(),
+        EditEntry::Bench if count > 1 => format!("Put {count} on Edit Bench"),
+        EditEntry::Bench => "Put on Edit Bench".into(),
         EditEntry::Crop => "Crop Copy…".into(),
         EditEntry::CropPhone => "Crop for Phone…".into(),
         EditEntry::Duplicate => "Duplicate".into(),
@@ -84,11 +90,12 @@ pub(crate) fn label(entry: &EditEntry, count: usize) -> String {
 /// The keyboard shortcut shown beside the entry.
 pub(crate) fn accel(entry: &EditEntry) -> Option<&'static str> {
     match entry {
-        EditEntry::Edit => Some("<Control><Shift>w"),
+        EditEntry::Edit => Some("<Control>e"),
+        EditEntry::Bench => Some("<Control><Shift>w"),
         EditEntry::Crop => Some("<Control><Shift>g"),
         EditEntry::CropPhone => Some("<Control><Alt>g"),
         EditEntry::Duplicate => Some("<Control>d"),
-        EditEntry::Export => Some("<Control>e"),
+        EditEntry::Export => Some("<Control><Shift>e"),
         EditEntry::Preset { .. } | EditEntry::AsEditOf | EditEntry::AddEdit => None,
     }
 }
@@ -111,12 +118,13 @@ mod tests {
             entries,
             [
                 EditEntry::Edit,
+                EditEntry::Bench,
                 EditEntry::AsEditOf,
                 EditEntry::AddEdit,
                 EditEntry::Export
             ]
         );
-        assert_eq!(label(&entries[0], 3), "Edit 3");
+        assert_eq!(label(&entries[1], 3), "Put 3 on Edit Bench");
         // Nothing left to move: only Export.
         assert_eq!(edit_entries(2, false, false, &[]), [EditEntry::Export]);
     }
@@ -128,6 +136,7 @@ mod tests {
         assert_eq!(
             labels,
             [
+                "Edit",
                 "Crop Copy…",
                 "Crop for Phone…",
                 "Duplicate",

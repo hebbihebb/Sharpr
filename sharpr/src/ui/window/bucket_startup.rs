@@ -3,10 +3,13 @@ use super::*;
 
 impl SharprWindow {
     pub(super) fn start_bucket_upgrade(&self) {
-        let (index, tags, library) = {
+        let (index, tags, library, originals) = {
             let state = self.app_state();
             let state = state.borrow();
             if !state.bucket_migration_pending {
+                if let Some(vault) = state.originals.clone() {
+                    std::thread::spawn(move || vault.recover());
+                }
                 return;
             }
             (
@@ -16,6 +19,7 @@ impl SharprWindow {
                     .expect("pending upgrade has an index"),
                 state.tags.clone(),
                 state.settings.active_library_id.clone(),
+                state.originals.clone(),
             )
         };
         let stack = self
@@ -46,6 +50,11 @@ impl SharprWindow {
             let Some(window) = weak.upgrade() else { return };
             let operation = window.app_state().borrow().ops.add("Preparing buckets…");
             let scope = window.workbench_scope();
+            let offer_home = !window
+                .app_state()
+                .borrow()
+                .settings
+                .parked_originals_settled();
             let (tx, rx) = async_channel::bounded(1);
             std::thread::spawn(move || {
                 let backups = dirs::data_local_dir()
@@ -62,7 +71,7 @@ impl SharprWindow {
                     },
                 }
                 .and_then(|()| index.migrate_workbenches());
-                let notices = if result.is_ok() {
+                let mut notices = if result.is_ok() {
                     if let Some(library) = library {
                         let _ = index.assign_orphan_collections(&library);
                     }
@@ -75,12 +84,24 @@ impl SharprWindow {
                 } else {
                     Vec::new()
                 };
-                let _ = tx.send_blocking((result, notices));
+                // A save that was cut off is finished or undone first.
+                if let Some(vault) = originals {
+                    notices.extend(vault.recover());
+                    if result.is_ok() {
+                        crate::edit::update_index(&vault, &index);
+                    }
+                }
+                let parked = if result.is_ok() && offer_home {
+                    crate::workbench::parked_originals(&index, &scope).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let _ = tx.send_blocking((result, notices, parked));
             });
             let weak = window.downgrade();
             glib::MainContext::default().spawn_local(async move {
-                let (result, notices) = rx.recv().await.unwrap_or_else(|_| {
-                    (Err("Library upgrade worker stopped".into()), Vec::new())
+                let (result, notices, parked) = rx.recv().await.unwrap_or_else(|_| {
+                    (Err("Library upgrade worker stopped".into()), Vec::new(), Vec::new())
                 });
                 let Some(window) = weak.upgrade() else { return };
                 let error = result.err();
@@ -116,6 +137,9 @@ impl SharprWindow {
                     let receipt = crate::ui::receipt::Receipt::new(&message);
                     receipt.set_timeout(0);
                     window.add_receipt(receipt);
+                }
+                if !parked.is_empty() {
+                    window.offer_parked_home(parked);
                 }
                 window.library_scope_changed();
                 window.refresh_workbenches();

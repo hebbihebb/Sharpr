@@ -416,6 +416,29 @@ impl LibraryIndex {
         .optional()
     }
 
+    /// Every bench whose folder was there at the last look.
+    pub fn available_workbenches(&self) -> rusqlite::Result<Vec<Workbench>> {
+        let conn = self.conn()?;
+        if version(&conn)? < WORKBENCH_VERSION {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare(
+            "SELECT id, path, dev, ino, birth FROM workbenches WHERE available = 1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Workbench {
+                id: row.get(0)?,
+                folder: Folder {
+                    path: PathBuf::from(row.get::<_, String>(1)?),
+                    dev: row.get::<_, i64>(2)? as u64,
+                    ino: row.get::<_, i64>(3)? as u64,
+                    birth: row.get(4)?,
+                },
+            })
+        })?;
+        rows.collect()
+    }
+
     pub fn workbench_by_id(&self, id: i64) -> rusqlite::Result<Option<(Workbench, bool)>> {
         let conn = self.conn()?;
         if version(&conn)? < WORKBENCH_VERSION {

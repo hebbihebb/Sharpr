@@ -491,6 +491,35 @@ impl AppSettings {
             .set_int("thumbnail-cache-max", self.thumbnail_cache_max);
     }
 
+    /// Where phone copies go: the folder last chosen for one, or
+    /// `~/Pictures/Wallpapers for Phone`.
+    pub fn phone_copy_dir(&self) -> PathBuf {
+        string_path(&self.settings, "phone-copy-dir")
+            .unwrap_or_else(|| pictures_dir().join("Wallpapers for Phone"))
+    }
+
+    pub fn set_phone_copy_dir(&self, dir: &Path) {
+        let _ = self
+            .settings
+            .set_string("phone-copy-dir", &dir.to_string_lossy());
+    }
+
+    /// Whether the originals parked on the Edit Bench before Edit mode have
+    /// been brought home; what is put there since is there on purpose.
+    pub fn parked_originals_settled(&self) -> bool {
+        self.settings.boolean("parked-originals-settled")
+    }
+
+    pub fn set_parked_originals_settled(&self) {
+        let _ = self.settings.set_boolean("parked-originals-settled", true);
+    }
+
+    /// `~/Pictures/Sharpr Originals`: in plain sight, so the originals can be
+    /// found and backed up without Sharpr.
+    pub fn originals_dir() -> PathBuf {
+        pictures_dir().join(crate::edit::vault::FOLDER)
+    }
+
     pub fn crop_output_format(&self) -> crate::export::OutputFormat {
         crate::export::OutputFormat::from_key(&self.settings.string("crop-output-format"))
     }

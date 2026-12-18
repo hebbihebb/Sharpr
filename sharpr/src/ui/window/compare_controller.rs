@@ -305,6 +305,7 @@ pub(crate) fn file_actions_blocked(widget: &gtk4::Widget) -> bool {
                 || win.table_active()
                 || win.imp().crop_session.borrow().is_some()
                 || win.imp().mask_session.borrow().is_some()
+                || win.imp().edit_session.borrow().is_some()
                 || win.imp().crop_preparing.get()
         })
 }

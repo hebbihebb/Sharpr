@@ -13,12 +13,13 @@ pub enum Group {
     Peek,
     Compare,
     Replace,
+    Edit,
     Crop,
     Clean,
 }
 
 impl Group {
-    pub const ALL: [Group; 9] = [
+    pub const ALL: [Group; 10] = [
         Group::Modes,
         Group::Browse,
         Group::Work,
@@ -26,6 +27,7 @@ impl Group {
         Group::Peek,
         Group::Compare,
         Group::Replace,
+        Group::Edit,
         Group::Crop,
         Group::Clean,
     ];
@@ -39,6 +41,7 @@ impl Group {
             Group::Peek => "Peek",
             Group::Compare => "Compare",
             Group::Replace => "Replace",
+            Group::Edit => "Edit",
             Group::Crop => "Crop",
             Group::Clean => "Clean",
         }
@@ -52,6 +55,7 @@ pub enum Mode {
     Table,
     Compare,
     Replace,
+    Edit,
     Crop,
     /// Mask Mode, whose bar reads CLEAN.
     Clean,
@@ -65,6 +69,7 @@ pub fn order(mode: Mode) -> Vec<Group> {
         Mode::Table => &[Group::Table, Group::Peek],
         Mode::Compare => &[Group::Compare],
         Mode::Replace => &[Group::Replace],
+        Mode::Edit => &[Group::Edit],
         Mode::Crop => &[Group::Crop],
         Mode::Clean => &[Group::Clean],
     };
@@ -155,14 +160,17 @@ pub static KEYS: &[Key] = &[
         "crop.open",
         "<Control><Shift>g",
         Modes,
-        "Crop Copy (starts on the 16:9 guide when shown)"
+        "Edit with a 16:9 crop (starts on the guide when shown)",
+        "on the Edit Bench: Crop Copy"
     ),
     key!(
         "crop.phone",
         "<Control><Alt>g",
         Modes,
-        "Crop for Phone (Galaxy S25, 19.5:9)"
+        "Edit with a phone crop (Galaxy S25, 19.5:9)",
+        "on the Edit Bench: Crop for Phone"
     ),
+    key!("edit.open", "<Control>e", Modes, "Edit the picture"),
     key!(
         "search.focus",
         "<Control>f",
@@ -270,7 +278,7 @@ pub static KEYS: &[Key] = &[
         Browse,
         "Duplicate the image"
     ),
-    key!("browse.export", "<Control>e", Browse, "Export…"),
+    key!("browse.export", "<Control><Shift>e", Browse, "Export…"),
     key!("browse.info", "<Control>i", Browse, "Info: pin the readout"),
     key!(
         "browse.guide",
@@ -458,6 +466,55 @@ pub static KEYS: &[Key] = &[
     key!("replace.both", "b", Replace, "Keep both"),
     key!("replace.undo", "<Control>z", Replace, "Back one image"),
     key!("replace.done", "Escape", Replace, "Done: end the review"),
+    // Edit.
+    key!(
+        "edit.save",
+        "<Control>s",
+        Edit,
+        "Save, or what the big button says",
+        "the original is always kept"
+    ),
+    key!(
+        "edit.save-next",
+        "<Control>Return",
+        Edit,
+        "Save, then edit the next picture with the same shape"
+    ),
+    key!("edit.copy", "<Control><Shift>e", Edit, "Save copy…"),
+    key!("edit.done", "Escape|<Control>e", Edit, "Done"),
+    key!("edit.original", "m", Edit, "Hold to see the original"),
+    key!(
+        "edit.step",
+        "Page_Up|Page_Down",
+        Edit,
+        "Edit the previous / next picture"
+    ),
+    key!("edit.wide", "d", Edit, "Desktop: 16:9"),
+    key!("edit.phone", "p", Edit, "Phone: Galaxy S25, 19.5:9"),
+    key!("edit.free", "f", Edit, "Free shape"),
+    key!("edit.turn", "x", Edit, "Selection: portrait or landscape"),
+    key!("edit.center", "c", Edit, "Centre the selection"),
+    key!(
+        "edit.rotate",
+        "bracketleft|bracketright",
+        Edit,
+        "Turn the picture left / right"
+    ),
+    key!("edit.flip", "h", Edit, "Flip the picture"),
+    key!(
+        "edit.move",
+        "Left|Right|Up|Down",
+        Edit,
+        "Move the selection",
+        "with Shift to resize, with Alt ten steps; with no selection, Up and Down change the picture"
+    ),
+    key!(
+        "edit.undo",
+        "<Control>z",
+        Edit,
+        "Undo a change, or the last save while its receipt shows"
+    ),
+    key!("edit.redo", "<Control><Shift>z", Edit, "Redo"),
     // Crop.
     key!("crop.save", "Return", Crop, "Save Copy"),
     key!("crop.cancel", "Escape", Crop, "Cancel"),
@@ -664,6 +721,7 @@ mod tests {
         assert_eq!(&order(Mode::Table)[..2], &[Group::Table, Group::Peek]);
         assert_eq!(order(Mode::Compare)[0], Group::Compare);
         assert_eq!(order(Mode::Replace)[0], Group::Replace);
+        assert_eq!(order(Mode::Edit)[0], Group::Edit);
         assert_eq!(order(Mode::Crop)[0], Group::Crop);
         assert_eq!(order(Mode::Clean)[0], Group::Clean);
         assert_eq!(
@@ -675,6 +733,7 @@ mod tests {
             Mode::Table,
             Mode::Compare,
             Mode::Replace,
+            Mode::Edit,
             Mode::Crop,
             Mode::Clean,
         ] {

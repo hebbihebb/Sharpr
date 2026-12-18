@@ -24,7 +24,7 @@ Sharpr is a fast, offline Linux app for finding, curating, and preparing wallpap
 
 ## Invariants
 
-- **Originals are never modified.** Outputs are new, uniquely named files created exclusively, never overwriting an existing file. Delete moves to system trash only on explicit user action.
+- **An original is never lost (D69).** Only Save in Edit mode changes a picture in place, and only through `edit::vault`: the original is copied to `Pictures/Sharpr Originals` and verified before the swap, the swap is atomic, and anything another program wrote meanwhile is kept. Nothing there is ever cleaned up automatically. Every other output is a new, uniquely named file created exclusively, never overwriting an existing file. Delete moves to system trash only on explicit user action.
 - **User data survives every change.** `~/.local/share/sharpr/` and `~/.config/sharpr/` are irreplaceable. Schema changes are additive; never drop or rewrite legacy tables/keys. Retiring UI never deletes data (sole exception: confirm-first auto-tag cleanup, D17). Back up and verify counts before any migration. Tests use temporary dirs, never real data.
 - **Filmstrip stays responsive.** Never block the GTK main thread with decoding, scanning, header reads, hashing, SQLite bulk work, model calls, or exports. Keep visible-thumbnail priority and generation counters. Wrap/extend the thumbnail scheduler; never rewrite it.
 - **Disabled folders are excluded** from every scan, index, search, view, and write path.

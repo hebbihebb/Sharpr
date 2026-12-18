@@ -632,7 +632,9 @@ impl TablePage {
                         let text = label(entry, count);
                         let accel = accel(entry).unwrap_or_default();
                         match entry {
-                            EditEntry::Edit => append(&edit, &text, "win.table-edit", accel),
+                            // Edit mode works in the viewer, not on cards.
+                            EditEntry::Edit => {}
+                            EditEntry::Bench => append(&edit, &text, "win.table-edit", accel),
                             EditEntry::Crop => append(&edit, &text, "win.table-crop", accel),
                             EditEntry::CropPhone => {
                                 append(&edit, &text, "win.table-crop-phone", accel)

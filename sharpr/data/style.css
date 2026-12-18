@@ -251,7 +251,7 @@ tooltip.background {
 
 window.sharpr scale trough { background-color: var(--sharpr-surface-2); border-radius: var(--sharpr-radius-sm); min-height: 4px; min-width: 4px; }
 window.sharpr scale highlight { background-color: var(--sharpr-accent-bg); border-radius: var(--sharpr-radius-sm); }
-window.sharpr scale slider { background-color: var(--sharpr-text); border-radius: var(--sharpr-radius); min-width: 12px; min-height: 12px; border: none; box-shadow: none; }
+window.sharpr scale slider { background-image: none; background-color: var(--sharpr-text); border-radius: var(--sharpr-radius); min-width: 12px; min-height: 12px; border: none; box-shadow: none; }
 
 /* Split view */
 window.sharpr .sharpr-split-scrim { background-color: var(--sharpr-scrim); }
@@ -624,6 +624,15 @@ window.sharpr .sharpr-empty-title { font-size: 12px; color: var(--sharpr-text); 
 window.sharpr .sharpr-empty-detail { font-size: 11px; color: var(--sharpr-text-3); }
 window.sharpr .sharpr-empty-state.error .sharpr-empty-title { color: var(--sharpr-error); }
 window.sharpr .sharpr-empty-state.loading .sharpr-empty-title { color: var(--sharpr-text-3); }
+
+/* Edit mode */
+window.sharpr .sharpr-edit-canvas { color: var(--sharpr-canvas-bg); }
+window.sharpr .sharpr-edit-panel { background-color: var(--sharpr-sidebar-bg); box-shadow: inset 1px 0 var(--sharpr-hairline); }
+window.sharpr .sharpr-edit-group { padding: 12px 14px; }
+window.sharpr .sharpr-edit-foot { padding: 12px 14px 14px; }
+window.sharpr .sharpr-edit-note { color: var(--sharpr-text-2); }
+window.sharpr .sharpr-edit-panel scale { padding: 4px 0; }
+window.sharpr .sharpr-edit-unsaved { background-color: var(--sharpr-surface-2); box-shadow: inset 0 -1px var(--sharpr-accent); padding: 6px 12px; }
 
 /* High contrast mode (pure black/white surfaces, explicit edges, 2 px focus) */
 window.sharpr.sharpr-high-contrast {

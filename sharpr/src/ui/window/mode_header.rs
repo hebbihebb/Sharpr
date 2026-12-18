@@ -110,9 +110,13 @@ impl SharprWindow {
         outer: &crate::ui::split_view::SplitView,
         inner: &crate::ui::split_view::SplitView,
     ) {
-        for split in [outer, inner] {
+        for (split, is_strip) in [(outer, false), (inner, true)] {
             let window = self.downgrade();
             split.connect_collapsed_notify(move |split| {
+                // Edit keeps the filmstrip.
+                if is_strip && window.upgrade().is_some_and(|w| w.edit_session().is_some()) {
+                    return;
+                }
                 let active = window.upgrade().is_some_and(|w| {
                     w.imp().presentation_mode.get()
                         || w.imp()
@@ -187,6 +191,13 @@ impl SharprWindow {
             )
         {
             return glib::Propagation::Proceed;
+        }
+        if let Some(edit) = self.edit_session() {
+            return if edit.key(key, modifiers) {
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            };
         }
         if let Some(mask) = self.mask_session() {
             let ctrl = modifiers.contains(gdk4::ModifierType::CONTROL_MASK);

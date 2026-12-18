@@ -3,6 +3,7 @@ use super::*;
 use std::collections::HashSet;
 
 mod bucket_tree;
+mod edit_mode;
 mod shell;
 
 fn isolated_fixture(case: &str) -> PathBuf {
@@ -27,6 +28,13 @@ fn isolated_fixture(case: &str) -> PathBuf {
         std::env::set_var(variable, directory);
     }
     fixtures.join(unique)
+}
+
+/// Opens the crop that makes a copy, as the Edit Bench and the Table do, on
+/// the picture in the viewer.
+fn crop_viewed(window: &SharprWindow, phone: bool) {
+    let path = window.imp_viewer().unwrap().current_path().unwrap();
+    window.crop_copy(path, phone);
 }
 
 #[track_caller]
@@ -709,7 +717,7 @@ fn scoped_search_restores_folder_and_bucket_and_crop_dialog_renders() {
         export.dir = Some(root.join("crops"));
         st.settings.set_webp_export(export);
     }
-    window.present_copy_dialog(crate::ui::filmstrip::CopyKind::Crop, vec![sea.clone()]);
+    window.crop_copy(sea.clone(), false);
     pump_until(|| window.crop_session().is_some());
     let session = window.crop_session().unwrap();
     assert!(
@@ -2534,7 +2542,7 @@ fn guide_moves_resizes_and_crops_to_its_frame() {
     settle(300);
 
     // Hidden, the guide neither grabs presses nor crops.
-    assert!(window_shortcut(&window, "<Control><Shift>g"));
+    crop_viewed(&window, false);
     pump_until(|| window.crop_session().is_some());
     window.crop_session().unwrap().close();
     pump_until(|| window.crop_session().is_none());
@@ -2574,7 +2582,7 @@ fn guide_moves_resizes_and_crops_to_its_frame() {
 
     // Crop Copy starts on the guide's share of the image.
     let frame = viewer.guide_frame().unwrap();
-    assert!(window_shortcut(&window, "<Control><Shift>g"));
+    crop_viewed(&window, false);
     pump_until(|| window.crop_session().is_some());
     let crop = window.crop_session().unwrap();
     assert_eq!(
@@ -2667,7 +2675,7 @@ fn crop_zooms_with_the_selection_attached() {
 
     // Crop opens on the same view: the image is where it was, and the
     // selection is inside the guide.
-    assert!(window_shortcut(&window, "<Control><Shift>g"));
+    crop_viewed(&window, false);
     pump_until(|| window.crop_session().is_some());
     let crop = window.crop_session().unwrap();
     settle(300);
@@ -2729,7 +2737,7 @@ fn crop_zooms_with_the_selection_attached() {
     let narrow = viewer.imp().scrolled_window.width();
     assert!(narrow < 1700, "the panels take room: {narrow}");
     let (scale_before, (fx, fy)) = viewer.view_state().unwrap();
-    assert!(window_shortcut(&window, "<Control><Shift>g"));
+    crop_viewed(&window, false);
     pump_until(|| window.crop_session().is_some());
     let crop = window.crop_session().unwrap();
     settle(300);
@@ -3489,10 +3497,7 @@ fn interface_tour_screenshots() {
 
     // 05: crop at full size.
     go_to("coast-sunset.png");
-    window.present_copy_dialog(
-        crate::ui::filmstrip::CopyKind::Crop,
-        vec![path_at("coast-sunset.png")],
-    );
+    window.crop_copy(path_at("coast-sunset.png"), false);
     pump_until(|| window.crop_session().is_some());
     shot("05-crop");
     window.crop_session().unwrap().close();
@@ -4270,7 +4275,7 @@ fn edits_from_browse_go_to_the_edit_bench_and_undo_home() {
     // Crop the second image: the view follows its crop to its workspace.
     window.select_path(b);
     pump_until(|| viewer.current_path().as_ref() == Some(b));
-    window.present_copy_dialog(crate::ui::filmstrip::CopyKind::Crop, vec![b.clone()]);
+    window.crop_copy(b.clone(), false);
     pump_until(|| window.crop_session().is_some());
     let session = window.crop_session().unwrap();
     session.set_rect(crate::export::CropRect {
@@ -5588,8 +5593,7 @@ fn fullscreen_shortcuts_share_presentation_and_preserve_mode_controls() {
     pump_until(|| !window.is_fullscreen());
     for crop in [false, true] {
         if crop {
-            window
-                .present_copy_dialog(crate::ui::filmstrip::CopyKind::Crop, vec![paths[0].clone()]);
+            window.crop_copy(paths[0].clone(), false);
             pump_until(|| window.crop_session().is_some());
         } else {
             window.enter_compare_mode(paths.clone());
@@ -7024,18 +7028,13 @@ fn crop_and_export_choices_cover_menus_guide_fullscreen_and_keyboard() {
         settle(200);
         if i == 2 {
             assert!(window_shortcut(&window, "<Control>g"));
-            assert!(window_shortcut(&window, "<Control><Shift>g"));
-        } else if i == 1 {
-            assert!(strip.open_context_menu_for_current());
-            strip.activate_action("filmstrip.crop-copy", None).unwrap();
+            window.crop_copy(jpeg.clone(), false);
         } else {
             if i == 3 {
                 window.fullscreen();
                 pump_until(|| window.is_fullscreen());
             }
-            assert!(strip.open_viewer_menu(&viewer, 50.0, 50.0));
-            viewer.imp().image_menu.popdown();
-            viewer.activate_action("filmstrip.crop-copy", None).unwrap();
+            window.crop_copy(jpeg.clone(), false);
         }
         pump_until(|| window.crop_session().is_some());
         let format = picker();
@@ -7090,10 +7089,10 @@ fn crop_and_export_choices_cover_menus_guide_fullscreen_and_keyboard() {
     }
     window.unfullscreen();
     pump_until(|| !window.is_fullscreen());
-    // Ctrl+E, the viewer menu and the filmstrip menu reach the same form.
+    // Ctrl+Shift+E, the viewer menu and the filmstrip menu reach the same form.
     for choice in [0, 1, 2] {
         if choice == 0 {
-            assert!(window_shortcut(&window, "<Control>e"));
+            assert!(window_shortcut(&window, "<Control><Shift>e"));
         } else if choice == 1 {
             assert!(strip.open_viewer_menu(&viewer, 50.0, 50.0));
             viewer.imp().image_menu.popdown();
@@ -9129,7 +9128,8 @@ fn d58_scope_targeting_and_filtered_boards() {
     let has = |labels: &[String], text: &str| labels.iter().any(|label| label == text);
     // Outside a workspace: Edit and Export, no edit tools (D66 U1).
     let labels = menu(&loose);
-    assert!(has(&labels, "Edit") && !has(&labels, "Send Home…"));
+    assert!(has(&labels, "Edit") && has(&labels, "Put on Edit Bench"));
+    assert!(!has(&labels, "Send Home…"));
     assert!(!has(&labels, "Copy Winner Home…"), "{labels:?}");
     assert!(
         !has(&labels, "Crop Copy…") && !has(&labels, "Duplicate"),
@@ -9141,7 +9141,7 @@ fn d58_scope_targeting_and_filtered_boards() {
         "{labels:?}"
     );
     assert!(
-        !has(&labels, "Edit") && has(&labels, "Duplicate"),
+        !has(&labels, "Put on Edit Bench") && has(&labels, "Duplicate"),
         "{labels:?}"
     );
     let labels = menu(&viewed);
@@ -9191,6 +9191,7 @@ fn d58_scope_targeting_and_filtered_boards() {
         "<Control>c",
         "<Control>d",
         "<Control>e",
+        "<Control><Shift>e",
         "<Control>i",
         "<Control><Shift>s",
         "F2",
@@ -14319,7 +14320,7 @@ fn crop_presets_phone_orientation_and_layout() {
     // Turn on the 16:9 guide, then open Crop Copy: guide seeds 16:9; P -> D restores guide.
     assert!(window_shortcut(&window, "<Control>g"));
     pump_until(|| viewer.guide_visible() && viewer.guide_frame().is_some());
-    assert!(window_shortcut(&window, "<Control><Shift>g"));
+    crop_viewed(&window, false);
     pump_until(|| window.crop_session().is_some());
     let crop = window.crop_session().unwrap();
     assert_eq!(crop.preset(), crate::ui::crop_mode::CropPreset::Wide);
@@ -14538,7 +14539,7 @@ fn crop_presets_phone_orientation_and_layout() {
             && viewer.imp().picture.paintable().is_some()
     });
     assert!(viewer.guide_visible(), "16:9 guide is still active");
-    assert!(window_shortcut(&window, "<Control><Alt>g"));
+    crop_viewed(&window, true);
     pump_until(|| window.crop_session().is_some());
     let crop = window.crop_session().unwrap();
     assert_eq!(crop.preset(), crate::ui::crop_mode::CropPreset::Phone);

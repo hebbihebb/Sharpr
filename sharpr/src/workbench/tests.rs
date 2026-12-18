@@ -1906,3 +1906,70 @@ fn a_refused_edit_changes_nothing() {
 }
 
 type CopyFn<'a> = &'a dyn Fn(&Path, &Path) -> Result<PathBuf, String>;
+
+#[test]
+fn parked_originals_go_home_and_their_edits_still_can() {
+    let f = Fixture::new();
+    let originals: Vec<_> = ["sea.jpg", "hill.jpg", "lake.jpg", "moon.jpg"]
+        .iter()
+        .map(|name| f.source(&format!("Places/{name}"), name.as_bytes()))
+        .collect();
+    let bucket = f.bucket(&originals.iter().map(PathBuf::as_path).collect::<Vec<_>>());
+    let sent: Vec<_> = originals
+        .iter()
+        .enumerate()
+        .map(|(i, path)| f.send(&format!("bench-{i}"), path).unwrap())
+        .collect();
+    // An edit made by hand stays beside the first.
+    let draft = sent[0].workbench.folder.path.join("sea-upscaled.jpg");
+    fs::write(&draft, b"upscaled").unwrap();
+    // The third's old name was taken by another picture, and an edit of the
+    // fourth already went home under another name.
+    fs::write(&originals[2], b"a stranger").unwrap();
+    let winner = sent[3].workbench.folder.path.join("moon-4k.jpg");
+    fs::write(&winner, b"4k").unwrap();
+    let plan = plan_send_home(&f.index, &f.scope, &winner).unwrap();
+    send_home(
+        &f.index,
+        &f.tags,
+        &SendHomeRequest {
+            scope: f.scope.clone(),
+            workbench: plan.workbench.clone(),
+            winner,
+            destination_folder: plan.origin_folder.clone().unwrap(),
+            filename: "moon-4k.jpg".into(),
+            retire_original: None,
+            original_in_work: plan.original_in_work.clone(),
+            original_path: plan.original_path.clone(),
+            earlier_winner: None,
+            use_original_name: false,
+            original_stamp: None,
+            keep_both: true,
+        },
+    )
+    .unwrap();
+
+    let parked = parked_originals(&f.index, &f.scope).unwrap();
+    let homes: Vec<_> = parked.iter().map(|p| p.home.clone()).collect();
+    assert_eq!(homes, originals[..2]);
+    for original in &parked {
+        bring_home(&f.index, &f.tags, &f.scope, original).unwrap();
+        assert!(!original.path.exists());
+    }
+    assert_eq!(fs::read(&originals[0]).unwrap(), b"sea.jpg");
+    assert_eq!(fs::read(&originals[1]).unwrap(), b"hill.jpg");
+    assert_eq!(fs::read(&originals[2]).unwrap(), b"a stranger");
+    let members = f.members(bucket);
+    assert!(members.contains(&originals[0]) && members.contains(&originals[1]));
+    assert!(members.contains(&sent[2].placed));
+    // The edit is where it was, and still knows where it belongs. The bench
+    // with nothing left on it is gone.
+    assert_eq!(fs::read(&draft).unwrap(), b"upscaled");
+    let plan = plan_send_home(&f.index, &f.scope, &draft).unwrap();
+    assert_eq!(plan.origin_folder.as_deref(), originals[0].parent());
+    assert!(!sent[1].workbench.folder.path.exists());
+    assert!(parked_originals(&f.index, &f.scope).unwrap().is_empty());
+
+    // A second look at the same finding does nothing.
+    assert!(bring_home(&f.index, &f.tags, &f.scope, &parked[0]).is_err());
+}

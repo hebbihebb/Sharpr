@@ -54,6 +54,16 @@
       <default>"png"</default>
       <summary>Last explicitly chosen crop format: png, webp or original</summary>
     </key>
+    <key name="phone-copy-dir" type="s">
+      <default>""</default>
+      <summary>Folder for phone copies made in Edit</summary>
+      <description>If empty, ~/Pictures/Wallpapers for Phone.</description>
+    </key>
+    <key name="parked-originals-settled" type="b">
+      <default>false</default>
+      <summary>Originals parked on the Edit Bench were brought home once</summary>
+      <description>Until then Sharpr offers it at startup.</description>
+    </key>
     <key name="webp-export-dir" type="s">
       <default>""</default>
       <summary>Folder for exports and crop copies</summary>

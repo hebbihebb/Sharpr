@@ -333,6 +333,19 @@ pub fn return_original_from_bench(
     workbench: &crate::workbench::Workbench,
     bench_original_path: &Path,
 ) -> Result<ReturnedOriginal, String> {
+    return_original(index, tags, scope, workbench, bench_original_path, false)
+}
+
+/// With `keep_record`, the bench still knows where the original lives, so
+/// edits left on it can follow it home by name.
+fn return_original(
+    index: &LibraryIndex,
+    tags: &TagDatabase,
+    scope: &Scope,
+    workbench: &crate::workbench::Workbench,
+    bench_original_path: &Path,
+    keep_record: bool,
+) -> Result<ReturnedOriginal, String> {
     let scope = &scope.at(&workbench.folder.path);
     let mounts = Mounts::read().map_err(text)?;
     let wb_dir = verified_workbench(scope, workbench, &mounts)?;
@@ -390,6 +403,9 @@ pub fn return_original_from_bench(
         &fingerprint,
         true,
         |tx| {
+            if keep_record {
+                return Ok(());
+            }
             tx.execute(
                 "DELETE FROM workbench_origins WHERE workbench_id = ?1 AND relative_path = ?2",
                 rusqlite::params![workbench.id, relative.to_str()],
@@ -405,6 +421,82 @@ pub fn return_original_from_bench(
         from: bench_original_path.to_path_buf(),
         to: origin.original_path,
     })
+}
+
+/// An original still on the Edit Bench although no edit of it has gone home.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParkedOriginal {
+    pub workbench: super::Workbench,
+    pub path: PathBuf,
+    pub home: PathBuf,
+}
+
+/// The originals that can simply go back: their place at home is free and no
+/// edit has taken it over, under any name.
+pub fn parked_originals(
+    index: &LibraryIndex,
+    scope: &Scope,
+) -> Result<Vec<ParkedOriginal>, String> {
+    let mounts = Mounts::read().map_err(text)?;
+    let mut parked = Vec::new();
+    for workbench in index.available_workbenches().map_err(text)? {
+        let links = index
+            .workbench_links_for_workbench(workbench.id)
+            .map_err(text)?;
+        for origin in index.workbench_origins(workbench.id).map_err(text)? {
+            let path = workbench.folder.path.join(&origin.relative_path);
+            let home = origin.original_path;
+            let replaced = origin.status == "retired"
+                || links
+                    .iter()
+                    .any(|link| link.original_path == home || link.original_path == path);
+            if replaced
+                || !path.is_file()
+                || home.symlink_metadata().is_ok()
+                || scope.library_root(&path).is_err()
+                || scope.library_root(&home).is_err()
+                || scope.directory(&origin.origin_folder, &mounts).is_err()
+            {
+                continue;
+            }
+            parked.push(ParkedOriginal {
+                workbench: workbench.clone(),
+                path,
+                home,
+            });
+        }
+    }
+    Ok(parked)
+}
+
+/// Moves one parked original home, checked again first. Edits made from it
+/// stay on the bench.
+pub fn bring_home(
+    index: &LibraryIndex,
+    tags: &TagDatabase,
+    scope: &Scope,
+    parked: &ParkedOriginal,
+) -> Result<ReturnedOriginal, String> {
+    if !parked_originals(index, scope)?.contains(parked) {
+        return Err("It has changed since it was found, so it was left where it is".into());
+    }
+    let keep = holds_other_files(&parked.workbench.folder.path, &parked.path, 0);
+    return_original(index, tags, scope, &parked.workbench, &parked.path, keep)
+}
+
+fn holds_other_files(folder: &Path, except: &Path, depth: usize) -> bool {
+    // Unreadable or very deep: assume there is something.
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return true;
+    };
+    depth > 32
+        || entries.flatten().any(|entry| {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => holds_other_files(&path, except, depth + 1),
+                _ => path != except,
+            }
+        })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

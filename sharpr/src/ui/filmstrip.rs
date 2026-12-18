@@ -160,7 +160,8 @@ fn build_context_menu_model(context: ImageMenu<'_>) -> gio::Menu {
         use crate::ui::image_menu::{accel, label, EditEntry};
         let text = label(entry, n);
         let item = match entry {
-            EditEntry::Edit => menu_item(&text, "filmstrip.send-to-work", accel(entry)),
+            EditEntry::Edit => menu_item(&text, "filmstrip.edit", accel(entry)),
+            EditEntry::Bench => menu_item(&text, "filmstrip.send-to-work", accel(entry)),
             EditEntry::Crop => menu_item(&text, "filmstrip.crop-copy", accel(entry)),
             EditEntry::CropPhone => menu_item(&text, "filmstrip.crop-phone", accel(entry)),
             EditEntry::Duplicate => menu_item(&text, "filmstrip.duplicate", accel(entry)),
@@ -1497,6 +1498,23 @@ impl FilmstripPane {
             group.add_action(&action);
         }
 
+        let edit = gio::SimpleAction::new("edit", None);
+        let weak = self.downgrade();
+        edit.connect_activate(move |_, _| {
+            let Some(strip) = weak.upgrade() else { return };
+            let path = strip
+                .imp()
+                .menu_ctx
+                .borrow()
+                .as_ref()
+                .map(|context| context.clicked_path.clone());
+            let window = strip.root().and_downcast::<SharprWindow>();
+            if let (Some(window), Some(path)) = (window, path) {
+                window.edit_picture(path, None);
+            }
+        });
+        group.add_action(&edit);
+
         for (name, kind) in [
             ("crop-copy", CopyKind::Crop),
             ("crop-phone", CopyKind::CropPhone),
@@ -2824,7 +2842,7 @@ impl FilmstripPane {
     /// full multi-selection if more than one item is selected, otherwise the
     /// single currently focused image.
     /// Opens the bucket picker for the current selection (Ctrl+B).
-    /// Opens export for the current selection (Ctrl+E).
+    /// Opens export for the current selection (Ctrl+Shift+E).
     pub fn request_export_selection(&self) -> bool {
         let paths = self.selected_paths_for_action();
         if paths.is_empty() {

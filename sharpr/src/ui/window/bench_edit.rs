@@ -311,6 +311,7 @@ impl SharprWindow {
         self.browse_live()
             && self.crop_session().is_none()
             && self.mask_session().is_none()
+            && self.edit_session().is_none()
             && !self.imp().crop_preparing.get()
             && !text_input_has_focus(self.upcast_ref())
             && (&here == from || here == ViewScope::Workbench(bench.id))

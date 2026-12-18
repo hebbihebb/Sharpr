@@ -850,6 +850,12 @@ impl ViewerPane {
         self.imp().crop_open.set(open);
     }
 
+    /// Keeps the picture clear of Edit's panel, so it doesn't jump when the
+    /// edit takes over from it.
+    pub fn set_edit_margin(&self, width: i32) {
+        self.imp().scrolled_window.set_margin_end(width);
+    }
+
     pub fn guide_visible(&self) -> bool {
         self.imp().guide_on.get()
     }

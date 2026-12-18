@@ -6,6 +6,7 @@ pub mod compare_view;
 pub mod copies_dialog;
 pub mod crop_mode;
 pub mod crop_view;
+pub mod edit_mode;
 pub mod export_dialog;
 pub mod filmstrip;
 mod fonts;

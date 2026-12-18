@@ -177,7 +177,11 @@ pub fn start(window: &SharprWindow, preset: Preset, source: PathBuf) {
             return;
         }
         let moved_on = win.imp_viewer().is_none_or(|v| v.current_path() != viewing);
-        if moved_on || win.mask_session().is_some() || win.crop_session().is_some() {
+        if moved_on
+            || win.mask_session().is_some()
+            || win.crop_session().is_some()
+            || win.edit_session().is_some()
+        {
             return;
         }
         match res {

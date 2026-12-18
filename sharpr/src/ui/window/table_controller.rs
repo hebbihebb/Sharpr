@@ -197,6 +197,7 @@ impl SharprWindow {
     fn toggle_table(&self) {
         if self.has_modal_sheet()
             || self.crop_session().is_some()
+            || self.edit_session().is_some()
             || self.imp().crop_preparing.get()
         {
             return;
@@ -743,7 +744,7 @@ impl SharprWindow {
             gdk4::Key::g if ctrl && alt && !shift => self.table_crop_phone(),
             gdk4::Key::w if ctrl && shift && !alt => self.table_edit(),
             gdk4::Key::d if ctrl && !shift && !alt => self.table_duplicate(),
-            gdk4::Key::e if ctrl && !shift && !alt => self.table_export(),
+            gdk4::Key::e | gdk4::Key::E if ctrl && shift && !alt => self.table_export(),
             gdk4::Key::x if ctrl && !shift && !alt => self.table_cut_files(),
             gdk4::Key::c if ctrl && alt && !shift => self.table_copy_files(),
             gdk4::Key::p if ctrl && shift && !alt => self.request_table_send_home(),

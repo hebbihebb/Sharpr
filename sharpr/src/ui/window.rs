@@ -44,6 +44,7 @@ mod library_root;
 mod location;
 pub(crate) mod mode_header;
 mod outside_notice;
+mod picture_edit;
 mod rename_sheet;
 mod root_watch;
 mod workbench_sidebar;
@@ -592,6 +593,11 @@ mod imp {
         /// The crop in progress in the viewer, if any (Phase 6).
         pub crop_session: RefCell<Option<crate::ui::crop_mode::CropSession>>,
         pub mask_session: RefCell<Option<crate::ui::mask_mode::MaskSession>>,
+        /// Edit mode, while it is open.
+        pub edit_session: RefCell<Option<crate::ui::edit_mode::EditSession>>,
+        /// A picture changed during an edit; the library passes it asks for
+        /// wait until the edit closes.
+        pub scope_pass_waits: Cell<bool>,
         /// Cached LAN ComfyUI presets loaded off the GTK main thread (D59).
         pub comfy_presets: RefCell<Vec<crate::comfy::Preset>>,
         /// Counts crop requests; a preview that arrives after another
@@ -689,6 +695,8 @@ mod imp {
                 search_strong: RefCell::new(Vec::new()),
                 crop_session: RefCell::new(None),
                 mask_session: RefCell::new(None),
+                edit_session: RefCell::new(None),
+                scope_pass_waits: Cell::new(false),
                 comfy_presets: RefCell::new(Vec::new()),
                 crop_request: Cell::new(0),
                 mask_request: Cell::new(0),
@@ -808,6 +816,22 @@ impl SharprWindow {
         saved
     }
 
+    /// Edit keeps the filmstrip and gives up only the library sidebar.
+    pub(crate) fn hide_library_sidebar(&self) -> SidePanels {
+        let split = |cell: &RefCell<Option<SplitView>>| cell.borrow().clone().unwrap();
+        let outer = split(&self.imp().presentation_outer_split);
+        let inner = split(&self.imp().presentation_inner_split);
+        let saved = SidePanels {
+            outer_shown: outer.shows_sidebar(),
+            inner_shown: inner.shows_sidebar(),
+            outer_collapsed: outer.is_collapsed(),
+            inner_collapsed: inner.is_collapsed(),
+            width: self.width(),
+        };
+        outer.suspend();
+        saved
+    }
+
     pub(crate) fn restore_side_panels(&self, saved: SidePanels) {
         // A resize during the mode must restore the current adaptive layout.
         let resized = saved.width != self.width();
@@ -847,6 +871,19 @@ impl SharprWindow {
     /// The ComfyUI mask session in progress, if any.
     pub fn mask_session(&self) -> Option<crate::ui::mask_mode::MaskSession> {
         self.imp().mask_session.borrow().clone()
+    }
+
+    pub(crate) fn set_edit_session(&self, session: Option<crate::ui::edit_mode::EditSession>) {
+        let closed = session.is_none();
+        *self.imp().edit_session.borrow_mut() = session;
+        if closed && self.imp().scope_pass_waits.take() {
+            self.library_scope_changed();
+        }
+    }
+
+    /// Edit mode, if it is open.
+    pub fn edit_session(&self) -> Option<crate::ui::edit_mode::EditSession> {
+        self.imp().edit_session.borrow().clone()
     }
 
     /// Look prototype: a compact picker beside the pointer, Eagle-style (I7),
@@ -1327,36 +1364,78 @@ impl SharprWindow {
         });
     }
 
-    /// Opens Crop Copy for the image the user right-clicked, or
-    /// export for the images the action covers (decision D21). Cropping the
-    /// viewed image while the 16:9 guide is shown starts on the guide (D38).
+    /// Opens a crop of the image the user right-clicked, or export for the
+    /// images the action covers (decision D21). Cropping the viewed image
+    /// while the 16:9 guide is shown starts on the guide (D38).
     pub fn present_copy_dialog(&self, kind: crate::ui::filmstrip::CopyKind, sources: Vec<PathBuf>) {
         use crate::ui::filmstrip::CopyKind;
         match kind {
-            CopyKind::Crop => {
-                if let Some(source) = sources.into_iter().next() {
-                    let frame = self
-                        .imp_viewer()
-                        .filter(|viewer| viewer.current_path().as_ref() == Some(&source))
-                        .and_then(|viewer| viewer.guide_frame());
-                    crate::ui::crop_mode::start(
-                        self,
-                        source,
-                        crate::ui::crop_mode::CropStart::Copy { frame },
-                    );
-                }
-            }
-            CopyKind::CropPhone => {
-                if let Some(source) = sources.into_iter().next() {
-                    crate::ui::crop_mode::start(
-                        self,
-                        source,
-                        crate::ui::crop_mode::CropStart::Phone,
-                    );
+            CopyKind::Crop | CopyKind::CropPhone => {
+                use crate::ui::crop_mode::CropPreset;
+                let Some(source) = sources.into_iter().next() else {
+                    return;
+                };
+                let phone = kind == CopyKind::CropPhone;
+                // A picture in its own folder is edited where it is; one on
+                // the Edit Bench still gets a new copy beside it.
+                if self.is_in_workspace(&source) {
+                    self.crop_copy(source, phone);
+                } else {
+                    let preset = if phone {
+                        CropPreset::Phone
+                    } else {
+                        CropPreset::Wide
+                    };
+                    self.edit_picture(source, Some(preset));
                 }
             }
             CopyKind::Export => crate::ui::export_dialog::present(self, sources),
         }
+    }
+
+    pub(crate) fn crop_copy(&self, source: PathBuf, phone: bool) {
+        use crate::ui::crop_mode::CropStart;
+        let start = if phone {
+            CropStart::Phone
+        } else {
+            let frame = self
+                .imp_viewer()
+                .filter(|viewer| viewer.current_path().as_ref() == Some(&source))
+                .and_then(|viewer| viewer.guide_frame());
+            CropStart::Copy { frame }
+        };
+        crate::ui::crop_mode::start(self, source, start);
+    }
+
+    /// Opens Edit mode on `path`, which the strip moves to first. A 16:9
+    /// edit of the picture being viewed starts on the guide when it shows.
+    pub(crate) fn edit_picture(
+        &self,
+        path: PathBuf,
+        preset: Option<crate::ui::crop_mode::CropPreset>,
+    ) {
+        if self.edit_session().is_none() {
+            if !self.browse_live() {
+                return;
+            }
+            let (index, selected) = {
+                let state = self.imp().state.borrow();
+                (
+                    state.library.index_of_path(&path),
+                    state.library.selected_index,
+                )
+            };
+            let strip = self.imp().filmstrip.borrow().clone();
+            if let (Some(strip), Some(index)) = (strip, index.filter(|i| selected != Some(*i))) {
+                strip.navigate_to(index);
+            }
+        }
+        let frame = self
+            .imp_viewer()
+            .filter(|viewer| viewer.current_path().as_ref() == Some(&path))
+            .and_then(|viewer| viewer.guide_frame())
+            .filter(|_| preset == Some(crate::ui::crop_mode::CropPreset::Wide));
+        crate::ui::edit_mode::start(self, path, crate::ui::edit_mode::Start { preset, frame });
     }
 
     /// Progress of the latest fingerprint pass, if one has started.
@@ -1432,6 +1511,16 @@ impl SharprWindow {
             .set_visual_search_gpu(enabled);
         if let Some(service) = self.imp().visual_index.borrow().as_ref() {
             service.set_use_gpu(enabled);
+        }
+    }
+
+    /// Pictures changed, but not which folders are in the library. While one
+    /// is being edited the passes wait, so they don't slow the edit down.
+    pub(super) fn library_files_changed(&self) {
+        if self.edit_session().is_some() {
+            self.imp().scope_pass_waits.set(true);
+        } else {
+            self.library_scope_changed();
         }
     }
 
@@ -1690,6 +1779,8 @@ impl SharprWindow {
         use crate::ui::keys::Mode;
         if self.table_active() {
             Mode::Table
+        } else if self.edit_session().is_some() {
+            Mode::Edit
         } else if self.mask_session().is_some() {
             Mode::Clean
         } else if self.crop_session().is_some() {
@@ -1799,6 +1890,10 @@ impl SharprWindow {
 
         let state_close = state.clone();
         self.connect_close_request(move |win| {
+            // Unsaved changes get their question first, and a save its end.
+            if win.edit_session().is_some_and(|edit| !edit.may_quit()) {
+                return glib::Propagation::Stop;
+            }
             if let Some(src) = win.imp().settings_save_source.borrow_mut().take() {
                 src.remove();
             }
@@ -2659,7 +2754,20 @@ impl SharprWindow {
             let viewer_c = viewer.clone();
             let state_c = state.clone();
             let content_stack_c = content_stack.clone();
+            let weak = self.downgrade();
             filmstrip.connect_image_selected(move |index| {
+                // An edit with unsaved changes keeps the strip where it is
+                // until the user has said what to do with them.
+                if let Some(edit) = weak.upgrade().and_then(|window| window.edit_session()) {
+                    let path = state_c
+                        .try_borrow()
+                        .ok()
+                        .and_then(|state| state.library.entry_at(index))
+                        .map(|entry: ImageEntry| entry.path());
+                    if path.is_some_and(|path| !edit.strip_selected(&path)) {
+                        return;
+                    }
+                }
                 let path = {
                     let Ok(mut state) = state_c.try_borrow_mut() else {
                         return;
@@ -2825,6 +2933,12 @@ impl SharprWindow {
                     .map_or(glib::Propagation::Proceed, |window| {
                         window.handle_mode_key(key, modifiers)
                     })
+            });
+            keys.connect_key_released(move |controller, key, _, _| {
+                let window = controller.widget().and_downcast::<SharprWindow>();
+                if let Some(edit) = window.and_then(|window| window.edit_session()) {
+                    edit.key_released(key);
+                }
             });
             self.add_controller(keys);
         }
@@ -3576,7 +3690,18 @@ impl SharprWindow {
                     true
                 })
             }),
-            ("<Control>e", |_, strip| strip.request_export_selection()),
+            ("<Control>e", |win, strip| {
+                match strip.selected_single_path() {
+                    Some(path) => win.edit_picture(path, None),
+                    None => win.add_receipt(crate::ui::receipt::Receipt::new(
+                        "Select one picture to edit",
+                    )),
+                }
+                true
+            }),
+            ("<Control><Shift>e", |_, strip| {
+                strip.request_export_selection()
+            }),
             ("<Control>i", |_, strip| {
                 strip.selected_single_path().is_some_and(|path| {
                     strip.request_selected_info(path);

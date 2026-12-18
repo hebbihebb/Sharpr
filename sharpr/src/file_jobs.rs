@@ -85,6 +85,12 @@ pub enum Job {
         original_path: PathBuf,
         discard_drafts: Vec<PathBuf>,
     },
+    /// Originals parked on the Edit Bench go back to their folders; edits made
+    /// from them stay.
+    BringHome {
+        scope: Scope,
+        parked: Vec<workbench::ParkedOriginal>,
+    },
     /// "Move original to Work & link" for an edit moved home by hand; undone
     /// by `UndoSendHome`.
     LinkOutsideWinner(Box<LinkRequest>),
@@ -127,6 +133,7 @@ impl Job {
             } => std::iter::once(original_path.clone())
                 .chain(discard_drafts.iter().cloned())
                 .collect(),
+            Job::BringHome { parked, .. } => parked.iter().map(|p| p.path.clone()).collect(),
             Job::LinkOutsideWinner(request) => vec![
                 request.finding.original.clone(),
                 request.finding.winner.clone(),
@@ -642,6 +649,28 @@ pub fn run(
                         step(&mut report, &draft, outcome);
                     }
                 }
+            }
+        }
+        Job::BringHome { mut scope, parked } => {
+            scope.disabled.extend(ctx.disabled.paths());
+            let mut moved = Vec::new();
+            for original in parked {
+                if cancelled() {
+                    report.cancelled = true;
+                    break;
+                }
+                let outcome = stores()
+                    .and_then(|(index, tags)| {
+                        workbench::bring_home(&index, &tags, &scope, &original)
+                    })
+                    .map(|returned| {
+                        moved.push((returned.from, returned.to.clone()));
+                        Some(returned.to)
+                    });
+                step(&mut report, &original.path, outcome);
+            }
+            if let (Some(relink), false) = (&ctx.relink, moved.is_empty()) {
+                report.relinked = Some(relink(&moved));
             }
         }
         Job::LinkOutsideWinner(request) => {

@@ -18,7 +18,10 @@ use crate::library_index::LibraryIndex;
 use crate::model::walk::{is_hidden, may_descend_into};
 use crate::model::LibraryManager;
 pub use add_edit::{add_edit, EditTarget};
-pub use moves::{interrupted_moves, return_original_from_bench, undo_send_to_work, SendBatch};
+pub use moves::{
+    bring_home, interrupted_moves, parked_originals, return_original_from_bench, undo_send_to_work,
+    ParkedOriginal, SendBatch,
+};
 pub use send_home::{
     copy_winner_home, original_filename, plan_send_home, relink_pairs_for_send_home, send_home,
     undo_send_home, validate_send_home_filename, MovedFile, SendHomePlan, SendHomeRequest,

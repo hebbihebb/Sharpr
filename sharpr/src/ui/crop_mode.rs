@@ -22,9 +22,9 @@ use crate::ui::window::SharprWindow;
 /// in past what it holds loads the full image.
 pub(crate) const PREVIEW_EDGE: u32 = 2560;
 /// One scroll step's zoom, as in the viewer.
-const ZOOM_STEP: f64 = 1.1;
+pub(crate) const ZOOM_STEP: f64 = 1.1;
 /// How close to a corner, in screen pixels, a drag resizes.
-const HANDLE: f64 = 18.0;
+pub(crate) const HANDLE: f64 = 18.0;
 
 /// How Crop Mode opens (D68): standard Crop Copy (16:9, guide, or content box)
 /// or Crop for Phone (Galaxy S25 portrait 9:19.5 at Fit).
@@ -48,7 +48,7 @@ pub enum CropPreset {
 }
 
 impl CropPreset {
-    const MORE: [Self; 5] = [
+    pub(crate) const MORE: [Self; 5] = [
         Self::Laptop,
         Self::Ultrawide,
         Self::Photo,
@@ -58,7 +58,7 @@ impl CropPreset {
 
     /// Every `(a, b)` ratio whose subject-aware slide is precomputed on the
     /// preparation worker (both orientations where distinct).
-    const ALL_RATIOS: [(u32, u32); 13] = [
+    pub(crate) const ALL_RATIOS: [(u32, u32); 13] = [
         (16, 9),
         (9, 16),
         (6, 13),
@@ -119,7 +119,7 @@ impl CropPreset {
         }
     }
 
-    fn from_more_id(id: &str) -> Option<Self> {
+    pub(crate) fn from_more_id(id: &str) -> Option<Self> {
         match id {
             "laptop" => Some(Self::Laptop),
             "ultrawide" => Some(Self::Ultrawide),
@@ -130,7 +130,7 @@ impl CropPreset {
         }
     }
 
-    fn bar_label(self, turned: bool) -> &'static str {
+    pub(crate) fn bar_label(self, turned: bool) -> &'static str {
         match (self, turned) {
             (Self::Wide, false) => "16:9",
             (Self::Wide, true) => "9:16",
@@ -148,7 +148,7 @@ impl CropPreset {
         }
     }
 
-    fn menu_label(self) -> &'static str {
+    pub(crate) fn menu_label(self) -> &'static str {
         match self {
             Self::Laptop => "16:10  Laptop",
             Self::Ultrawide => "21:9  Ultrawide",
@@ -159,7 +159,7 @@ impl CropPreset {
         }
     }
 
-    fn accessible_name(self, turned: bool) -> &'static str {
+    pub(crate) fn accessible_name(self, turned: bool) -> &'static str {
         match (self, turned) {
             (Self::Wide, false) => "Desktop, 16 by 9",
             (Self::Wide, true) => "Portrait, 9 by 16",
@@ -204,7 +204,7 @@ pub(crate) fn resolution_note(preset: CropPreset, rect: CropRect) -> Option<Stri
 }
 
 #[derive(Clone, Copy)]
-enum Drag {
+pub(crate) enum Drag {
     Move(CropRect),
     Resize(Corner, CropRect),
     /// Dragging the image itself, from this view.
@@ -213,7 +213,7 @@ enum Drag {
 
 /// The viewer's scale (screen pixels per image pixel) and centre (fractions
 /// of the image).
-type ViewerView = (f64, (f64, f64));
+pub(crate) type ViewerView = (f64, (f64, f64));
 
 struct Crop {
     source: PathBuf,
@@ -1499,7 +1499,7 @@ fn open(window: &SharprWindow, opening: Opening) {
 
 /// Gives the focus back to what opened Crop once the panels are back, or,
 /// if it has gone (a menu item, say), to the Table or the filmstrip.
-fn return_focus(
+pub(crate) fn return_focus(
     window: &SharprWindow,
     opener: Option<glib::WeakRef<gtk4::Widget>>,
     from_table: bool,
@@ -1510,7 +1510,10 @@ fn return_focus(
             return;
         };
         // Another crop, a sheet or a dialog has the keys now.
-        if window.crop_session().is_some() || window.has_modal_sheet() {
+        if window.crop_session().is_some()
+            || window.edit_session().is_some()
+            || window.has_modal_sheet()
+        {
             return;
         }
         let restored = opener
@@ -1544,14 +1547,21 @@ fn zoom_at(crop: &Crop, canvas: &crate::ui::guide_layer::GuideLayer, factor: f64
 }
 
 /// The part of `a` inside `b`, or an empty rectangle.
-fn intersection(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+pub(crate) fn intersection(
+    a: (f64, f64, f64, f64),
+    b: (f64, f64, f64, f64),
+) -> (f64, f64, f64, f64) {
     let (left, top) = (a.0.max(b.0), a.1.max(b.1));
     let (right, bottom) = ((a.0 + a.2).min(b.0 + b.2), (a.1 + a.3).min(b.1 + b.3));
     (left, top, (right - left).max(0.0), (bottom - top).max(0.0))
 }
 
 /// Draws `paintable` filling `rect`, smoothing when it shrinks it.
-fn draw_image(snapshot: &gtk4::Snapshot, paintable: &gdk4::Paintable, rect: (f64, f64, f64, f64)) {
+pub(crate) fn draw_image(
+    snapshot: &gtk4::Snapshot,
+    paintable: &gdk4::Paintable,
+    rect: (f64, f64, f64, f64),
+) {
     use crate::ui::guide_layer as layer;
     if let Some(texture) = paintable.downcast_ref::<gdk4::Texture>() {
         let filter = if f64::from(texture.width()) > rect.2 {
