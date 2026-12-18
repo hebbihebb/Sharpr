@@ -35,6 +35,8 @@ mod ui;
 mod upgrade;
 mod visual_search;
 mod wallslaed;
+#[cfg(test)]
+mod workflow_harness_tests;
 
 use app::SharprApplication;
 use gtk4::{gio, prelude::*};
