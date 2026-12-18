@@ -839,6 +839,7 @@ fn open(window: &SharprWindow, opening: Opening) {
                                 created: vec![result.output.clone()],
                                 moved: staged.moved.into_iter().collect(),
                                 follow: None,
+                                compare: None,
                             };
                             window.finish_bench_edit(edit, receipt);
                             // The original's card has its new path by now.

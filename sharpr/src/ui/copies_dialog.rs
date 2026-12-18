@@ -532,7 +532,7 @@ fn group_section(
     section
 }
 
-fn load_thumbnails(rows: Vec<(PathBuf, gtk4::Picture)>) {
+pub(crate) fn load_thumbnails(rows: Vec<(PathBuf, gtk4::Picture)>) {
     let paths: Vec<PathBuf> = rows.iter().map(|(path, _)| path.clone()).collect();
     let pictures: Vec<glib::WeakRef<gtk4::Picture>> = rows
         .iter()

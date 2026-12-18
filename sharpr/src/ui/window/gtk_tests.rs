@@ -4473,6 +4473,253 @@ fn export_never_reuses_an_outside_folder_and_waits_for_a_move() {
     window.close();
 }
 
+/// D67: an image edited elsewhere is added to its original, compared, and
+/// sent home under the original's name; copies pasted into a workspace leave
+/// their source alone; several covers open on the Table together.
+#[test]
+#[ignore = "requires isolated GSettings/data directories and a graphical session"]
+fn an_external_edit_is_compared_and_takes_its_originals_place() {
+    let root = isolated_fixture("external-edit");
+    let (photos, downloads, work) = (
+        root.join("Photos"),
+        root.join("Downloads"),
+        root.join("Work"),
+    );
+    let outside = root.with_extension("outside");
+    for dir in [&photos, &downloads, &outside] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let save = |path: &Path, shade: u8| {
+        image::RgbImage::from_pixel(160, 90, image::Rgb([shade, 60, 40]))
+            .save(path)
+            .unwrap();
+        std::fs::read(path).unwrap()
+    };
+    let (wall, tower) = (photos.join("wall.jpg"), photos.join("tower.png"));
+    let wall_bytes = save(&wall, 40);
+    save(&tower, 90);
+    let edit = outside.join("Horned Rider.png");
+    let edit_bytes = save(&edit, 160);
+    let download = downloads.join("Other Edit.png");
+    let download_bytes = save(&download, 200);
+
+    gtk4::init().unwrap();
+    crate::register_resources();
+    let mut settings = AppSettings::load();
+    settings.libraries.clear();
+    settings
+        .add_library("External", root.clone(), FolderMode::DrillDown)
+        .unwrap();
+    settings.set_workbench_root(&work).unwrap();
+    settings.set_active_library_last_folder(Some(photos.clone()));
+    let app = gtk4::Application::builder()
+        .application_id("io.github.hebbihebb.Sharpr.GtkTest")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = SharprWindow::new(&app);
+    window.set_default_size(1024, 600);
+    window.present();
+    let state = window.app_state();
+    pump_until(|| {
+        let st = state.borrow();
+        window.is_mapped() && st.library.image_count() == 2 && !st.bucket_migration_pending
+    });
+    let strip = window.imp().filmstrip.borrow().clone().unwrap();
+    let shots = root.with_extension("captures");
+    std::fs::create_dir_all(&shots).unwrap();
+    let comparing = || state.borrow().scope == ViewScope::Compare;
+    let mapped_button = |label: &str| {
+        find_widgets::<gtk4::Button>(window.upcast_ref())
+            .into_iter()
+            .find(|button| button_text(button) == label && button.is_mapped())
+    };
+
+    // The picker says so when nothing looks alike, and nothing is chosen.
+    window.add_as_edit_of(wall.clone());
+    let picker = || work_sheet(&window, "add-as-edit-of");
+    pump_until(|| {
+        picker().is_some_and(|card| {
+            find_widgets::<gtk4::Label>(card.upcast_ref())
+                .iter()
+                .any(|label| label.text().starts_with("No similar image"))
+        })
+    });
+    assert!(!mapped_button("Add & Compare").unwrap().is_sensitive());
+    settle(150);
+    screenshot(&window, &shots.join("add-as-edit-of.png"));
+    window.close_sheet();
+
+    // With Visual Search's vectors, the closest library image comes first.
+    let index = state.borrow().library_index.clone().unwrap();
+    let mut rows = Vec::new();
+    let model_dir = crate::visual_search::files::model_dir();
+    if crate::visual_search::files::locate().is_err() {
+        std::fs::create_dir_all(model_dir.join("runtime")).unwrap();
+        for file in [
+            crate::visual_search::files::MODEL_FILE,
+            crate::visual_search::files::PROJECTOR_FILE,
+        ] {
+            std::fs::write(model_dir.join(file), b"GGUF placeholder").unwrap();
+        }
+        // A server that never starts, so indexing records nothing.
+        let server = model_dir.join("runtime").join("llama-server");
+        std::fs::write(&server, "#!/bin/sh\nexit 1\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let store =
+        crate::visual_search::store::Store::open(&crate::visual_search::store::default_path())
+            .unwrap();
+    let key = store
+        .model_key(&crate::visual_search::files::locate().unwrap())
+        .unwrap();
+    for (path, degrees) in [(&download, 0f32), (&wall, 12.0), (&tower, 24.0)] {
+        let (size, mtime) = crate::fingerprint::file_stamp(&std::fs::metadata(path).unwrap());
+        let hash = crate::fingerprint::hash_file(path).unwrap();
+        let mut vector = vec![0.0; crate::visual_search::DIMENSIONS];
+        vector[0] = degrees.to_radians().cos();
+        vector[1] = degrees.to_radians().sin();
+        store.put_vector(&key, &hash, &vector).unwrap();
+        rows.push((path.clone(), size, mtime, hash));
+    }
+    index.store_fingerprints(&rows).unwrap();
+    window.add_as_edit_of(download.clone());
+    pump_until(|| {
+        picker().is_some_and(|card| {
+            find_widgets::<gtk4::Label>(card.upcast_ref())
+                .iter()
+                .any(|label| label.text() == "wall.jpg" && label.is_mapped())
+        })
+    });
+    settle(400);
+    screenshot(&window, &shots.join("add-as-edit-of-found.png"));
+    window.close_sheet();
+
+    // Added: the original is staged, the edit beside it, both in Compare.
+    window.add_edits(
+        vec![edit.clone()],
+        crate::workbench::EditTarget::Original(wall.clone()),
+    );
+    let (staged, placed) = (
+        work.join("wall/originals/wall.jpg"),
+        work.join("wall/edited/Horned Rider.png"),
+    );
+    pump_until(comparing);
+    let page = window.imp().compare_page.borrow().clone().unwrap();
+    assert_eq!(page.survivors(), [staged.clone(), placed.clone()]);
+    assert_eq!(std::fs::read(&staged).unwrap(), wall_bytes);
+    assert_eq!(std::fs::read(&edit).unwrap(), edit_bytes);
+    assert!(mapped_button("Use This Edit…").is_none());
+    // Its notice waits for Compare to close, clear of the buttons there.
+    let notice = || window.receipt_line().unwrap().shown();
+    assert!(notice().is_none());
+    // The original alone offers nothing to use; the edit does.
+    page.handle_key(gdk4::Key::Left, gdk4::ModifierType::empty());
+    settle(50);
+    assert!(mapped_button("Use This Edit…").is_none());
+    page.handle_key(gdk4::Key::z, gdk4::ModifierType::CONTROL_MASK);
+    page.handle_key(gdk4::Key::Right, gdk4::ModifierType::empty());
+    assert_eq!(page.survivors(), std::slice::from_ref(&placed));
+    pump_until(|| mapped_button("Use This Edit…").is_some());
+    settle(150);
+    screenshot(&window, &shots.join("use-this-edit.png"));
+    mapped_button("Use This Edit…").unwrap().emit_clicked();
+    let send_home = crate::ui::window::workbench_sidebar::SEND_HOME;
+    pump_until(|| work_sheet(&window, send_home).is_some_and(|card| card.is_mapped()));
+    let sheet = work_sheet(&window, send_home).unwrap();
+    let filename = find_widgets::<gtk4::Entry>(sheet.upcast_ref()).remove(0);
+    assert_eq!(
+        filename.text(),
+        "wall.png",
+        "the original's name, its own format"
+    );
+    settle(150);
+    screenshot(&window, &shots.join("use-this-edit-sheet.png"));
+    window
+        .sheet_host()
+        .unwrap()
+        .handle_key(gdk4::Key::Return, gdk4::ModifierType::empty());
+    let home = photos.join("wall.png");
+    pump_until(|| home.is_file() && !placed.exists());
+    assert_eq!(std::fs::read(&home).unwrap(), edit_bytes);
+    assert_eq!(std::fs::read(&staged).unwrap(), wall_bytes);
+
+    // A copy pasted into a workspace stays a copy, linked to its original.
+    pump_until(|| !window.imp().workbenches.open_pending.get());
+    settle(800);
+    let bench = window.selected_workbench().unwrap();
+    assert_eq!(bench.folder.path, work.join("wall"));
+    assert!(window.copy_files(vec![download.clone()], false));
+    pump_until(|| {
+        window
+            .clipboard()
+            .formats()
+            .contains_type(gdk4::FileList::static_type())
+    });
+    assert!(window.paste_files());
+    pump_until(comparing);
+    let pasted = work.join("wall/edited/Other Edit.png");
+    assert_eq!(page.survivors(), [staged.clone(), pasted.clone()]);
+    assert_eq!(std::fs::read(&download).unwrap(), download_bytes);
+    page.close();
+    pump_until(|| !comparing());
+    pump_until(|| notice().is_some_and(|shown| shown.has_action()));
+
+    // On that workspace's Table: files copy, and another edit opens there.
+    window.enter_table(None);
+    pump_until(|| window.table_active());
+    let table = window.table().unwrap();
+    pump_until(|| table.page.canvas.with_board(|board| board.len()) == Some(2));
+    window
+        .clipboard()
+        .set_content(None::<&gdk4::ContentProvider>)
+        .unwrap();
+    table
+        .page
+        .canvas
+        .select_paths(std::slice::from_ref(&staged), Some(&staged));
+    assert!(window.can_return_bench_original(&staged));
+    gtk4::prelude::ActionGroupExt::activate_action(&window, "table-copy-files", None);
+    pump_until(|| {
+        window
+            .clipboard()
+            .formats()
+            .contains_type(gdk4::FileList::static_type())
+    });
+    window.add_edits(
+        vec![edit.clone()],
+        crate::workbench::EditTarget::Original(staged.clone()),
+    );
+    pump_until(comparing);
+    page.close();
+    pump_until(|| window.table_active());
+    pump_until(|| table.page.canvas.with_board(|board| board.len()) == Some(3));
+    window.exit_table();
+
+    // Two covers chosen on the overview share one Table.
+    window.request_send_paths(vec![tower.clone()]);
+    pump_until(|| window.table_active());
+    window.exit_table();
+    window.open_workbench(window.edit_bench_workbench().unwrap(), false, |_| {});
+    pump_until(|| window.edit_bench_overview_open() && state.borrow().library.image_count() == 2);
+    strip.select_all();
+    window.enter_table(None);
+    pump_until(|| window.table_active());
+    pump_until(|| table.page.canvas.with_board(|board| board.len()) == Some(2));
+    let cards: HashSet<PathBuf> = {
+        table.page.canvas.select_paths(
+            &[staged.clone(), work.join("tower/originals/tower.png")],
+            None,
+        );
+        table.page.canvas.selection().into_iter().collect()
+    };
+    assert_eq!(cards.len(), 2, "both covers are on the board");
+    window.exit_table();
+    window.close();
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
 /// D66: Edit on two images makes a workspace for each; the Edit Bench lists
 /// one cover per workspace, and activating a cover opens that workspace on
 /// its own Table. Exporting several images outside a workspace makes one

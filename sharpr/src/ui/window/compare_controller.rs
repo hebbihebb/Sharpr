@@ -169,6 +169,9 @@ impl SharprWindow {
                     && self.imp().compare_done.borrow().is_none()
                     && target == CompareReturnTarget::Viewer,
             );
+            page.set_use_edit_enabled(
+                !page.reviewing() && self.imp().compare_done.borrow().is_none(),
+            );
             self.set_mode_header(Some(&page.header()));
         }
         // The side panels make way, which also keeps the filmstrip's file
@@ -199,6 +202,14 @@ impl SharprWindow {
     /// Back to browsing, with `survivors` selected and the first one shown,
     /// or handed to whoever opened Compare (`compare_then`).
     pub fn exit_compare_mode(&self, survivors: Vec<PathBuf>) {
+        let weak = self.downgrade();
+        glib::idle_add_local_once(move || {
+            let Some(window) = weak.upgrade() else { return };
+            let receipt = window.imp().workbenches.after_compare.take();
+            if let Some(receipt) = receipt {
+                window.add_receipt(receipt);
+            }
+        });
         let target = {
             let mut state = self.imp().state.borrow_mut();
             let target = std::mem::take(&mut state.compare_return_target);
@@ -259,6 +270,7 @@ impl SharprWindow {
     ) {
         use crate::ui::compare_page::WinnerAction;
         match action {
+            WinnerAction::UseEdit => self.request_use_edit(path),
             WinnerAction::CopyFiles => {
                 let _ = self.copy_files(vec![path], false);
             }

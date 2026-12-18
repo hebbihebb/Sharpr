@@ -27,6 +27,7 @@ use crate::ui::split_view::SplitView;
 use crate::ui::state::{AppState, CompareReturnTarget, ViewScope};
 use crate::ui::viewer::{ViewerPane, ZoomMode};
 
+mod add_edit;
 mod background_indexing;
 pub(crate) mod bench_edit;
 /// Scripted sessions for `tools/baseline.py`; never in a shipped build.
@@ -1320,6 +1321,7 @@ impl SharprWindow {
                 created: outcome.written,
                 moved: outcome.moved,
                 follow: None,
+                compare: None,
             };
             win.finish_bench_edit(edit, receipt);
         });
@@ -2784,6 +2786,12 @@ impl SharprWindow {
                 if let Some(window) = window_weak.upgrade() {
                     window.exit_compare_mode(survivors);
                 }
+            });
+            let window_weak = self.downgrade();
+            compare_page.set_use_edit_check(move |path| {
+                window_weak
+                    .upgrade()
+                    .is_some_and(|window| window.can_use_edit(path))
             });
             let window_weak = self.downgrade();
             compare_page.set_winner_action_cb(move |path, action| {

@@ -45,6 +45,13 @@ pub enum Job {
         path: PathBuf,
         scope: Scope,
     },
+    /// Images edited in another program, copied into their original's
+    /// workspace (D67).
+    AddEdits {
+        edits: Vec<PathBuf>,
+        target: workbench::EditTarget,
+        scope: Scope,
+    },
     /// Find Copies' confirmed trash, checked against the review first.
     TrashCopies(Vec<crate::copies::TrashGroup>),
     /// Replace with upgrade (D49): each confirmed pair is checked again,
@@ -139,6 +146,13 @@ impl Job {
             Job::Rename { path, .. }
             | Job::Duplicate(path)
             | Job::DuplicateToEditBench { path, .. } => vec![path.clone()],
+            Job::AddEdits { edits, target, .. } => {
+                let mut paths = edits.clone();
+                if let workbench::EditTarget::Original(original) = target {
+                    paths.push(original.clone());
+                }
+                paths
+            }
             Job::TrashCopies(groups) => groups
                 .iter()
                 .flat_map(|group| group.extras.iter().map(|(path, _)| path.clone()))
@@ -177,8 +191,10 @@ pub struct Report {
     /// Whether Wallslæd took the changed paths; `None` when none were sent.
     pub relinked: Option<bool>,
     pub sent: Vec<Sent>,
-    /// The bench a Duplicate went to.
+    /// The bench a Duplicate or an added edit went to.
     pub bench: Option<workbench::Workbench>,
+    /// The image added edits were made from, where it is now.
+    pub original: Option<PathBuf>,
     pub sent_home: Option<Box<SentHome>>,
 }
 
@@ -276,6 +292,7 @@ pub fn run(
         Job::Replace(pairs) => pairs.len(),
         Job::UndoReplace(done) => done.len(),
         Job::UndoSendToWork { sent, .. } => sent.len(),
+        Job::AddEdits { edits, .. } => edits.len(),
         Job::SendHome(_) | Job::LinkOutsideWinner(_) | Job::UndoSendHome { .. } => 1,
         _ => job.paths().len(),
     };
@@ -424,6 +441,49 @@ pub fn run(
                     }
                 });
                 step(&mut report, &path, outcome);
+            }
+        }
+        Job::AddEdits {
+            edits,
+            mut target,
+            mut scope,
+        } => {
+            scope.disabled.extend(ctx.disabled.paths());
+            let copy = |edit: &Path, dir: &Path| {
+                crate::file_ops::copy_to_folder_checked(edit, dir, &|| {
+                    ctx.disabled.check([edit, dir])
+                })
+            };
+            for edit in edits {
+                if cancelled() {
+                    report.cancelled = true;
+                    break;
+                }
+                let outcome = stores().and_then(|(index, tags)| {
+                    let added = workbench::add_edit(&index, &tags, &scope, &edit, &target, &copy);
+                    match added {
+                        Ok(added) => {
+                            // The next edit finds the original where it is now.
+                            if let Some(original) = added.original {
+                                target = workbench::EditTarget::Original(original.clone());
+                                report.original = Some(original);
+                            }
+                            report.sent.extend(added.moved);
+                            report.bench = Some(added.workbench);
+                            Ok(Some(added.edit))
+                        }
+                        Err(refused) => {
+                            // Keep it known, so the view follows it.
+                            if let Some(stuck) = refused.stuck {
+                                let (sent, bench) = *stuck;
+                                report.sent.push(sent);
+                                report.bench = Some(bench);
+                            }
+                            Err(refused.error)
+                        }
+                    }
+                });
+                step(&mut report, &edit, outcome);
             }
         }
         Job::TrashCopies(groups) => {

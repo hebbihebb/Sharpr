@@ -257,6 +257,8 @@ pub(crate) struct BenchEdit {
     /// For an edit that took a while: show its result only if this image is
     /// still the one in view.
     pub follow: Option<PathBuf>,
+    /// An added edit (D67): its original and itself, to open in Compare.
+    pub compare: Option<(PathBuf, PathBuf)>,
 }
 
 impl SharprWindow {
@@ -301,6 +303,15 @@ impl SharprWindow {
     /// `path` stays open, so an edit inside one Workbench does not leave the
     /// Edit Bench it was started on.
     fn show_on_bench(&self, bench: Workbench, path: PathBuf) {
+        self.show_on_bench_then(bench, path, |_| {});
+    }
+
+    fn show_on_bench_then(
+        &self,
+        bench: Workbench,
+        path: PathBuf,
+        then: impl FnOnce(&Self) + 'static,
+    ) {
         let open = self
             .selected_workbench()
             .filter(|open| path.starts_with(&open.folder.path));
@@ -310,6 +321,7 @@ impl SharprWindow {
         }
         self.open_workbench(open.unwrap_or(bench), stays, move |win| {
             win.select_path(&path);
+            then(win);
         });
     }
 
@@ -349,6 +361,7 @@ impl SharprWindow {
             created,
             moved,
             follow,
+            compare,
         } = edit;
         let workspace = bench.clone();
         self.originals_moved(&moved);
@@ -356,16 +369,28 @@ impl SharprWindow {
         let result = created
             .first()
             .cloned()
+            .or_else(|| compare.as_ref().map(|(_, edit)| edit.clone()))
             .or_else(|| moved.first().map(|sent| sent.placed.clone()));
         let viewed = self.imp_viewer().and_then(|viewer| viewer.current_path());
         let shown = result.filter(|_| {
             (follow.is_none() || follow == viewed) && self.may_show_edit(&from, &bench)
         });
+        let on_table = from == ViewScope::Table && self.table_for_action().is_some();
+        let comparing = compare.is_some() && (shown.is_some() || on_table);
         if let Some(path) = shown {
             self.destination_changed();
             self.refresh_workbenches();
-            self.show_on_bench(bench, path);
+            self.show_on_bench_then(bench, path, move |win| {
+                if let Some((original, edit)) = compare.filter(|_| win.browse_live()) {
+                    win.enter_compare_mode(vec![original, edit]);
+                }
+            });
         } else {
+            // Added from the workspace's own Table, which stays underneath.
+            if let Some((original, edit)) = compare.filter(|_| on_table) {
+                self.table_files_arrived(vec![edit.clone()]);
+                self.enter_compare_mode(vec![original, edit]);
+            }
             let left: Vec<PathBuf> = moved.iter().map(|sent| sent.original.clone()).collect();
             self.drop_paths_from_view(&left);
             self.refresh_workbench_after_job();
@@ -389,7 +414,31 @@ impl SharprWindow {
                 }
             });
         }
-        self.add_receipt(receipt);
+        if comparing {
+            self.add_receipt_after_compare(receipt);
+        } else {
+            self.add_receipt(receipt);
+        }
+    }
+
+    /// Shows `receipt` once Compare, about to open, closes again; or soon, if
+    /// it does not open after all.
+    fn add_receipt_after_compare(&self, receipt: Receipt) {
+        let waiting = &self.imp().workbenches.after_compare;
+        if let Some(earlier) = waiting.replace(Some(receipt)) {
+            self.add_receipt(earlier);
+        }
+        let weak = self.downgrade();
+        glib::timeout_add_local_once(std::time::Duration::from_secs(2), move || {
+            let Some(win) = weak.upgrade() else { return };
+            if win.browse_scope() == ViewScope::Compare {
+                return;
+            }
+            let receipt = win.imp().workbenches.after_compare.take();
+            if let Some(receipt) = receipt {
+                win.add_receipt(receipt);
+            }
+        });
     }
 
     /// Takes an edit back: what it made goes to the trash, the original it

@@ -1185,6 +1185,7 @@ impl SharprWindow {
                         created,
                         moved: report.sent,
                         follow: None,
+                        compare: None,
                     };
                     win.finish_bench_edit(edit, receipt);
                 },

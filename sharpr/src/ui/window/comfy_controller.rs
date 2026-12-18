@@ -338,6 +338,7 @@ impl SharprWindow {
                         win.bench_label(&staged.workbench)
                     ));
                     let edit = BenchEdit {
+                        compare: None,
                         from,
                         bench: staged.workbench,
                         created: vec![output],

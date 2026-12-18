@@ -1776,3 +1776,98 @@ fn linking_to_the_edit_bench_folder_itself_still_makes_a_workspace() {
     undo_send_home(&f.index, &f.tags, &f.scope, &sent).unwrap();
     assert!(original.is_file() && !f.scope.root.join("fjord").exists());
 }
+
+fn copy_in(edit: &Path, dir: &Path) -> Result<PathBuf, String> {
+    crate::file_ops::copy_to_folder_checked(edit, dir, &|| Ok(()))
+}
+
+#[test]
+fn an_edit_from_another_program_joins_its_original_and_goes_home_under_its_name() {
+    let f = Fixture::new();
+    let original = f.source("Wallpapers/wallhaven-1.jpg", b"original");
+    // Not in the library: only read, never moved.
+    let edit = f.base.join("Horned Rider.png");
+    fs::write(&edit, b"repainted").unwrap();
+    let add = |edit: &Path, target: &EditTarget| {
+        add_edit(&f.index, &f.tags, &f.scope, edit, target, &copy_in)
+    };
+
+    let added = add(&edit, &EditTarget::Original(original.clone())).unwrap();
+    let staged = added.original.clone().unwrap();
+    let bench = added.workbench.clone();
+    assert!(added.moved.is_some() && !original.exists());
+    assert_eq!(fs::read(&staged).unwrap(), b"original");
+    assert_eq!(
+        added.edit,
+        bench.folder.path.join("edited/Horned Rider.png")
+    );
+    assert_eq!(fs::read(&added.edit).unwrap(), b"repainted");
+    assert_eq!(fs::read(&edit).unwrap(), b"repainted", "the download stays");
+
+    // A second edit, pasted into the workspace, finds its one original.
+    let again = add(&edit, &EditTarget::Workspace(bench.clone())).unwrap();
+    assert_ne!(again.edit, added.edit);
+    assert_eq!(again.original.as_deref(), Some(staged.as_path()));
+    assert!(again.moved.is_none());
+
+    // An unrelated name goes home as the original, in its own format.
+    let plan = plan_send_home(&f.index, &f.scope, &added.edit).unwrap();
+    assert_eq!(plan.origin_folder.as_deref(), original.parent());
+    assert_eq!(plan.original_path.as_deref(), Some(original.as_path()));
+    assert_eq!(plan.suggested_filename, "wallhaven-1-edited.png");
+    assert_eq!(
+        original_filename(&original, &plan.winner).as_deref(),
+        Some("wallhaven-1.png")
+    );
+
+    // Two originals: nothing is guessed.
+    let other = f.source("Wallpapers/other.png", b"other");
+    f.send_to_existing(bench.clone(), &other).unwrap();
+    let loose = add(&edit, &EditTarget::Workspace(bench)).unwrap();
+    assert_eq!(loose.original, None);
+    assert!(f
+        .index
+        .edit_lineage_for_output(&loose.edit)
+        .unwrap()
+        .is_none());
+    // Already in the workspace: connected where it is, not copied again.
+    let linked = add(&loose.edit, &EditTarget::Original(staged.clone())).unwrap();
+    assert_eq!(linked.edit, loose.edit);
+    let lineage = f
+        .index
+        .edit_lineage_for_output(&loose.edit)
+        .unwrap()
+        .unwrap();
+    assert_eq!(lineage.root_original_path, staged);
+    // And never the wrong way round.
+    assert!(add(&staged, &EditTarget::Original(loose.edit)).is_err());
+}
+
+#[test]
+fn a_refused_edit_changes_nothing() {
+    let f = Fixture::new();
+    let original = f.source("Wallpapers/a.png", b"original");
+    let edit = f.source("Downloads/b.png", b"edit");
+    let target = EditTarget::Original(original.clone());
+    let add = |scope: &Scope, edit: &Path, target: &EditTarget, copy: CopyFn<'_>| {
+        add_edit(&f.index, &f.tags, scope, edit, target, copy).unwrap_err()
+    };
+    let refused = add(&f.scope, &edit, &target, &|_, _| Err("disk full".into()));
+    assert!(refused.stuck.is_none() && refused.error.contains("disk full"));
+    assert_eq!(fs::read(&original).unwrap(), b"original", "back home");
+    assert!(
+        !f.scope.root.exists() || is_empty_dir(&f.scope.root),
+        "no workspace is left behind"
+    );
+    add(&f.scope, &original, &target, &copy_in);
+    let outside = f.base.join("outside.png");
+    fs::write(&outside, b"outside").unwrap();
+    add(&f.scope, &edit, &EditTarget::Original(outside), &copy_in);
+    let mut disabled = f.scope.clone();
+    disabled.disabled = vec![original.parent().unwrap().to_path_buf()];
+    add(&disabled, &edit, &target, &copy_in);
+    assert_eq!(fs::read(&original).unwrap(), b"original");
+    assert_eq!(fs::read(&edit).unwrap(), b"edit");
+}
+
+type CopyFn<'a> = &'a dyn Fn(&Path, &Path) -> Result<PathBuf, String>;

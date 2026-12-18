@@ -118,6 +118,8 @@ impl SharprWindow {
             ("table-edit", Self::table_edit),
             ("table-duplicate", Self::table_duplicate),
             ("table-export", Self::table_export),
+            ("table-add-as-edit-of", Self::table_add_as_edit_of),
+            ("table-add-external-edit", Self::table_add_external_edit),
             ("table-return-original", Self::table_return_original),
             ("table-reveal", Self::table_reveal),
             ("table-copy-files", Self::table_copy_files),
@@ -392,7 +394,17 @@ impl SharprWindow {
         if loading {
             return;
         }
-        if let Some(workspace) = self.overview_table_workspace() {
+        // Several covers chosen on the overview open together, one opens its
+        // whole workspace.
+        let several = match &targets {
+            Some(targets) => targets.len() >= 2,
+            None => {
+                let state = self.imp().state.borrow();
+                state.selection.explicit
+                    && state.selection.snapshot(&state.library).paths.len() >= 2
+            }
+        };
+        if let Some(workspace) = self.overview_table_workspace().filter(|_| !several) {
             self.open_workspace_on_table(workspace);
             return;
         }
@@ -809,6 +821,8 @@ impl SharprWindow {
             saved.survivors = Some(survivors.clone());
         }
         self.show_table_page(&table);
+        // Nothing looked for new files while Compare was open.
+        self.schedule_view_look(root_watch::VIEW_AFTER_ROWS, true);
         table
             .page
             .canvas
@@ -978,8 +992,22 @@ impl SharprWindow {
         }
     }
 
+    fn table_add_as_edit_of(&self) {
+        if let [path] = self.table_cards().as_slice() {
+            self.add_as_edit_of(path.clone());
+        }
+    }
+
+    fn table_add_external_edit(&self) {
+        if let [path] = self.table_cards().as_slice() {
+            self.add_external_edit(path.clone());
+        }
+    }
+
+    /// Browse comes back first: the workspace may be gone afterwards.
     fn table_return_original(&self) {
         if let [path] = self.table_cards().as_slice() {
+            self.exit_table();
             self.request_return_original_for_path(path.clone());
         }
     }

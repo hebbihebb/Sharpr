@@ -1,4 +1,5 @@
 //! Folder discovery, recursive browsing and exclusive moves for Workbenches.
+mod add_edit;
 mod fs;
 mod moves;
 pub mod outside_moves;
@@ -16,6 +17,7 @@ use self::fs::{Directory, Mounts};
 use crate::library_index::LibraryIndex;
 use crate::model::walk::{is_hidden, may_descend_into};
 use crate::model::LibraryManager;
+pub use add_edit::{add_edit, EditTarget};
 pub use moves::{interrupted_moves, return_original_from_bench, undo_send_to_work, SendBatch};
 pub use send_home::{
     copy_winner_home, original_filename, plan_send_home, relink_pairs_for_send_home, send_home,

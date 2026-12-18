@@ -235,7 +235,8 @@ impl SharprWindow {
     }
 
     pub(crate) fn copy_files(&self, paths: Vec<PathBuf>, cut: bool) -> bool {
-        if !self.browse_live() || paths.is_empty() {
+        // Table cards can be copied or cut too.
+        if !(self.browse_live() || self.table_for_action().is_some()) || paths.is_empty() {
             return false;
         }
         if let Some(strip) = self.imp().filmstrip.borrow().as_ref() {
@@ -408,6 +409,14 @@ impl SharprWindow {
                             .transpose()?;
                         if cut {
                             win.cancel_cut();
+                        } else if matches!(input, Input::Clipboard(_)) {
+                            // A copy leaves its source alone: only Cut, Edit
+                            // and a drop on the Edit Bench move files (D67).
+                            let bench = named.ok_or(
+                                "Open a workspace to paste a copy, or use Edit to move images here",
+                            )?;
+                            win.add_edits(paths, crate::workbench::EditTarget::Workspace(bench));
+                            return Ok(());
                         }
                         win.send_to_bench(paths, named, false);
                     }

@@ -1,12 +1,12 @@
 # Current Tasks
 
-## Edit Bench reload loop (`fix/edit-bench-reload-loop`): implemented, awaiting user acceptance
+## Add as Edit of… (D67, `feature/add-as-edit-of`): implemented, awaiting user acceptance
 
-With two or more images in any workspace, the Edit Bench overview reloaded about every 0.6 s: images behind a cover counted as new arrivals. Rows were rebuilt, closing the image menu and moving the scroll. Fixed in `apply_look` / `settle_bench_listing`; regression steps are in `the_edit_bench_lists_workspaces_and_a_batch_export_gets_one`.
+Connects an image edited in another program to its original, compares the two and sends the edit home under the original's name. Also fixed here: several covers open together on one Table; pasting copied files into a workspace copies them; Copy/Cut Files work on Table cards; **Return Original & Discard Drafts** works from the Table.
+
+The Edit Bench reload loop is accepted and on `main` (`f6c1a1b`).
 
 Flaky, seen once in 8 runs: `crop_and_export_choices_cover_menus_guide_fullscreen_and_keyboard` cropped the wrong source image.
-
-**Proposed, needs a user decision:** "Add as Edit of…", connecting an externally edited image to its original (extends D65/D66). Related bugs found, not fixed: "Put N on the Table" from the overview opens only one cover's workspace; Copy Files then paste into a workspace moves the source and records it as a second original; Copy/Cut Files on Table cards do nothing.
 
 ## Active: Edit Workspaces (Work Order item 54, `feature/edit-workspaces`)
 

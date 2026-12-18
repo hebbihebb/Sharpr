@@ -1,6 +1,7 @@
 //! What an image's menu offers for making versions (D66), shared by Browse
 //! and the Table so the two never drift apart: outside a workspace only
-//! **Edit** and **Export**; inside one every tool, flat, with no submenu.
+//! **Edit**, **Export** and the two that connect an edit made in another
+//! program to its original (D67); inside one every tool, flat, with no submenu.
 
 /// One edit entry; each menu maps it to its own action.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,6 +16,10 @@ pub(crate) enum EditEntry {
         id: String,
         label: String,
     },
+    /// The image was edited elsewhere: connect it to its original (D67).
+    AsEditOf,
+    /// Bring in a version of the image made in another program (D67).
+    AddEdit,
     Export,
 }
 
@@ -35,6 +40,9 @@ pub(crate) fn edit_entries(
         if can_edit {
             entries.push(EditEntry::Edit);
         }
+        if count == 1 {
+            entries.extend([EditEntry::AsEditOf, EditEntry::AddEdit]);
+        }
         entries.push(EditEntry::Export);
         return entries;
     }
@@ -49,6 +57,7 @@ pub(crate) fn edit_entries(
                 label.clone()
             },
         }));
+        entries.extend([EditEntry::AsEditOf, EditEntry::AddEdit]);
     }
     entries.push(EditEntry::Export);
     entries
@@ -62,6 +71,8 @@ pub(crate) fn label(entry: &EditEntry, count: usize) -> String {
         EditEntry::Crop => "Crop Copy…".into(),
         EditEntry::Duplicate => "Duplicate".into(),
         EditEntry::Preset { label, .. } => label.clone(),
+        EditEntry::AsEditOf => "Add as Edit of…".into(),
+        EditEntry::AddEdit => "Add External Edit…".into(),
         EditEntry::Export if count > 1 => format!("Export {count}…"),
         EditEntry::Export => "Export…".into(),
     }
@@ -74,7 +85,7 @@ pub(crate) fn accel(entry: &EditEntry) -> Option<&'static str> {
         EditEntry::Crop => Some("<Control><Shift>g"),
         EditEntry::Duplicate => Some("<Control>d"),
         EditEntry::Export => Some("<Control>e"),
-        EditEntry::Preset { .. } => None,
+        EditEntry::Preset { .. } | EditEntry::AsEditOf | EditEntry::AddEdit => None,
     }
 }
 
@@ -90,9 +101,17 @@ mod tests {
     }
 
     #[test]
-    fn outside_a_workspace_only_edit_and_export_are_offered() {
+    fn outside_a_workspace_only_edit_connecting_and_export_are_offered() {
         let entries = edit_entries(1, false, true, &presets());
-        assert_eq!(entries, [EditEntry::Edit, EditEntry::Export]);
+        assert_eq!(
+            entries,
+            [
+                EditEntry::Edit,
+                EditEntry::AsEditOf,
+                EditEntry::AddEdit,
+                EditEntry::Export
+            ]
+        );
         assert_eq!(label(&entries[0], 3), "Edit 3");
         // Nothing left to move: only Export.
         assert_eq!(edit_entries(2, false, false, &[]), [EditEntry::Export]);
@@ -109,6 +128,8 @@ mod tests {
                 "Duplicate",
                 "Upscale 4K",
                 "Clean Up…",
+                "Add as Edit of…",
+                "Add External Edit…",
                 "Export…"
             ]
         );

@@ -638,6 +638,12 @@ impl TablePage {
                                 append(&edit, &text, "win.table-duplicate", accel)
                             }
                             EditEntry::Export => append(&edit, &text, "win.table-export", accel),
+                            EditEntry::AsEditOf => {
+                                append(&edit, &text, "win.table-add-as-edit-of", accel)
+                            }
+                            EditEntry::AddEdit => {
+                                append(&edit, &text, "win.table-add-external-edit", accel)
+                            }
                             EditEntry::Preset { id, .. } => {
                                 let target = format!("{id}\n{}", paths[0].to_string_lossy());
                                 let item = gio::MenuItem::new(Some(&text), None);

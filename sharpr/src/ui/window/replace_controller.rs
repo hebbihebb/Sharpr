@@ -601,3 +601,21 @@ fn find_upgrades(
             .collect(),
     )
 }
+
+/// The library images that look most like `edit`, closest first, for "Add as
+/// Edit of…" (D67); `true` if the first is certainly a version of it.
+pub(super) fn closest_originals(
+    index: &crate::library_index::LibraryIndex,
+    edit: PathBuf,
+    roots: &[PathBuf],
+    disabled: &[PathBuf],
+) -> Result<(bool, Vec<PathBuf>), String> {
+    let found = find_upgrades(index, UpgradeSource::Paths(vec![edit]), roots, disabled)?;
+    let paths = |list: Vec<crate::upgrade::Candidate>| list.into_iter().map(|c| c.path).collect();
+    Ok(match found.into_iter().next().map(|found| found.found) {
+        Some(Match::Paired(one)) => (true, vec![one.path]),
+        Some(Match::Choose(several)) => (false, paths(several)),
+        Some(Match::Unmatched { weak, .. }) => (false, paths(weak)),
+        None => (false, Vec::new()),
+    })
+}

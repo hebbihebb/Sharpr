@@ -162,6 +162,8 @@ fn build_context_menu_model(context: ImageMenu<'_>) -> gio::Menu {
             EditEntry::Crop => menu_item(&text, "filmstrip.crop-copy", accel(entry)),
             EditEntry::Duplicate => menu_item(&text, "filmstrip.duplicate", accel(entry)),
             EditEntry::Export => menu_item(&text, "filmstrip.export", accel(entry)),
+            EditEntry::AsEditOf => menu_item(&text, "filmstrip.add-as-edit-of", None),
+            EditEntry::AddEdit => menu_item(&text, "filmstrip.add-external-edit", None),
             EditEntry::Preset { id, .. } => {
                 let item = gio::MenuItem::new(Some(&text), None);
                 item.set_action_and_target_value(
@@ -1639,6 +1641,33 @@ impl FilmstripPane {
             }
         });
         group.add_action(&assign_original);
+
+        for (name, run) in [
+            (
+                "add-as-edit-of",
+                SharprWindow::add_as_edit_of as fn(&SharprWindow, PathBuf),
+            ),
+            ("add-external-edit", SharprWindow::add_external_edit),
+        ] {
+            let action = gio::SimpleAction::new(name, None);
+            let weak = self.downgrade();
+            action.connect_activate(move |_, _| {
+                let Some(strip) = weak.upgrade() else { return };
+                let Some(window) = strip.root().and_downcast::<SharprWindow>() else {
+                    return;
+                };
+                let path = strip
+                    .imp()
+                    .menu_ctx
+                    .borrow()
+                    .as_ref()
+                    .map(|context| context.clicked_path.clone());
+                if let Some(path) = path {
+                    run(&window, path);
+                }
+            });
+            group.add_action(&action);
+        }
 
         let return_original = gio::SimpleAction::new("return-original", None);
         let weak = self.downgrade();
