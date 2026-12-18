@@ -1,6 +1,6 @@
 # Current Tasks
 
-## Add as Edit of… (D67, `feature/add-as-edit-of`): implemented, awaiting user acceptance
+## Add as Edit of… (D67): accepted by the user December 18, on `main`
 
 Connects an image edited in another program to its original, compares the two and sends the edit home under the original's name. Also fixed here: several covers open together on one Table; pasting copied files into a workspace copies them; Copy/Cut Files work on Table cards; **Return Original & Discard Drafts** works from the Table.
 
