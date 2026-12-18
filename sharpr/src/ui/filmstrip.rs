@@ -28,6 +28,8 @@ type InfoRequestedCallback = Box<dyn Fn(PathBuf) + 'static>;
 pub enum CopyKind {
     /// Crop the clicked image.
     Crop,
+    /// Crop the clicked image for a phone wallpaper (Galaxy S25, 19.5:9, D68).
+    CropPhone,
     /// Export the clicked image, or the selection, in the chosen format (D47).
     Export,
 }
@@ -53,7 +55,7 @@ fn menu_item(label: &str, action: &str, accel: Option<&str>) -> gio::MenuItem {
         }
         "filmstrip.remove-from-collection" => Some("sharpr-bucket-symbolic"),
         "filmstrip.compare" => Some("sharpr-compare-symbolic"),
-        "filmstrip.crop-copy" => Some("sharpr-crop-symbolic"),
+        "filmstrip.crop-copy" | "filmstrip.crop-phone" => Some("sharpr-crop-symbolic"),
         "filmstrip.export" => Some("sharpr-export-symbolic"),
         _ => None,
     };
@@ -160,6 +162,7 @@ fn build_context_menu_model(context: ImageMenu<'_>) -> gio::Menu {
         let item = match entry {
             EditEntry::Edit => menu_item(&text, "filmstrip.send-to-work", accel(entry)),
             EditEntry::Crop => menu_item(&text, "filmstrip.crop-copy", accel(entry)),
+            EditEntry::CropPhone => menu_item(&text, "filmstrip.crop-phone", accel(entry)),
             EditEntry::Duplicate => menu_item(&text, "filmstrip.duplicate", accel(entry)),
             EditEntry::Export => menu_item(&text, "filmstrip.export", accel(entry)),
             EditEntry::AsEditOf => menu_item(&text, "filmstrip.add-as-edit-of", None),
@@ -1494,13 +1497,17 @@ impl FilmstripPane {
             group.add_action(&action);
         }
 
-        for (name, kind) in [("crop-copy", CopyKind::Crop), ("export", CopyKind::Export)] {
+        for (name, kind) in [
+            ("crop-copy", CopyKind::Crop),
+            ("crop-phone", CopyKind::CropPhone),
+            ("export", CopyKind::Export),
+        ] {
             let action = gio::SimpleAction::new(name, None);
             let w = self.downgrade();
             action.connect_activate(move |_, _| {
                 let Some(widget) = w.upgrade() else { return };
                 let paths = widget.imp().menu_ctx.borrow().as_ref().map(|c| match kind {
-                    CopyKind::Crop => vec![c.clicked_path.clone()],
+                    CopyKind::Crop | CopyKind::CropPhone => vec![c.clicked_path.clone()],
                     CopyKind::Export => c.action_paths.clone(),
                 });
                 if let Some(paths) = paths {

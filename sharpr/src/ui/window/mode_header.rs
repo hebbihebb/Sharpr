@@ -225,6 +225,16 @@ impl SharprWindow {
             match key {
                 gdk4::Key::Escape if !alt => crop.close(),
                 gdk4::Key::Return | gdk4::Key::KP_Enter if !alt => crop.save(),
+                gdk4::Key::d | gdk4::Key::D if !alt && !shift => {
+                    crop.select_preset(crate::ui::crop_mode::CropPreset::Wide);
+                }
+                gdk4::Key::p | gdk4::Key::P if !alt && !shift => {
+                    crop.select_preset(crate::ui::crop_mode::CropPreset::Phone);
+                }
+                gdk4::Key::f | gdk4::Key::F if !alt && !shift => {
+                    crop.select_preset(crate::ui::crop_mode::CropPreset::Free);
+                }
+                gdk4::Key::x | gdk4::Key::X if !alt && !shift => crop.turn(),
                 gdk4::Key::c | gdk4::Key::C if !alt && !shift && !on_bar => crop.center(),
                 // Arrows move the selection, Shift+arrows resize it, Alt
                 // takes ten steps; on a bar control they move the focus.

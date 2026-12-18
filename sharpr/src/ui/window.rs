@@ -1339,7 +1339,20 @@ impl SharprWindow {
                         .imp_viewer()
                         .filter(|viewer| viewer.current_path().as_ref() == Some(&source))
                         .and_then(|viewer| viewer.guide_frame());
-                    crate::ui::crop_mode::start(self, source, frame);
+                    crate::ui::crop_mode::start(
+                        self,
+                        source,
+                        crate::ui::crop_mode::CropStart::Copy { frame },
+                    );
+                }
+            }
+            CopyKind::CropPhone => {
+                if let Some(source) = sources.into_iter().next() {
+                    crate::ui::crop_mode::start(
+                        self,
+                        source,
+                        crate::ui::crop_mode::CropStart::Phone,
+                    );
                 }
             }
             CopyKind::Export => crate::ui::export_dialog::present(self, sources),
@@ -3595,6 +3608,12 @@ impl SharprWindow {
                         win.present_copy_dialog(crate::ui::filmstrip::CopyKind::Crop, vec![path]);
                         true
                     })
+            }),
+            ("<Control><Alt>g", |win, strip| {
+                strip.selected_single_path().is_some_and(|path| {
+                    win.present_copy_dialog(crate::ui::filmstrip::CopyKind::CropPhone, vec![path]);
+                    true
+                })
             }),
             ("Return", |win, strip| {
                 let Some(focus) = gtk4::prelude::GtkWindowExt::focus(win) else {

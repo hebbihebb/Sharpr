@@ -115,6 +115,7 @@ impl SharprWindow {
             ("table-redo", Self::table_redo),
             ("table-compare", Self::table_compare),
             ("table-crop", Self::table_crop),
+            ("table-crop-phone", Self::table_crop_phone),
             ("table-edit", Self::table_edit),
             ("table-duplicate", Self::table_duplicate),
             ("table-export", Self::table_export),
@@ -697,8 +698,10 @@ impl SharprWindow {
         let ctrl = modifiers.contains(gdk4::ModifierType::CONTROL_MASK);
         let shift = modifiers.contains(gdk4::ModifierType::SHIFT_MASK);
         let alt = modifiers.contains(gdk4::ModifierType::ALT_MASK);
-        if modifiers.intersects(gdk4::ModifierType::SUPER_MASK | gdk4::ModifierType::ALT_MASK) {
-            // Keep the filmstrip's Alt+arrows out of the mode.
+        let table_ctrl_alt = ctrl && alt && !shift && matches!(key, gdk4::Key::c | gdk4::Key::g);
+        if modifiers.contains(gdk4::ModifierType::SUPER_MASK) || (alt && !table_ctrl_alt) {
+            // Keep the filmstrip's Alt+arrows out of the mode, and only allow
+            // Table's explicit Ctrl+Alt shortcuts (Copy Files, Crop for Phone).
             return if matches!(key, gdk4::Key::Left | gdk4::Key::Right) {
                 glib::Propagation::Stop
             } else {
@@ -735,20 +738,21 @@ impl SharprWindow {
         }
         match key {
             gdk4::Key::Escape => self.exit_table(),
-            gdk4::Key::c if ctrl && shift => self.table_compare(),
-            gdk4::Key::g if ctrl && shift => self.table_crop(),
-            gdk4::Key::w if ctrl && shift => self.table_edit(),
-            gdk4::Key::d if ctrl && !shift => self.table_duplicate(),
-            gdk4::Key::e if ctrl && !shift => self.table_export(),
-            gdk4::Key::x if ctrl && !shift => self.table_cut_files(),
+            gdk4::Key::c if ctrl && shift && !alt => self.table_compare(),
+            gdk4::Key::g if ctrl && shift && !alt => self.table_crop(),
+            gdk4::Key::g if ctrl && alt && !shift => self.table_crop_phone(),
+            gdk4::Key::w if ctrl && shift && !alt => self.table_edit(),
+            gdk4::Key::d if ctrl && !shift && !alt => self.table_duplicate(),
+            gdk4::Key::e if ctrl && !shift && !alt => self.table_export(),
+            gdk4::Key::x if ctrl && !shift && !alt => self.table_cut_files(),
             gdk4::Key::c if ctrl && alt && !shift => self.table_copy_files(),
-            gdk4::Key::p if ctrl && shift => self.request_table_send_home(),
-            gdk4::Key::s if ctrl && shift => self.table_similar(),
-            gdk4::Key::F2 if !ctrl => self.table_rename(),
-            gdk4::Key::Delete if !ctrl && !shift => self.table_trash(),
-            gdk4::Key::m if !ctrl => self.table_map(),
-            gdk4::Key::a if !ctrl => self.table_auto_group(),
-            gdk4::Key::b if ctrl && !shift => {
+            gdk4::Key::p if ctrl && shift && !alt => self.request_table_send_home(),
+            gdk4::Key::s if ctrl && shift && !alt => self.table_similar(),
+            gdk4::Key::F2 if !ctrl && !alt => self.table_rename(),
+            gdk4::Key::Delete if !ctrl && !shift && !alt => self.table_trash(),
+            gdk4::Key::m if !ctrl && !alt => self.table_map(),
+            gdk4::Key::a if !ctrl && !alt => self.table_auto_group(),
+            gdk4::Key::b if ctrl && !shift && !alt => {
                 if canvas.focused_pile().is_some() {
                     self.table_save_pile_bucket();
                 } else {
@@ -1051,7 +1055,25 @@ impl SharprWindow {
             if table.page.canvas.focused_pile().is_none() {
                 let paths = table.page.canvas.selection();
                 let [path] = paths.as_slice() else { return };
-                crate::ui::crop_mode::start(self, path.clone(), None);
+                crate::ui::crop_mode::start(
+                    self,
+                    path.clone(),
+                    crate::ui::crop_mode::CropStart::Copy { frame: None },
+                );
+            }
+        }
+    }
+
+    fn table_crop_phone(&self) {
+        if let Some(table) = self.table_for_action() {
+            if table.page.canvas.focused_pile().is_none() {
+                let paths = table.page.canvas.selection();
+                let [path] = paths.as_slice() else { return };
+                crate::ui::crop_mode::start(
+                    self,
+                    path.clone(),
+                    crate::ui::crop_mode::CropStart::Phone,
+                );
             }
         }
     }

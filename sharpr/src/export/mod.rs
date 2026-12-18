@@ -22,6 +22,22 @@ struct CopyTarget {
     target_height: u32,
 }
 
+fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a.max(1)
+}
+
+/// Reduces a positive `(a, b)` aspect ratio to coprime whole units.
+pub(crate) fn reduce_aspect((a, b): (u32, u32)) -> (u32, u32) {
+    if a == 0 || b == 0 {
+        return (1, 1);
+    }
+    let g = gcd(a, b);
+    (a / g, b / g)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CropRect {
     pub x: u32,
@@ -36,19 +52,8 @@ impl CropRect {
             && self.x.checked_add(self.width).is_some_and(|v| v <= width)
             && self.y.checked_add(self.height).is_some_and(|v| v <= height)
     }
-    pub fn centered_widescreen((width, height): (u32, u32)) -> Self {
-        let units = (width / 16).min(height / 9);
-        let (w, h) = if units > 0 {
-            (units * 16, units * 9)
-        } else {
-            (width.max(1), height.max(1))
-        };
-        Self {
-            x: width.saturating_sub(w) / 2,
-            y: height.saturating_sub(h) / 2,
-            width: w,
-            height: h,
-        }
+    pub fn centered_widescreen(bounds: (u32, u32)) -> Self {
+        Self::centered(bounds, Some((16, 9)))
     }
 }
 
@@ -65,21 +70,27 @@ pub enum Corner {
 const MIN_CROP: u32 = 16;
 
 impl CropRect {
-    /// The largest `aspect` rectangle centred in `bounds`, or the whole
+    /// Whether `bounds` holds at least one whole unit of `aspect`.
+    pub fn fits_aspect(bounds: (u32, u32), aspect: (u32, u32)) -> bool {
+        let (a, b) = reduce_aspect(aspect);
+        bounds.0 >= a && bounds.1 >= b
+    }
+
+    /// The largest exact `aspect` rectangle centred in `bounds`, or the whole
     /// image for a free aspect.
     pub fn centered(bounds: (u32, u32), aspect: Option<(u32, u32)>) -> Self {
         match aspect {
-            Some((16, 9)) => Self::centered_widescreen(bounds),
-            Some((a, b)) => {
-                let scale =
-                    (f64::from(bounds.0) / f64::from(a)).min(f64::from(bounds.1) / f64::from(b));
-                let (w, h) = (
-                    ((f64::from(a) * scale) as u32).clamp(1, bounds.0),
-                    ((f64::from(b) * scale) as u32).clamp(1, bounds.1),
-                );
+            Some(ratio) => {
+                let (a, b) = reduce_aspect(ratio);
+                let units = (bounds.0 / a).min(bounds.1 / b);
+                let (w, h) = if units > 0 {
+                    (units * a, units * b)
+                } else {
+                    (bounds.0.max(1), bounds.1.max(1))
+                };
                 Self {
-                    x: (bounds.0 - w) / 2,
-                    y: (bounds.1 - h) / 2,
+                    x: bounds.0.saturating_sub(w) / 2,
+                    y: bounds.1.saturating_sub(h) / 2,
                     width: w,
                     height: h,
                 }
@@ -93,7 +104,7 @@ impl CropRect {
         }
     }
 
-    /// The largest `aspect` rectangle placed along the free axis at `slide`
+    /// The largest exact `aspect` rectangle placed along the free axis at `slide`
     /// (`0.0` = top/left, `0.5` = centre, `1.0` = bottom/right).
     pub fn placed_with_slide(bounds: (u32, u32), aspect: (u32, u32), slide: f64) -> Self {
         let base = Self::centered(bounds, Some(aspect));
@@ -116,6 +127,49 @@ impl CropRect {
         }
     }
 
+    /// The largest exact `aspect` rectangle inside `content` (when present and
+    /// large enough) or else `bounds`, placed along its free axis at `slide`.
+    pub fn placed_in(
+        bounds: (u32, u32),
+        content: Option<CropRect>,
+        aspect: (u32, u32),
+        slide: f64,
+    ) -> Self {
+        let region = content
+            .filter(|c| c.fits(bounds) && Self::fits_aspect((c.width, c.height), aspect))
+            .unwrap_or(CropRect {
+                x: 0,
+                y: 0,
+                width: bounds.0,
+                height: bounds.1,
+            });
+        let local = Self::placed_with_slide((region.width, region.height), aspect, slide);
+        Self {
+            x: region.x + local.x,
+            y: region.y + local.y,
+            width: local.width,
+            height: local.height,
+        }
+    }
+
+    /// The largest exact `aspect` rectangle in `bounds`, centred as near as
+    /// possible to `current`'s centre.
+    pub fn reframed_around(bounds: (u32, u32), current: CropRect, aspect: (u32, u32)) -> Self {
+        let base = Self::centered(bounds, Some(aspect));
+        let cx = f64::from(current.x) + f64::from(current.width) / 2.0;
+        let cy = f64::from(current.y) + f64::from(current.height) / 2.0;
+        let max_x = f64::from(bounds.0.saturating_sub(base.width));
+        let max_y = f64::from(bounds.1.saturating_sub(base.height));
+        Self {
+            x: (cx - f64::from(base.width) / 2.0).round().clamp(0.0, max_x) as u32,
+            y: (cy - f64::from(base.height) / 2.0)
+                .round()
+                .clamp(0.0, max_y) as u32,
+            width: base.width,
+            height: base.height,
+        }
+    }
+
     /// The selection for a `frame` given as fractions of the image (x, y,
     /// width, height), such as the viewer's 16:9 guide (D38): the part of
     /// the frame inside the image, or with an `aspect` the largest whole a×b
@@ -133,7 +187,8 @@ impl CropRect {
         let bottom = ((frame.1 + frame.3) * bh).clamp(0.0, bh);
         let (room_w, room_h) = (right - left, bottom - top);
         let (w, h) = match aspect {
-            Some((a, b)) => {
+            Some(ratio) => {
+                let (a, b) = reduce_aspect(ratio);
                 let units = (room_w / f64::from(a)).min(room_h / f64::from(b)).floor();
                 (units * f64::from(a), units * f64::from(b))
             }
@@ -199,7 +254,8 @@ impl CropRect {
         let min = f64::from(MIN_CROP);
         let mut w = (f64::from(self.width) + dx * grow_x).clamp(min.min(room_x), room_x);
         let mut h = (f64::from(self.height) + dy * grow_y).clamp(min.min(room_y), room_y);
-        if let Some((a, b)) = aspect {
+        if let Some(ratio) = aspect {
+            let (a, b) = reduce_aspect(ratio);
             let (a, b) = (f64::from(a), f64::from(b));
             // Follow the drag projected onto the selection's diagonal, as the
             // viewer's guide does (D38), so straight drags shrink as well as
@@ -207,7 +263,7 @@ impl CropRect {
             let units =
                 f64::from(self.width) / a + (dx * grow_x * a + dy * grow_y * b) / (a * a + b * b);
             let most = (room_x / a).floor().min((room_y / b).floor()).max(1.0);
-            let least = (min / b).ceil().min(most);
+            let least = (min / a.min(b)).ceil().min(most);
             let units = units.round().clamp(least, most);
             w = units * a;
             h = units * b;
@@ -1284,6 +1340,72 @@ mod tests {
             (16, 16),
             "never below the minimum"
         );
+    }
+
+    #[test]
+    fn portrait_and_preset_ratios_stay_exact_through_center_resize_and_reframe() {
+        // Galaxy S25 (19.5:9 = 6:13 portrait, 13:6 landscape) on a 4K landscape.
+        let bounds = (3840, 2160);
+        let phone = CropRect::centered(bounds, Some((6, 13)));
+        assert_eq!((phone.width, phone.height), (996, 2158));
+        assert_eq!(phone.width * 13, phone.height * 6);
+        assert!(phone.fits(bounds));
+
+        let phone_land = CropRect::centered(bounds, Some((13, 6)));
+        assert_eq!(phone_land.width * 6, phone_land.height * 13);
+        assert!(phone_land.fits(bounds));
+
+        // Resizing portrait 6:13 down to minimum never drops either side below MIN_CROP (16).
+        let min_phone = phone.resized(Corner::BottomRight, -9000.0, -9000.0, bounds, Some((6, 13)));
+        assert_eq!(min_phone.width * 13, min_phone.height * 6);
+        assert!(
+            min_phone.width >= MIN_CROP && min_phone.height >= MIN_CROP,
+            "both sides stay >= {MIN_CROP}: {min_phone:?}"
+        );
+
+        // Non-coprime ratio reduces cleanly (16:10 == 8:5).
+        let laptop = CropRect::centered((1600, 1200), Some((16, 10)));
+        assert_eq!((laptop.width, laptop.height), (1600, 1000));
+        assert_eq!(laptop.width * 5, laptop.height * 8);
+
+        // Ultrawide 43:18 matches 3440×1440 exactly.
+        let ultra = CropRect::centered((3440, 1440), Some((43, 18)));
+        assert_eq!((ultra.width, ultra.height), (3440, 1440));
+
+        // placed_in respects a clean content box and falls back when too small.
+        let content = CropRect {
+            x: 200,
+            y: 100,
+            width: 3440,
+            height: 1960,
+        };
+        let in_box = CropRect::placed_in(bounds, Some(content), (6, 13), 0.25);
+        assert_eq!(in_box.width * 13, in_box.height * 6);
+        assert!(in_box.x >= content.x && in_box.x + in_box.width <= content.x + content.width);
+        assert!(in_box.y >= content.y && in_box.y + in_box.height <= content.y + content.height);
+
+        let tiny_box = CropRect {
+            x: 10,
+            y: 10,
+            width: 4,
+            height: 4,
+        };
+        let fallback = CropRect::placed_in(bounds, Some(tiny_box), (6, 13), 0.5);
+        assert_eq!(fallback, phone);
+
+        // reframed_around keeps the new ratio at full size near the old centre.
+        let right_sel = CropRect {
+            x: 2600,
+            y: 400,
+            width: 800,
+            height: 450,
+        };
+        let reframed = CropRect::reframed_around(bounds, right_sel, (6, 13));
+        assert_eq!((reframed.width, reframed.height), (996, 2158));
+        assert!(reframed.fits(bounds));
+        let old_cx = right_sel.x + right_sel.width / 2;
+        let new_cx = reframed.x + reframed.width / 2;
+        assert!(old_cx.abs_diff(new_cx) <= 2, "{old_cx} vs {new_cx}");
     }
 
     #[test]

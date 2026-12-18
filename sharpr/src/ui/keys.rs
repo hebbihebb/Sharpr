@@ -158,6 +158,12 @@ pub static KEYS: &[Key] = &[
         "Crop Copy (starts on the 16:9 guide when shown)"
     ),
     key!(
+        "crop.phone",
+        "<Control><Alt>g",
+        Modes,
+        "Crop for Phone (Galaxy S25, 19.5:9)"
+    ),
+    key!(
         "search.focus",
         "<Control>f",
         Modes,
@@ -399,6 +405,12 @@ pub static KEYS: &[Key] = &[
     key!("table.similar", "<Control><Shift>s", Table, "Show Similar"),
     key!("table.crop", "<Control><Shift>g", Table, "Crop Copy…"),
     key!(
+        "table.crop-phone",
+        "<Control><Alt>g",
+        Table,
+        "Crop for Phone…"
+    ),
+    key!(
         "table.home",
         "<Control><Shift>p",
         Table,
@@ -449,6 +461,10 @@ pub static KEYS: &[Key] = &[
     // Crop.
     key!("crop.save", "Return", Crop, "Save Copy"),
     key!("crop.cancel", "Escape", Crop, "Cancel"),
+    key!("crop.wide", "d", Crop, "Desktop: 16:9"),
+    key!("crop.to-phone", "p", Crop, "Phone: Galaxy S25, 19.5:9"),
+    key!("crop.free", "f", Crop, "Free shape"),
+    key!("crop.turn", "x", Crop, "Turn: portrait or landscape"),
     key!(
         "crop.move",
         "Left|Right|Up|Down",

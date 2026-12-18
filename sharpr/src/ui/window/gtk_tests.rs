@@ -2754,7 +2754,11 @@ fn crop_zooms_with_the_selection_attached() {
 
     // An image the viewer isn't showing opens on a 2560 pixel preview, and
     // zooming past it loads the full image.
-    crate::ui::crop_mode::start(&window, big.clone(), None);
+    crate::ui::crop_mode::start(
+        &window,
+        big.clone(),
+        crate::ui::crop_mode::CropStart::Copy { frame: None },
+    );
     pump_until(|| window.crop_session().is_some());
     let crop = window.crop_session().unwrap();
     assert_eq!(crop.picture_width(), 2560);
@@ -2920,7 +2924,11 @@ fn mode_headers_keep_choices_and_restore_search() {
             pump_until(|| entry.is_mapped());
             assert_eq!(entry.text(), query);
             assert_eq!(window.imp().browse_options.borrow().chips, chips);
-            crate::ui::crop_mode::start(&window, paths[0].clone(), None);
+            crate::ui::crop_mode::start(
+                &window,
+                paths[0].clone(),
+                crate::ui::crop_mode::CropStart::Copy { frame: None },
+            );
             pump_until(|| window.crop_session().is_some());
             settle(500);
             assert!(!entry.is_mapped());
@@ -2941,7 +2949,11 @@ fn mode_headers_keep_choices_and_restore_search() {
             assert_eq!(window.imp().browse_options.borrow().chips, chips);
         }
     }
-    crate::ui::crop_mode::start(&window, paths[0].clone(), None);
+    crate::ui::crop_mode::start(
+        &window,
+        paths[0].clone(),
+        crate::ui::crop_mode::CropStart::Copy { frame: None },
+    );
     pump_until(|| window.crop_session().is_some());
     assert!(header.has_css_class("sharpr-mode-active"));
     let cancel = find_widgets::<gtk4::Button>(header.upcast_ref())
@@ -14217,5 +14229,409 @@ fn comfy_upscales_land_on_the_edit_bench_live() {
         );
     }
     assert!(!source.exists(), "the original moved to its workspace");
+    window.close();
+}
+
+/// D68: Crop presets (16:9, Phone / Galaxy S25 6:13, Free, More), portrait /
+/// landscape turning, Crop for Phone (`Ctrl+Alt+G`) on Browse and Table,
+/// bordered content-box framing, Edit Bench `Phone Crop` lineage, and
+/// 1024×600 / 1440×900 dark + high-contrast header fit checks.
+#[test]
+#[ignore]
+fn crop_presets_phone_orientation_and_layout() {
+    let root = isolated_fixture("crop-presets-d68");
+    let bench_root = root.join("Sharpr Edits");
+    std::fs::create_dir_all(&bench_root).unwrap();
+    // 1. Wide 16:9 landscape (640×360) with a bright feature on the right.
+    let wide_path = root.join("landscape.png");
+    {
+        let mut img = image::RgbImage::from_pixel(640, 360, image::Rgb([30, 42, 58]));
+        for y in 40..320 {
+            for x in 420..600 {
+                let c = if (x + y) % 4 == 0 { 235 } else { 70 };
+                img.put_pixel(x, y, image::Rgb([c, 190, 95]));
+            }
+        }
+        img.save(&wide_path).unwrap();
+    }
+    let original_bytes = std::fs::read(&wide_path).unwrap();
+
+    // 2. Bordered image (480×360 with 60 px pure black bars on all four sides,
+    //    leaving a 360×240 textured content box).
+    let bordered_path = root.join("bordered.png");
+    {
+        let mut img = image::RgbImage::from_pixel(480, 360, image::Rgb([0, 0, 0]));
+        for y in 60..300 {
+            for x in 60..420 {
+                let r = ((x * 5 + y * 3) % 200 + 40) as u8;
+                let g = ((x * 2 + y * 7) % 180 + 50) as u8;
+                let b = ((x + y * 11) % 160 + 60) as u8;
+                img.put_pixel(x, y, image::Rgb([r, g, b]));
+            }
+        }
+        img.save(&bordered_path).unwrap();
+    }
+
+    gtk4::init().unwrap();
+    crate::register_resources();
+    let mut settings = AppSettings::load();
+    settings.libraries.clear();
+    settings
+        .add_library("Test", root.clone(), FolderMode::TopLevel)
+        .unwrap();
+    settings.set_workbench_root(&bench_root).unwrap();
+    settings.set_active_library_last_folder(Some(root.clone()));
+    settings.set_crop_output_format(crate::export::OutputFormat::Original);
+
+    let app = gtk4::Application::builder()
+        .application_id("io.github.hebbihebb.Sharpr.GtkTest")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = SharprWindow::new(&app);
+    window.set_default_size(1024, 600);
+    window.present();
+    pump_until(|| window.is_mapped() && window.app_state().borrow().library.image_count() == 2);
+
+    let viewer = window.imp_viewer().unwrap();
+    let strip = window.imp().filmstrip.borrow().clone().unwrap();
+    let header = window.imp().presentation_header.borrow().clone().unwrap();
+    let shots = std::env::var_os("SHARPR_CROP_SCREENSHOT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.parent().unwrap().to_path_buf());
+    std::fs::create_dir_all(&shots).unwrap();
+
+    // Outside a workspace: neither Crop Copy… nor Crop for Phone… in image menu (D66).
+    viewer.load_image(wide_path.clone());
+    pump_until(|| {
+        viewer.current_path().as_ref() == Some(&wide_path)
+            && viewer.imp().picture.paintable().is_some()
+    });
+    settle(150);
+    assert!(strip.open_viewer_menu(&viewer, 50.0, 50.0));
+    let outside_labels: Vec<_> = menu_rows(&viewer.imp().image_menu.menu_model().unwrap())
+        .into_iter()
+        .map(|(l, _)| l)
+        .collect();
+    viewer.imp().image_menu.popdown();
+    assert!(!outside_labels.iter().any(|l| l == "Crop for Phone…"));
+
+    // Turn on the 16:9 guide, then open Crop Copy: guide seeds 16:9; P -> D restores guide.
+    assert!(window_shortcut(&window, "<Control>g"));
+    pump_until(|| viewer.guide_visible() && viewer.guide_frame().is_some());
+    assert!(window_shortcut(&window, "<Control><Shift>g"));
+    pump_until(|| window.crop_session().is_some());
+    let crop = window.crop_session().unwrap();
+    assert_eq!(crop.preset(), crate::ui::crop_mode::CropPreset::Wide);
+    let guide_rect = crop.rect();
+    let none = gdk4::ModifierType::empty();
+    let shift = gdk4::ModifierType::SHIFT_MASK;
+
+    // Layout fit check at 1024×600 (worst case: Original format + To Edit Bench…)
+    // in dark and high contrast, plus 1440×900 wide screenshots.
+    let assert_bar_fits = |tag: &str| {
+        settle(300);
+        let save = find_widgets::<gtk4::Button>(header.upcast_ref())
+            .into_iter()
+            .find(|b| button_text(b) == "Save Copy")
+            .unwrap();
+        let sb = save.compute_bounds(&window).unwrap();
+        assert!(
+            sb.y() < 42.0 && sb.x() + sb.width() <= window.width() as f32 + 1.0,
+            "{tag}: Save Copy overflowed header: {sb:?} in width {}",
+            window.width()
+        );
+        let turn = find_widgets::<gtk4::Button>(header.upcast_ref())
+            .into_iter()
+            .find(|b| b.icon_name().as_deref() == Some("sharpr-turn-symbolic"))
+            .unwrap();
+        let format_dd = find_widgets::<gtk4::DropDown>(header.upcast_ref())
+            .into_iter()
+            .find(|d| d.widget_name() == "output-format")
+            .unwrap();
+        let tb = turn.compute_bounds(&window).unwrap();
+        let fb = format_dd.compute_bounds(&window).unwrap();
+        assert!(
+            tb.x() + tb.width() < fb.x(),
+            "{tag}: start group ({tb:?}) collided with end group ({fb:?})"
+        );
+    };
+
+    assert_bar_fits("dark-1024-wide");
+    screenshot(&window, &shots.join("crop-d68-1024-dark-wide.png"));
+
+    // P switches to Phone (exact 6:13 portrait); X turns Phone to 13:6 landscape;
+    // D restores the untouched 16:9 guide rect.
+    assert_eq!(
+        window.handle_mode_key(gdk4::Key::p, none),
+        glib::Propagation::Stop
+    );
+    assert_eq!(crop.preset(), crate::ui::crop_mode::CropPreset::Phone);
+    assert!(!crop.turned());
+    let phone_r = crop.rect();
+    assert_eq!(phone_r.width * 13, phone_r.height * 6);
+    assert_bar_fits("dark-1024-phone");
+    screenshot(&window, &shots.join("crop-d68-1024-dark-phone.png"));
+
+    // High contrast check at 1024×600 with Phone active.
+    window.add_css_class("sharpr-high-contrast");
+    assert_bar_fits("hc-1024-phone");
+    screenshot(&window, &shots.join("crop-d68-1024-hc-phone.png"));
+    window.remove_css_class("sharpr-high-contrast");
+
+    // Wide 1440×900 check with Phone active.
+    window.set_default_size(1440, 900);
+    settle(250);
+    assert_bar_fits("dark-1440-phone");
+    screenshot(&window, &shots.join("crop-d68-1440-dark-phone.png"));
+
+    // Back to D (16:9) while untouched restores the exact guide rectangle.
+    assert_eq!(
+        window.handle_mode_key(gdk4::Key::d, none),
+        glib::Propagation::Stop
+    );
+    assert_eq!(crop.preset(), crate::ui::crop_mode::CropPreset::Wide);
+    assert_eq!(crop.rect(), guide_rect);
+
+    // X turns 16:9 -> 9:16 portrait; label becomes "9:16".
+    assert_eq!(
+        window.handle_mode_key(gdk4::Key::x, none),
+        glib::Propagation::Stop
+    );
+    assert!(crop.turned());
+    assert_eq!(crop.rect().width * 16, crop.rect().height * 9);
+    let wide_toggle = find_widgets::<gtk4::ToggleButton>(header.upcast_ref())
+        .into_iter()
+        .find(|b| b.label().as_deref() == Some("9:16"));
+    assert!(wide_toggle.is_some(), "turned 16:9 toggle reads 9:16");
+
+    // Phone + X turns to 13:6 landscape; Shift+Left resizes by 1 unit and
+    // Alt+Shift+Left resizes by 10× that step, both keeping exact 13:6.
+    assert_eq!(
+        window.handle_mode_key(gdk4::Key::p, none),
+        glib::Propagation::Stop
+    );
+    assert_eq!(
+        window.handle_mode_key(gdk4::Key::x, none),
+        glib::Propagation::Stop
+    );
+    assert!(crop.turned());
+    let phone_land = crop.rect();
+    assert_eq!(phone_land.width * 6, phone_land.height * 13);
+    assert_eq!(
+        window.handle_mode_key(gdk4::Key::Left, shift),
+        glib::Propagation::Stop
+    );
+    let phone_shrunk = crop.rect();
+    let one_step = phone_land.width - phone_shrunk.width;
+    assert!(one_step > 0 && phone_shrunk.width * 6 == phone_shrunk.height * 13);
+    assert_eq!(
+        window.handle_mode_key(gdk4::Key::Left, shift | gdk4::ModifierType::ALT_MASK),
+        glib::Propagation::Stop
+    );
+    let phone_big_shrunk = crop.rect();
+    assert_eq!(phone_big_shrunk.width * 6, phone_big_shrunk.height * 13);
+    assert_eq!(
+        phone_shrunk.width - phone_big_shrunk.width,
+        one_step * 10,
+        "Alt+Shift resizes by 10× a normal Shift step"
+    );
+
+    // More popover: open it, activate Ultrawide, dismiss, verify arrow nudges
+    // immediately after focus returns; also verify Square dims Turn.
+    let more = find_widgets::<gtk4::MenuButton>(header.upcast_ref())
+        .into_iter()
+        .find(|b| b.label().as_deref() == Some("More"))
+        .unwrap();
+    let more_popover = more.popover().unwrap();
+    more.popup();
+    pump_until(|| more_popover.is_mapped());
+    gtk4::prelude::WidgetExt::activate_action(
+        &more,
+        "crop.preset",
+        Some(&"ultrawide".to_variant()),
+    )
+    .unwrap();
+    more.popdown();
+    pump_until(|| !more_popover.is_mapped());
+    settle(50);
+    assert_eq!(crop.preset(), crate::ui::crop_mode::CropPreset::Ultrawide);
+    assert_eq!(crop.rect().width * 18, crop.rect().height * 43);
+    assert!(more.has_css_class("active"));
+    assert_eq!(more.label().as_deref(), Some("21:9"));
+    let before_nudge = crop.rect();
+    assert_eq!(
+        window.handle_mode_key(gdk4::Key::Down, none),
+        glib::Propagation::Stop
+    );
+    assert!(
+        crop.rect().y > before_nudge.y,
+        "arrow key nudges immediately after More popover closes"
+    );
+    screenshot(&window, &shots.join("crop-d68-1440-dark-ultrawide.png"));
+
+    gtk4::prelude::WidgetExt::activate_action(&more, "crop.preset", Some(&"square".to_variant()))
+        .unwrap();
+    assert_eq!(crop.preset(), crate::ui::crop_mode::CropPreset::Square);
+    assert_eq!(crop.rect().width, crop.rect().height);
+    let turn = find_widgets::<gtk4::Button>(header.upcast_ref())
+        .into_iter()
+        .find(|b| b.icon_name().as_deref() == Some("sharpr-turn-symbolic"))
+        .unwrap();
+    assert!(!turn.is_sensitive(), "Turn is dimmed on 1:1 Square");
+
+    // F switches to Free leaving the square rect intact and Turn dimmed.
+    let sq = crop.rect();
+    assert_eq!(
+        window.handle_mode_key(gdk4::Key::f, none),
+        glib::Propagation::Stop
+    );
+    assert_eq!(crop.preset(), crate::ui::crop_mode::CropPreset::Free);
+    assert_eq!(crop.rect(), sq);
+    assert!(!turn.is_sensitive(), "Turn is dimmed on Free");
+
+    let canvas_weak = crop.canvas().downgrade();
+    let turn_weak = turn.downgrade();
+    drop(turn);
+    drop(more);
+    drop(more_popover);
+    crop.close();
+    drop(crop);
+    pump_until(|| window.crop_session().is_none());
+    settle(100);
+    assert!(
+        canvas_weak.upgrade().is_none() && turn_weak.upgrade().is_none(),
+        "closing Crop releases canvas and header controls with no reference cycle"
+    );
+
+    // Bordered image + Ctrl+Alt+G (Crop for Phone) opens at Fit inside the content box.
+    viewer.load_image(bordered_path.clone());
+    pump_until(|| {
+        viewer.current_path().as_ref() == Some(&bordered_path)
+            && viewer.imp().picture.paintable().is_some()
+    });
+    settle(150);
+    crate::ui::crop_mode::start(
+        &window,
+        bordered_path.clone(),
+        crate::ui::crop_mode::CropStart::Phone,
+    );
+    pump_until(|| window.crop_session().is_some());
+    let crop = window.crop_session().unwrap();
+    assert_eq!(crop.preset(), crate::ui::crop_mode::CropPreset::Phone);
+    assert_eq!(crop.view(), crate::ui::crop_view::CropView::fit((480, 360)));
+    let br = crop.rect();
+    assert_eq!(br.width * 13, br.height * 6);
+    assert!(
+        br.x >= 58 && br.y >= 58 && br.x + br.width <= 422 && br.y + br.height <= 302,
+        "Phone crop stayed inside detected content box: {br:?}"
+    );
+    crop.close();
+    pump_until(|| window.crop_session().is_none());
+
+    // Ctrl+Alt+G on landscape.png (even while 16:9 guide is on) opens Phone at Fit and
+    // saves an exact 6:13 PNG onto the Edit Bench with "Phone Crop" lineage.
+    window.select_path(&wide_path);
+    viewer.load_image(wide_path.clone());
+    pump_until(|| {
+        viewer.current_path().as_ref() == Some(&wide_path)
+            && viewer.imp().picture.paintable().is_some()
+    });
+    assert!(viewer.guide_visible(), "16:9 guide is still active");
+    assert!(window_shortcut(&window, "<Control><Alt>g"));
+    pump_until(|| window.crop_session().is_some());
+    let crop = window.crop_session().unwrap();
+    assert_eq!(crop.preset(), crate::ui::crop_mode::CropPreset::Phone);
+    assert_eq!(crop.view(), crate::ui::crop_view::CropView::fit((640, 360)));
+    let saved_rect = crop.rect();
+    assert_eq!(saved_rect.width * 13, saved_rect.height * 6);
+    crop.save();
+    pump_until(|| window.crop_session().is_none());
+
+    let cropped_dir = bench_root.join("landscape").join("cropped");
+    let staged_orig = bench_root
+        .join("landscape")
+        .join("originals")
+        .join("landscape.png");
+    let find_crop = || {
+        std::fs::read_dir(&cropped_dir).ok().and_then(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .find(|p| !p.file_name().unwrap().to_string_lossy().starts_with('.'))
+        })
+    };
+    pump_until(|| find_crop().is_some() && staged_orig.exists());
+    let phone_out = find_crop().unwrap();
+    assert_eq!(
+        image::image_dimensions(&phone_out).unwrap(),
+        (saved_rect.width, saved_rect.height)
+    );
+    assert_eq!(
+        std::fs::read(&staged_orig).unwrap(),
+        original_bytes,
+        "original bytes are untouched"
+    );
+    let lineage = window
+        .app_state()
+        .borrow()
+        .library_index
+        .as_ref()
+        .unwrap()
+        .edit_lineage_for_output(&phone_out)
+        .unwrap()
+        .expect("lineage recorded");
+    assert_eq!(lineage.op_label, "Phone Crop");
+
+    // Inside the workspace, image menu shows Crop for Phone… directly under Crop Copy….
+    pump_until(|| viewer.current_path().as_ref() == Some(&phone_out));
+    settle(150);
+    assert!(strip.open_viewer_menu(&viewer, 50.0, 50.0));
+    let inside_labels: Vec<_> = menu_rows(&viewer.imp().image_menu.menu_model().unwrap())
+        .into_iter()
+        .map(|(l, _)| l)
+        .collect();
+    viewer.imp().image_menu.popdown();
+    let crop_pos = inside_labels
+        .iter()
+        .position(|l| l == "Crop Copy…")
+        .expect("Crop Copy… in workspace menu");
+    assert_eq!(
+        inside_labels.get(crop_pos + 1).map(String::as_str),
+        Some("Crop for Phone…"),
+        "Crop for Phone… sits directly under Crop Copy…: {inside_labels:?}"
+    );
+
+    // Table Mode: unrelated Ctrl+Alt combos (Ctrl+Alt+D, Ctrl+Alt+X) do NOT
+    // fire Duplicate or Cut; Ctrl+Alt+G opens Crop for Phone for the selected card.
+    window.enter_table_with_targets(vec![staged_orig.clone()]);
+    pump_until(|| window.table_active());
+    let table = window.table().unwrap();
+    table
+        .page
+        .canvas
+        .select_paths(std::slice::from_ref(&staged_orig), Some(&staged_orig));
+    settle(150);
+    let ctrl_alt = gdk4::ModifierType::CONTROL_MASK | gdk4::ModifierType::ALT_MASK;
+    assert_eq!(
+        window.handle_mode_key(gdk4::Key::d, ctrl_alt),
+        glib::Propagation::Proceed,
+        "Ctrl+Alt+D must not trigger Table Duplicate"
+    );
+    assert_eq!(
+        window.handle_mode_key(gdk4::Key::x, ctrl_alt),
+        glib::Propagation::Proceed,
+        "Ctrl+Alt+X must not trigger Table Cut"
+    );
+    assert_eq!(
+        window.handle_mode_key(gdk4::Key::g, ctrl_alt),
+        glib::Propagation::Stop
+    );
+    pump_until(|| window.crop_session().is_some());
+    let table_crop = window.crop_session().unwrap();
+    assert_eq!(table_crop.preset(), crate::ui::crop_mode::CropPreset::Phone);
+    table_crop.close();
+    pump_until(|| window.crop_session().is_none());
+
     window.close();
 }

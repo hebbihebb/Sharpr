@@ -142,6 +142,71 @@ pub fn suggest_slide_for_path(path: &Path, aspect: (u32, u32)) -> Option<f64> {
     Some(suggest_slide_rgba(thumb.as_raw(), w, h, aspect))
 }
 
+/// Crops an RGBA buffer to normalized `(x, y, w, h)` fractions, returning `None`
+/// if the cropped region is too small for saliency estimation.
+fn crop_rgba_fraction(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    (fx, fy, fw, fh): (f64, f64, f64, f64),
+) -> Option<(Vec<u8>, u32, u32)> {
+    let w = width as usize;
+    let h = height as usize;
+    if w < 8 || h < 8 || rgba.len() < w * h * 4 {
+        return None;
+    }
+    let x0 = ((fx * w as f64).round() as isize).clamp(0, w as isize) as usize;
+    let y0 = ((fy * h as f64).round() as isize).clamp(0, h as isize) as usize;
+    let x1 = (((fx + fw) * w as f64).round() as isize).clamp(x0 as isize, w as isize) as usize;
+    let y1 = (((fy + fh) * h as f64).round() as isize).clamp(y0 as isize, h as isize) as usize;
+    let cw = x1.saturating_sub(x0);
+    let ch = y1.saturating_sub(y0);
+    if cw < 8 || ch < 8 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(cw * ch * 4);
+    for y in y0..y1 {
+        let start = (y * w + x0) * 4;
+        out.extend_from_slice(&rgba[start..start + cw * 4]);
+    }
+    Some((out, cw as u32, ch as u32))
+}
+
+/// Computes subject-aware slide fractions for every `(a, b)` in `aspects` from
+/// one thumbnail read, optionally cropped to a detected content box (D63).
+pub fn suggest_slides_for_path(
+    path: &Path,
+    content_frame: Option<(f64, f64, f64, f64)>,
+    decoded: Option<&image::DynamicImage>,
+    aspects: &[(u32, u32)],
+) -> Vec<((u32, u32), f64)> {
+    let loaded = crate::thumbnails::worker::load_cached_rgba(path).or_else(|| {
+        let owned;
+        let img = match decoded {
+            Some(img) => img,
+            None => {
+                owned = crate::export::decode_oriented(path).ok()?;
+                &owned
+            }
+        };
+        let thumb = img.thumbnail(160, 160).to_rgba8();
+        let (w, h) = thumb.dimensions();
+        Some((thumb.into_raw(), w, h))
+    });
+    let Some((rgba, w, h)) = loaded else {
+        return Vec::new();
+    };
+    let cropped = content_frame.and_then(|frame| crop_rgba_fraction(&rgba, w, h, frame));
+    let (buf, bw, bh) = match cropped.as_ref() {
+        Some((c_rgba, cw, ch)) => (c_rgba.as_slice(), *cw, *ch),
+        None => (rgba.as_slice(), w, h),
+    };
+    aspects
+        .iter()
+        .map(|&aspect| (aspect, suggest_slide_rgba(buf, bw, bh, aspect)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

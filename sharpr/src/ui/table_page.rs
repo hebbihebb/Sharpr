@@ -634,6 +634,9 @@ impl TablePage {
                         match entry {
                             EditEntry::Edit => append(&edit, &text, "win.table-edit", accel),
                             EditEntry::Crop => append(&edit, &text, "win.table-crop", accel),
+                            EditEntry::CropPhone => {
+                                append(&edit, &text, "win.table-crop-phone", accel)
+                            }
                             EditEntry::Duplicate => {
                                 append(&edit, &text, "win.table-duplicate", accel)
                             }

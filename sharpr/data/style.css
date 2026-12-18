@@ -123,9 +123,19 @@ window.sharpr button.circular { border-radius: 999px; }
 window.sharpr button.link { background-color: transparent; box-shadow: none; color: var(--sharpr-accent); padding: 2px 4px; }
 window.sharpr button.link:hover { background-color: var(--sharpr-hover); }
 
-window.sharpr .linked > button { border-radius: 0; margin: 0; }
-window.sharpr .linked > button:first-child { border-top-left-radius: var(--sharpr-radius); border-bottom-left-radius: var(--sharpr-radius); }
-window.sharpr .linked > button:last-child { border-top-right-radius: var(--sharpr-radius); border-bottom-right-radius: var(--sharpr-radius); }
+window.sharpr .linked > button,
+window.sharpr .linked > menubutton,
+window.sharpr .linked > menubutton > button { border-radius: 0; margin: 0; }
+window.sharpr .linked > button:first-child,
+window.sharpr .linked > menubutton:first-child > button { border-top-left-radius: var(--sharpr-radius); border-bottom-left-radius: var(--sharpr-radius); }
+window.sharpr .linked > button:last-child,
+window.sharpr .linked > menubutton:last-child > button { border-top-right-radius: var(--sharpr-radius); border-bottom-right-radius: var(--sharpr-radius); }
+window.sharpr .linked > menubutton.active > button {
+  background-color: color-mix(in srgb, var(--sharpr-accent-bg) 28%, var(--sharpr-surface-2));
+  box-shadow: inset 0 0 0 1px var(--sharpr-accent);
+  color: var(--sharpr-text);
+  font-weight: 600;
+}
 
 window.sharpr button.sharpr-swatch {
   min-width: 24px;
@@ -608,6 +618,7 @@ window.sharpr .sharpr-mode-meta { color: var(--sharpr-text-3); }
 window.sharpr .sharpr-mode-meta.warning { color: var(--sharpr-warning); }
 window.sharpr headerbar.sharpr-top button.sharpr-table-entry { color: inherit; }
 window.sharpr .sharpr-keys-osd { background-color: var(--sharpr-hint-bg); color: var(--sharpr-text-2); padding: 3px 10px; border-radius: var(--sharpr-radius); }
+window.sharpr .sharpr-keys-osd.warning { color: var(--sharpr-warning); }
 window.sharpr .sharpr-empty-state { margin: 16px 12px; }
 window.sharpr .sharpr-empty-title { font-size: 12px; color: var(--sharpr-text); }
 window.sharpr .sharpr-empty-detail { font-size: 11px; color: var(--sharpr-text-3); }
@@ -664,7 +675,8 @@ window.sharpr.sharpr-high-contrast .sharpr-filmstrip listview rubberband {
   background-color: color-mix(in srgb, var(--sharpr-hc-accent) 28%, transparent);
   border: 2px solid var(--sharpr-hc-accent);
 }
-window.sharpr.sharpr-high-contrast button.toggle:checked {
+window.sharpr.sharpr-high-contrast button.toggle:checked,
+window.sharpr.sharpr-high-contrast .linked > menubutton.active > button {
   background-color: var(--sharpr-hc-fg);
   color: var(--sharpr-hc-bg);
   box-shadow: inset 0 0 0 1px var(--sharpr-hc-fg);
@@ -677,7 +689,8 @@ window.sharpr.sharpr-high-contrast headerbar.sharpr-top.sharpr-mode-active { box
 window.sharpr.sharpr-high-contrast .sharpr-row-table,
 window.sharpr.sharpr-high-contrast .sharpr-peek-hud.animated.idle { opacity: 1; transition: none; }
 window.sharpr.sharpr-high-contrast .filmstrip-search-cue.warning-cue,
-window.sharpr.sharpr-high-contrast .sharpr-outside-notice { box-shadow: inset 0 0 0 1px var(--sharpr-warning); }
+window.sharpr.sharpr-high-contrast .sharpr-outside-notice,
+window.sharpr.sharpr-high-contrast .sharpr-keys-osd.warning { box-shadow: inset 0 0 0 1px var(--sharpr-warning); }
 window.sharpr.sharpr-high-contrast .sharpr-bench-bar button.sharpr-bench-chip.active { background-color: var(--sharpr-hc-bg); box-shadow: inset 0 0 0 2px var(--sharpr-hc-accent); }
 window.sharpr.sharpr-high-contrast .sharpr-search-overlay,
 window.sharpr.sharpr-high-contrast headerbar.sharpr-top .sharpr-active-search-pill > button,

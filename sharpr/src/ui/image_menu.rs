@@ -9,6 +9,7 @@ pub(crate) enum EditEntry {
     /// Moves the images into fresh workspaces on the Edit Bench.
     Edit,
     Crop,
+    CropPhone,
     Duplicate,
     /// A ComfyUI preset: its id and its label (with `…` when it asks for a
     /// mask first).
@@ -48,6 +49,7 @@ pub(crate) fn edit_entries(
     }
     if count == 1 {
         entries.push(EditEntry::Crop);
+        entries.push(EditEntry::CropPhone);
         entries.push(EditEntry::Duplicate);
         entries.extend(presets.iter().map(|(id, label, mask)| EditEntry::Preset {
             id: id.clone(),
@@ -69,6 +71,7 @@ pub(crate) fn label(entry: &EditEntry, count: usize) -> String {
         EditEntry::Edit if count > 1 => format!("Edit {count}"),
         EditEntry::Edit => "Edit".into(),
         EditEntry::Crop => "Crop Copy…".into(),
+        EditEntry::CropPhone => "Crop for Phone…".into(),
         EditEntry::Duplicate => "Duplicate".into(),
         EditEntry::Preset { label, .. } => label.clone(),
         EditEntry::AsEditOf => "Add as Edit of…".into(),
@@ -83,6 +86,7 @@ pub(crate) fn accel(entry: &EditEntry) -> Option<&'static str> {
     match entry {
         EditEntry::Edit => Some("<Control><Shift>w"),
         EditEntry::Crop => Some("<Control><Shift>g"),
+        EditEntry::CropPhone => Some("<Control><Alt>g"),
         EditEntry::Duplicate => Some("<Control>d"),
         EditEntry::Export => Some("<Control>e"),
         EditEntry::Preset { .. } | EditEntry::AsEditOf | EditEntry::AddEdit => None,
@@ -125,6 +129,7 @@ mod tests {
             labels,
             [
                 "Crop Copy…",
+                "Crop for Phone…",
                 "Duplicate",
                 "Upscale 4K",
                 "Clean Up…",

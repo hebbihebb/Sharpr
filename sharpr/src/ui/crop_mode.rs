@@ -1,9 +1,11 @@
-//! Crop Copy in the viewer at full size (`ROADMAP.md` Phase 6): the image
-//! fills the viewer with a selection to move and resize, 16:9 or free, and
-//! saves a new copy in the chosen format (PNG by default). It opens on the viewer's zoom and
-//! position, and scrolling zooms at the pointer while the selection stays on
-//! the same pixels. The side panels make way while cropping; F11 makes it
-//! fullscreen. Originals are only read.
+//! Crop Copy in the viewer at full size (`ROADMAP.md` Phase 6, D68): the image
+//! fills the viewer with a selection to move and resize, in desktop (16:9),
+//! phone (Galaxy S25, 19.5:9), other aspect presets, or free shape, with
+//! portrait/landscape orientation turning, and saves a new copy in the chosen
+//! format (PNG by default). It opens on the viewer's zoom and position (or Fit
+//! for Crop for Phone), and scrolling zooms at the pointer while the selection
+//! stays on the same pixels. The side panels make way while cropping; F11 makes
+//! it fullscreen. Originals are only read.
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -23,6 +25,183 @@ pub(crate) const PREVIEW_EDGE: u32 = 2560;
 const ZOOM_STEP: f64 = 1.1;
 /// How close to a corner, in screen pixels, a drag resizes.
 const HANDLE: f64 = 18.0;
+
+/// How Crop Mode opens (D68): standard Crop Copy (16:9, guide, or content box)
+/// or Crop for Phone (Galaxy S25 portrait 9:19.5 at Fit).
+#[derive(Clone, Copy, Debug)]
+pub enum CropStart {
+    Copy { frame: Option<(f64, f64, f64, f64)> },
+    Phone,
+}
+
+/// Aspect presets available in Crop Mode (D68).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CropPreset {
+    Wide,
+    Phone,
+    Free,
+    Laptop,
+    Ultrawide,
+    Photo,
+    Tablet,
+    Square,
+}
+
+impl CropPreset {
+    const MORE: [Self; 5] = [
+        Self::Laptop,
+        Self::Ultrawide,
+        Self::Photo,
+        Self::Tablet,
+        Self::Square,
+    ];
+
+    /// Every `(a, b)` ratio whose subject-aware slide is precomputed on the
+    /// preparation worker (both orientations where distinct).
+    const ALL_RATIOS: [(u32, u32); 13] = [
+        (16, 9),
+        (9, 16),
+        (6, 13),
+        (13, 6),
+        (8, 5),
+        (5, 8),
+        (43, 18),
+        (18, 43),
+        (3, 2),
+        (2, 3),
+        (4, 3),
+        (3, 4),
+        (1, 1),
+    ];
+
+    pub fn base_ratio(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Wide => Some((16, 9)),
+            // Samsung Galaxy S25 / S25+ / S25 Ultra: 1080×2340 / 1440×3120 = exact 6:13 (9:19.5).
+            Self::Phone => Some((6, 13)),
+            Self::Free => None,
+            // 16:10 laptop / Steam Deck.
+            Self::Laptop => Some((8, 5)),
+            // 21:9 ultrawide (exact for 3440×1440).
+            Self::Ultrawide => Some((43, 18)),
+            Self::Photo => Some((3, 2)),
+            Self::Tablet => Some((4, 3)),
+            Self::Square => Some((1, 1)),
+        }
+    }
+
+    pub fn ratio(self, turned: bool) -> Option<(u32, u32)> {
+        self.base_ratio()
+            .map(|(a, b)| if turned && a != b { (b, a) } else { (a, b) })
+    }
+
+    pub fn can_turn(self) -> bool {
+        !matches!(self, Self::Free | Self::Square)
+    }
+
+    pub fn is_more(self) -> bool {
+        matches!(
+            self,
+            Self::Laptop | Self::Ultrawide | Self::Photo | Self::Tablet | Self::Square
+        )
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Wide => "wide",
+            Self::Phone => "phone",
+            Self::Free => "free",
+            Self::Laptop => "laptop",
+            Self::Ultrawide => "ultrawide",
+            Self::Photo => "photo",
+            Self::Tablet => "tablet",
+            Self::Square => "square",
+        }
+    }
+
+    fn from_more_id(id: &str) -> Option<Self> {
+        match id {
+            "laptop" => Some(Self::Laptop),
+            "ultrawide" => Some(Self::Ultrawide),
+            "photo" => Some(Self::Photo),
+            "tablet" => Some(Self::Tablet),
+            "square" => Some(Self::Square),
+            _ => None,
+        }
+    }
+
+    fn bar_label(self, turned: bool) -> &'static str {
+        match (self, turned) {
+            (Self::Wide, false) => "16:9",
+            (Self::Wide, true) => "9:16",
+            (Self::Phone, _) => "Phone",
+            (Self::Free, _) => "Free",
+            (Self::Laptop, false) => "16:10",
+            (Self::Laptop, true) => "10:16",
+            (Self::Ultrawide, false) => "21:9",
+            (Self::Ultrawide, true) => "9:21",
+            (Self::Photo, false) => "3:2",
+            (Self::Photo, true) => "2:3",
+            (Self::Tablet, false) => "4:3",
+            (Self::Tablet, true) => "3:4",
+            (Self::Square, _) => "1:1",
+        }
+    }
+
+    fn menu_label(self) -> &'static str {
+        match self {
+            Self::Laptop => "16:10  Laptop",
+            Self::Ultrawide => "21:9  Ultrawide",
+            Self::Photo => "3:2  Photo",
+            Self::Tablet => "4:3  Tablet",
+            Self::Square => "1:1  Square",
+            Self::Wide | Self::Phone | Self::Free => "",
+        }
+    }
+
+    fn accessible_name(self, turned: bool) -> &'static str {
+        match (self, turned) {
+            (Self::Wide, false) => "Desktop, 16 by 9",
+            (Self::Wide, true) => "Portrait, 9 by 16",
+            (Self::Phone, false) => "Phone, Galaxy S25, 9 by 19.5",
+            (Self::Phone, true) => "Phone landscape, Galaxy S25, 19.5 by 9",
+            (Self::Free, _) => "Free shape",
+            (Self::Laptop, false) => "16 by 10, Laptop",
+            (Self::Laptop, true) => "10 by 16, Portrait",
+            (Self::Ultrawide, false) => "21 by 9, Ultrawide",
+            (Self::Ultrawide, true) => "9 by 21, Portrait",
+            (Self::Photo, false) => "3 by 2, Photo",
+            (Self::Photo, true) => "2 by 3, Portrait",
+            (Self::Tablet, false) => "4 by 3, Tablet",
+            (Self::Tablet, true) => "3 by 4, Portrait",
+            (Self::Square, _) => "1 by 1, Square",
+        }
+    }
+
+    fn is_landscape_now(self, turned: bool) -> Option<bool> {
+        self.ratio(turned)
+            .and_then(|(a, b)| (a != b).then_some(a > b))
+    }
+}
+
+/// Resolution caution shown for desktop 16:9 / 9:16 (below 4K) and Phone
+/// (Galaxy S25 1080×2340 when enlargement exceeds 1.25×), or `None` when crisp
+/// or not applicable.
+pub(crate) fn resolution_note(preset: CropPreset, rect: CropRect) -> Option<String> {
+    match preset {
+        CropPreset::Wide => {
+            let (long, short) = (rect.width.max(rect.height), rect.width.min(rect.height));
+            (long < 3840 || short < 2160).then(|| "Below 4K".to_string())
+        }
+        CropPreset::Phone => {
+            let long = rect.width.max(rect.height).max(1);
+            let short = rect.width.min(rect.height).max(1);
+            let scale = (2340.0 / f64::from(long)).max(1080.0 / f64::from(short));
+            (scale > 1.25).then(|| format!("Galaxy S25 will enlarge this {scale:.1}×"))
+        }
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Drag {
@@ -44,7 +223,16 @@ struct Crop {
     /// The selection, in image pixels, so it stays on the same pixels
     /// whatever the zoom and pan do.
     rect: Cell<CropRect>,
-    aspect: Cell<Option<(u32, u32)>>,
+    preset: Cell<CropPreset>,
+    turned: Cell<bool>,
+    /// Whether the user has moved, resized, or explicitly centred the selection.
+    touched: Cell<bool>,
+    /// Detected clean content box on bordered images (D63), if any.
+    content: Option<CropRect>,
+    /// Initial selection from the viewer's 16:9 guide (D38), if any.
+    guide_rect: Option<CropRect>,
+    /// Precomputed subject-aware slide fractions per `(a, b)` ratio (D62).
+    slides: Vec<((u32, u32), f64)>,
     drag: Cell<Option<Drag>>,
     view: Cell<CropView>,
     /// The viewer's view to open on. It holds, as a scale and a centre,
@@ -62,6 +250,53 @@ struct Crop {
 }
 
 impl Crop {
+    fn aspect(&self) -> Option<(u32, u32)> {
+        self.preset.get().ratio(self.turned.get())
+    }
+
+    fn slide_for(&self, ratio: (u32, u32)) -> f64 {
+        self.slides
+            .iter()
+            .find_map(|&(r, s)| (r == ratio).then_some(s))
+            .unwrap_or(0.5)
+    }
+
+    /// Computes and applies the selection for `(preset, turned)`. Returns `false`
+    /// if the image is too small for the requested ratio.
+    fn apply_preset(&self, preset: CropPreset, turned: bool) -> bool {
+        let turned = preset.can_turn() && turned;
+        if preset == CropPreset::Free {
+            self.drag.set(None);
+            self.preset.set(CropPreset::Free);
+            self.turned.set(false);
+            return true;
+        }
+        let Some(ratio) = preset.ratio(turned) else {
+            return false;
+        };
+        if !CropRect::fits_aspect(self.dims, ratio) {
+            return false;
+        }
+        self.drag.set(None);
+        self.preset.set(preset);
+        self.turned.set(turned);
+        let new_rect = if !self.touched.get() {
+            if preset == CropPreset::Wide && !turned {
+                if let Some(guide) = self.guide_rect {
+                    guide
+                } else {
+                    CropRect::placed_in(self.dims, self.content, ratio, self.slide_for(ratio))
+                }
+            } else {
+                CropRect::placed_in(self.dims, self.content, ratio, self.slide_for(ratio))
+            }
+        } else {
+            CropRect::reframed_around(self.dims, self.rect.get(), ratio)
+        };
+        self.rect.set(new_rect);
+        true
+    }
+
     /// The view for a canvas of `size`: the viewer's view while it is held,
     /// otherwise the current one kept valid for the canvas.
     fn view(&self, size: (f64, f64)) -> CropView {
@@ -85,6 +320,19 @@ impl Crop {
         }
     }
 
+    /// If the current selection is completely outside the visible canvas,
+    /// fall back to Fit so the user never loses the frame off-screen.
+    fn ensure_selection_visible(&self, size: (f64, f64)) {
+        if size.0 <= 0.0 || size.1 <= 0.0 {
+            return;
+        }
+        let visible = intersection(self.selection(size), (0.0, 0.0, size.0, size.1));
+        if visible.2 <= 0.0 || visible.3 <= 0.0 {
+            self.opening.set(None);
+            self.view.set(CropView::fit(self.dims));
+        }
+    }
+
     /// The selection on a canvas of `size`: x, y, width, height.
     fn selection(&self, size: (f64, f64)) -> (f64, f64, f64, f64) {
         let (ox, oy, scale) = self.view(size).placement(self.dims, size);
@@ -102,12 +350,10 @@ fn canvas_size(canvas: &crate::ui::guide_layer::GuideLayer) -> (f64, f64) {
     (f64::from(canvas.width()), f64::from(canvas.height()))
 }
 
-/// Starts cropping `source`: reads its displayed size and a preview on a
-/// worker (reusing the viewer's picture when it shows this image), then
-/// covers the viewer. The selection starts on `frame` (fractions of the
-/// image: x, y, width, height) when given, such as the viewer's 16:9 guide
-/// (D38), or centred.
-pub fn start(window: &SharprWindow, source: PathBuf, frame: Option<(f64, f64, f64, f64)>) {
+/// Starts cropping `source`: reads its displayed size, content box, subject
+/// slides and an optional preview on a worker (reusing the viewer's picture
+/// when it shows this image), then covers the viewer.
+pub fn start(window: &SharprWindow, source: PathBuf, start_mode: CropStart) {
     if !window.allow_file_paths([source.as_path()]) {
         return;
     }
@@ -118,8 +364,12 @@ pub fn start(window: &SharprWindow, source: PathBuf, frame: Option<(f64, f64, f6
         .then(|| viewer.imp().picture.paintable())
         .flatten();
     let need_preview = shown.is_none();
-    // Open on the viewer's zoom and position when it shows this image.
-    let viewer_view = shown.as_ref().and_then(|_| viewer.view_state());
+    // Crop Copy opens on the viewer's zoom and position (D39); Crop for Phone
+    // always opens at Fit since desktop zoom does not match a phone frame.
+    let viewer_view = match start_mode {
+        CropStart::Copy { .. } => shown.as_ref().and_then(|_| viewer.view_state()),
+        CropStart::Phone => None,
+    };
     // A later request, or moving to another image, makes this one stale.
     let request = window.imp().crop_request.get().wrapping_add(1);
     window.imp().crop_request.set(request);
@@ -129,16 +379,15 @@ pub fn start(window: &SharprWindow, source: PathBuf, frame: Option<(f64, f64, f6
     let opener = gtk4::prelude::GtkWindowExt::focus(window).map(|focus| focus.downgrade());
     let (tx, rx) = async_channel::bounded(1);
     let worker_source = source.clone();
-    let detect_content_box = frame.is_none();
     std::thread::spawn(move || {
         // Displayed size, file stamp, optional preview, optional detected
-        // content frame (D63), and subject-aware 16:9 slide fraction.
+        // content frame (D63), and subject-aware slides for all presets (D62).
         type Prepared = (
             (u32, u32),
             (u64, i64),
             Option<(u32, u32, Vec<u8>)>,
             Option<(f64, f64, f64, f64)>,
-            f64,
+            Vec<((u32, u32), f64)>,
         );
         let result = (|| -> Result<Prepared, String> {
             let stamp = std::fs::metadata(&worker_source)
@@ -146,12 +395,10 @@ pub fn start(window: &SharprWindow, source: PathBuf, frame: Option<(f64, f64, f6
                 .map_err(|e| e.to_string())?;
             let dims = crate::export::oriented_source_dimensions(&worker_source)
                 .map_err(|e| e.to_string())?;
-            let thumb_content = if detect_content_box {
-                crate::look_metrics::measure_path(&worker_source)
-                    .and_then(|look| look.content_frame())
-            } else {
-                None
-            };
+            // Detect borders for every start mode (including guided starts) so
+            // switching to Phone or another preset stays inside the content box.
+            let thumb_content = crate::look_metrics::measure_path(&worker_source)
+                .and_then(|look| look.content_frame());
             let decoded_for_crop = if need_preview || thumb_content.is_some() {
                 Some(crate::export::decode_oriented(&worker_source).map_err(|e| e.to_string())?)
             } else {
@@ -163,12 +410,12 @@ pub fn start(window: &SharprWindow, source: PathBuf, frame: Option<(f64, f64, f6
                 (Some(_), Some(img)) => crate::look_metrics::refine_content_frame_full(img),
                 (other, _) => other,
             };
-            let auto_slide = if detect_content_box && content_frame.is_none() {
-                crate::export::auto_frame::suggest_slide_for_path(&worker_source, (16, 9))
-                    .unwrap_or(0.5)
-            } else {
-                0.5
-            };
+            let slides = crate::export::auto_frame::suggest_slides_for_path(
+                &worker_source,
+                content_frame,
+                decoded_for_crop.as_ref(),
+                &CropPreset::ALL_RATIOS,
+            );
             let preview = if need_preview {
                 let image = decoded_for_crop.expect("decoded above");
                 let (w, h) = crate::visual_search::prepare::fit_within(
@@ -183,7 +430,7 @@ pub fn start(window: &SharprWindow, source: PathBuf, frame: Option<(f64, f64, f6
             } else {
                 None
             };
-            Ok((dims, stamp, preview, content_frame, auto_slide))
+            Ok((dims, stamp, preview, content_frame, slides))
         })();
         let _ = tx.send_blocking(result);
     });
@@ -202,7 +449,7 @@ pub fn start(window: &SharprWindow, source: PathBuf, frame: Option<(f64, f64, f6
             return;
         }
         match result {
-            Ok((dims, stamp, preview, content_frame, auto_slide)) => {
+            Ok((dims, stamp, preview, content_frame, slides)) => {
                 let paintable = shown.or_else(|| {
                     preview.map(|(w, h, rgba)| {
                         gdk4::MemoryTexture::new(
@@ -222,9 +469,9 @@ pub fn start(window: &SharprWindow, source: PathBuf, frame: Option<(f64, f64, f6
                             source,
                             dims,
                             stamp,
-                            frame,
+                            start_mode,
                             content_frame,
-                            auto_slide,
+                            slides,
                             viewer_view,
                             paintable,
                             opener,
@@ -244,9 +491,9 @@ struct Opening {
     source: PathBuf,
     dims: (u32, u32),
     stamp: (u64, i64),
-    frame: Option<(f64, f64, f64, f64)>,
+    start_mode: CropStart,
     content_frame: Option<(f64, f64, f64, f64)>,
-    auto_slide: f64,
+    slides: Vec<((u32, u32), f64)>,
     viewer_view: Option<ViewerView>,
     paintable: gdk4::Paintable,
     /// The widget that had the focus when Crop was asked for.
@@ -258,9 +505,9 @@ fn open(window: &SharprWindow, opening: Opening) {
         source,
         dims,
         stamp,
-        frame,
+        start_mode,
         content_frame,
-        auto_slide,
+        slides,
         viewer_view,
         paintable,
         opener,
@@ -268,23 +515,48 @@ fn open(window: &SharprWindow, opening: Opening) {
     let Some(viewer) = window.imp_viewer() else {
         return;
     };
-    let can_wide = dims.0 >= 16 && dims.1 >= 9;
-    let (aspect, initial_rect) = match (frame, content_frame) {
-        (Some(frame), _) => {
-            let aspect = can_wide.then_some((16, 9));
-            (aspect, CropRect::framed(dims, frame, aspect))
+    let can_wide = CropRect::fits_aspect(dims, (16, 9));
+    let can_phone = CropRect::fits_aspect(dims, (6, 13));
+    let content = content_frame.map(|cf| CropRect::framed(dims, cf, None));
+    let slide_for = |ratio: (u32, u32)| {
+        slides
+            .iter()
+            .find_map(|&(r, s)| (r == ratio).then_some(s))
+            .unwrap_or(0.5)
+    };
+    let (preset, guide_rect, initial_rect) = match start_mode {
+        CropStart::Phone => {
+            if can_phone {
+                let rect = CropRect::placed_in(dims, content, (6, 13), slide_for((6, 13)));
+                (CropPreset::Phone, None, rect)
+            } else {
+                let rect = content.unwrap_or_else(|| CropRect::centered(dims, None));
+                (CropPreset::Free, None, rect)
+            }
+        }
+        CropStart::Copy { frame: Some(frame) } => {
+            if can_wide {
+                let rect = CropRect::framed(dims, frame, Some((16, 9)));
+                (CropPreset::Wide, Some(rect), rect)
+            } else {
+                (CropPreset::Free, None, CropRect::framed(dims, frame, None))
+            }
         }
         // D63: when bordered bars/matte are detected and no explicit guide
         // frame was given, seed Crop Copy onto the clean content box in Free
         // aspect so one Enter trims the bars cleanly.
-        (None, Some(cf)) => (None, CropRect::framed(dims, cf, None)),
-        (None, None) => {
-            let aspect = can_wide.then_some((16, 9));
-            let rect = match aspect {
-                Some(ratio) => CropRect::placed_with_slide(dims, ratio, auto_slide),
-                None => CropRect::centered(dims, None),
-            };
-            (aspect, rect)
+        CropStart::Copy { frame: None } if content.is_some() => (
+            CropPreset::Free,
+            None,
+            content.expect("checked is_some above"),
+        ),
+        CropStart::Copy { frame: None } => {
+            if can_wide {
+                let rect = CropRect::placed_with_slide(dims, (16, 9), slide_for((16, 9)));
+                (CropPreset::Wide, None, rect)
+            } else {
+                (CropPreset::Free, None, CropRect::centered(dims, None))
+            }
         }
     };
     let crop = Rc::new(Crop {
@@ -292,7 +564,12 @@ fn open(window: &SharprWindow, opening: Opening) {
         stamp,
         dims,
         rect: Cell::new(initial_rect),
-        aspect: Cell::new(aspect),
+        preset: Cell::new(preset),
+        turned: Cell::new(false),
+        touched: Cell::new(false),
+        content,
+        guide_rect,
+        slides,
         drag: Cell::new(None),
         view: Cell::new(CropView::fit(dims)),
         opening: Cell::new(viewer_view),
@@ -316,30 +593,91 @@ fn open(window: &SharprWindow, opening: Opening) {
     root.append(&stage);
 
     let controls = crate::ui::window::mode_header::ModeControls::new();
+    controls.start.set_spacing(6);
+    controls.end.set_spacing(6);
     let bar = &controls.start;
     bar.append(&crate::ui::look::mode_word("CROP"));
     let aspects = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     aspects.add_css_class("linked");
+    aspects.set_valign(gtk4::Align::Center);
     let wide = gtk4::ToggleButton::with_label("16:9");
+    let phone = gtk4::ToggleButton::with_label("Phone");
     let free = gtk4::ToggleButton::with_label("Free");
-    free.set_group(Some(&wide));
-    wide.set_active(aspect.is_some());
-    free.set_active(aspect.is_none());
-    // An image too small for 16:9 doesn't offer it at all.
-    wide.set_visible(can_wide);
+    for btn in [&wide, &phone, &free] {
+        btn.set_focus_on_click(false);
+    }
+    wide.set_sensitive(can_wide);
+    phone.set_sensitive(can_phone);
+    free.set_tooltip_text(Some("Any shape (F)"));
+    free.update_property(&[gtk4::accessible::Property::Label("Free shape")]);
+
+    let more = gtk4::MenuButton::new();
+    more.set_label("More");
+    more.set_focus_on_click(false);
+    let more_menu = gio::Menu::new();
+    for p in CropPreset::MORE {
+        if p.base_ratio()
+            .is_none_or(|r| CropRect::fits_aspect(dims, r))
+        {
+            let item = gio::MenuItem::new(Some(p.menu_label()), None);
+            item.set_action_and_target_value(Some("crop.preset"), Some(&p.id().to_variant()));
+            more_menu.append_item(&item);
+        }
+    }
+    more.set_menu_model(Some(&more_menu));
+    let has_more = more_menu.n_items() > 0;
+    more.set_sensitive(has_more);
+    if !has_more {
+        more.set_tooltip_text(Some("Image too small for other shapes"));
+    }
+    if let Some(popover) = more.popover() {
+        popover.set_has_arrow(false);
+        let root_weak = root.downgrade();
+        let crop_ref = crop.clone();
+        popover.connect_closed(move |_| {
+            let root_weak = root_weak.clone();
+            let crop_ref = crop_ref.clone();
+            glib::idle_add_local_once(move || {
+                if !crop_ref.closed.get() {
+                    if let Some(root) = root_weak.upgrade() {
+                        root.grab_focus();
+                    }
+                }
+            });
+        });
+    }
+
     aspects.append(&wide);
+    aspects.append(&phone);
     aspects.append(&free);
+    aspects.append(&more);
     bar.append(&aspects);
+
+    let turn = gtk4::Button::from_icon_name("sharpr-turn-symbolic");
+    turn.set_focus_on_click(false);
+    turn.set_valign(gtk4::Align::Center);
+    bar.append(&turn);
+
     let size = gtk4::Label::new(None);
-    size.add_css_class("dim-label");
+    size.add_css_class("sharpr-mode-meta");
     size.add_css_class("numeric");
+    size.set_width_chars(9);
     controls.center.append(&size);
+
+    let res_note = gtk4::Label::new(None);
+    res_note.add_css_class("sharpr-keys");
+    res_note.add_css_class("sharpr-keys-osd");
+    res_note.add_css_class("warning");
+    res_note.set_halign(gtk4::Align::Center);
+    res_note.set_can_target(false);
+    res_note.set_visible(false);
+
     // Look prototype: the keys that work here, in one quiet line (D26),
     // over the canvas so the canvas keeps the viewer's size.
     let hints = gtk4::Label::new(None);
     // Save and Cancel show their keys on the bar; these are the rest.
     hints.set_markup(
-        "scroll to zoom · drag the picture to pan · drag the box to move · drag a corner to resize   <b>arrows</b> move · <b>Shift+arrows</b> resize · <b>Alt</b> ×10 · <b>C</b> centre",
+        "scroll zoom · drag outside to pan · corners resize   <b>D</b> 16:9 · <b>P</b> phone · <b>F</b> free · <b>X</b> turn · <b>arrows</b> move · <b>Shift</b> resize · <b>Alt</b> ×10 · <b>C</b> centre",
     );
     hints.add_css_class("sharpr-keys");
     hints.add_css_class("sharpr-keys-osd");
@@ -362,6 +700,7 @@ fn open(window: &SharprWindow, opening: Opening) {
     let footer = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     footer.set_halign(gtk4::Align::Center);
     footer.set_valign(gtk4::Align::End);
+    footer.append(&res_note);
     footer.append(&format_note);
     footer.append(&hints);
     footer.set_can_target(false);
@@ -395,7 +734,7 @@ fn open(window: &SharprWindow, opening: Opening) {
     };
     let folder_text = gtk4::Label::new(Some(&initial_label));
     folder_text.set_ellipsize(pango::EllipsizeMode::Middle);
-    folder_text.set_max_width_chars(18);
+    folder_text.set_max_width_chars(14);
     folder.set_child(Some(&folder_text));
     if use_edit_bench.get() {
         folder.set_tooltip_text(Some(
@@ -423,15 +762,189 @@ fn open(window: &SharprWindow, opening: Opening) {
     bar.append(&cancel);
     bar.append(&save);
 
+    let preset_action =
+        gio::SimpleAction::new_stateful("preset", Some(glib::VariantTy::STRING), &"".to_variant());
+    let crop_actions = gio::SimpleActionGroup::new();
+    crop_actions.add_action(&preset_action);
+    controls
+        .start
+        .insert_action_group("crop", Some(&crop_actions));
+
+    let syncing = Rc::new(Cell::new(false));
     let update_size: Rc<dyn Fn()> = {
         let crop = crop.clone();
-        let size = size.clone();
+        let size = size.downgrade();
+        let res_note = res_note.downgrade();
         Rc::new(move || {
+            let (Some(size), Some(res_note)) = (size.upgrade(), res_note.upgrade()) else {
+                return;
+            };
             let r = crop.rect.get();
-            size.set_text(&format!("{} × {}", r.width, r.height));
+            let text = format!("{}×{}", r.width, r.height);
+            size.set_text(&text);
+            if let Some(note) = resolution_note(crop.preset.get(), r) {
+                size.add_css_class("warning");
+                size.update_property(&[gtk4::accessible::Property::Label(&format!(
+                    "{text}, {note}"
+                ))]);
+                res_note.set_text(&note);
+                res_note.set_visible(true);
+            } else {
+                size.remove_css_class("warning");
+                size.update_property(&[gtk4::accessible::Property::Label(&text)]);
+                res_note.set_visible(false);
+            }
         })
     };
-    update_size();
+
+    let sync_controls: Rc<dyn Fn()> = {
+        let crop = crop.clone();
+        let syncing = syncing.clone();
+        let wide = wide.downgrade();
+        let phone = phone.downgrade();
+        let free = free.downgrade();
+        let more = more.downgrade();
+        let turn = turn.downgrade();
+        let preset_action = preset_action.downgrade();
+        let update_size = update_size.clone();
+        Rc::new(move || {
+            let (Some(wide), Some(phone), Some(free), Some(more), Some(turn), Some(preset_action)) = (
+                wide.upgrade(),
+                phone.upgrade(),
+                free.upgrade(),
+                more.upgrade(),
+                turn.upgrade(),
+                preset_action.upgrade(),
+            ) else {
+                return;
+            };
+            syncing.set(true);
+            let p = crop.preset.get();
+            let turned = crop.turned.get();
+            let wide_turned = p == CropPreset::Wide && turned;
+            wide.set_active(p == CropPreset::Wide);
+            wide.set_label(CropPreset::Wide.bar_label(wide_turned));
+            if can_wide {
+                wide.set_tooltip_text(Some(if wide_turned {
+                    "Portrait · 9:16 (D)"
+                } else {
+                    "Desktop wallpaper · 16:9 (D)"
+                }));
+            } else {
+                wide.set_tooltip_text(Some("Image too small for 16:9"));
+            }
+            wide.update_property(&[gtk4::accessible::Property::Label(
+                CropPreset::Wide.accessible_name(wide_turned),
+            )]);
+
+            let phone_turned = p == CropPreset::Phone && turned;
+            phone.set_active(p == CropPreset::Phone);
+            if can_phone {
+                phone.set_tooltip_text(Some(if phone_turned {
+                    "Galaxy S25 landscape · 19.5:9 · 2340×1080 (P)"
+                } else {
+                    "Galaxy S25 · 19.5:9 · 1080×2340 (P)"
+                }));
+            } else {
+                phone.set_tooltip_text(Some("Image too small for Phone"));
+            }
+            phone.update_property(&[gtk4::accessible::Property::Label(
+                CropPreset::Phone.accessible_name(phone_turned),
+            )]);
+
+            free.set_active(p == CropPreset::Free);
+
+            if p.is_more() {
+                more.add_css_class("active");
+                more.set_label(p.bar_label(turned));
+                let name = p.accessible_name(turned);
+                more.set_tooltip_text(Some(&format!("{name} · More shapes")));
+                more.update_property(&[gtk4::accessible::Property::Label(&format!(
+                    "More shapes, {name}"
+                ))]);
+                preset_action.set_state(&p.id().to_variant());
+            } else {
+                more.remove_css_class("active");
+                more.set_label("More");
+                if has_more {
+                    more.set_tooltip_text(Some("More aspect shapes (16:10, 21:9, 3:2, 4:3, 1:1)"));
+                }
+                more.update_property(&[gtk4::accessible::Property::Label("More shapes")]);
+                preset_action.set_state(&"".to_variant());
+            }
+
+            if !p.can_turn() {
+                turn.set_sensitive(false);
+                turn.set_tooltip_text(Some(if p == CropPreset::Square {
+                    "A square has no orientation"
+                } else {
+                    "Free has no fixed shape to turn"
+                }));
+                turn.update_property(&[gtk4::accessible::Property::Label("Turn orientation")]);
+            } else if p
+                .ratio(!turned)
+                .is_none_or(|r| !CropRect::fits_aspect(crop.dims, r))
+            {
+                turn.set_sensitive(false);
+                turn.set_tooltip_text(Some("Image too small to turn"));
+                turn.update_property(&[gtk4::accessible::Property::Label("Turn orientation")]);
+            } else {
+                turn.set_sensitive(true);
+                let to_portrait = p.is_landscape_now(turned).unwrap_or(true);
+                turn.set_tooltip_text(Some(if to_portrait {
+                    "Turn to portrait (X)"
+                } else {
+                    "Turn to landscape (X)"
+                }));
+                turn.update_property(&[gtk4::accessible::Property::Label(if to_portrait {
+                    "Turn to portrait"
+                } else {
+                    "Turn to landscape"
+                })]);
+            }
+            syncing.set(false);
+            update_size();
+        })
+    };
+    sync_controls();
+
+    let select_preset: Rc<dyn Fn(CropPreset)> = {
+        let crop = crop.clone();
+        let canvas = canvas.downgrade();
+        let sync_controls = sync_controls.clone();
+        Rc::new(move |target| {
+            if crop.preset.get() == target {
+                sync_controls();
+                return;
+            }
+            if crop.apply_preset(target, false) {
+                if let Some(canvas) = canvas.upgrade() {
+                    crop.ensure_selection_visible(canvas_size(&canvas));
+                    canvas.queue_draw();
+                }
+            }
+            sync_controls();
+        })
+    };
+
+    let turn_aspect: Rc<dyn Fn()> = {
+        let crop = crop.clone();
+        let canvas = canvas.downgrade();
+        let sync_controls = sync_controls.clone();
+        Rc::new(move || {
+            let p = crop.preset.get();
+            if !p.can_turn() {
+                return;
+            }
+            if crop.apply_preset(p, !crop.turned.get()) {
+                if let Some(canvas) = canvas.upgrade() {
+                    crop.ensure_selection_visible(canvas_size(&canvas));
+                    canvas.queue_draw();
+                }
+                sync_controls();
+            }
+        })
+    };
 
     // Zooming past what the picture holds loads the full image once, off the
     // GTK thread; it is asked for from the draw, which sees every view change.
@@ -514,8 +1027,11 @@ fn open(window: &SharprWindow, opening: Opening) {
     let drag = gtk4::GestureDrag::new();
     {
         let crop = crop.clone();
-        let canvas = canvas.clone();
+        let canvas = canvas.downgrade();
         drag.connect_drag_begin(move |_, sx, sy| {
+            let Some(canvas) = canvas.upgrade() else {
+                return;
+            };
             let size = canvas_size(&canvas);
             let (x, y, w, h) = crop.selection(size);
             let r = crop.rect.get();
@@ -540,19 +1056,23 @@ fn open(window: &SharprWindow, opening: Opening) {
     }
     let drag_update: Rc<dyn Fn(f64, f64)> = {
         let crop = crop.clone();
-        let canvas = canvas.clone();
+        let canvas = canvas.downgrade();
         let update_size = update_size.clone();
         Rc::new(move |dx, dy| {
+            let Some(canvas) = canvas.upgrade() else {
+                return;
+            };
             let size = canvas_size(&canvas);
             let scale = crop.view(size).scale(crop.dims, size);
             if scale <= 0.0 {
                 return;
             }
             let (ix, iy) = (dx / scale, dy / scale);
+            let before = crop.rect.get();
             let rect = match crop.drag.get() {
                 Some(Drag::Move(start)) => start.moved(ix, iy, crop.dims),
                 Some(Drag::Resize(corner, start)) => {
-                    start.resized(corner, ix, iy, crop.dims, crop.aspect.get())
+                    start.resized(corner, ix, iy, crop.dims, crop.aspect())
                 }
                 Some(Drag::Pan(start)) => {
                     crop.view.set(start.panned(dx, dy, crop.dims, size));
@@ -561,6 +1081,9 @@ fn open(window: &SharprWindow, opening: Opening) {
                 }
                 None => return,
             };
+            if rect != before {
+                crop.touched.set(true);
+            }
             crop.rect.set(rect);
             update_size();
             canvas.queue_draw();
@@ -580,8 +1103,11 @@ fn open(window: &SharprWindow, opening: Opening) {
     pan.set_button(gdk4::BUTTON_MIDDLE);
     {
         let crop = crop.clone();
-        let canvas = canvas.clone();
+        let canvas = canvas.downgrade();
         pan.connect_drag_begin(move |_, _, _| {
+            let Some(canvas) = canvas.upgrade() else {
+                return;
+            };
             let size = canvas_size(&canvas);
             crop.release_opening(size);
             crop.drag.set(Some(Drag::Pan(crop.view(size))));
@@ -608,8 +1134,11 @@ fn open(window: &SharprWindow, opening: Opening) {
     let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
     {
         let crop = crop.clone();
-        let canvas = canvas.clone();
+        let canvas = canvas.downgrade();
         scroll.connect_scroll(move |_, _, dy| {
+            let Some(canvas) = canvas.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
             let size = canvas_size(&canvas);
             let at = crop.pointer.get().unwrap_or((size.0 / 2.0, size.1 / 2.0));
             let factor = if dy < 0.0 { ZOOM_STEP } else { 1.0 / ZOOM_STEP };
@@ -619,19 +1148,40 @@ fn open(window: &SharprWindow, opening: Opening) {
     }
     canvas.add_controller(scroll);
 
-    {
-        let crop = crop.clone();
-        let canvas = canvas.clone();
-        let update_size = update_size.clone();
-        wide.connect_toggled(move |button| {
-            let aspect = button.is_active().then_some((16, 9));
-            crop.aspect.set(aspect);
-            if aspect.is_some() {
-                crop.rect.set(CropRect::centered(crop.dims, aspect));
+    for (button, target) in [
+        (&wide, CropPreset::Wide),
+        (&phone, CropPreset::Phone),
+        (&free, CropPreset::Free),
+    ] {
+        let syncing = syncing.clone();
+        let select_preset = select_preset.clone();
+        let sync_controls = sync_controls.clone();
+        button.connect_toggled(move |btn| {
+            if syncing.get() {
+                return;
             }
-            update_size();
-            canvas.queue_draw();
+            if btn.is_active() {
+                select_preset(target);
+            } else {
+                // Clicking an already-active preset keeps it active.
+                sync_controls();
+            }
         });
+    }
+    {
+        let select_preset = select_preset.clone();
+        preset_action.connect_activate(move |_, param| {
+            if let Some(preset) = param
+                .and_then(|v| v.str())
+                .and_then(CropPreset::from_more_id)
+            {
+                select_preset(preset);
+            }
+        });
+    }
+    {
+        let turn_aspect = turn_aspect.clone();
+        turn.connect_clicked(move |_| turn_aspect());
     }
 
     // The side panels make way while cropping and come back afterwards.
@@ -688,6 +1238,11 @@ fn open(window: &SharprWindow, opening: Opening) {
             let stamp = crop.stamp;
             let chosen_format = super::output_format::selected(&format);
             let rect = crop.rect.get();
+            let lineage_op = if crop.preset.get() == CropPreset::Phone {
+                "Phone Crop"
+            } else {
+                "Crop"
+            };
             let work_scope = window.workbench_scope();
             let (index, tags) = {
                 let state = window.app_state();
@@ -767,7 +1322,7 @@ fn open(window: &SharprWindow, opening: Opening) {
                                     &staged.staged_source,
                                     None,
                                     staged.workbench.id,
-                                    "Crop",
+                                    lineage_op,
                                 );
                                 Ok((result, Some(staged)))
                             }
@@ -935,6 +1490,8 @@ fn open(window: &SharprWindow, opening: Opening) {
         crop,
         canvas,
         update_size,
+        select_preset,
+        turn: turn_aspect,
         save: save_crop,
         close,
     }));
@@ -1065,6 +1622,8 @@ pub struct CropSession {
     crop: Rc<Crop>,
     canvas: crate::ui::guide_layer::GuideLayer,
     update_size: Rc<dyn Fn()>,
+    select_preset: Rc<dyn Fn(CropPreset)>,
+    turn: Rc<dyn Fn()>,
     save: Rc<dyn Fn()>,
     close: Rc<dyn Fn()>,
 }
@@ -1072,6 +1631,26 @@ pub struct CropSession {
 impl CropSession {
     pub fn rect(&self) -> CropRect {
         self.crop.rect.get()
+    }
+
+    pub fn preset(&self) -> CropPreset {
+        self.crop.preset.get()
+    }
+
+    pub fn turned(&self) -> bool {
+        self.crop.turned.get()
+    }
+
+    pub fn aspect(&self) -> Option<(u32, u32)> {
+        self.crop.aspect()
+    }
+
+    pub fn select_preset(&self, preset: CropPreset) {
+        (self.select_preset)(preset);
+    }
+
+    pub fn turn(&self) {
+        (self.turn)();
     }
 
     /// The zoom (times fit) and the image point at the canvas centre.
@@ -1107,6 +1686,7 @@ impl CropSession {
 
     pub fn set_rect(&self, rect: CropRect) {
         if rect.fits(self.crop.dims) {
+            self.crop.touched.set(true);
             self.crop.rect.set(rect);
             (self.update_size)();
             self.canvas.queue_draw();
@@ -1128,6 +1708,9 @@ impl CropSession {
             width: cur.width,
             height: cur.height,
         };
+        if centered != cur {
+            self.crop.touched.set(true);
+        }
         self.crop.rect.set(centered);
         (self.update_size)();
         self.canvas.queue_draw();
@@ -1136,7 +1719,7 @@ impl CropSession {
     /// The keyboard's crop geometry: `(dx, dy)` steps move the selection,
     /// or with `resize` grow (right, down) or shrink (left, up) it from its
     /// top-left corner. A step is one screen pixel in image pixels, ten
-    /// with `big`. 16:9 stays exact and everything stays inside the image.
+    /// with `big`. Fixed ratios stay exact and everything stays inside the image.
     pub fn nudge(&self, dx: i32, dy: i32, resize: bool, big: bool) {
         let crop = &self.crop;
         let size = canvas_size(&self.canvas);
@@ -1146,15 +1729,18 @@ impl CropSession {
         } else {
             1.0
         };
-        let step = pixel.max(1.0) * if big { 10.0 } else { 1.0 };
+        let base_step = pixel.max(1.0);
+        let step = base_step * if big { 10.0 } else { 1.0 };
         let start = crop.rect.get();
         let rect = if !resize {
             start.moved(f64::from(dx) * step, f64::from(dy) * step, crop.dims)
-        } else if let Some((a, b)) = crop.aspect.get() {
-            // Whole a×b units, so the ratio stays exact: right and down
-            // grow, left and up shrink.
+        } else if let Some(ratio) = crop.aspect() {
+            let (a, b) = crate::export::reduce_aspect(ratio);
+            // Quantize one normal step to whole a×b units first, then scale by
+            // 10× for Alt so Alt+Shift always steps ten times farther.
             let sign = if dx > 0 || dy > 0 { 1.0 } else { -1.0 };
-            let units = (step / f64::from(a)).round().max(1.0) * sign;
+            let base_units = (base_step / f64::from(a.max(b))).round().max(1.0);
+            let units = base_units * if big { 10.0 } else { 1.0 } * sign;
             start.resized(
                 Corner::BottomRight,
                 units * f64::from(a),
@@ -1172,6 +1758,7 @@ impl CropSession {
             )
         };
         if rect != start && rect.fits(crop.dims) {
+            crop.touched.set(true);
             crop.rect.set(rect);
             (self.update_size)();
             self.canvas.queue_draw();
@@ -1200,7 +1787,12 @@ mod tests {
             stamp: (0, 0),
             dims: (4000, 2000),
             rect: Cell::new(CropRect::centered((4000, 2000), Some((16, 9)))),
-            aspect: Cell::new(Some((16, 9))),
+            preset: Cell::new(CropPreset::Wide),
+            turned: Cell::new(false),
+            touched: Cell::new(false),
+            content: None,
+            guide_rect: None,
+            slides: Vec::new(),
             drag: Cell::new(None),
             view: Cell::new(CropView::fit((4000, 2000))),
             opening: Cell::new(opening),
@@ -1241,5 +1833,92 @@ mod tests {
         let wider = (2000.0, 600.0);
         let fit = crop_view::fit_scale(crop.dims, wider);
         assert!((scale(&crop, wider) - fit * crop.view.get().zoom).abs() < 1e-9);
+    }
+
+    #[test]
+    fn resolution_notes_warn_only_past_target_thresholds() {
+        let r = |w, h| CropRect {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+        };
+        assert_eq!(resolution_note(CropPreset::Wide, r(3840, 2160)), None);
+        assert_eq!(resolution_note(CropPreset::Wide, r(2160, 3840)), None);
+        assert_eq!(
+            resolution_note(CropPreset::Wide, r(2560, 1440)).as_deref(),
+            Some("Below 4K")
+        );
+        // 4K landscape phone crop: 996×2158 (1.08×) stays quiet.
+        assert_eq!(resolution_note(CropPreset::Phone, r(996, 2158)), None);
+        // 4K portrait phone crop: 1770×3835 stays quiet.
+        assert_eq!(resolution_note(CropPreset::Phone, r(1770, 3835)), None);
+        // 1440p landscape phone crop: 660×1430 (1.6×) warns.
+        assert_eq!(
+            resolution_note(CropPreset::Phone, r(660, 1430)).as_deref(),
+            Some("Galaxy S25 will enlarge this 1.6×")
+        );
+        // Other presets never show a resolution note.
+        assert_eq!(resolution_note(CropPreset::Ultrawide, r(640, 270)), None);
+        assert_eq!(resolution_note(CropPreset::Free, r(300, 300)), None);
+    }
+
+    #[test]
+    fn preset_switches_respect_guide_content_box_and_touched_state() {
+        let mut c = crop(None);
+        let guide = CropRect {
+            x: 200,
+            y: 100,
+            width: 1600,
+            height: 900,
+        };
+        let content = CropRect {
+            x: 100,
+            y: 100,
+            width: 3800,
+            height: 1800,
+        };
+        c.guide_rect = Some(guide);
+        c.content = Some(content);
+        c.rect.set(guide);
+
+        // Untouched: Guide -> Phone lands inside content box, then -> 16:9 restores Guide.
+        assert!(c.apply_preset(CropPreset::Phone, false));
+        let phone = c.rect.get();
+        assert_eq!(phone.width * 13, phone.height * 6);
+        assert!(phone.x >= content.x && phone.x + phone.width <= content.x + content.width);
+        assert!(phone.y >= content.y && phone.y + phone.height <= content.y + content.height);
+
+        assert!(c.apply_preset(CropPreset::Wide, false));
+        assert_eq!(c.rect.get(), guide, "untouched return restores the guide");
+
+        // Turning Wide yields exact 9:16 portrait; Free keeps the selection untouched.
+        assert!(c.apply_preset(CropPreset::Wide, true));
+        let portrait_wide = c.rect.get();
+        assert_eq!(portrait_wide.width * 16, portrait_wide.height * 9);
+        assert!(c.apply_preset(CropPreset::Free, false));
+        assert_eq!(c.rect.get(), portrait_wide);
+
+        // Touched: switching to Phone centres near the moved selection.
+        let moved = CropRect {
+            x: 3000,
+            y: 200,
+            width: 600,
+            height: 600,
+        };
+        c.rect.set(moved);
+        c.touched.set(true);
+        assert!(c.apply_preset(CropPreset::Phone, false));
+        let near = c.rect.get();
+        assert_eq!(near.width * 13, near.height * 6);
+        let old_cx = moved.x + moved.width / 2;
+        let new_cx = near.x + near.width / 2;
+        assert!(old_cx.abs_diff(new_cx) <= 2, "{old_cx} vs {new_cx}");
+
+        // Switching presets clears any active drag so a held mouse drag cannot
+        // restore the old rectangle under the new preset.
+        c.drag.set(Some(Drag::Move(near)));
+        assert!(c.apply_preset(CropPreset::Wide, false));
+        assert!(c.drag.get().is_none(), "preset switch cancels active drag");
     }
 }
