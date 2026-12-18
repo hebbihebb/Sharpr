@@ -1,36 +1,20 @@
 # Current Tasks
 
-## Edit redesign, step one (D69): accepted by the user December 18, on `main`
+## Edit redesign, step one (D69, D70): accepted by the user December 18, on `main`
 
-Report with a working prototype: `docs/research/edit-redesign/report.html` (accepted by the user December 18). Steps: **1 crop, safe Save, Restore, parked originals home** (done) · **2 versions, AI results and other programs** (next) · **3 upscale many, then review** · **4 the new bench (buckets become benches, kept searches)** · **5 light, colour and sharpening on trial**. Where they differ, the report wins over the two studies beside it.
+Report with a working prototype: `docs/research/edit-redesign/report.html` (accepted December 18; refined by D70). Work Order items: **Step 1** crop, safe Save, Restore (done, on `main`) · **55 (Step 2)** versions, WebP in-place Save, edit-time index deferral, ComfyUI/logo painting & Krita/GIMP in Edit mode (next) · **56 (Step 3)** batch upscale queue & fast review · **57 (Step 4)** virtual Benches (`Undecided` + named benches, drag stays Pile) & Saved Searches · **58 (Step 5)** light, colour and sharpening on trial. Where they differ, D70 → `report.html` wins over the two studies beside it.
 
-Reviewed before any code by GPT-6.3 Astra (data safety, 12 findings) and Gemini 4 Neon (workflow, 14 findings). Those touching step one are built in: verify after the swap, a synced record on disk, recovery by real hashes, outside changes kept, Restore from the first day, the question before unsaved changes are left, one worker when stepping. Left for later steps: baked-upscale warning (2), named review line (3), an `undecided` flag and stable ids when buckets are converted (4).
+Reviewed before any code by GPT-6.3 Astra (data safety, 12 findings) and Gemini 4 Neon (workflow, 14 findings). Those touching step one are built in: verify after the swap, a synced record on disk, recovery by real hashes, outside changes kept, Restore from the first day, the question before unsaved changes are left, one worker when stepping. Left for later steps: WebP in-place Save, edit-time visual-index deferral, baked-upscale warning (Step 2); named review line & Browse selection bar (Step 3); explicit `undecided` flag and stable IDs when buckets become virtual benches (Step 4). No extra migration UI for remaining test-only parked originals.
 
 - [x] save core with kept originals  - [x] Edit mode  - [x] parked originals offered back  - [x] review + baseline  - [x] user acceptance
 
-In place: PNG and JPEG. JPEG XL, WebP and AVIF save a copy for now. Code review (GPT-6.3 Astra, Medium, read-only): 12 findings, all verified and fixed with tests. Checks on gigabyte: `./check.sh` clean (557/557 unit tests), 5/5 Edit mode/parked-originals/crop GTK tests pass, 15/15 vault tests pass on btrfs. Baseline on gigabyte against `main` (`34a28b8`), 5 warm-idle + 5 cold-idle runs: 114/114 metrics within limits (`startup_folder_ms` 309 → 280 ms warm, 330 → 316 ms cold; `thumbnail_scroll_p95_ms` 361 → 349 ms cold; `blank_visible_rows` 0; `stalls_startup_count` 0).
+In place: PNG and JPEG (WebP in Step 2; JPEG XL and AVIF save a copy). Code review (GPT-6.3 Astra, Medium, read-only): 12 findings, all verified and fixed with tests. Checks on gigabyte: `./check.sh` clean (557/557 unit tests), 5/5 Edit mode/parked-originals/crop GTK tests pass, 15/15 vault tests pass on btrfs. Baseline on gigabyte against `main` (`34a28b8`), 5 warm-idle + 5 cold-idle runs: 114/114 metrics within limits (`startup_folder_ms` 309 → 280 ms warm, 330 → 316 ms cold; `thumbnail_scroll_p95_ms` 361 → 349 ms cold; `blank_visible_rows` 0; `stalls_startup_count` 0).
 
-## Crop Presets & Crop for Phone (D68): accepted by the user December 18, on `main`
+## Recently accepted on `main` (ready to archive)
 
-Upgraded Crop Mode with `16:9 | Phone | Free | More ▾` (16:10, 21:9, 3:2, 4:3, 1:1), portrait/landscape orientation turning (`X`, `sharpr-turn-symbolic`), and **Crop for Phone…** (`Ctrl+Alt+G`) targeting Galaxy S25 (19.5:9 = 6:13 portrait / 13:6 landscape; 1080×2340) with subject-aware framing, content-box awareness, resolution cautions, and `Phone Crop` Edit Bench lineage. Review (GPT-6.3 Astra, Medium, read-only): 6 findings, all fixed. Checks on gigabyte: `./check.sh` clean (524 unit tests) and 10/10 crop/guide/shortcut GTK tests pass.
-
-## Add as Edit of… (D67): accepted by the user December 18, on `main`
-
-Connects an image edited in another program to its original, compares the two and sends the edit home under the original's name. Also fixed here: several covers open together on one Table; pasting copied files into a workspace copies them; Copy/Cut Files work on Table cards; **Return Original & Discard Drafts** works from the Table.
-
-The Edit Bench reload loop is accepted and on `main` (`f6c1a1b`).
-
-Flaky, seen once in 8 runs: `crop_and_export_choices_cover_menus_guide_fullscreen_and_keyboard` cropped the wrong source image.
-
-## Active: Edit Workspaces (Work Order item 54, `feature/edit-workspaces`)
-
-Plan: `docs/research/workbenches/edit-workspaces-plan.md` (accepted by the user December 15; audited by Neon). Phases: 0 reported bugs · 1 workspaces backend + `Sharpr Edits` root · 2 Edit action and menus · 3 Export sheet · 4 two-level bench + Table · 5 docs (D66). Progress:
-
-- [x] Phase 0  - [x] Phase 1  - [x] Phase 2  - [x] Phase 3  - [x] Phase 4  - [x] Phase 5  - [x] review + baseline  - [ ] user acceptance
-
-Review (GPT-6.3 Astra, Medium, read-only): 7 findings, all confirmed and fixed in `f14958e` with tests. Baseline on gigabyte against `main` (`d975cb5`), 5 warm-idle + 5 cold-idle runs: 114 of 114 metrics within limits (`startup_folder_ms` 260 → 265, `thumbnail_scroll_p95_ms` 366 → 381, limit 436). Checks: `./check.sh` clean; 517 unit tests and 88 GTK tests pass.
-
-Not done (out of scope or left for later): Rename Workspace… on a cover; Alt+drag a card out of the Table; a migration tool for the old `Work` folder (U4: none planned).
+- **Crop Presets & Crop for Phone (D68):** `16:9 | Phone | Free | More ▾`, orientation turning (`X`), and Galaxy S25 `Crop for Phone…` (`Ctrl+Alt+G`).
+- **Add as Edit of… (D67):** external-edit linking, multi-cover Table sessions, and Return Original from Table.
+- **Edit Workspaces (D66, item 54):** archived to `docs/archive/history.md`; superseded by the virtual-bench Edit Redesign (D69/D70).
 
 ## Performance
 

@@ -1,17 +1,17 @@
 # Sharpr Roadmap
 
-This is the only roadmap. `CURRENT_TASKS.md` tracks the active work. When a milestone finishes, summarize it in `docs/archive/history.md` and delete it from this file. Phases 0–10 and Work Order items 1–52 (including item 37, Libadwaita removal, and item 52, Desktop refinement) are finished or set aside (items 21 and 24 are under Considered, Not Planned). Item 51 (the D58 performance check) was dropped on December 13: later work replaced the code it would have measured. Their summaries are in `docs/archive/history.md` and their full text is in git history.
+This is the only roadmap. `CURRENT_TASKS.md` tracks the active work. When a milestone finishes, summarize it in `docs/archive/history.md` and delete it from this file. Phases 0–10 and Work Order items 1–54 (including item 37, Libadwaita removal; item 52, Desktop refinement; item 53, Edit Bench; item 54, Edit Workspaces) are finished or set aside (items 21 and 24 are under Considered, Not Planned). Item 51 (the D58 performance check) was dropped on December 13: later work replaced the code it would have measured. Their summaries are in `docs/archive/history.md` and their full text is in git history.
 
 ## Direction
 
 The product vision, firm requirements, workflows, UX principles, non-goals, and decision log are in `docs/reference/product.md`. In brief: Sharpr is a fast, offline app for finding, curating, and preparing wallpaper-grade images.
 
-- **Keep:** the filmstrip, viewer, folders, and buckets.
-- **Find:** visual search plus typed filters (tags were retired in Phase 5).
-- **Prepare:** crop and batch export, PNG by default with WebP and Original choices (D47); real detail (D48) and Replace with upgrade (D49).
-- **Curate & iterate:** the Edit Bench (`Work/`, D65), Copy Winner Home, live reconciliation, and the GTK4 Table Mode sorting canvas (D50–D57, D65; reference in `docs/reference/workbenches.md`).
+- **Keep:** the filmstrip, viewer, folders, and GTK4 Table Mode sorting canvas (with piles, zoom, and layouts).
+- **Find:** visual search, typed filters, and (in Step 4) Saved Searches replacing subject-collection buckets (D70).
+- **Edit & prepare:** in-place Edit mode (`Ctrl+E`, D69/D70) keeping untouched originals in `Pictures/Sharpr Originals` with Restore and Undo; PNG and JPEG in place now, WebP in Step 2, AVIF/JXL via `Save copy…`; batch export (`Ctrl+Shift+E`), real detail (D48), and Replace with upgrade (D49).
+- **Curate & iterate:** purely virtual Benches (`Undecided` + named benches for manual sorting in Table mode, linking, editing, and comparing — never moving files physically on disk, D70), plus opt-in LAN ComfyUI upscaling/logo removal (D59) and Krita/GIMP round-trips.
 - **Hand off:** heavy image work stays in external tools.
-- **Next:** no open Work Order items. Optional ideas are in the Backlog.
+- **Next:** Edit Redesign Steps 2–5 (Work Order items 55–58). Optional ideas are in the Backlog.
 
 ## Architecture Decision: Continue, Refactor Where Touched, No V2
 
@@ -29,7 +29,10 @@ A brief states **Goal** (what must work), **Done when** (the evidence that ends 
 
 | # | Task |
 | --- | --- |
-| 54 | **Edit Workspaces (D66, revises D65).** One deliberate **Edit** moves an original into its own workspace in `~/Pictures/Sharpr Edits/`; every edit stays there; flat edit menus; Export can move a batch into a new workspace or write to a folder only; the bench is a cover grid that opens each workspace on its own Table board. Plan and phases: `docs/research/workbenches/edit-workspaces-plan.md`. Model: Claude Opus 5.5, Medium (lead); Gemini 4 Neon audit; different-model review before merge. |
+| 55 | **Edit Redesign Step 2 — Versions, WebP in-place Save, AI & External Editors (D69, D70).** Add the version row in Edit mode; extend in-place Save to **WebP** (AVIF and JXL stay `Save copy…`); defer `llama-server` visual re-indexing and self-triggered `root_watch` rescans while Edit mode is open; integrate ComfyUI presets and logo painting directly into Edit mode (with a warning before cropping a baked upscale); add Krita/GIMP round-trips (`Overwrite/Export or drop here`), dropping external files onto the version row, and right-click **Link as version of…** (virtual link, no files moved); stop Edit from moving originals anywhere on disk. Plan: `docs/research/edit-redesign/report.html`. |
+| 56 | **Edit Redesign Step 3 — Batch Upscale Queue & Fast Review (D69, D70).** Add a batch upscale queue, a Browse multi-selection bar (`Upscale N`, `Export N`, `Compare N`) for clearing backlogs like Needs Upscale, and a fast Review screen with a named review line (batch results stay in Review rather than flooding `Undecided`). |
+| 57 | **Edit Redesign Step 4 — Virtual Benches & Saved Searches (D69, D70).** Replace subject buckets with **Saved Searches** in the sidebar; make **Benches** purely virtual collections (`Undecided` inbox + named benches for manual sorting in Table mode with remembered layouts, linking, editing, and comparing — never moving files on disk); keep Table drag-onto-card = **stack into a Pile**; `Delete` removes bench membership (with Undo) rather than trashing on disk; carry over existing buckets cleanly (flat list, stable IDs, explicit `undecided` flag); retire old Edit Bench moving/workspace commands (no extra migration UI for test-only parked originals). |
+| 58 | **Edit Redesign Step 5 — Light, Colour & Sharpening (Trial, D69).** Add live-preview tone/colour/sharpening sliders with copy-settings across pictures on a two-week trial; remove if unused. |
 
 ## Backlog
 
