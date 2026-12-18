@@ -335,8 +335,12 @@ impl SharprWindow {
         mut look: Look,
         listed: bool,
     ) {
-        // Images the bench's chip hides have not just arrived.
+        // Images the bench's chip or a cover hides have not just arrived.
+        let mut stale_covers = false;
         if matches!(watched, Watched::Workbench(..)) {
+            if look.listed_ok {
+                stale_covers = self.settle_bench_listing(&mut look.listed);
+            }
             let hidden = self.bench_chip_hidden_paths();
             if !hidden.is_empty() {
                 look.listed.retain(|path| !hidden.contains(path));
@@ -381,13 +385,17 @@ impl SharprWindow {
         if !changed.is_empty() {
             self.refresh_edited_images(changed);
         }
+        // An overview that failed to open would fail and be listed again.
+        let overview = self.edit_bench_overview_open();
+        let opened = self.imp().workbenches.open_error.borrow().is_none();
+        if overview && opened && (stale_covers || !arrived.is_empty()) {
+            self.refresh_open_workbench();
+        }
         if !arrived.is_empty() {
             self.table_file_presence(&arrived, true);
             match watched {
                 Watched::Folder(_) => self.show_new_files(arrived.clone(), |_| {}),
-                Watched::Workbench(..) if self.edit_bench_overview_open() => {
-                    self.refresh_open_workbench();
-                }
+                Watched::Workbench(..) if overview => {}
                 Watched::Workbench(_, workbench) => {
                     self.note_bench_arrivals(&arrived);
                     let shown: Vec<PathBuf> = arrived

@@ -27,6 +27,10 @@ pub(super) struct Controller {
     pub(super) covers: RefCell<HashMap<PathBuf, Workbench>>,
     /// Every image of the open bench in group order, before its chip filters.
     pub(super) all_paths: RefCell<Vec<PathBuf>>,
+    /// Images in the open bench's folders that its view leaves out: those a
+    /// cover stands for, and the old Work folder's other benches (D66).
+    /// They have not just arrived when the folders are listed again.
+    unlisted: RefCell<HashSet<PathBuf>>,
     /// Structural lineage rows for the open Edit Bench (`output_path -> EditLineage`).
     lineage_map: RefCell<HashMap<PathBuf, EditLineage>>,
     /// Staged origin records (`bench_original_path -> WorkbenchOrigin`).
@@ -323,6 +327,27 @@ impl SharprWindow {
             .filter(|path| !self.bench_chip_shows(path))
             .cloned()
             .collect()
+    }
+
+    /// Takes out of `listed`, the open bench's images on disk, those its view
+    /// leaves out on purpose. `true` if the overview's covers no longer match
+    /// the disk: an image a cover counts, or the cover itself, is gone.
+    pub(super) fn settle_bench_listing(&self, listed: &mut Vec<PathBuf>) -> bool {
+        let work = &self.imp().workbenches;
+        let unlisted = work.unlisted.borrow();
+        let stale = self.edit_bench_overview_open() && {
+            let on_disk: HashSet<&PathBuf> = listed.iter().collect();
+            // The old Work folder's covers are not under this bench.
+            let root = self.workbench_scope().root;
+            let covers = work.covers.borrow();
+            unlisted
+                .iter()
+                .chain(covers.keys().filter(|path| path.starts_with(&root)))
+                .filter(|path| !workbench::reconcile::is_unfinished_name(path))
+                .any(|path| !on_disk.contains(path))
+        };
+        listed.retain(|path| !unlisted.contains(path));
+        stale
     }
 
     /// `paths` left the view, so no chip brings them back.
@@ -1112,7 +1137,8 @@ impl SharprWindow {
                         &origins,
                         &lineages,
                     )?;
-                    return Ok((view, subfolders, origins, lineages, covers));
+                    let unlisted = left_out(&images, &view);
+                    return Ok((view, subfolders, origins, lineages, covers, unlisted));
                 }
                 let subfolders = workbench::bench_subfolders(&work_scope, &wb_for_worker)?
                     .into_iter()
@@ -1120,16 +1146,19 @@ impl SharprWindow {
                     .collect();
                 // The old Work folder's flat bench shows only its own images:
                 // each of its Workbenches has a cover of its own (D66).
-                let images: Vec<PathBuf> = images
-                    .into_iter()
+                let shown: Vec<PathBuf> = images
+                    .iter()
                     .filter(|path| {
                         !named
                             .iter()
                             .any(|other| other != bench && path.starts_with(other))
                     })
+                    .cloned()
                     .collect();
-                let view = arrange_bench(&images, bench, &named, &origins, &lineages);
-                Ok((view, subfolders, origins, lineages, HashMap::new()))
+                let view = arrange_bench(&shown, bench, &named, &origins, &lineages);
+                let unlisted = left_out(&images, &view);
+                let covers = HashMap::new();
+                Ok((view, subfolders, origins, lineages, covers, unlisted))
             },
             move |result| {
                 let Some(win) = weak.upgrade() else { return };
@@ -1141,8 +1170,8 @@ impl SharprWindow {
                     return;
                 }
                 let read = result.is_ok();
-                let (view, subfolders, origins, lineages, covers) =
-                    result.unwrap_or_else(|error| {
+                let (view, subfolders, origins, lineages, covers, unlisted) = result
+                    .unwrap_or_else(|error| {
                         let control = &win.imp().workbenches;
                         control.open_error.replace(Some((bench_id, error.clone())));
                         win.add_receipt(crate::ui::receipt::Receipt::new(&format!(
@@ -1164,6 +1193,7 @@ impl SharprWindow {
                 }
                 control.subfolders.replace(subfolders);
                 control.covers.replace(covers);
+                control.unlisted.replace(unlisted);
                 control.all_paths.replace(ordered);
                 control.origin_map.replace(
                     origins
@@ -2033,6 +2063,16 @@ fn edit_bench_overview(
         .filter(|name| !folders.iter().any(|folder| folder.ends_with(name)))
         .collect();
     Ok((view, subfolders, map))
+}
+
+/// The `images` on disk that `view` does not list.
+fn left_out(images: &[PathBuf], view: &BenchView) -> HashSet<PathBuf> {
+    let shown: HashSet<&PathBuf> = view.ordered.iter().collect();
+    images
+        .iter()
+        .filter(|path| !shown.contains(path))
+        .cloned()
+        .collect()
 }
 
 fn bench_records(

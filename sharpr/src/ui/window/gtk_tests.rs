@@ -4558,6 +4558,64 @@ fn the_edit_bench_lists_workspaces_and_a_batch_export_gets_one() {
     });
     assert_eq!(listed(), [in_b.clone(), in_a.clone()]);
 
+    // The images a cover stands for are not arrivals: once settled, the
+    // overview is not listed again, so marks and the open menu stay.
+    let wait = |ms: u64| {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        pump_until(|| std::time::Instant::now() >= until);
+    };
+    wait(1500);
+    let opened = window.imp().workbenches.open_generation.get();
+    strip.select_all();
+    assert!(strip.open_context_menu_for_current());
+    let menu_open = || {
+        let mut open = false;
+        let mut rows = vec![strip.imp().list_view.clone().upcast::<gtk4::Widget>()];
+        while let Some(widget) = rows.pop() {
+            open |= widget.is::<gtk4::PopoverMenu>() && widget.is_visible();
+            rows.extend(std::iter::successors(widget.first_child(), |w| {
+                w.next_sibling()
+            }));
+        }
+        open
+    };
+    assert!(menu_open());
+    window.schedule_view_look(root_watch::VIEW_AFTER_ROWS, true);
+    wait(2500);
+    assert_eq!(window.imp().workbenches.open_generation.get(), opened);
+    assert!(menu_open(), "the image menu must stay open");
+    assert_eq!(strip.selected_paths_for_action().len(), 2);
+    // Compare from that menu takes both covers, across their workspaces.
+    strip
+        .activate_action("filmstrip.compare", None)
+        .expect("compare is in the image menu");
+    pump_until(|| state.borrow().scope == ViewScope::Compare);
+    window.exit_compare_mode(Vec::new());
+    pump_until(|| window.edit_bench_overview_open() && listed() == [in_b.clone(), in_a.clone()]);
+    strip.clear_multi_selection();
+
+    // An image behind a cover that goes away still updates the count.
+    let spare = work.join("b/upscaled/b-8x.png");
+    std::fs::copy(&in_b, &spare).unwrap();
+    pump_until(|| {
+        let cues = strip.imp().bench_cues.borrow();
+        cues.get(&in_b)
+            .is_some_and(|cue| cue.detail.starts_with("3 images"))
+    });
+    std::fs::remove_file(&spare).unwrap();
+    pump_until(|| {
+        let cues = strip.imp().bench_cues.borrow();
+        cues.get(&in_b)
+            .is_some_and(|cue| cue.detail.starts_with("2 images"))
+    });
+    // A cover that goes away makes room for the workspace's next image, and
+    // takes its place again when it comes back.
+    let aside = root.join("aside.png");
+    std::fs::rename(&in_b, &aside).unwrap();
+    pump_until(|| listed() == [made.clone(), in_a.clone()]);
+    std::fs::rename(&aside, &in_b).unwrap();
+    pump_until(|| listed() == [in_b.clone(), in_a.clone()]);
+
     // Activating a cover opens its workspace on its own Table.
     strip
         .imp()
