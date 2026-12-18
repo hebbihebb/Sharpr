@@ -23,6 +23,8 @@ pub(super) struct Paint {
 impl Edit {
     pub(super) fn start_paint(self: &Rc<Self>, preset: &str, label: &str) {
         let Some(doc) = self.editable() else { return };
+        self.inspect.mode.set(InlineCompare::Single);
+        self.inspect.pan.set_active(false);
         let (w, h) = doc.base;
         self.paint.replace(Some(Paint {
             preset: preset.into(),
@@ -64,8 +66,7 @@ impl Edit {
     }
 
     fn at(&self, doc: &Doc, (px, py): (f64, f64)) -> Option<(f64, f64)> {
-        let dims = doc.shape.get().dims(doc.base);
-        let (ox, oy, scale) = self.view(doc).placement(dims, canvas_size(&self.canvas));
+        let (ox, oy, scale) = self.placement(doc);
         if scale <= 0.0 {
             return None;
         }
@@ -134,8 +135,7 @@ impl Edit {
     pub(super) fn draw_paint(&self, snapshot: &gtk4::Snapshot, doc: &Doc) {
         let paint = self.paint.borrow();
         let Some(paint) = paint.as_ref() else { return };
-        let dims = doc.shape.get().dims(doc.base);
-        let (ox, oy, scale) = self.view(doc).placement(dims, canvas_size(&self.canvas));
+        let (ox, oy, scale) = self.placement(doc);
         let fill = gdk4::RGBA::new(0.92, 0.25, 0.25, 0.42);
         let edge = gdk4::RGBA::new(1.0, 0.55, 0.55, 0.9);
         let round = |x: f64, y: f64, r: f64| {

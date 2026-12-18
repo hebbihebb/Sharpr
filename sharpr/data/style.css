@@ -732,3 +732,11 @@ window.sharpr .sharpr-folder-recent {
 }
 window.sharpr .sharpr-folder-picker-foot { padding: 8px 10px; }
 window.sharpr .sharpr-folder-picker .sharpr-keys-footnote { font-family: var(--sharpr-mono); }
+
+window.sharpr .sharpr-edit-inspect {
+  background: var(--sharpr-sidebar-bg);
+  padding: 4px 8px;
+  box-shadow: inset 0 -1px var(--sharpr-hairline);
+}
+window.sharpr .sharpr-edit-foot button,
+window.sharpr .sharpr-edit-inspect button { padding-left: 6px; padding-right: 6px; }

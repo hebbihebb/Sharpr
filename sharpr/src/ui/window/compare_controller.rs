@@ -78,12 +78,32 @@ impl SharprWindow {
         true
     }
 
-    pub(super) fn compare_selected(&self) -> bool {
-        if !self.browse_live() {
+    pub(crate) fn compare_from_edit(&self, paths: Vec<PathBuf>) -> bool {
+        let Some(edit) = self.edit_session() else {
+            return false;
+        };
+        if !edit_compare_allowed(
+            paths.len(),
+            self.has_modal_sheet(),
+            is_comparing(self.upcast_ref()),
+        ) {
             return false;
         }
+        let include = paths.contains(&edit.path());
+        let mut items = CompareCandidate::from_paths(paths);
+        if include {
+            items.extend(edit.staged_items());
+        }
+        self.enter_compare_candidates(items, true);
+        true
+    }
+
+    pub(crate) fn compare_selected(&self) -> bool {
         let selection = crate::ui::state::resolve_targets(&self.imp().state.borrow(), None);
-        if selection.len() < 2 {
+        if self.edit_session().is_some() {
+            return self.compare_from_edit(selection);
+        }
+        if !self.browse_live() || selection.len() < 2 {
             return false;
         }
         self.enter_compare_mode(selection);
@@ -191,7 +211,7 @@ impl SharprWindow {
         }
         // The side panels make way, which also keeps the filmstrip's file
         // actions out of reach.
-        if target == CompareReturnTarget::Viewer && self.imp().review_panels.get().is_none() {
+        if target != CompareReturnTarget::Table && self.imp().review_panels.get().is_none() {
             self.imp().review_panels.set(Some(self.hide_side_panels()));
         }
         if let Some(stack) = self.imp().content_stack.borrow().as_ref() {
@@ -230,6 +250,12 @@ impl SharprWindow {
         if target == CompareReturnTarget::Edit {
             if let Some(stack) = self.imp().content_stack.borrow().as_ref() {
                 stack.set_visible_child_name("viewer");
+            }
+            if let Some(saved) = self.imp().review_panels.take() {
+                self.restore_side_panels(saved);
+                if let Some(outer) = self.imp().presentation_outer_split.borrow().as_ref() {
+                    outer.suspend();
+                }
             }
             if let Some(edit) = self.edit_session() {
                 edit.resume_after_compare(self);
@@ -290,9 +316,11 @@ impl SharprWindow {
         let path = winner.source.origin_path().to_owned();
         if let CompareSource::Staged { candidate, .. } = winner.source {
             match action {
-                WinnerAction::SaveToFolder => {
-                    self.route_staged_to_folder_prompt(path, candidate, "Save Winner to Folder")
-                }
+                WinnerAction::SaveToFolder => self.route_staged_to_folder_prompt(
+                    path,
+                    (*candidate).clone(),
+                    "Save Winner to Folder",
+                ),
                 WinnerAction::UseAsOriginal(expected) => {
                     let Some(hash) = self
                         .edit_session()
@@ -304,6 +332,8 @@ impl SharprWindow {
                         ));
                         return;
                     };
+                    let id = candidate.id.clone();
+                    let winner_hash = candidate.buffer.hash.clone();
                     self.write_picture(
                         path.clone(),
                         move |vault, path| {
@@ -319,7 +349,7 @@ impl SharprWindow {
                             Ok(saved) => {
                                 window.saved_receipt("Winner saved. Original kept", &path, &saved);
                                 if let Some(edit) = window.edit_session() {
-                                    edit.reload(&path)
+                                    edit.winner_saved(&path, &id, &winner_hash)
                                 }
                             }
                             Err(err) => {
@@ -339,8 +369,14 @@ impl SharprWindow {
             WinnerAction::CopyFiles => {
                 let _ = self.copy_files(vec![path], false);
             }
-            WinnerAction::CopyToFolder => self.prompt_transfer_to_folder(vec![path], false),
-            WinnerAction::MoveToFolder => self.prompt_transfer_to_folder(vec![path], true),
+            WinnerAction::CopyToFolder | WinnerAction::MoveToFolder => {
+                let moving = matches!(action, WinnerAction::MoveToFolder);
+                if let Some(edit) = self.edit_session() {
+                    edit.transfer_winner(path, moving);
+                } else {
+                    self.prompt_transfer_to_folder(vec![path], moving);
+                }
+            }
             WinnerAction::AddToBench => {
                 if let Some(strip) = self.imp().filmstrip.borrow().as_ref() {
                     let _ = strip.request_add_selection_to_bench();
@@ -371,4 +407,8 @@ pub(crate) fn file_actions_blocked(widget: &gtk4::Widget) -> bool {
                 || win.imp().edit_session.borrow().is_some()
                 || win.imp().review_session.borrow().is_some()
         })
+}
+
+pub(crate) fn edit_compare_allowed(count: usize, modal: bool, comparing: bool) -> bool {
+    count >= 2 && !modal && !comparing
 }

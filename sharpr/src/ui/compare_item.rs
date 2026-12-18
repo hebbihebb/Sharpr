@@ -36,7 +36,7 @@ pub enum CompareSource {
     File(PathBuf),
     Staged {
         origin_path: PathBuf,
-        candidate: StagedCandidate,
+        candidate: std::sync::Arc<StagedCandidate>,
     },
 }
 impl PartialEq for CompareSource {
@@ -134,7 +134,7 @@ impl CompareCandidate {
                 Self::new(
                     CompareSource::Staged {
                         origin_path: origin_path.to_owned(),
-                        candidate: c.clone(),
+                        candidate: std::sync::Arc::new(c.clone()),
                     },
                     c.provenance.clone(),
                 )

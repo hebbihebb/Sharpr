@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 /// A thumbnail row's width: the 96 px picture, the card's 4 px padding and
 /// 1 px border, and the row's 2 px padding (`style.css`).
-const ROW_WIDTH: i32 = 96 + 2 * (4 + 1 + 2);
+const ROW_WIDTH: i32 = 128 + 2 * (4 + 1 + 2);
 
 pub(crate) struct CandidateStrip {
     pub root: gtk4::Box,
@@ -125,8 +125,8 @@ impl CandidateStrip {
             card.append(&overlay);
             let label = gtk4::Label::new(None);
             label.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
-            label.set_width_chars(12);
-            label.set_max_width_chars(12);
+            label.set_width_chars(14);
+            label.set_max_width_chars(18);
             label.add_css_class("sharpr-provenance-badge");
             card.append(&label);
             item.set_child(Some(&card));

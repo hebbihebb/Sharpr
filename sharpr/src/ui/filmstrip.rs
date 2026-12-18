@@ -1364,7 +1364,7 @@ impl FilmstripPane {
                 let Some(win) = strip.root().and_downcast::<SharprWindow>() else {
                     return;
                 };
-                if !win.browse_live() {
+                if !win.browse_live() && !(name == "compare" && win.edit_session().is_some()) {
                     return;
                 }
                 let paths = strip
@@ -1376,7 +1376,11 @@ impl FilmstripPane {
                     .unwrap_or_default();
                 if paths.len() >= 2 {
                     if name == "compare" {
-                        win.enter_compare_mode(paths);
+                        if win.edit_session().is_some() {
+                            win.compare_from_edit(paths);
+                        } else {
+                            win.enter_compare_mode(paths);
+                        }
                     } else {
                         win.enter_table_with_targets(paths);
                     }
@@ -2246,10 +2250,30 @@ impl FilmstripPane {
         let Some(win) = self.root().and_downcast::<SharprWindow>() else {
             return;
         };
+        let action_paths = self.resolve_targets(pointer.then_some(anchor.as_path()));
         if !win.browse_live() {
+            // Keep file operations unavailable during Edit. The marked
+            // pictures can still go to Compare from their own popover.
+            if win.edit_session().is_some()
+                && !win.has_modal_sheet()
+                && action_paths.len() >= 2
+                && win.app_state().borrow().scope != ViewScope::Compare
+            {
+                let menu = gio::Menu::new();
+                menu.append_item(&menu_item(
+                    &format!("Compare {}", action_paths.len()),
+                    "filmstrip.compare",
+                    Some("<Control><Shift>c"),
+                ));
+                popover.set_menu_model(Some(&menu));
+                self.imp().menu_ctx.replace(Some(MenuContext {
+                    clicked_path: anchor,
+                    action_paths,
+                }));
+                popover.popup();
+            }
             return;
         }
-        let action_paths = self.resolve_targets(pointer.then_some(anchor.as_path()));
         let Some(first) = action_paths.first() else {
             return;
         };

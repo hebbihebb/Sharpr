@@ -21,6 +21,7 @@ pub enum Shown {
     Original,
     /// A version, by its id.
     Version(String),
+    Staged(String),
 }
 
 /// One card of the row.
@@ -40,7 +41,7 @@ pub(super) struct Card {
 pub(super) struct Row {
     pub bar: gtk4::ScrolledWindow,
     cards: gtk4::Box,
-    listed: RefCell<Vec<Card>>,
+    pub(super) listed: RefCell<Vec<Card>>,
     buttons: RefCell<Vec<(Shown, gtk4::Button)>>,
     thumbs: RefCell<std::collections::HashMap<String, gdk4::Texture>>,
     /// Counts rebuilds, so a late thumbnail worker stops.
@@ -144,12 +145,36 @@ impl Edit {
             self.row.bar.set_visible(false);
             return;
         };
-        let cards = cards(
+        let mut cards = cards(
             &self.vault,
             &doc.opened.borrow(),
             &self.path(),
             &doc.folder.borrow(),
         );
+        if let Some(stack) = self.staging.borrow().as_ref() {
+            if cards.is_empty() {
+                cards.push(Card {
+                    shown: Shown::Original,
+                    label: "Original".into(),
+                    undecided: false,
+                    in_folder: true,
+                    base: self.path(),
+                    key: stack.original().buffer.hash.clone(),
+                    recipe: Recipe::default(),
+                });
+            }
+            for c in stack.candidates().iter().filter(|c| !c.is_disk_backed) {
+                cards.push(Card {
+                    shown: Shown::Staged(c.id.clone()),
+                    label: c.provenance.badge(),
+                    undecided: false,
+                    in_folder: false,
+                    base: PathBuf::new(),
+                    key: c.id.clone(),
+                    recipe: c.recipe.clone(),
+                });
+            }
+        }
         let same = {
             let listed = self.row.listed.borrow();
             let look = |card: &Card| {
@@ -175,7 +200,7 @@ impl Edit {
             } else {
                 button.remove_css_class("active");
             }
-            button.set_sensitive(!self.busy.get());
+            button.set_sensitive(!self.busy.get() && self.paint.borrow().is_none());
         }
         self.row.bar.set_visible(listed.len() > 1);
     }
@@ -197,22 +222,36 @@ impl Edit {
             let picture = gtk4::Picture::new();
             picture.set_size_request(THUMB.0, THUMB.1);
             picture.set_can_shrink(true);
-            match row.thumbs.borrow().get(&card.key) {
-                Some(texture) => picture.set_paintable(Some(texture)),
+            match self
+                .previews
+                .borrow()
+                .get(&card.key)
+                .cloned()
+                .or_else(|| row.thumbs.borrow().get(&card.key).cloned())
+            {
+                Some(texture) => picture.set_paintable(Some(&texture)),
                 None => missing.push((card.clone(), picture.downgrade())),
             }
             column.append(&picture);
             let label = gtk4::Label::new(Some(&card.label));
             label.set_ellipsize(pango::EllipsizeMode::End);
-            label.set_max_width_chars(14);
+            label.set_max_width_chars(if matches!(card.shown, Shown::Staged(_)) {
+                22
+            } else {
+                14
+            });
             column.append(&label);
             let tag = match (card.in_folder, card.undecided) {
                 (true, _) => "In the folder",
                 (false, true) => "New",
+                _ if matches!(card.shown, Shown::Staged(_)) => "Staged",
                 (false, false) => "",
             };
             let tag_label = gtk4::Label::new(Some(tag));
             tag_label.add_css_class("sharpr-version-tag");
+            if tag == "Staged" {
+                tag_label.add_css_class("sharpr-keys-osd");
+            }
             if card.undecided && !card.in_folder {
                 tag_label.add_css_class("new");
             }
@@ -280,6 +319,45 @@ impl Edit {
         if let Some(doc) = self.doc() {
             // Whatever was unsaved has been asked about.
             doc.shape.set(doc.saved.get());
+            if let Shown::Staged(id) = &shown {
+                let Some(c) = self
+                    .staging
+                    .borrow()
+                    .as_ref()
+                    .and_then(|s| s.get(id))
+                    .cloned()
+                else {
+                    return;
+                };
+                self.request.fetch_add(1, Ordering::AcqRel);
+                let mut opened = doc.opened.borrow().clone();
+                opened.base_hash = c.buffer.hash;
+                opened.recipe = Recipe::default();
+                let folder = doc.folder.borrow().clone();
+                self.show(Read {
+                    opened,
+                    shown,
+                    folder,
+                    baked: true,
+                    base: c.buffer.dimensions,
+                    preview: None,
+                });
+                if let Some(d) = self.doc() {
+                    let original = self.previews.borrow()["original"].clone();
+                    d.original.replace(Some((
+                        original.upcast(),
+                        self.staging
+                            .borrow()
+                            .as_ref()
+                            .unwrap()
+                            .original()
+                            .buffer
+                            .dimensions,
+                    )));
+                    d.hinted.set(true);
+                }
+                return;
+            }
         }
         self.want.replace(shown);
         self.read(Duration::ZERO);
@@ -307,6 +385,36 @@ impl Edit {
 
     /// Puts what the canvas shows aside as a version of its own.
     pub(super) fn keep_aside(self: &Rc<Self>) {
+        if self.editable().is_none() {
+            return;
+        }
+        if let Some(c) = self.active_stage() {
+            let id = c.id.clone();
+            let expected = self.doc().unwrap().opened.borrow().hash.clone();
+            self.change_versions(
+                move |vault, path| {
+                    let record = vault.begin(path)?;
+                    if record.head.hash != expected {
+                        return Err(SaveError::Changed);
+                    }
+                    let bytes = c.buffer.png(&c.recipe)?;
+                    Ok(vault
+                        .add_version(&record.id, &c.provenance.badge(), &bytes, Standing::Decided)?
+                        .0)
+                },
+                move |edit, record| {
+                    let next = record
+                        .versions
+                        .last()
+                        .map(|v| Shown::Version(v.id.clone()))
+                        .unwrap_or_default();
+                    edit.drop_stage(&id);
+                    edit.take_record(record);
+                    edit.show_version(next);
+                },
+            );
+            return;
+        }
         let Some(doc) = self.editable().filter(|doc| doc.changed()) else {
             return;
         };
@@ -333,6 +441,11 @@ impl Edit {
     /// Drops the version the canvas shows, with Undo.
     pub(super) fn remove_version(self: &Rc<Self>) {
         let Some(doc) = self.editable() else { return };
+        if let Some(c) = self.active_stage() {
+            let parent = self.drop_stage(&c.id);
+            self.show_version(parent);
+            return;
+        }
         let Shown::Version(version) = doc.shown.borrow().clone() else {
             return;
         };
@@ -530,5 +643,84 @@ impl EditSession {
                 edit.take_record(record);
             },
         );
+    }
+}
+
+impl Edit {
+    pub(super) fn compare_versions(self: &Rc<Self>) {
+        use crate::ui::compare_item::CompareCandidate;
+        let Some(win) = self.window.upgrade() else {
+            return;
+        };
+        if self.editable().is_none() || win.has_modal_sheet() {
+            return;
+        }
+        let cards = self.row.listed.borrow().clone();
+        if cards.len() < 2 {
+            return;
+        }
+        let mut items = EditSession(self.clone()).staged_items();
+        let origin = self.path();
+        let original = self.staging.borrow().as_ref().map(|s| s.original().clone());
+        let (tx, rx) = async_channel::bounded(1);
+        let request = self.request.load(Ordering::Acquire);
+        let weak = Rc::downgrade(self);
+        let disabled = win.write_exclusions();
+        std::thread::spawn(move || {
+            let work = || -> Result<_, String> {
+                let mut versions = vec![];
+                for card in cards
+                    .into_iter()
+                    .filter(|c| !matches!(c.shown, Shown::Staged(_)))
+                {
+                    disabled.check([origin.as_path(), card.base.as_path()])?;
+                    if let Some(c) = original.as_ref().filter(|_| card.shown == Shown::Original) {
+                        versions.push(c.clone());
+                        continue;
+                    }
+                    let buffer = StagedBuffer::from_bytes(
+                        std::fs::read(&card.base).map_err(|e| e.to_string())?,
+                        crate::ui::compare_item::compare_asset_format(&card.base),
+                    )?;
+                    let provenance = if card.shown == Shown::Original {
+                        Provenance::Original
+                    } else {
+                        Provenance::Inferred { badge: card.label }
+                    };
+                    versions.push(StagedCandidate {
+                        id: card.key,
+                        parent_id: None,
+                        provenance,
+                        buffer,
+                        recipe: card.recipe,
+                        is_disk_backed: true,
+                    });
+                }
+                let mut all = CompareCandidate::from_staged(&origin, &versions);
+                all.append(&mut items);
+                Ok(all)
+            };
+            let _ = tx.send_blocking(work());
+        });
+        glib::MainContext::default().spawn_local(async move {
+            let Ok(result) = rx.recv().await else { return };
+            let Some(edit) = weak
+                .upgrade()
+                .filter(|e| !e.closed.get() && e.request.load(Ordering::Acquire) == request)
+            else {
+                return;
+            };
+            match result {
+                Ok(items)
+                    if !win.has_modal_sheet()
+                        && win.app_state().borrow().scope
+                            != crate::ui::state::ViewScope::Compare =>
+                {
+                    win.enter_compare_candidates(items, true)
+                }
+                Err(e) => edit.say(&e),
+                _ => {}
+            }
+        });
     }
 }

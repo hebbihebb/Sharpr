@@ -168,7 +168,7 @@ impl StagedBuffer {
         self.bytes.len()
     }
 
-    fn png(&self, recipe: &Recipe) -> Result<Cow<'_, [u8]>, String> {
+    pub(crate) fn png(&self, recipe: &Recipe) -> Result<Cow<'_, [u8]>, String> {
         let bytes = self.bytes.as_slice();
         if recipe.is_identity() && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
             return Ok(Cow::Borrowed(bytes));
@@ -194,7 +194,7 @@ pub struct StagedCandidate {
 }
 
 const ORIGINAL: &str = "original";
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct StagingStack {
     source_path: PathBuf,
     candidates: Vec<StagedCandidate>,
@@ -240,6 +240,20 @@ impl StagingStack {
         });
         self.active_id = id.clone();
         id
+    }
+    pub(crate) fn select_disk(&mut self, buffer: StagedBuffer, label: String) {
+        let id = format!("disk-{}", buffer.hash);
+        if !self.select(&id) {
+            self.candidates.push(StagedCandidate {
+                id: id.clone(),
+                parent_id: Some(ORIGINAL.into()),
+                provenance: Provenance::Inferred { badge: label },
+                buffer,
+                recipe: Recipe::default(),
+                is_disk_backed: true,
+            });
+            self.active_id = id;
+        }
     }
     pub fn active(&self) -> &StagedCandidate {
         self.get(&self.active_id).unwrap_or_else(|| self.original())

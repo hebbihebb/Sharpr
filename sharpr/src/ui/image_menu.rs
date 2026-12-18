@@ -38,14 +38,10 @@ pub(crate) fn edit_entries(
     entries.extend(
         presets
             .iter()
-            .filter(|(_, _, paints)| single || !paints)
-            .map(|(id, label, paints)| EditEntry::Preset {
+            .filter(|(_, _, paints)| count > 1 && !paints)
+            .map(|(id, label, _)| EditEntry::Preset {
                 id: id.clone(),
-                label: match paints {
-                    true => format!("{label}…"),
-                    false if !single => format!("{label} · {count}"),
-                    false => label.clone(),
-                },
+                label: format!("{label} · {count}"),
             }),
     );
     if look {
@@ -85,7 +81,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn one_image_gets_every_tool_and_several_what_works_on_several() {
+    fn single_edit_and_batch_presets() {
         let presets = [
             ("up".into(), "Upscale 4K".into(), false),
             ("fix".into(), "Clean Up".into(), true),
@@ -96,16 +92,7 @@ mod tests {
                 .map(|entry| label(entry, count))
                 .collect()
         };
-        assert_eq!(
-            labels(1),
-            [
-                "Edit",
-                "Upscale 4K",
-                "Clean Up…",
-                "Link as Version of…",
-                "Export…"
-            ]
-        );
+        assert_eq!(labels(1), ["Edit", "Link as Version of…", "Export…"]);
         assert_eq!(labels(3), ["Upscale 4K · 3", "Export 3…"]);
         assert_eq!(
             edit_entries(3, &[], true),

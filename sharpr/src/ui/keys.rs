@@ -494,9 +494,9 @@ pub static KEYS: &[Key] = &[
         Edit,
         "Save, then edit the next picture with the same shape"
     ),
-    key!("edit.copy", "<Control><Shift>e", Edit, "Save copy…"),
+    key!("edit.copy", "<Control><Shift>e", Edit, "Save to Folder…"),
     key!("edit.done", "Escape|<Control>e", Edit, "Done"),
-    key!("edit.original", "m", Edit, "Hold to see the original"),
+    key!("edit.original", "m", Edit, "Hold to see the reference"),
     key!(
         "edit.step",
         "Page_Up|Page_Down",
@@ -528,7 +528,11 @@ pub static KEYS: &[Key] = &[
         Edit,
         "Undo a change, or the last save while its receipt shows"
     ),
-    key!("edit.look-copy", "<Control><Shift>c", Edit, "Copy light and colour"),
+    key!("edit.fit","0",Edit,"Fit"),
+    key!("edit.actual","1",Edit,"100%"),
+    key!("edit.pan","space",Edit,"Hold and drag to pan"),
+    key!("edit.compare","<Shift>c",Edit,"Compare versions"),
+    key!("edit.look-copy", "<Control><Shift>c", Edit, "Compare selected pictures or copy light and colour"),
     key!("edit.look-paste", "<Control><Shift>v", Edit, "Paste light and colour"),
     key!("edit.redo", "<Control><Shift>z", Edit, "Redo"),
     key!("edit.version", "v", Edit, "The next version", "Shift+V goes back"),

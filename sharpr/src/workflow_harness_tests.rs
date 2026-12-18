@@ -1,17 +1,12 @@
-//! Phase 1 automated verification harness for Sharpr's end-to-end
-//! Edit -> Compare -> Library Routing workflow.
-//!
-//! Against the unmodified baseline, these tests assert the target contract
-//! against the live codebase and record exact baseline failures. As Phase 2
-//! lands each piece, the harness is upgraded to drive the live implementations
-//! directly until every single test passes.
-
+//! Edit, Compare and routing contracts shared with the GTK workflow test.
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use crate::edit::queue::{self, Job, Server};
-use crate::edit::vault::Vault;
+use crate::edit::{
+    mask::{Mask, MaskOp},
+    staging::{StagedBuffer, StagingStack},
+};
 use crate::ui::compare_item::{CompareCandidate, Knockout};
 use crate::ui::compare_view::Mode as CompareMode;
 use crate::ui::image_menu::{edit_entries, EditEntry};
@@ -95,24 +90,56 @@ fn workflow_chain_upscale_then_logo_removal_in_memory_without_disk_writes() {
     )
     .unwrap();
     let server = crate::comfy::tests::FakeServer::start();
-    let vault = Vault::new(vault_dir.clone());
-    let server_cfg = Server {
-        url: server.url.clone(),
-        presets: presets_dir.clone(),
-        disabled: Vec::new(),
-    };
+    let mut preset = crate::comfy::discover_presets(&presets_dir)
+        .into_iter()
+        .next()
+        .unwrap()
+        .unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
-    let job = Job {
-        id: 1,
-        path: src.clone(),
-        preset: "kandinsky".into(),
-        label: "Upscale 4K (Kandinsky)".into(),
-        canvas: None,
-        mask: None,
-        batch: None,
+    let guard = crate::comfy::RunGuard {
+        disabled_folders: vec![],
+        expected_stamp: None,
     };
-    let _ = queue::run(&job, &vault, &server_cfg, &cancel, |_| {}).unwrap();
-
+    let mut stack = StagingStack::new(
+        src.clone(),
+        StagedBuffer::from_bytes(original_bytes.clone(), "PNG").unwrap(),
+    );
+    stack
+        .run_ai_preset(&server.url, &preset, None, None, &guard, &cancel, |_| {})
+        .unwrap();
+    assert_eq!(stack.active().buffer.dimensions, (128, 96));
+    preset.id = "logo".into();
+    preset.label = "Remove Logo (FLUX)".into();
+    preset.mode = crate::comfy::PresetMode::RoiInpaint;
+    preset.bindings.mask_node = Some("25".into());
+    preset.prompt_template.insert(
+        "25".into(),
+        serde_json::json!({"class_type":"LoadImageMask","inputs":{"image":"m.png"}}),
+    );
+    let mask = Mask {
+        size: (128, 96),
+        ops: vec![MaskOp::Rect {
+            x0: 10.,
+            y0: 12.,
+            x1: 24.,
+            y1: 36.,
+        }],
+    };
+    let id = stack
+        .run_ai_preset(
+            &server.url,
+            &preset,
+            None,
+            Some(&mask),
+            &guard,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+    assert_eq!(
+        stack.chain_summary(&id),
+        "Original → Upscaled · Kandinsky → Logo Removed"
+    );
     let library_files = count_files_recursively(&library);
     let vault_files = count_files_recursively(&vault_dir);
     let unchanged = std::fs::read(&src).unwrap() == original_bytes;
@@ -177,16 +204,11 @@ fn workflow_provenance_badges_distinguish_similar_filenames() {
 /// forcing a manual mode exit first.
 #[test]
 fn workflow_compare_transition_is_allowed_from_edit_mode() {
-    // Inspect live compare_controller policy: `compare_selected` gates on `browse_live()`,
-    // which calls `!file_actions_blocked()`, and `file_actions_blocked` returns `true`
-    // whenever `edit_session.is_some()`.
-    let source = include_str!("ui/window/compare_controller.rs");
-    let blocks_compare_in_edit = source.contains("win.imp().edit_session.borrow().is_some()")
-        && !source.contains("compare_from_edit");
-    assert!(
-        !blocks_compare_in_edit,
-        "Baseline compare_controller blocks Compare whenever Edit Mode is active"
-    );
+    use crate::ui::window::compare_controller::edit_compare_allowed;
+    assert!(edit_compare_allowed(2, false, false));
+    assert!(!edit_compare_allowed(1, false, false));
+    assert!(!edit_compare_allowed(2, true, false));
+    assert!(!edit_compare_allowed(2, false, true));
 }
 
 /// Criterion 6: In-app Sharpr library folder picker — routing must use an
@@ -217,14 +239,4 @@ fn workflow_folder_routing_uses_in_app_sharpr_library_picker() {
     assert_eq!(picker.search("wall land")[0].name, "Landscapes");
     assert_eq!(picker.search("nature/alps")[0].path, recent);
     assert!(FolderPickerModel::new(vec![], vec![], &roots, &disabled, None).is_empty());
-
-    let transfer = include_str!("ui/window.rs")
-        .split_once("fn prompt_transfer_to_folder(")
-        .unwrap()
-        .1
-        .split_once("\n    }")
-        .unwrap()
-        .0;
-    assert!(transfer.contains("self.prompt_folder_for("));
-    assert!(!transfer.contains("FileDialog"));
 }

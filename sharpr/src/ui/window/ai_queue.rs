@@ -47,7 +47,7 @@ fn pictures(count: usize) -> String {
     }
 }
 
-fn step(event: &ProgressEvent) -> String {
+pub(crate) fn step(event: &ProgressEvent) -> String {
     match event {
         ProgressEvent::Uploading => "sending".into(),
         ProgressEvent::Queued { .. } => "waiting for the server".into(),
@@ -116,7 +116,7 @@ impl SharprWindow {
     }
 
     /// Whether the server is set up; says what is missing if not.
-    pub(super) fn ai_ready(&self) -> bool {
+    pub(crate) fn ai_ready(&self) -> bool {
         let (enabled, url) = {
             let state = self.imp().state.borrow();
             (

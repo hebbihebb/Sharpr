@@ -8,8 +8,10 @@
 //! an edit is ever dropped silently: leaving with unsaved changes asks in a
 //! line across the top, with no dialog.
 
+mod inspection;
 mod look;
 mod paint;
+mod staged;
 mod tools;
 mod versions;
 
@@ -27,6 +29,7 @@ use gtk4::subclass::prelude::*;
 
 use crate::edit::recipe::Recipe;
 use crate::edit::shape::Shape;
+use crate::edit::staging::{Provenance, StagedBuffer, StagedCandidate, StagingStack};
 use crate::edit::vault::{Opened, SaveError, Saved, Vault};
 use crate::export::{Corner, CropRect};
 use crate::ui::crop_mode::{
@@ -39,6 +42,7 @@ use crate::ui::look as style;
 use crate::ui::receipt::{Receipt, ReceiptKey};
 use crate::ui::window::mode_header::ModeControls;
 use crate::ui::window::{SharprWindow, SidePanels};
+use inspection::InlineCompare;
 
 /// The panel's width; the picture gets the rest.
 const PANEL_WIDTH: i32 = 288;
@@ -55,6 +59,7 @@ const ONE_CHANGE: Duration = Duration::from_millis(700);
 enum Next {
     Close,
     Show(PathBuf),
+    Transfer(PathBuf, bool),
     Version(Shown),
     /// Another picture, wherever it is, and one of its versions.
     Open(PathBuf, Option<String>),
@@ -93,6 +98,7 @@ enum Change {
 
 #[derive(Clone, Copy)]
 enum Drag {
+    Divider(f64),
     Move(CropRect),
     Resize(Corner, CropRect),
     Pan(CropView),
@@ -242,6 +248,10 @@ struct Panel {
 }
 
 struct Edit {
+    staging: RefCell<Option<StagingStack>>,
+    previews: RefCell<std::collections::HashMap<String, gdk4::Texture>>,
+    staged_busy: RefCell<Option<Arc<std::sync::atomic::AtomicBool>>>,
+    inspect: inspection::Inspection,
     controls: ModeControls,
     me: std::rc::Weak<Edit>,
     window: glib::WeakRef<SharprWindow>,
@@ -336,7 +346,15 @@ pub fn start(window: &SharprWindow, path: PathBuf, from: Start) {
         row,
         open_action,
     } = build();
+    if window.height() < 760 {
+        tools.ai.set_open(false);
+    }
+    let inspect = inspection::Inspection::new(&controls, &canvas, &row);
     let edit = Rc::new_cyclic(|me| Edit {
+        inspect,
+        staging: Default::default(),
+        previews: Default::default(),
+        staged_busy: Default::default(),
         controls: controls.clone(),
         me: me.clone(),
         tools,
@@ -582,8 +600,8 @@ fn build() -> Built {
     let tones = look::Tones::new();
     let all = [
         shape_group,
-        tones.group.clone(),
         others.ai.clone(),
+        tones.group.clone(),
         others.programs.clone(),
     ];
     for group in &all {
@@ -609,7 +627,7 @@ fn build() -> Built {
         "Save this shape over the picture itself; the original is kept",
     );
     replace.set_widget_name("edit-replace");
-    let copy = plain_button("Save copy…", "Make a separate file (Ctrl+Shift+E)");
+    let copy = plain_button("Save to Folder…", "Make a separate file (Ctrl+Shift+E)");
     copy.set_widget_name("edit-copy");
     let restore = plain_button(
         "Restore original",
@@ -628,12 +646,13 @@ fn build() -> Built {
     }
     row.append(&replace);
     row.append(&keep);
-    row.append(&remove);
+    remove.add_css_class("flat");
     row.append(&copy);
     for widget in [
         note.upcast_ref::<gtk4::Widget>(),
         save.upcast_ref(),
         row.upcast_ref(),
+        remove.upcast_ref(),
         restore.upcast_ref(),
     ] {
         foot.append(widget);
@@ -651,10 +670,11 @@ fn build() -> Built {
     let size = gtk4::Label::new(None);
     size.add_css_class("sharpr-mode-meta");
     size.add_css_class("numeric");
-    controls.center.append(&size);
+    tools.append(&size);
     let undo = style::key_button("Undo", "Ctrl+Z");
     undo.set_focus_on_click(false);
-    let hold = style::key_button("Hold for original", "M");
+    let hold = style::key_button("Hold", "M");
+    hold.set_tooltip_text(Some("Hold to see the reference (M)"));
     hold.set_widget_name("edit-hold");
     hold.set_focus_on_click(false);
     let done = style::key_button("Done", "Esc");
@@ -720,6 +740,7 @@ fn named(root: &gtk4::Widget, name: &str) -> Option<gtk4::Widget> {
 }
 
 fn connect(edit: &Rc<Edit>) {
+    edit.connect_inspection();
     let click = |button: &gtk4::Button, run: fn(&Rc<Edit>)| {
         let weak = Rc::downgrade(edit);
         button.connect_clicked(move |_| {
@@ -861,6 +882,7 @@ fn connect_canvas(edit: &Rc<Edit>) {
             if let Some(edit) = weak.upgrade() {
                 edit.root.grab_focus();
                 edit.drag_begin((x, y), anywhere);
+                edit.cursor();
             }
         });
         let weak = Rc::downgrade(edit);
@@ -875,6 +897,7 @@ fn connect_canvas(edit: &Rc<Edit>) {
                 if let Some(Drag::Paint(_)) = edit.drag.take() {
                     edit.paint_end();
                 }
+                edit.cursor();
             }
         });
         canvas.add_controller(gesture);
@@ -884,6 +907,7 @@ fn connect_canvas(edit: &Rc<Edit>) {
     motion.connect_motion(move |_, x, y| {
         if let Some(edit) = weak.upgrade() {
             edit.pointer.set(Some((x, y)));
+            edit.cursor();
             if edit.paint.borrow().is_some() {
                 edit.canvas.queue_draw();
             }
@@ -956,6 +980,9 @@ impl Edit {
     /// Edits `path`, read after `settle` of quiet. Until then the viewer
     /// underneath shows the picture as usual.
     fn load(self: &Rc<Self>, path: PathBuf, settle: Duration) {
+        if self.path() != path {
+            self.clear_stages();
+        }
         *self.path.borrow_mut() = path;
         self.doc.replace(None);
         self.want.replace(Shown::Folder);
@@ -1128,9 +1155,10 @@ impl Edit {
             })
             .unwrap_or((CropPreset::Free, false));
         // Empty until the viewer has the picture.
-        let image = match preview {
-            Some(pixels) => texture(pixels),
-            None => gdk4::Paintable::new_empty(base.0 as i32, base.1 as i32),
+        let image = match (&shown, preview) {
+            (Shown::Staged(id), _) => self.previews.borrow()[id].clone().upcast(),
+            (_, Some(pixels)) => texture(pixels),
+            (_, None) => gdk4::Paintable::new_empty(base.0 as i32, base.1 as i32),
         };
         let doc = Rc::new(Doc {
             opened: RefCell::new(opened),
@@ -1207,6 +1235,7 @@ impl Edit {
     fn take_hints(&self, hints: Hints) {
         let Some(doc) = self.doc() else { return };
         if let Some(pixels) = hints.original {
+            self.canvas.queue_draw();
             let size = (pixels.0, pixels.1);
             doc.original.replace(Some((texture(pixels), size)));
         }
@@ -1500,7 +1529,7 @@ impl Edit {
     // Canvas
 
     fn view(&self, doc: &Doc) -> CropView {
-        let size = canvas_size(&self.canvas);
+        let size = self.pane();
         if size.0 <= 0.0 || size.1 <= 0.0 {
             return self.view.get();
         }
@@ -1515,18 +1544,22 @@ impl Edit {
 
     fn zoom(&self, factor: f64, at: (f64, f64)) {
         let Some(doc) = self.doc() else { return };
-        let size = canvas_size(&self.canvas);
+        let size = self.pane();
         let view = self.view(&doc);
         self.opening.set(None);
-        self.view
-            .set(view.zoomed_at(factor, at, doc.shape.get().dims(doc.base), size));
+        self.view.set(view.zoomed_at(
+            factor,
+            (at.0.rem_euclid(size.0.max(1.)), at.1),
+            doc.shape.get().dims(doc.base),
+            size,
+        ));
+        self.sync_inspection();
         self.canvas.queue_draw();
     }
 
     /// A selection on the canvas: x, y, width, height.
     fn on_canvas(&self, doc: &Doc, rect: CropRect) -> (f64, f64, f64, f64) {
-        let dims = doc.shape.get().dims(doc.base);
-        let (ox, oy, scale) = self.view(doc).placement(dims, canvas_size(&self.canvas));
+        let (ox, oy, scale) = self.placement(doc);
         (
             ox + f64::from(rect.x) * scale,
             oy + f64::from(rect.y) * scale,
@@ -1536,6 +1569,11 @@ impl Edit {
     }
 
     fn drag_begin(&self, (px, py): (f64, f64), pan: bool) {
+        let pan = pan || self.panning() || px < self.offset();
+        if !pan && self.near_split(px) {
+            self.drag.set(Some(Drag::Divider(self.inspect.split.get())));
+            return;
+        }
         if !pan && self.paint.borrow().is_some() {
             self.paint_begin((px, py));
             return;
@@ -1573,13 +1611,20 @@ impl Edit {
         }
         let Some(doc) = self.editable() else { return };
         let dims = doc.shape.get().dims(doc.base);
-        let size = canvas_size(&self.canvas);
+        let size = self.pane();
         let scale = self.view(&doc).scale(dims, size);
         if scale <= 0.0 {
             return;
         }
         let (ix, iy) = (dx / scale, dy / scale);
         let rect = match self.drag.get() {
+            Some(Drag::Divider(start)) => {
+                self.inspect
+                    .split
+                    .set((start + dx / size.0.max(1.)).clamp(0.02, 0.98));
+                self.canvas.queue_draw();
+                return;
+            }
             Some(Drag::Move(start)) => start.moved(ix, iy, dims),
             Some(Drag::Resize(corner, start)) => start.resized(corner, ix, iy, dims, doc.aspect()),
             Some(Drag::Pan(start)) => {
@@ -1603,6 +1648,7 @@ impl Edit {
         if !self.take_viewer_picture(&doc) {
             return;
         }
+        self.observe_size();
         let size = canvas_size(&self.canvas);
         let all = (0.0, 0.0, size.0, size.1);
         snapshot.push_clip(&layer::graphene(all));
@@ -1610,24 +1656,39 @@ impl Edit {
         let ground = self.canvas.color();
         let ground = [ground.red(), ground.green(), ground.blue()].map(f64::from);
         layer::fill(snapshot, (ground[0], ground[1], ground[2], 1.0), all);
-        let image = doc.image.borrow().clone();
-        if self.peek.get() {
-            let (image, whole) = match doc.original.borrow().as_ref() {
-                Some((original, whole)) => (original.clone(), *whole),
-                None => (image, doc.base),
-            };
-            let (ox, oy, scale) = CropView::fit(whole).placement(whole, size);
-            let (w, h) = (f64::from(whole.0), f64::from(whole.1));
-            draw_image(snapshot, &image, (ox, oy, w * scale, h * scale));
-            snapshot.pop();
-            return;
-        }
         let image = self.toned(&doc);
         let shape = doc.shape.get();
         let dims = shape.dims(doc.base);
-        let (ox, oy, scale) = self.view(&doc).placement(dims, size);
+        let (ox, oy, scale) = self.placement(&doc);
+        let mode = self.inspect.mode.get();
+        let divider = if mode == InlineCompare::Split {
+            size.0 * self.inspect.split.get()
+        } else {
+            self.offset()
+        };
         let (fw, fh) = (f64::from(dims.0) * scale, f64::from(dims.1) * scale);
         let (w, h) = (f64::from(doc.base.0) * scale, f64::from(doc.base.1) * scale);
+        if self.peek.get() || mode != InlineCompare::Single {
+            let bound = if self.peek.get() {
+                self.pane().0
+            } else {
+                divider
+            };
+            snapshot.push_clip(&layer::graphene((0., 0., bound, size.1)));
+            let reference = self.reference(&doc);
+            draw_image(snapshot, &reference, (ox - self.offset(), oy, fw, fh));
+            snapshot.pop();
+            if self.peek.get() && self.offset() > 0. {
+                snapshot.push_clip(&layer::graphene((divider, 0., divider, size.1)));
+                draw_image(snapshot, &reference, (ox, oy, fw, fh));
+                snapshot.pop();
+            }
+            if self.peek.get() {
+                snapshot.pop();
+                return;
+            }
+        }
+        snapshot.push_clip(&layer::graphene((divider, 0., size.0 - divider, size.1)));
         if shape.flip || shape.turns != 0 || shape.angle != 0.0 {
             snapshot.save();
             snapshot.translate(&gtk4::graphene::Point::new(
@@ -1665,6 +1726,21 @@ impl Edit {
             }
         }
         self.draw_paint(snapshot, &doc);
+        snapshot.pop();
+        if mode != InlineCompare::Single {
+            layer::fill(
+                snapshot,
+                crate::palette::CROP_EDGE,
+                (divider - 1., 0., 2., size.1),
+            );
+            if mode == InlineCompare::Split {
+                layer::fill(
+                    snapshot,
+                    crate::palette::CROP_EDGE,
+                    (divider - 4., size.1 / 2. - 16., 8., 32.),
+                );
+            }
+        }
         snapshot.pop();
         let held = image.intrinsic_width().max(1) as u32;
         let device = f64::from(self.canvas.scale_factor().max(1));
@@ -1723,6 +1799,7 @@ impl Edit {
         let show = show && self.doc().is_some();
         if self.peek.replace(show) != show {
             self.panel.tag.set_visible(show);
+            self.sync_inspection();
             self.canvas.queue_draw();
         }
     }
@@ -1736,6 +1813,13 @@ impl Edit {
         let Some(doc) = self.doc() else {
             return Primary::Nothing;
         };
+        if matches!(*doc.shown.borrow(), Shown::Staged(_)) {
+            return if doc.opened.borrow().refusal.is_some() {
+                Primary::Copy
+            } else {
+                Primary::Use
+            };
+        }
         if !doc.differs() || doc.copied.get() == Some(doc.shape.get()) {
             return Primary::Nothing;
         }
@@ -1779,6 +1863,18 @@ impl Edit {
 
     /// The big button. `leaving` also covers a selection nobody touched.
     fn act(self: &Rc<Self>, leaving: bool) {
+        if leaving && self.primary() == Primary::Nothing {
+            let last = self
+                .staging
+                .borrow()
+                .as_ref()
+                .and_then(|stack| stack.candidates().iter().rev().find(|c| !c.is_disk_backed))
+                .cloned();
+            if let Some(c) = last {
+                self.show_version(Shown::Staged(c.id));
+                return;
+            }
+        }
         match self.primary() {
             Primary::Nothing => {
                 let next = if leaving { self.pending.take() } else { None };
@@ -1794,7 +1890,7 @@ impl Edit {
     }
 
     fn save_in_place(self: &Rc<Self>) {
-        let Some(doc) = self.editable() else { return };
+        let Some(doc) = self.shapeable() else { return };
         let (expected, base, refused) = {
             let opened = doc.opened.borrow();
             (
@@ -1807,6 +1903,18 @@ impl Edit {
             return;
         }
         let recipe = doc.recipe();
+        if let Some(c) = self.active_stage() {
+            self.write("Version saved. Original kept".into(), move |vault, path| {
+                vault.save_staged_bytes(
+                    path,
+                    &expected,
+                    &c.buffer.bytes,
+                    Some(&recipe),
+                    &c.provenance.badge(),
+                )
+            });
+            return;
+        }
         let name = file_name(&self.path());
         let title = if self.primary() == Primary::Restore {
             format!("Original of {name} restored")
@@ -1860,6 +1968,7 @@ impl Edit {
                         // picture as it is now.
                         edit.keep_editing();
                         if error == SaveError::Changed {
+                            edit.want.replace(Shown::Folder);
                             edit.read(Duration::ZERO);
                         }
                     }
@@ -1870,8 +1979,17 @@ impl Edit {
 
     /// The picture on disk is now what the canvas shows.
     fn saved(self: &Rc<Self>, saved: Saved) {
+        if let Some(c) = self
+            .active_stage()
+            .filter(|c| c.buffer.hash == saved.record.head.base.hash)
+        {
+            self.drop_stage(&c.id);
+        }
         let Some(doc) = self.doc() else { return };
         if let Some(next) = self.pending.take() {
+            if !matches!(next, Next::Version(_)) {
+                self.clear_stages();
+            }
             // On disk now, so there is nothing left to ask about.
             doc.saved.set(doc.shape.get());
             self.go(next);
@@ -1936,35 +2054,27 @@ impl Edit {
             return;
         };
         let path = self.path();
-        let phone = self.is_phone(&doc).then(|| self.phone_folder()).flatten();
-        let folder = phone.unwrap_or_else(|| {
-            let saved = window.app_state().borrow().settings.webp_export.dir.clone();
-            super::export_dialog::remembered_folder(&window, saved)
-        });
+        if let Some(c) = self.active_stage() {
+            window.route_staged_to_folder_prompt(path, c, "Save to Folder");
+            return;
+        }
         let (w, h) = doc.shape.get().output(doc.base);
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-        let extension = path
-            .extension()
-            .map_or("png".into(), |e| e.to_string_lossy().into_owned());
-        let chooser = gtk4::FileDialog::new();
-        chooser.set_title("Save a copy (.png, .webp or the picture's own type)");
-        chooser.set_initial_folder(Some(&gio::File::for_path(folder)));
-        chooser.set_initial_name(Some(&format!("{stem}-{w}x{h}.{extension}")));
+        let target = format!("{stem}-{w}x{h}.png");
         let weak = Rc::downgrade(self);
-        chooser.save(Some(&window), None::<&gio::Cancellable>, move |result| {
-            let Some(edit) = weak.upgrade().filter(|e| !e.closed.get()) else {
-                return;
-            };
-            let target = result.ok().and_then(|file| file.path());
-            // The answer is about the picture it was asked for.
-            let same = edit.doc().is_some_and(|now| Rc::ptr_eq(&now, &doc));
-            match target {
-                Some(target) if same => edit.write_copy(target),
-                Some(_) => edit.say("The picture changed meanwhile, so no copy was made"),
-                None if same => edit.keep_editing(),
-                None => {}
-            }
-        });
+        window.prompt_folder_for(
+            "Save to Folder",
+            "Save",
+            path.parent().map(Path::to_owned),
+            move |dir| {
+                if let Some(edit) = weak
+                    .upgrade()
+                    .filter(|e| e.editable().is_some_and(|now| Rc::ptr_eq(&now, &doc)))
+                {
+                    edit.write_copy(dir.join(target));
+                }
+            },
+        );
     }
 
     fn write_copy(self: &Rc<Self>, target: PathBuf) {
@@ -2048,7 +2158,17 @@ impl Edit {
 
     // Leaving
 
+    fn clear_stages(&self) {
+        self.inspect.space.set(false);
+        self.inspect.pan.set_active(false);
+        self.staging.take();
+        self.previews.borrow_mut().clear();
+        self.inspect.mode.set(InlineCompare::Single);
+    }
     fn unsaved(&self) -> bool {
+        self.staging.borrow().is_some() || self.changed_by_hand()
+    }
+    fn changed_by_hand(&self) -> bool {
         self.doc().is_some_and(|doc| {
             doc.changed()
                 && (doc.by_hand.get() || !doc.untouched.get())
@@ -2061,7 +2181,7 @@ impl Edit {
     fn leave(self: &Rc<Self>, next: Next) {
         if self.busy.get() {
             self.pending.replace(Some(next));
-        } else if self.unsaved() {
+        } else if self.changed_by_hand() || (!matches!(next, Next::Version(_)) && self.unsaved()) {
             self.pending.replace(Some(next));
             self.sync();
             self.panel.bar_save.grab_focus();
@@ -2074,6 +2194,12 @@ impl Edit {
         self.pending.replace(None);
         match next {
             Next::Close => self.close(),
+            Next::Transfer(path, moving) => {
+                self.close();
+                if let Some(win) = self.window.upgrade() {
+                    win.prompt_transfer_to_folder(vec![path], moving);
+                }
+            }
             Next::Show(path) => self.show_in_strip(&path),
             Next::Version(shown) => self.show_version(shown),
             Next::Open(path, version) => {
@@ -2097,6 +2223,9 @@ impl Edit {
         };
         if let Some(doc) = self.doc() {
             doc.shape.set(doc.saved.get());
+        }
+        if !matches!(next, Next::Version(_)) {
+            self.clear_stages();
         }
         self.go(next);
     }
@@ -2220,6 +2349,7 @@ impl Edit {
         if self.closed.replace(true) {
             return;
         }
+        self.clear_stages();
         self.request.fetch_add(1, Ordering::AcqRel);
         let Some(window) = self.window.upgrade() else {
             return;
@@ -2358,6 +2488,8 @@ impl Edit {
                 "Adds a new file in {}. The picture in {folder} stays as it is.",
                 to.unwrap_or_default()
             )
+        } else if self.staged_busy.borrow().is_some() {
+            "Running AI in memory. Cancel in the receipt line.".into()
         } else if primary == Primary::Restore {
             format!("Puts the original back in {folder}.")
         } else if primary == Primary::Use {
@@ -2377,11 +2509,18 @@ impl Edit {
             Primary::Use => "Use this version",
             Primary::Restore => "Restore original",
             Primary::PhoneCopy => "Save phone copy",
-            Primary::Copy => "Save copy…",
+            Primary::Copy => "Save to Folder…",
+            Primary::Busy if self.staged_busy.borrow().is_some() => "Running AI…",
             Primary::Busy => "Saving…",
         };
         panel.save_label.set_text(label);
-        panel.bar_save_label.set_text(label);
+        panel.bar_save_label.set_text(
+            if primary == Primary::Nothing && self.staging.borrow().is_some() {
+                "Show last staged"
+            } else {
+                label
+            },
+        );
         panel.save_key.set_visible(!busy);
         panel
             .save
@@ -2391,20 +2530,23 @@ impl Edit {
             .update_property(&[gtk4::accessible::Property::Label(label)]);
         panel.replace.set_visible(phone);
         let changed = doc.as_ref().is_some_and(|doc| doc.changed());
+        let staged = self.active_stage().is_some();
         let spare = doc.as_ref().is_some_and(|doc| {
             matches!(*doc.shown.borrow(), Shown::Version(_)) && primary == Primary::Use
         });
         panel
             .keep
-            .set_visible(!phone && changed && refused.is_none() && !busy);
-        panel.remove.set_visible(!phone && !changed && spare);
+            .set_visible(!phone && (changed || staged) && refused.is_none() && ready);
+        panel
+            .remove
+            .set_visible(!busy && !painting && (staged || (!phone && !changed && spare)));
         // The big button already is this one.
         panel.copy.set_visible(primary != Primary::Copy);
-        panel.copy.set_sensitive(doc.is_some() && !busy);
+        panel.copy.set_sensitive(ready);
         panel.restore.set_visible(kept);
         panel
             .restore
-            .set_sensitive(!busy && refused.is_none() && primary != Primary::Restore);
+            .set_sensitive(ready && refused.is_none() && primary != Primary::Restore);
         let asking = self.pending.borrow().is_some() && !busy && self.unsaved();
         if asking {
             panel
@@ -2412,6 +2554,7 @@ impl Edit {
                 .set_text(&format!("{name} has unsaved changes"));
         }
         panel.bar.set_visible(asking);
+        self.sync_inspection();
         self.syncing.set(false);
     }
 }
@@ -2442,7 +2585,7 @@ fn choose_version(
     };
     let folder = (opened.base_hash.clone(), opened.recipe.clone());
     match &want {
-        Shown::Folder => {}
+        Shown::Folder | Shown::Staged(_) => {}
         Shown::Original => {
             opened.base = vault.file(&record, &record.original);
             opened.base_hash = record.original.hash.clone();
@@ -2481,6 +2624,25 @@ fn copy_receipt(window: &SharprWindow, output: &Path) {
 }
 
 impl EditSession {
+    pub(crate) fn winner_saved(&self, path: &Path, id: &str, hash: &str) {
+        let edit = &self.0;
+        if edit.path() != path {
+            return;
+        }
+        let staged = edit
+            .staging
+            .borrow()
+            .as_ref()
+            .and_then(|s| s.get(id))
+            .is_some_and(|c| !c.is_disk_backed && c.buffer.hash == hash);
+        if staged {
+            edit.drop_stage(id);
+        }
+        self.reload(path);
+    }
+    pub(crate) fn transfer_winner(&self, path: PathBuf, moving: bool) {
+        self.0.leave(Next::Transfer(path, moving));
+    }
     pub(crate) fn resume_after_compare(&self, window: &SharprWindow) {
         window.set_mode_header(Some(&self.0.controls));
         self.0.root.grab_focus();
@@ -2516,7 +2678,11 @@ impl EditSession {
                     edit.paint_with(|paint| drop(paint.ops.pop()));
                 }
                 K::z if !alt => edit.step_back(shift),
-                K::c if shift && !alt => edit.copy_look(),
+                K::c if shift && !alt => {
+                    if !edit.window.upgrade().is_some_and(|w| w.compare_selected()) {
+                        edit.copy_look();
+                    }
+                }
                 K::v if shift && !alt => edit.paste_look(),
                 K::g if shift && !alt => edit.choose(CropPreset::Wide, false),
                 K::g if alt && !shift => edit.choose(CropPreset::Phone, false),
@@ -2559,6 +2725,26 @@ impl EditSession {
         if alt {
             return false;
         }
+        match lower {
+            K::space if !on_button => {
+                edit.inspect.space.set(true);
+                edit.cursor();
+                return true;
+            }
+            K::_0 | K::_1 => {
+                edit.set_zoom(lower == K::_1);
+                return true;
+            }
+            K::c if shift => {
+                edit.compare_versions();
+                return true;
+            }
+            K::m => {
+                edit.show_original(true);
+                return true;
+            }
+            _ => {}
+        }
         let painting = edit.paint.borrow().is_some();
         if painting {
             match lower {
@@ -2578,7 +2764,7 @@ impl EditSession {
             K::Escape => edit.leave(Next::Close),
             K::Page_Up | K::KP_Page_Up => edit.step(-1),
             K::Page_Down | K::KP_Page_Down => edit.step(1),
-            K::m => edit.show_original(true),
+
             K::v => edit.next_version(shift),
             K::f => edit.choose(CropPreset::Free, true),
             K::d => edit.choose(CropPreset::Wide, true),
@@ -2599,6 +2785,10 @@ impl EditSession {
     }
 
     pub fn key_released(&self, key: gdk4::Key) {
+        if key == gdk4::Key::space {
+            self.0.inspect.space.set(false);
+            self.0.cursor();
+        }
         if key.to_lower() == gdk4::Key::m {
             self.0.show_original(false);
         }
@@ -2692,6 +2882,7 @@ impl EditSession {
     /// Clicks the control called `name`.
     pub fn click(&self, name: &str) {
         named(self.0.root.upcast_ref(), name)
+            .or_else(|| named(self.0.controls.center.upcast_ref(), name))
             .and_downcast::<gtk4::Button>()
             .unwrap_or_else(|| panic!("no button {name}"))
             .emit_clicked();
@@ -2701,6 +2892,39 @@ impl EditSession {
         named(self.0.root.upcast_ref(), name).is_some_and(|w| w.is_visible() && w.is_sensitive())
     }
 
+    pub fn check_split(&self) {
+        let e = &self.0;
+        assert!(e.inspect.mode.get() == InlineCompare::Split);
+        let (w, h) = canvas_size(&e.canvas);
+        self.drag((w / 2., h / 2.), (w / 8., 0.));
+        assert!((e.inspect.split.get() - 0.625).abs() < 0.001);
+        let before = e.view.get();
+        e.show_original(true);
+        assert_eq!(before, e.view.get());
+        e.show_original(false);
+    }
+    pub fn check_paint_pan(&self) {
+        let e = &self.0;
+        let (w, h) = canvas_size(&e.canvas);
+        let at = (w / 2., h / 2.);
+        e.zoom(3., at);
+        assert!(e.inspect.hint.is_visible());
+        let before = e.view.get();
+        assert!(self.key(gdk4::Key::space, gdk4::ModifierType::empty()));
+        assert_eq!(e.canvas.cursor().unwrap().name().as_deref(), Some("grab"));
+        e.drag_begin(at, false);
+        e.cursor();
+        assert_eq!(
+            e.canvas.cursor().unwrap().name().as_deref(),
+            Some("grabbing")
+        );
+        e.drag_update(50., 20.);
+        e.drag.take();
+        self.key_released(gdk4::Key::space);
+        assert_ne!(before.centre, e.view.get().centre);
+        assert!(e.paint.borrow().as_ref().unwrap().ops.is_empty());
+        self.paint_stroke(at, (40., 45.));
+    }
     pub fn note(&self) -> String {
         self.0.panel.note.text().into()
     }

@@ -27,7 +27,7 @@ use crate::ui::split_view::SplitView;
 use crate::ui::state::{AppState, CompareReturnTarget, ViewScope};
 use crate::ui::viewer::{ViewerPane, ZoomMode};
 
-mod ai_queue;
+pub(crate) mod ai_queue;
 mod background_indexing;
 /// Scripted sessions for `tools/baseline.py`; never in a shipped build.
 #[cfg(feature = "bench-script")]
@@ -36,7 +36,7 @@ mod bucket_repeat;
 mod bucket_sidebar;
 mod bucket_startup;
 pub(crate) mod comfy_controller;
-mod compare_controller;
+pub(crate) mod compare_controller;
 mod file_jobs_controller;
 mod go_to;
 mod library_root;
@@ -799,7 +799,7 @@ impl SharprWindow {
         );
     }
 
-    pub(super) fn prompt_transfer_to_folder(&self, paths: Vec<PathBuf>, moving: bool) {
+    pub(crate) fn prompt_transfer_to_folder(&self, paths: Vec<PathBuf>, moving: bool) {
         let win_weak = self.downgrade();
         let (title, accept) = if moving {
             ("Move to Folder", "Move")
@@ -2542,6 +2542,12 @@ impl SharprWindow {
                         .ok()
                         .and_then(|state| state.library.entry_at(index))
                         .map(|entry: ImageEntry| entry.path());
+                    if state_c
+                        .try_borrow()
+                        .is_ok_and(|s| s.selection.explicit && s.selection.selected_count() >= 2)
+                    {
+                        return;
+                    }
                     if path.is_some_and(|path| !edit.strip_selected(&path)) {
                         return;
                     }

@@ -515,10 +515,11 @@ impl ComparePage {
                 let badge = candidate.badge();
                 caption.badge.set_text(&badge);
                 caption.cap.set_text(slot_label(side, grid));
-                let text = format!("{}  Keep {}", side + 1, badge);
-                imp.grid_labels[side].set_text(&text);
-                imp.grid_keep[side].set_tooltip_text(Some(&text));
-                imp.grid_keep[side].update_property(&[gtk4::accessible::Property::Label(&text)]);
+                let keep_text = format!("Keep {badge}");
+                let tip = format!("{}  {keep_text}", side + 1);
+                imp.grid_labels[side].set_text(&keep_text);
+                imp.grid_keep[side].set_tooltip_text(Some(&tip));
+                imp.grid_keep[side].update_property(&[gtk4::accessible::Property::Label(&tip)]);
                 if let Some(button) = imp.keep.get(side) {
                     let key = if side == 0 { "←" } else { "→" };
                     button.set_tooltip_text(Some(&format!(
@@ -597,6 +598,13 @@ impl ComparePage {
         let shown = imp.shown.borrow();
         for (side, caption) in imp.captions.iter().enumerate() {
             let on_screen = shown[side].is_some() && (view.mode() != Mode::Flip || side == flipped);
+            let align_start = cols != 2 || side % 2 == 0;
+            caption.root.set_halign(if align_start {
+                gtk4::Align::Start
+            } else {
+                gtk4::Align::End
+            });
+            caption.name.set_xalign(if align_start { 0. } else { 1. });
             imp.tiles[side].set_visible(on_screen);
             caption.root.set_visible(on_screen);
             caption.column.set_visible(on_screen);
@@ -751,7 +759,7 @@ impl ComparePage {
         let device_scale = f64::from(imp.view.scale_factor());
         let grid = imp.view.mode() == Mode::Grid;
         let views = imp.view.views();
-        for side in 0..MAX_COMPARE_SLOTS {
+        for (side, view) in views.iter().enumerate() {
             let (Some(image), Some(scale)) =
                 (imp.view.image_size(side), imp.view.drawn_scale(side))
             else {
@@ -764,7 +772,7 @@ impl ComparePage {
             else {
                 continue;
             };
-            let step = if grid && views[side].zoom.is_none() {
+            let step = if grid && view.zoom.is_none() {
                 if held == Held::Full {
                     Step::DropFull
                 } else {
@@ -1356,7 +1364,11 @@ fn build(page: &ComparePage) {
         let keep = &imp.grid_keep[slot];
         let label = &imp.grid_labels[slot];
         label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        keep.set_child(Some(label));
+        let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        content.set_halign(gtk4::Align::Center);
+        content.append(&crate::ui::look::keycap(&(slot + 1).to_string()));
+        content.append(label);
+        keep.set_child(Some(&content));
         keep.set_hexpand(true);
         let dismiss = gtk4::Button::with_label("×");
         let tip = format!("Dismiss tile {} (Shift+{})", slot + 1, slot + 1);
@@ -1480,7 +1492,7 @@ mod tests {
         candidate.recipe.turns = 1;
         let source = CompareSource::Staged {
             origin_path: path.clone(),
-            candidate,
+            candidate: candidate.into(),
         };
         let preview = decode_source(&source, Tier::Preview, 20).unwrap();
         assert_eq!(preview.image, (40, 80));

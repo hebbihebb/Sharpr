@@ -566,14 +566,14 @@ fn edit_versions_come_from_the_ai_files_and_other_programs() {
     f.ctrl(gdk4::Key::s);
     f.wait(&edit, || size(a) == (cw, ch));
     let cropped = std::fs::read(a).unwrap();
-    edit.click("edit-group-ai");
+
     edit.click("edit-ai-upscale");
     f.wait(&edit, || edit.primary() == Primary::Use);
     assert_eq!(std::fs::read(a).unwrap(), cropped);
     assert_eq!(server.received.lock().unwrap()[0].dimensions(), (cw, ch));
     assert!(edit.shows("edit-versions"));
     let record = || vault.all().into_iter().find(|r| r.path == *a).unwrap();
-    assert_eq!(record().undecided().count(), 1);
+    assert_eq!(record().undecided().count(), 0);
     f.shot("1440-versions");
     // Cropping it says what that means.
     f.press(gdk4::Key::f);
@@ -590,7 +590,7 @@ fn edit_versions_come_from_the_ai_files_and_other_programs() {
     assert_eq!(record().shown().count(), 2);
     f.ctrl(gdk4::Key::z);
     f.wait(&edit, || std::fs::read(a).unwrap() == cropped);
-    assert_eq!(record().undecided().count(), 1);
+    assert_eq!(record().undecided().count(), 0);
 
     // V goes through them; unsaved changes are asked about first.
     f.press(gdk4::Key::v);
@@ -620,8 +620,11 @@ fn edit_versions_come_from_the_ai_files_and_other_programs() {
     edit.paint_stroke((x + w * 0.7, y + h * 0.7), (w * 0.1, 0.0));
     f.shot("1440-paint");
     f.press(gdk4::Key::Return);
-    f.wait(&edit, || record().undecided().count() == 2);
-    f.press(gdk4::Key::h);
+    f.wait(&edit, || {
+        edit.staged_items().len() == 1 && edit.primary() == Primary::Use
+    });
+    edit.click("edit-keep-version");
+    f.wait(&edit, || edit.staged_items().is_empty());
     {
         let received = server.received.lock().unwrap();
         let (image, mask) = (&received[sent], &received[sent + 1]);
@@ -745,5 +748,132 @@ fn a_batch_waits_in_the_review_until_it_is_saved() {
     let queue = || crate::edit::queue::Queue::load(vault.root()).jobs.len();
     pump_until(|| queue() == 2);
     f.shot("1440-queue-waits");
+    f.window.close();
+}
+
+#[test]
+#[ignore = "requires isolated GSettings/data directories and a graphical session"]
+fn workflow_end_to_end_edit_stage_pan_compare_and_route() {
+    use crate::ui::image_menu::{edit_entries, EditEntry};
+    use gdk4::{Key as K, ModifierType as Mod};
+    let f = fixture("workflow");
+    let server = ai_server(&f);
+    let dir = crate::comfy::presets_dir().unwrap();
+    std::fs::rename(dir.join("upscale.json"), dir.join("kandinsky.json")).unwrap();
+    f.window.refresh_comfy_presets_async();
+    pump_until(|| {
+        f.window
+            .comfy_presets_shown()
+            .iter()
+            .any(|p| p.0 == "kandinsky")
+    });
+    let presets = f.window.comfy_presets_shown();
+    assert_eq!(
+        edit_entries(1, &presets, false),
+        [EditEntry::Edit, EditEntry::LinkVersion, EditEntry::Export]
+    );
+    let a = &f.paths[0];
+    let original = std::fs::read(a).unwrap();
+    let clean = || {
+        assert_eq!(std::fs::read(a).unwrap(), original);
+        assert_eq!(std::fs::read_dir(a.parent().unwrap()).unwrap().count(), 4);
+        assert!(!f.root.join("Pictures/Sharpr Originals").exists());
+    };
+    let edit = f.open(a);
+    edit.click("edit-ai-kandinsky");
+    f.wait(&edit, || edit.primary() == Primary::Use);
+    clean();
+    edit.click("edit-inline-split");
+    edit.check_split();
+    f.shot("workflow-1440-split");
+    edit.click("edit-inline-sbs");
+    f.shot("workflow-1440-pair");
+    assert!(find_widgets::<gtk4::ToggleButton>(f.window.upcast_ref())
+        .iter()
+        .any(|b| b.widget_name() == "edit-inline-sbs" && b.is_active()));
+    edit.click("edit-ai-logo");
+    edit.check_paint_pan();
+    f.shot("workflow-1440-mask");
+    f.press(K::Return);
+    f.wait(&edit, || edit.ready() && edit.staged_items().len() == 2);
+    clean();
+    let items = edit.staged_items();
+    let winner = items[1].source.staged_candidate().unwrap();
+    assert_eq!(winner.parent_id.as_deref(), Some("staged-1"));
+    assert_eq!(server.received.lock().unwrap()[1].dimensions(), (1280, 960));
+    edit.click("edit-inline-split");
+    edit.click("edit-inline-ref");
+    f.window.set_default_size(1024, 600);
+    f.shot("workflow-1024-split");
+    assert_eq!((f.window.width(), f.window.height()), (1024, 600));
+    f.window.add_css_class("sharpr-high-contrast");
+    f.shot("workflow-1024-contrast");
+    f.window.remove_css_class("sharpr-high-contrast");
+    f.window.set_default_size(1440, 900);
+    edit.click("edit-compare-versions");
+    let page = f.window.imp().compare_page.borrow().clone().unwrap();
+    pump_until(|| (0..3).all(|i| page.view().texture_size(i).is_some()));
+    assert_eq!(page.view().mode(), crate::ui::compare_view::Mode::Grid);
+    for (i, label) in ["Original", "Upscaled · Kandinsky", "Logo Removed"]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(page.imp().captions[i].badge.text(), label);
+    }
+    f.shot("workflow-1440-grid");
+    f.window.add_css_class("sharpr-high-contrast");
+    f.shot("workflow-1440-contrast");
+    f.window.remove_css_class("sharpr-high-contrast");
+    page.view().set_zoom(Some(2.));
+    assert!(page.view().locked() && page.view().views()[..3].iter().all(|v| v.zoom == Some(2.)));
+    f.press(K::_3);
+    let dest = a.parent().unwrap().join("Winners");
+    std::fs::create_dir(&dest).unwrap();
+    f.window.record_recent_folder(&dest);
+    find_widgets::<gtk4::Button>(page.imp().staged_actions.upcast_ref())
+        .into_iter()
+        .find(|b| button_text(b) == "Save Winner to Folder…")
+        .unwrap()
+        .emit_clicked();
+    let picker = find_widgets::<gtk4::ListBox>(f.window.upcast_ref())
+        .into_iter()
+        .find(|l| l.has_css_class("sharpr-folder-picker"))
+        .unwrap();
+    let first = picker.row_at_index(0).unwrap();
+    picker.emit_by_name::<()>("row-activated", &[&first]);
+    pump_until(|| {
+        std::fs::read_dir(&dest).unwrap().any(|p| {
+            std::fs::read(p.unwrap().path()).ok().as_ref() == Some(winner.buffer.bytes.as_ref())
+        })
+    });
+    assert_eq!(std::fs::read(a).unwrap(), original);
+    let strip = f.window.imp().filmstrip.borrow().clone().unwrap();
+    strip.set_action_selection_to_path(a);
+    strip.apply_pointer_click(1, &f.paths[1], Mod::CONTROL_MASK);
+    assert_eq!(edit.path(), *a);
+    f.key(K::c, Mod::CONTROL_MASK | Mod::SHIFT_MASK);
+    assert_eq!(page.survivors().len(), 4);
+    f.press(K::Escape);
+    f.press(K::Escape);
+    assert!(edit.asking());
+    edit.click("edit-unsaved-keep");
+    edit.click("edit-remove-version");
+    assert_eq!(edit.staged_items().len(), 1);
+    assert_eq!(edit.primary(), Primary::Use);
+    edit.click("edit-ai-kandinsky");
+    let bar = find_widgets::<gtk4::Box>(f.window.upcast_ref())
+        .into_iter()
+        .find(|b| b.has_css_class("sharpr-receipt"))
+        .unwrap();
+    find_widgets::<gtk4::Button>(bar.upcast_ref())
+        .into_iter()
+        .find(|b| button_text(b) == "Cancel")
+        .unwrap()
+        .emit_clicked();
+    f.wait(&edit, || edit.primary() == Primary::Use);
+    assert_eq!(edit.staged_items().len(), 1);
+    f.press(K::Escape);
+    edit.click("edit-unsaved-discard");
+    assert!(edit.staged_items().is_empty());
     f.window.close();
 }

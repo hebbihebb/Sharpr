@@ -4,8 +4,6 @@
 use super::paint::Brush;
 use super::*;
 use crate::edit::format;
-use crate::edit::mask::Mask;
-use crate::edit::queue::Job;
 
 /// A titled part of the panel that folds away.
 #[derive(Clone)]
@@ -88,6 +86,7 @@ pub(super) struct Tools {
     presets: gtk4::Box,
     listed: RefCell<Vec<(String, String, bool)>>,
     on_way: gtk4::Label,
+    pub pan: gtk4::ToggleButton,
     painting: gtk4::Box,
     paint_title: gtk4::Label,
     tools: [gtk4::ToggleButton; 2],
@@ -117,7 +116,7 @@ fn wide(text: &str) -> gtk4::Button {
 
 impl Tools {
     pub fn new() -> Self {
-        let ai = Group::new("AI on your server", "edit-group-ai", false);
+        let ai = Group::new("AI tools", "edit-group-ai", true);
         let presets = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         ai.body.append(&presets);
         let painting = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
@@ -141,6 +140,8 @@ impl Tools {
         size.add_css_class("numeric");
         size.set_hexpand(true);
         size.set_xalign(1.0);
+        let pan = super::inspection::pan_button();
+        pair.append(&pan);
         row.append(&pair);
         row.append(&size);
         painting.append(&row);
@@ -216,6 +217,7 @@ impl Tools {
             presets,
             listed: RefCell::default(),
             on_way,
+            pan,
             painting,
             paint_title,
             tools,
@@ -257,6 +259,7 @@ impl Edit {
             toggle.connect_toggled(move |toggle| {
                 let edit = weak.upgrade().filter(|e| !e.syncing.get());
                 if let Some(edit) = edit.filter(|_| toggle.is_active()) {
+                    edit.inspect.pan.set_active(false);
                     edit.paint_with(|paint| paint.brush = brush);
                 }
             });
@@ -322,12 +325,20 @@ impl Edit {
             ));
         }
         for (id, label, paints) in &presets {
+            let label = match id.as_str() {
+                "kandinsky" | "kandinsky_imagesr_4k" => "Upscale 4K (Kandinsky)",
+                "seedvr2" | "seedvr2_4k" => "Upscale 4K (SeedVR2)",
+                "logo" | "logo_removal_biglama_fluxdev" => "Remove Logo (FLUX)",
+                _ => label.as_str(),
+            }
+            .to_owned();
             let text = if *paints {
                 format!("{label}…")
             } else {
                 label.clone()
             };
             let button = wide(&text);
+            button.set_tooltip_text(Some(&text));
             button.set_widget_name(&format!("edit-ai-{id}"));
             let (weak, id, label, paints) =
                 (Rc::downgrade(self), id.clone(), label.clone(), *paints);
@@ -366,25 +377,6 @@ impl Edit {
         self.syncing.set(was);
     }
 
-    /// Queues `preset` for what the canvas shows.
-    pub(super) fn ask_ai(self: &Rc<Self>, preset: &str, label: &str, mask: Option<Mask>) -> bool {
-        let (Some(doc), Some(window)) = (self.editable(), self.window.upgrade()) else {
-            return false;
-        };
-        let job = Job {
-            id: 0,
-            path: self.path(),
-            preset: preset.into(),
-            label: label.into(),
-            canvas: Some((doc.opened.borrow().base_hash.clone(), doc.recipe())),
-            mask,
-            batch: None,
-        };
-        let added = window.queue_ai(vec![job]) > 0;
-        self.sync();
-        added
-    }
-
     /// Opens a copy of what the canvas shows in the program `id`.
     pub(super) fn open_in(self: &Rc<Self>, id: &str) {
         let Some(doc) = self.editable() else { return };
@@ -400,12 +392,16 @@ impl Edit {
             let opened = doc.opened.borrow();
             (opened.base.clone(), opened.base_hash.clone())
         };
+        let staged = self.active_stage();
         let recipe = doc.recipe();
         let target = Arc::new(Mutex::new(None));
         let made = target.clone();
         self.change_versions(
             move |vault, path| {
-                let source = std::fs::read(&base)?;
+                let source = match staged {
+                    Some(c) => (*c.buffer.bytes).clone(),
+                    None => std::fs::read(&base)?,
+                };
                 if crate::edit::vault::hash_bytes(&source) != hash {
                     return Err(SaveError::Changed);
                 }
