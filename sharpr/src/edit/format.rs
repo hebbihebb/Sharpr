@@ -1,5 +1,5 @@
-//! Reading and writing the two kinds of picture a save can replace in place:
-//! still PNG and ordinary JPEG. Everything that isn't pixels (colour profile,
+//! Reading and writing the kinds of picture a save can replace in place:
+//! still PNG and WebP, and ordinary JPEG. Everything that isn't pixels (colour profile,
 //! camera details, the text AI tools leave in a PNG) is carried over from the
 //! source as raw bytes. Anything a save would silently lose is refused with a
 //! plain reason; a separate copy stays possible for those.
@@ -12,6 +12,20 @@ use image::{DynamicImage, ImageDecoder, ImageReader};
 pub enum Kind {
     Png,
     Jpeg,
+    /// `lossless` is how it was compressed; a save keeps it that way.
+    Webp {
+        lossless: bool,
+    },
+}
+
+impl Kind {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::Webp { .. } => "webp",
+        }
+    }
 }
 
 /// Every save is made from the kept original, so a JPEG is compressed once.
@@ -47,7 +61,19 @@ pub fn inspect(bytes: &[u8]) -> Result<Kind, String> {
         }
         return Ok(Kind::Jpeg);
     }
-    Err("Only PNG and JPEG pictures can be saved in place for now. Save a copy instead.".into())
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        let chunks = webp_chunks(bytes)?;
+        let has = |wanted: &[u8]| chunks.iter().any(|(name, _)| *name == wanted);
+        if has(b"ANIM") || has(b"ANMF") {
+            return Err("This is an animation. Save a copy instead.".into());
+        }
+        let lossless = has(b"VP8L");
+        if !lossless && !has(b"VP8 ") {
+            return Err("This WebP is damaged".into());
+        }
+        return Ok(Kind::Webp { lossless });
+    }
+    Err("Only PNG, JPEG and WebP pictures can be saved in place. Save a copy instead.".into())
 }
 
 /// The upright picture at full depth.
@@ -70,6 +96,208 @@ pub fn encode(source: &[u8], image: &DynamicImage) -> Result<Vec<u8>, String> {
     match inspect(source)? {
         Kind::Png => encode_png(source, image),
         Kind::Jpeg => encode_jpeg(source, image),
+        kind => encode_plain(kind, &Extras::of(source), image),
+    }
+}
+
+/// Writes `image`, made from `source`, as a `kind` of file. The colour
+/// profile belongs to the pixels, so it is the source's; camera details may
+/// come from `photo`, the picture it replaces.
+pub fn encode_as(
+    kind: Kind,
+    source: &[u8],
+    photo: &[u8],
+    image: &DynamicImage,
+) -> Result<Vec<u8>, String> {
+    if inspect(source) == Ok(kind) {
+        return encode(source, image);
+    }
+    let mut extras = Extras::of(source);
+    if extras.exif.is_none() {
+        extras.exif = Extras::of(photo).exif;
+    }
+    encode_plain(kind, &extras, image)
+}
+
+/// `image` as a PNG with `source`'s colour profile and nothing else: what is
+/// handed to other programs.
+pub fn png_like(source: &[u8], image: &DynamicImage) -> Result<Vec<u8>, String> {
+    let extras = Extras {
+        icc: Extras::of(source).icc,
+        ..Extras::default()
+    };
+    encode_plain(Kind::Png, &extras, image)
+}
+
+/// An upscaler works on the numbers and drops the profile that says what
+/// they mean. This gives its PNG the profile of the picture it was given.
+pub fn with_profile_of(source: &[u8], result: Vec<u8>) -> Result<Vec<u8>, String> {
+    let extras = Extras::of(source);
+    if extras.icc.is_none() || Extras::of(&result).icc.is_some() {
+        return Ok(result);
+    }
+    encode_plain(Kind::Png, &extras, &decode(&result)?)
+}
+
+/// What a file says about its pixels.
+#[derive(Default)]
+struct Extras {
+    icc: Option<Vec<u8>>,
+    exif: Option<Vec<u8>>,
+    /// Only a WebP made from a WebP keeps it; the others carry theirs as
+    /// raw parts of the file.
+    xmp: Option<Vec<u8>>,
+}
+
+impl Extras {
+    fn of(bytes: &[u8]) -> Self {
+        let decoder = ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()
+            .and_then(|reader| reader.into_decoder().ok());
+        let Some(mut decoder) = decoder else {
+            return Self::default();
+        };
+        let exif = decoder.exif_metadata().ok().flatten().map(|exif| {
+            let plain = exif.strip_prefix(b"Exif\0\0").map(<[u8]>::to_vec);
+            plain.unwrap_or(exif)
+        });
+        Self {
+            icc: decoder.icc_profile().ok().flatten(),
+            exif,
+            xmp: decoder.xmp_metadata().ok().flatten(),
+        }
+    }
+}
+
+fn encode_plain(kind: Kind, extras: &Extras, image: &DynamicImage) -> Result<Vec<u8>, String> {
+    let exif = extras.exif.clone().map(|mut exif| {
+        patch_exif(&mut exif, (image.width(), image.height()));
+        exif
+    });
+    match kind {
+        Kind::Png => {
+            use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+            use image::ImageEncoder;
+            let mut out = Vec::new();
+            let mut encoder = PngEncoder::new_with_quality(
+                &mut out,
+                CompressionType::Default,
+                FilterType::Adaptive,
+            );
+            if let Some(icc) = extras.icc.clone() {
+                encoder.set_icc_profile(icc).map_err(|e| e.to_string())?;
+            }
+            if let Some(exif) = exif {
+                encoder.set_exif_metadata(exif).map_err(|e| e.to_string())?;
+            }
+            image
+                .write_with_encoder(encoder)
+                .map_err(|e| e.to_string())?;
+            Ok(out)
+        }
+        Kind::Jpeg => {
+            let mut carried = Vec::new();
+            if let Some(exif) = exif.filter(|exif| exif.len() < 65_000) {
+                carried.push((0xE1, [b"Exif\0\0".as_slice(), &exif].concat()));
+            }
+            if let Some(icc) = &extras.icc {
+                let parts: Vec<&[u8]> = icc.chunks(65_000).collect();
+                for (i, part) in parts.iter().enumerate() {
+                    let number = [i as u8 + 1, parts.len() as u8];
+                    carried.push((0xE2, [b"ICC_PROFILE\0", number.as_slice(), part].concat()));
+                }
+            }
+            pack_jpeg(compress_jpeg(image)?, carried)
+        }
+        Kind::Webp { lossless } => {
+            if image.width() > WEBP_EDGE || image.height() > WEBP_EDGE {
+                return Err(format!(
+                    "WebP pictures can't be larger than {WEBP_EDGE} pixels. Save a copy instead."
+                ));
+            }
+            let plain = crate::export::webp_bytes(image, lossless, WEBP_QUALITY)
+                .map_err(|e| e.to_string())?;
+            let pixels: Vec<_> = webp_chunks(&plain)?
+                .into_iter()
+                .filter(|(name, _)| matches!(*name, b"ALPH" | b"VP8 " | b"VP8L"))
+                .collect();
+            let xmp = extras.xmp.as_deref().map(upright_xmp);
+            if extras.icc.is_none() && exif.is_none() && xmp.is_none() {
+                return Ok(plain);
+            }
+            let mut flags = 0u8;
+            for (present, bit) in [
+                (extras.icc.is_some(), 0x20),
+                (image.color().has_alpha(), 0x10),
+                (exif.is_some(), 0x08),
+                (xmp.is_some(), 0x04),
+            ] {
+                if present {
+                    flags |= bit;
+                }
+            }
+            let mut head = vec![flags, 0, 0, 0];
+            head.extend(&(image.width() - 1).to_le_bytes()[..3]);
+            head.extend(&(image.height() - 1).to_le_bytes()[..3]);
+            let mut body = b"WEBP".to_vec();
+            webp_chunk(b"VP8X", &head, &mut body);
+            if let Some(icc) = &extras.icc {
+                webp_chunk(b"ICCP", icc, &mut body);
+            }
+            for (name, data) in pixels {
+                webp_chunk(name, data, &mut body);
+            }
+            if let Some(exif) = exif {
+                webp_chunk(b"EXIF", &exif, &mut body);
+            }
+            if let Some(xmp) = xmp {
+                webp_chunk(b"XMP ", &xmp, &mut body);
+            }
+            let mut out = b"RIFF".to_vec();
+            out.extend((body.len() as u32).to_le_bytes());
+            out.extend(body);
+            Ok(out)
+        }
+    }
+}
+
+// WebP
+
+const WEBP_EDGE: u32 = 16_383;
+const WEBP_QUALITY: u8 = 95;
+
+/// `(name, data)` of every chunk.
+fn webp_chunks(bytes: &[u8]) -> Result<Vec<(&[u8], &[u8])>, String> {
+    let damaged = || "This WebP is damaged".to_string();
+    let length = bytes.get(4..8).ok_or_else(damaged)?;
+    let length = u32::from_le_bytes([length[0], length[1], length[2], length[3]]) as usize;
+    let end = length
+        .checked_add(8)
+        .filter(|end| *end <= bytes.len())
+        .ok_or_else(damaged)?;
+    let mut chunks = Vec::new();
+    let mut at = 12;
+    while at + 8 <= end {
+        let size = &bytes[at + 4..at + 8];
+        let size = u32::from_le_bytes([size[0], size[1], size[2], size[3]]) as usize;
+        let data = at
+            .checked_add(8 + size)
+            .filter(|stop| *stop <= end)
+            .map(|stop| &bytes[at + 8..stop])
+            .ok_or_else(damaged)?;
+        chunks.push((&bytes[at..at + 4], data));
+        at += 8 + size + size % 2;
+    }
+    Ok(chunks)
+}
+
+fn webp_chunk(name: &[u8], data: &[u8], out: &mut Vec<u8>) {
+    out.extend(name);
+    out.extend((data.len() as u32).to_le_bytes());
+    out.extend(data);
+    if data.len() % 2 == 1 {
+        out.push(0);
     }
 }
 
@@ -220,8 +448,7 @@ fn jpeg_parts(bytes: &[u8]) -> Result<Jpeg<'_>, String> {
     }
 }
 
-fn encode_jpeg(source: &[u8], image: &DynamicImage) -> Result<Vec<u8>, String> {
-    let parts = jpeg_parts(source)?;
+fn compress_jpeg(image: &DynamicImage) -> Result<Vec<u8>, String> {
     let gray = matches!(image, DynamicImage::ImageLuma8(_));
     let converted;
     let pixels = match image {
@@ -238,7 +465,7 @@ fn encode_jpeg(source: &[u8], image: &DynamicImage) -> Result<Vec<u8>, String> {
         (turbojpeg::PixelFormat::RGB, turbojpeg::Subsamp::None)
     };
     let (width, height) = (image.width() as usize, image.height() as usize);
-    let plain = (|| {
+    (|| {
         let mut compressor = turbojpeg::Compressor::new()?;
         compressor.set_quality(JPEG_QUALITY)?;
         compressor.set_subsamp(sampling)?;
@@ -251,8 +478,11 @@ fn encode_jpeg(source: &[u8], image: &DynamicImage) -> Result<Vec<u8>, String> {
             format,
         })
     })()
-    .map_err(|e: turbojpeg::Error| e.to_string())?;
+    .map_err(|e: turbojpeg::Error| e.to_string())
+}
 
+fn encode_jpeg(source: &[u8], image: &DynamicImage) -> Result<Vec<u8>, String> {
+    let parts = jpeg_parts(source)?;
     let mut carried = Vec::new();
     for (marker, data) in parts.segments {
         let data = match marker {
@@ -267,6 +497,15 @@ fn encode_jpeg(source: &[u8], image: &DynamicImage) -> Result<Vec<u8>, String> {
             0xED | 0xFE => data.to_vec(),
             _ => continue,
         };
+        carried.push((marker, data));
+    }
+    pack_jpeg(compress_jpeg(image)?, carried)
+}
+
+/// Puts metadata segments into a freshly compressed JPEG.
+fn pack_jpeg(plain: Vec<u8>, segments: Vec<(u8, Vec<u8>)>) -> Result<Vec<u8>, String> {
+    let mut carried = Vec::new();
+    for (marker, data) in segments {
         carried.extend([0xFF, marker]);
         carried.extend((data.len() as u16 + 2).to_be_bytes());
         carried.extend(data);
@@ -567,8 +806,60 @@ pub(crate) mod tests {
         let frame = cmyk.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
         cmyk[frame + 9] = 4;
         assert!(inspect(&cmyk).unwrap_err().contains("CMYK"));
+        let mut moving = b"WEBP".to_vec();
+        webp_chunk(b"VP8X", &[2, 0, 0, 0, 7, 0, 0, 7, 0, 0], &mut moving);
+        webp_chunk(b"ANIM", &[0; 6], &mut moving);
+        let moving = [b"RIFF", &(moving.len() as u32).to_le_bytes()[..], &moving].concat();
+        assert!(inspect(&moving).unwrap_err().contains("animation"));
         for broken in [&base[..40], &photo[..60], b"RIFF\0\0\0\0WEBPVP8 ", b""] {
             assert!(inspect(broken).is_err());
+        }
+    }
+
+    /// Every kind made from every kind keeps size, upright pixels, the
+    /// profile and the camera details.
+    #[test]
+    fn a_version_of_another_kind_keeps_what_belongs_to_the_picture() {
+        let icc = include_bytes!("../../tests/assets/srgb.icc");
+        let photo = jpeg(&pixels(64, 40), 6);
+        let upright = decode(&photo).unwrap();
+        let kinds = [
+            Kind::Png,
+            Kind::Jpeg,
+            Kind::Webp { lossless: true },
+            Kind::Webp { lossless: false },
+        ];
+        for from in kinds {
+            let source = encode_as(from, &photo, &photo, &upright).unwrap();
+            for to in kinds {
+                let saved = encode_as(to, &source, &photo, &upright).unwrap();
+                assert_eq!(inspect(&saved), Ok(to), "{from:?} to {to:?}");
+                let image = decode(&saved).unwrap();
+                assert_eq!((image.width(), image.height()), (40, 64));
+                if matches!(to, Kind::Png | Kind::Webp { lossless: true }) {
+                    assert_eq!(image.to_rgb8(), upright.to_rgb8());
+                }
+                let extras = Extras::of(&saved);
+                assert_eq!(extras.icc.as_deref(), Some(icc.as_slice()));
+                assert_eq!(extras.exif.unwrap()[18], 1);
+            }
+        }
+        // An upscaler's plain PNG is given the meaning of its colours.
+        let mut plain = Vec::new();
+        upright
+            .write_to(&mut Cursor::new(&mut plain), image::ImageFormat::Png)
+            .unwrap();
+        let dressed = with_profile_of(&photo, plain.clone()).unwrap();
+        assert_eq!(Extras::of(&dressed).icc.as_deref(), Some(icc.as_slice()));
+        assert_eq!(decode(&dressed).unwrap(), decode(&plain).unwrap());
+        // Transparency survives in WebP, with metadata around it.
+        let clear = DynamicImage::ImageRgba8(image::RgbaImage::from_fn(9, 7, |x, y| {
+            image::Rgba([x as u8, y as u8, 3, (x * 20) as u8])
+        }));
+        for lossless in [true, false] {
+            let saved = encode_as(Kind::Webp { lossless }, &photo, &photo, &clear).unwrap();
+            let read = decode(&saved).unwrap().to_rgba8();
+            assert_eq!(read.get_pixel(3, 3)[3], 60);
         }
     }
 

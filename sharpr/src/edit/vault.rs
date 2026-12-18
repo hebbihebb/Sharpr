@@ -28,6 +28,12 @@ use super::recipe::Recipe;
 use crate::fingerprint::{file_stamp, hash_open_file};
 use crate::workbench::fs::{Directory, Mounts};
 
+mod handoff;
+mod versions;
+
+pub use handoff::{Handoff, Returned};
+pub use versions::{Mark, Source, Standing, Version};
+
 pub const FOLDER: &str = "Sharpr Originals";
 const RECORD: &str = "record.json";
 const CANT_REPLACE: &str = "This drive can't replace a picture safely. Save a copy instead.";
@@ -68,6 +74,9 @@ impl State {
 pub struct Previous {
     pub state: State,
     pub kept: Kept,
+    /// Versions that were still undecided; Undo opens them again.
+    #[serde(default)]
+    undecided: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -75,6 +84,10 @@ struct Pending {
     /// Makes every name this save uses its own (see [`unique`]).
     tag: String,
     next: State,
+    /// The user chose this state, as opposed to undoing one: what was in the
+    /// folder stays as a version, and nothing is left to decide.
+    #[serde(default)]
+    settles: bool,
 }
 
 impl Pending {
@@ -107,6 +120,12 @@ pub struct Record {
     pending: Option<Pending>,
     #[serde(default)]
     pub changes: Vec<Change>,
+    /// Other takes on the picture, oldest first.
+    #[serde(default)]
+    pub versions: Vec<Version>,
+    /// Copies open in other programs.
+    #[serde(default)]
+    pub handoffs: Vec<Handoff>,
 }
 
 impl Record {
@@ -124,6 +143,7 @@ impl Record {
         ]
         .into_iter()
         .flatten()
+        .chain(self.versions.iter().filter_map(Version::kept))
     }
 
     fn kept(&self, hash: &str) -> Option<&Kept> {
@@ -140,10 +160,8 @@ impl Record {
                     && parts.next().is_none()
                     && kept.file != RECORD
             })
-            && self
-                .pending
-                .as_ref()
-                .is_none_or(|p| p.tag.len() == 16 && p.tag.bytes().all(|b| b.is_ascii_hexdigit()))
+            && self.pending.as_ref().is_none_or(|p| is_tag(&p.tag))
+            && self.handoffs.iter().all(Handoff::is_sound)
     }
 }
 
@@ -253,6 +271,10 @@ fn unique(seed: &str) -> String {
     let mut id = hash_bytes(format!("{seed}\0{now}\0{seq}\0{}", std::process::id()).as_bytes());
     id.truncate(16);
     id
+}
+
+fn is_tag(tag: &str) -> bool {
+    tag.len() == 16 && tag.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Whether some program has this file open for writing. What it has yet to
@@ -418,6 +440,11 @@ fn copy_attributes(from: &File, to: &File) {
             }
         }
     }
+}
+
+/// The file ending for what these bytes are.
+fn ending(bytes: &[u8]) -> &'static str {
+    format::inspect(bytes).map_or("img", format::Kind::extension)
 }
 
 fn extension(path: &Path) -> String {
@@ -669,6 +696,8 @@ impl Vault {
             modified: file_stamp(&live.meta).1,
             pending: None,
             changes: Vec::new(),
+            versions: Vec::new(),
+            handoffs: Vec::new(),
         };
         Ok((folder, record))
     }
@@ -691,33 +720,33 @@ impl Vault {
             previous: None,
             pending: None,
             changes: Vec::new(),
+            versions: Vec::new(),
+            handoffs: Vec::new(),
             ..record.clone()
         };
         Ok((folder, record))
     }
 
-    /// Keeps `live` for good, under a name of its own.
-    fn keep_base(folder: &Directory, path: &Path, live: &Live) -> Result<Kept> {
+    /// Keeps these bytes for good, under a name of their own.
+    fn keep_bytes(folder: &Directory, name: &str, ending: &str, bytes: &[u8]) -> Result<Kept> {
+        let hash = hash_bytes(bytes);
         for n in 1.. {
             let number = if n == 1 {
                 String::new()
             } else {
                 format!("-{n}")
             };
-            let file = format!("base-{}{number}.{}", &live.hash[..8], extension(path));
-            let name = Path::new(&file);
-            match hash_in(folder, name)? {
-                Some(hash) if hash != live.hash => continue,
+            let file = format!("{name}-{}{number}.{ending}", &hash[..8]);
+            let path = Path::new(&file);
+            match hash_in(folder, path)? {
+                Some(other) if other != hash => continue,
                 Some(_) => {}
                 None => {
-                    write_verified(folder, name, &live.bytes, None)?;
+                    write_verified(folder, path, bytes, None)?;
                     folder.sync()?;
                 }
             }
-            return Ok(Kept {
-                file,
-                hash: live.hash.clone(),
-            });
+            return Ok(Kept { file, hash });
         }
         unreachable!("some number is free")
     }
@@ -747,7 +776,7 @@ impl Vault {
                 {
                     kept
                 }
-                _ => Self::keep_base(&folder, path, live)?,
+                _ => Self::keep_bytes(&folder, "base", &extension(path), &live.bytes)?,
             };
             record.head = State::untouched(&kept);
             record.modified = record.modified.max(file_stamp(&live.meta).1);
@@ -755,9 +784,43 @@ impl Vault {
         Ok((folder, record))
     }
 
-    /// Saves `recipe` over the picture, keeping its original. `expected` and
-    /// `base` are what the edit was made from ([`Opened::hash`] and
-    /// [`Opened::base_hash`]).
+    /// The bytes with this hash that an edit of the picture can start from:
+    /// what is in the folder, its original, or any of its versions.
+    fn base_bytes(
+        &self,
+        found: Option<&Found>,
+        live: &Live,
+        hash: &str,
+        mounts: &Mounts,
+    ) -> Result<Vec<u8>> {
+        let Some(found) = found else {
+            return (hash == live.hash)
+                .then(|| live.bytes.clone())
+                .ok_or(SaveError::Changed);
+        };
+        if found.changed && hash == live.hash {
+            return Ok(live.bytes.clone());
+        }
+        let record = &found.record;
+        if let Some(kept) = record.kept(hash) {
+            if kept.hash == live.hash {
+                return Ok(live.bytes.clone());
+            }
+            return self.read_kept(&self.open_folder(&record.id, mounts)?, kept);
+        }
+        for path in record.versions.iter().filter_map(Version::link) {
+            if let Ok(bytes) = std::fs::read(path) {
+                if hash_bytes(&bytes) == hash {
+                    return Ok(bytes);
+                }
+            }
+        }
+        Err(SaveError::Changed)
+    }
+
+    /// Saves `recipe`, applied to the picture with the hash `base`, over the
+    /// picture at `path`, keeping its original. `expected` is what the folder
+    /// held when the edit was made ([`Opened::hash`]).
     pub fn save(&self, path: &Path, expected: &str, base: &str, recipe: &Recipe) -> Result<Saved> {
         let mounts = Mounts::read()?;
         let mut guard = self.records();
@@ -769,49 +832,44 @@ impl Vault {
         }
         // Make the whole new picture before touching any file.
         let found = self.find(records, path, &live.hash);
-        let kept = found
-            .as_ref()
-            .filter(|found| !found.changed)
-            .map(|found| (&found.record, &found.record.head.base));
-        // The same numbers on another picture would be another edit.
-        if base != kept.map_or(&live.hash, |(_, kept)| &kept.hash) {
-            return Err(SaveError::Changed);
-        }
-        let base = match kept {
-            Some((record, kept)) if kept.hash != live.hash => {
-                self.read_kept(&self.open_folder(&record.id, &mounts)?, kept)?
-            }
-            _ => live.bytes.clone(),
-        };
-        let bytes = if recipe.is_identity() {
-            base
+        let source = self.base_bytes(found.as_ref(), &live, base, &mounts)?;
+        let kind = format::inspect(&live.bytes)?;
+        let same_kind = format::inspect(&source).is_ok_and(|k| k.extension() == kind.extension());
+        let bytes = if recipe.is_identity() && same_kind {
+            source.clone()
         } else {
-            let edited = recipe.render(&format::decode(&base)?)?;
-            format::encode(&base, &edited)?
+            let edited = recipe.render(&format::decode(&source)?)?;
+            format::encode_as(kind, &source, &live.bytes, &edited)?
         };
         let hash = hash_bytes(&bytes);
         if hash == live.hash {
             return Err(SaveError::Unchanged);
         }
         let (folder, record) = self.prepare(found, path, &live, &mounts)?;
+        let kept = match record.kept(base) {
+            Some(kept) if hash_in(&folder, Path::new(&kept.file))?.as_deref() == Some(base) => {
+                kept.clone()
+            }
+            _ => Self::keep_bytes(&folder, "base", ending(&source), &source)?,
+        };
         let next = State {
             hash,
-            base: record.head.base.clone(),
+            base: kept,
             recipe: recipe.clone(),
         };
-        self.publish(records, &folder, record, &live, next, &bytes)
+        self.publish(records, &folder, record, &live, (next, true), &bytes)
     }
 
     /// Puts the untouched original back. What was there stays undoable.
     pub fn restore(&self, path: &Path, expected: &str) -> Result<Saved> {
-        self.put_back(path, expected, |record| {
+        self.put_back(path, expected, true, |record| {
             Ok((State::untouched(&record.original), record.original.clone()))
         })
     }
 
     /// Reverses the last save, only while it still is the last.
     pub fn undo(&self, path: &Path, expected: &str, generation: u64) -> Result<Saved> {
-        self.put_back(path, expected, |record| {
+        self.put_back(path, expected, false, |record| {
             if record.generation != generation {
                 return Err(SaveError::Changed);
             }
@@ -827,6 +885,7 @@ impl Vault {
         &self,
         path: &Path,
         expected: &str,
+        settles: bool,
         choose: impl FnOnce(&Record) -> Result<(State, Kept)>,
     ) -> Result<Saved> {
         let mounts = Mounts::read()?;
@@ -847,7 +906,7 @@ impl Vault {
         }
         let bytes = self.read_kept(&self.open_folder(&known.id, &mounts)?, &kept)?;
         let (folder, record) = self.prepare(Some(found), path, &live, &mounts)?;
-        self.publish(records, &folder, record, &live, next, &bytes)
+        self.publish(records, &folder, record, &live, (next, settles), &bytes)
     }
 
     /// The swap. Everything before `exchange` leaves the picture alone.
@@ -857,13 +916,14 @@ impl Vault {
         folder: &Directory,
         mut record: Record,
         live: &Live,
-        next: State,
+        (next, settles): (State, bool),
         bytes: &[u8],
     ) -> Result<Saved> {
         cut()?;
         let pending = Pending {
             tag: unique(&record.id),
             next,
+            settles,
         };
         let temp = &pending.temp();
         record.pending = Some(pending);
@@ -1017,7 +1077,10 @@ impl Vault {
                 }
             };
             cut()?;
+            let undecided = record.versions.iter().filter(|v| v.is_undecided());
+            let undecided = undecided.map(|v| v.id.clone()).collect();
             record.previous = kept.map(|kept| Previous {
+                undecided,
                 state: if hash == old {
                     record.head.clone()
                 } else {
@@ -1036,6 +1099,11 @@ impl Vault {
             from: old,
             to: pending.next.hash.clone(),
         });
+        if pending.settles {
+            record.settle_versions(&pending.next);
+        } else if let Some(outgoing) = &outgoing {
+            record.reopen_versions(&outgoing.undecided);
+        }
         record.head = pending.next;
         record.generation = generation;
         record.pending = None;
@@ -1216,16 +1284,21 @@ mod tests {
 
     impl Vault {
         /// Saves an edit made from what is there now.
-        fn save_now(&self, path: &Path, expected: &str, recipe: &Recipe) -> Result<Saved> {
+        pub(super) fn save_now(
+            &self,
+            path: &Path,
+            expected: &str,
+            recipe: &Recipe,
+        ) -> Result<Saved> {
             let base = self.open(path)?.base_hash;
             self.save(path, expected, &base, recipe)
         }
     }
 
-    struct Place(PathBuf);
+    pub(super) struct Place(pub PathBuf);
 
     impl Place {
-        fn new(name: &str) -> Self {
+        pub fn new(name: &str) -> Self {
             // Not /tmp: the swap is tested on the drive builds live on.
             let path = std::env::current_dir()
                 .unwrap()
@@ -1235,10 +1308,10 @@ mod tests {
             std::fs::create_dir_all(path.join("walls")).unwrap();
             Self(path)
         }
-        fn vault(&self) -> Vault {
+        pub fn vault(&self) -> Vault {
             Vault::new(self.0.join("Pictures").join(FOLDER))
         }
-        fn picture(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        pub fn picture(&self, name: &str, bytes: &[u8]) -> PathBuf {
             let path = self.0.join("walls").join(name);
             std::fs::write(&path, bytes).unwrap();
             path
@@ -1258,7 +1331,7 @@ mod tests {
         }
     }
 
-    fn crop(x: f64) -> Recipe {
+    pub(super) fn crop(x: f64) -> Recipe {
         Recipe {
             crop: Some(Frame {
                 x,
@@ -1270,7 +1343,7 @@ mod tests {
         }
     }
 
-    fn hash(path: &Path) -> String {
+    pub(super) fn hash(path: &Path) -> String {
         crate::fingerprint::hash_file(path).unwrap()
     }
 
