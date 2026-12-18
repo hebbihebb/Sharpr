@@ -1,6 +1,6 @@
 //! Folder discovery, recursive browsing and exclusive moves for Workbenches.
 mod add_edit;
-mod fs;
+pub(crate) mod fs;
 mod moves;
 pub mod outside_moves;
 pub mod reconcile;

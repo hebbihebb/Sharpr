@@ -16,8 +16,10 @@ pub(crate) fn device_of(path: &Path) -> Option<u64> {
     std::fs::metadata(path).ok().map(|meta| meta.dev())
 }
 
+/// Dotted names, and the folder that holds the kept originals: its files are
+/// backups, so browsing, search and duplicate checks must never meet them.
 pub(crate) fn is_hidden(name: &OsStr) -> bool {
-    name.as_encoded_bytes().first() == Some(&b'.')
+    name.as_encoded_bytes().first() == Some(&b'.') || name == crate::edit::vault::FOLDER
 }
 
 /// Pure form of the rule: a subfolder is entered when it is not hidden and
@@ -47,6 +49,7 @@ mod tests {
         assert!(is_hidden(OsStr::new(".steam")));
         assert!(!is_hidden(OsStr::new("Pictures")));
         assert!(!is_hidden(OsStr::new("a.b")));
+        assert!(is_hidden(OsStr::new("Sharpr Originals")));
     }
 
     #[test]

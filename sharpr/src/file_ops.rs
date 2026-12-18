@@ -109,6 +109,24 @@ pub fn rename_no_replace_at(
     }
 }
 
+/// Swaps two names in one folder atomically: at every moment each name holds
+/// one of the two complete files. Fails where the drive can't do it.
+pub fn exchange_at(dir: std::os::fd::RawFd, a: &Path, b: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = |p: &Path| {
+        std::ffi::CString::new(p.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+    };
+    let (a, b) = (c_path(a)?, c_path(b)?);
+    // SAFETY: both pointers are valid NUL-terminated strings for the call.
+    let rc = unsafe { libc::renameat2(dir, a.as_ptr(), dir, b.as_ptr(), libc::RENAME_EXCHANGE) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 /// Puts back a file that `gio::File::trash` moved to the trash (D25). It
 /// looks in the home trash and in the trash of the drive the file was on,
 /// following the freedesktop.org trash spec. The newest entry recorded for

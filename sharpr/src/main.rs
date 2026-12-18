@@ -10,6 +10,7 @@ mod db_version;
 mod detail;
 mod detail_index;
 mod display_scale;
+mod edit;
 mod export;
 mod file_jobs;
 mod file_ops;

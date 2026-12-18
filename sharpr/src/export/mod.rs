@@ -641,7 +641,7 @@ where
 
 /// The most memory one decode may take; the library has images of 270
 /// megapixels and more, past the decoder's default 512 MB.
-const MAX_DECODE_BYTES: u64 = 3 << 30;
+pub(crate) const MAX_DECODE_BYTES: u64 = 3 << 30;
 
 /// The whole image in its displayed orientation. libjxl orients JPEG XL
 /// and glycin AVIF and HEIC itself; other formats follow their EXIF

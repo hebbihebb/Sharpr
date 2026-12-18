@@ -293,6 +293,11 @@ impl Directory {
         )
     }
 
+    /// Swaps two names in this folder in one step (`RENAME_EXCHANGE`).
+    pub fn exchange(&self, a: &Path, b: &Path) -> io::Result<()> {
+        crate::file_ops::exchange_at(self.file.as_raw_fd(), a, b)
+    }
+
     pub fn sync(&self) -> io::Result<()> {
         self.file.sync_all()
     }

@@ -332,6 +332,78 @@ impl LibraryIndex {
         })
     }
 
+    /// Tells the index that the picture at `path` went from content `from` to
+    /// `to` by an edit. Buckets show every copy of a member's content, so an
+    /// edit to one of several identical files must not make the picture, or
+    /// its untouched copies, leave a bucket. Safe to repeat.
+    pub fn record_picture_edit(&self, path: &Path, from: &str, to: &str) -> rusqlite::Result<()> {
+        let twins: Vec<PathBuf> = self
+            .files_with_fingerprints(&[from.to_string()])?
+            .remove(from)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(twin, size, modified)| {
+                // A cached fingerprint counts only while the file is unchanged.
+                twin != path
+                    && std::fs::metadata(twin)
+                        .is_ok_and(|m| crate::fingerprint::file_stamp(&m) == (*size, *modified))
+            })
+            .map(|(twin, _, _)| twin)
+            .collect();
+        let mut conn = self.curation_conn()?;
+        let tx = conn.transaction()?;
+        let rows: Vec<MemberRecord> = tx
+            .prepare(
+                "SELECT collection_id, last_path, fingerprint, added_at FROM bucket_members
+                 WHERE last_path = ?1 OR fingerprint = ?2",
+            )?
+            .query_map(params![path_to_string(path), from], |row| {
+                Ok(MemberRecord {
+                    collection_id: row.get(0)?,
+                    last_path: PathBuf::from(row.get::<_, String>(1)?),
+                    fingerprint: row.get(2)?,
+                    added_at: row.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut insert = tx.prepare(
+            "INSERT OR IGNORE INTO bucket_members (collection_id, last_path, fingerprint, added_at)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for row in &rows {
+            let mut keep = |path: &Path, fingerprint: &str| {
+                insert.execute(params![
+                    row.collection_id,
+                    path_to_string(path),
+                    fingerprint,
+                    row.added_at
+                ])
+            };
+            if row.last_path == path {
+                if row.fingerprint.as_deref() == Some(from) {
+                    for twin in &twins {
+                        keep(twin, from)?;
+                    }
+                }
+            } else {
+                keep(path, to)?;
+                // The member was this picture under an earlier name.
+                if !row.last_path.exists() && twins.is_empty() {
+                    tx.execute(
+                        "DELETE FROM bucket_members WHERE collection_id = ?1 AND last_path = ?2",
+                        params![row.collection_id, path_to_string(&row.last_path)],
+                    )?;
+                }
+            }
+        }
+        drop(insert);
+        tx.execute(
+            "UPDATE bucket_members SET fingerprint = ?2 WHERE last_path = ?1",
+            params![path_to_string(path), to],
+        )?;
+        tx.commit()
+    }
+
     /// Undoes `replace_identity`: the rows it added go, the rows it removed
     /// come back as they were, any workbench links are restored, and the new
     /// file's cached fingerprint follows it back from `placed` to `new_from`.
@@ -990,6 +1062,60 @@ mod tests {
             }
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn an_edit_keeps_the_picture_and_its_untouched_copies_in_their_buckets() {
+        let (index, _tags, root) = relocation_fixture();
+        let [a, b, gone] = ["edited.png", "twin.png", "gone.png"].map(|n| root.join(n));
+        for path in [&a, &b] {
+            std::fs::write(path, b"same").unwrap();
+        }
+        let stamped = |path: &Path| {
+            let (size, modified) =
+                crate::fingerprint::file_stamp(&std::fs::metadata(path).unwrap());
+            (path.to_path_buf(), size, modified, "old".to_string())
+        };
+        index
+            .store_fingerprints(&[stamped(&a), stamped(&b)])
+            .unwrap();
+        let bucket = |name: &str, member: &Path, hash: Option<&str>| {
+            let id = index.ensure_output_collection(name).unwrap();
+            index
+                .add_bucket_members(id, &[(member.to_path_buf(), hash.map(Into::into))])
+                .unwrap();
+            id
+        };
+        let by_path = bucket("by path", &a, Some("old"));
+        let by_copy = bucket("by copy", &b, Some("old"));
+        let unknown = bucket("unknown", &a, None);
+        let other = bucket("other", &gone, Some("else"));
+        let members = |id: i64| {
+            let mut rows: Vec<_> = index
+                .bucket_members(&[id])
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.last_path, r.fingerprint.unwrap()))
+                .collect();
+            rows.sort();
+            rows
+        };
+        let both = vec![(a.clone(), "new".into()), (b.clone(), "old".into())];
+        for _ in 0..2 {
+            index.record_picture_edit(&a, "old", "new").unwrap();
+            assert_eq!(members(by_path), both);
+            assert_eq!(members(by_copy), both);
+            assert_eq!(members(unknown), [(a.clone(), "new".into())]);
+            assert_eq!(members(other), [(gone.clone(), "else".into())]);
+        }
+        // Back to the original: still exactly the same pictures.
+        index.record_picture_edit(&a, "new", "old").unwrap();
+        assert_eq!(
+            members(by_path),
+            [(a.clone(), "old".into()), (b, "old".into())]
+        );
+        assert_eq!(members(unknown), [(a, "old".into())]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
