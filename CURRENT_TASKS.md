@@ -1,8 +1,8 @@
 # Current Tasks
 
-## Proposed: edit redesign (`docs/edit-redesign`, not accepted yet)
+## Edit redesign: accepted by the user December 18, under adversarial review before step one (`docs/edit-redesign`)
 
-Report with a working prototype: `docs/research/edit-redesign/report.html`. It proposes an in-place Edit mode, Save that keeps the original with Restore, and an Edit Bench of copies on the canvas. Extended in discussion (December 18): the sidebar becomes Folders, Searches (kept searches) and Bench; buckets become benches with every member kept, and only benches remember their canvas layout. If accepted it replaces D4, D5, D9, D21, D51, D65, D66 and D67 and the "originals are never modified" rule. Where they differ, the report wins over the two supporting studies beside it. No code has changed.
+Report with a working prototype: `docs/research/edit-redesign/report.html`. It proposes an in-place Edit mode, Save that keeps the original with Restore, and an Edit Bench of copies on the canvas. Extended in discussion (December 18): the sidebar becomes Folders, Searches (kept searches) and Bench; buckets become benches with every member kept, and only benches remember their canvas layout. It replaces D4, D5, D9, D21, D51, D65, D66 and D67 and the "originals are never modified" rule. Where they differ, the report wins over the two supporting studies beside it. No code has changed.
 
 ## Crop Presets & Crop for Phone (D68): accepted by the user December 18, on `main`
 
