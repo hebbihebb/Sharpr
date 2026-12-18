@@ -9,7 +9,8 @@ Branch `feature/edit-versions`, Work Order items 55–58. How it works: `docs/re
 - [x] **Step 4:** virtual benches with Undecided, saved searches; the Edit Bench on disk retired
 - [x] **Step 5:** light, colour and sharpening, copied across pictures
 - [x] docs and in-app guide
-- [ ] final checks (see below)
+- [x] final checks on gigabyte, December 18: `./check.sh` clean, 84/84 GTK tests, 113/113 save, bench and index tests on btrfs, and 5 warm-idle + 5 cold-idle runs against `main` (`89edb1b`) with every metric within its limit. `startup_folder_ms` rose 275 → 323 ms warm and 284 → 323 ms cold: about 25 ms is the one-time step that takes nested buckets out, which every benchmark run repeats; the rest is within run-to-run spread. `startup_viewer_ms` cold 797 → 735 ms.
+- [ ] second-model review: not done, T3 refused every `delegate_task`. The lead reviewed the save, version, queue and migration code alone
 - [ ] the user's acceptance, then merge to `main`
 - [ ] two weeks after acceptance: keep or remove the light and colour sliders
 
