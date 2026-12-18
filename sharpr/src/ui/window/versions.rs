@@ -46,14 +46,10 @@ impl SharprWindow {
             notes.counting.set(false);
             return;
         };
+        let disabled = self.imp().state.borrow().disabled_folders.clone();
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            let records = vault.all();
-            let review = records
-                .iter()
-                .flat_map(|record| &record.versions)
-                .filter(|version| matches!(version.standing, Standing::Review(_)))
-                .count();
+            let review = vault.in_review(&disabled).len();
             let undecided = vault.undecided();
             let _ = tx.send_blocking((undecided, review));
         });

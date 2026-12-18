@@ -289,6 +289,27 @@ impl Vault {
         undecided.into_iter().map(|(_, path)| path).collect()
     }
 
+    /// What batches brought back and still waits for an answer, as `(picture's
+    /// record, version, answer)`. Pictures that are gone or in a `disabled`
+    /// folder wait unseen.
+    pub fn in_review(&self, disabled: &[PathBuf]) -> Vec<(Record, Version, Mark)> {
+        let mut waiting = Vec::new();
+        for record in self.all() {
+            let hidden = disabled
+                .iter()
+                .any(|folder| record.path.starts_with(folder));
+            let of = |v: &Version| match v.standing {
+                Standing::Review(mark) => Some((record.clone(), v.clone(), mark)),
+                _ => None,
+            };
+            let found: Vec<_> = record.versions.iter().filter_map(of).collect();
+            if !hidden && !found.is_empty() && record.path.is_file() {
+                waiting.extend(found);
+            }
+        }
+        waiting
+    }
+
     /// Nothing about the pictures at `paths` is left to decide. Returns the
     /// records and the versions that were open, for `reopen`.
     pub fn decide(&self, paths: &[PathBuf]) -> Result<Vec<(String, Vec<String>)>> {
@@ -556,6 +577,27 @@ mod tests {
         assert!(file(&both[0]).exists(), "the folder's picture needs it");
         assert!(vault.record(&id).unwrap().versions.is_empty());
         vault.restore(&path, &hash(&path)).unwrap();
+    }
+
+    #[test]
+    fn the_review_leaves_out_pictures_that_are_gone_or_disabled() {
+        let place = Place::new("in-review");
+        let vault = place.vault();
+        let paths = ["a.png", "b.png"].map(|name| {
+            let path = place.picture(name, &png(&pixels(40, 30)));
+            let id = vault.begin(&path).unwrap().id;
+            let big = png(&pixels(80, 60));
+            vault
+                .add_version(&id, "AI", &big, Standing::Review(Mark::None))
+                .unwrap();
+            path
+        });
+        assert_eq!(vault.in_review(&[]).len(), 2);
+        let folder = paths[0].parent().unwrap().to_path_buf();
+        assert!(vault.in_review(&[folder]).is_empty());
+        std::fs::remove_file(&paths[0]).unwrap();
+        let left = vault.in_review(&[]);
+        assert_eq!((left.len(), &left[0].0.path), (1, &paths[1]));
     }
 
     #[test]

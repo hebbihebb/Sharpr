@@ -74,27 +74,17 @@ fn name(path: &Path) -> String {
 }
 
 /// Everything waiting, oldest batch first.
-fn collect(vault: &Vault) -> Vec<Item> {
+fn collect(vault: &Vault, disabled: &[PathBuf]) -> Vec<Item> {
     let mut items: Vec<Item> = vault
-        .all()
+        .in_review(disabled)
         .into_iter()
-        .filter(|record| record.path.is_file())
-        .flat_map(|record| {
-            record
-                .versions
-                .iter()
-                .filter_map(|version| match version.standing {
-                    Standing::Review(mark) => Some(Item {
-                        record: record.id.clone(),
-                        path: record.path.clone(),
-                        version: version.id.clone(),
-                        label: version.label.clone(),
-                        mark,
-                        made: version.made,
-                    }),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
+        .map(|(record, version, mark)| Item {
+            record: record.id,
+            path: record.path,
+            version: version.id,
+            label: version.label,
+            mark,
+            made: version.made,
         })
         .collect();
     items.sort_by(|a, b| (a.made, &a.path).cmp(&(b.made, &b.path)));
@@ -121,8 +111,9 @@ fn read(file: &Path, recipe: &Recipe) -> Option<Shown> {
 pub fn open(window: &SharprWindow, vault: Arc<Vault>) {
     let (tx, rx) = async_channel::bounded(1);
     let reading = vault.clone();
+    let disabled = window.app_state().borrow().disabled_folders.clone();
     std::thread::spawn(move || {
-        let _ = tx.send_blocking(collect(&reading));
+        let _ = tx.send_blocking(collect(&reading, &disabled));
     });
     let weak = window.downgrade();
     glib::MainContext::default().spawn_local(async move {
@@ -484,7 +475,16 @@ impl Page {
                     move |vault, path| {
                         let (_, base, recipe) = vault.open_version(&record, &version)?;
                         let now = crate::fingerprint::hash_file(path)?;
-                        vault.save(path, &now, &base, &recipe)
+                        let done = vault.save(path, &now, &base, &recipe);
+                        if matches!(done, Err(SaveError::Unchanged)) {
+                            // It is in the folder already: nothing waits.
+                            vault.set_standing(
+                                &record,
+                                std::slice::from_ref(&version),
+                                Standing::Decided,
+                            )?;
+                        }
+                        done
                     },
                     move |_, result| {
                         let _ = tx.try_send(result);
@@ -493,7 +493,6 @@ impl Page {
                 drop(window);
                 match rx.recv().await {
                     Ok(Ok(done)) => saved.push((item.clone(), done)),
-                    // It is in the folder already.
                     Ok(Err(SaveError::Unchanged)) => {}
                     Ok(Err(error)) => {
                         failed.push((

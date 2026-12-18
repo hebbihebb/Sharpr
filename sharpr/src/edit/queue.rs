@@ -176,7 +176,14 @@ impl Input {
             .unwrap_or_else(std::env::temp_dir)
             .join("sharpr/ai");
         std::fs::create_dir_all(&folder)?;
-        let stem = picture.file_stem().unwrap_or_default().to_string_lossy();
+        // A name near the file system's limit has no room for the number.
+        let stem: String = picture
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .chars()
+            .take(40)
+            .collect();
         let path = folder.join(format!("{}-{stem}.png", std::process::id()));
         std::fs::write(&path, png)?;
         Ok(Self(path))

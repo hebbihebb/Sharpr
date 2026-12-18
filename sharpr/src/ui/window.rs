@@ -1209,6 +1209,8 @@ impl SharprWindow {
                 .active_library()
                 .map(|library| (library.roots(), st.disabled_folders.clone()))
         };
+        // Pictures that are gone or disabled wait for no choice.
+        self.versions_changed();
         if let Some((roots, disabled)) = job {
             if let Some(service) = self.imp().visual_index.borrow().as_ref() {
                 service.request(crate::visual_search::index::Job {
