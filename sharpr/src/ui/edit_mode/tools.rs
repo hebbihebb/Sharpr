@@ -399,7 +399,7 @@ impl Edit {
         self.change_versions(
             move |vault, path| {
                 let source = match staged {
-                    Some(c) => (*c.buffer.bytes).clone(),
+                    Some(c) => c.buffer.read_bytes()?.into_owned(),
                     None => std::fs::read(&base)?,
                 };
                 if crate::edit::vault::hash_bytes(&source) != hash {

@@ -58,11 +58,11 @@ fn workflow_single_image_menu_consolidates_ai_tools_into_edit_mode() {
     );
 }
 
-/// Criterion 2: Non-destructive in-memory staging — chaining Upscale (Kandinsky)
+/// Criterion 2: Non-destructive cache staging — chaining Upscale (Kandinsky)
 /// followed by Logo Removal must not force intermediate writes to the library
 /// folder or the vault on disk before the user commits a winner.
 #[test]
-fn workflow_chain_upscale_then_logo_removal_in_memory_without_disk_writes() {
+fn workflow_chain_upscale_then_logo_removal_without_library_or_vault_writes() {
     let temp = std::env::temp_dir().join(format!(
         "sharpr-harness-chain-{}-{}",
         std::process::id(),
@@ -72,7 +72,7 @@ fn workflow_chain_upscale_then_logo_removal_in_memory_without_disk_writes() {
             .as_nanos()
     ));
     let library = temp.join("library");
-    let vault_dir = temp.join("originals");
+    let vault_dir = temp.join("Pictures/Sharpr Originals");
     let presets_dir = temp.join("presets");
     std::fs::create_dir_all(&library).unwrap();
     std::fs::create_dir_all(&presets_dir).unwrap();
@@ -102,7 +102,7 @@ fn workflow_chain_upscale_then_logo_removal_in_memory_without_disk_writes() {
     };
     let mut stack = StagingStack::new(
         src.clone(),
-        StagedBuffer::from_bytes(original_bytes.clone(), "PNG").unwrap(),
+        StagedBuffer::from_existing_file(&src, "PNG").unwrap(),
     );
     stack
         .run_ai_preset(&server.url, &preset, None, None, &guard, &cancel, |_| {})
@@ -140,6 +140,20 @@ fn workflow_chain_upscale_then_logo_removal_in_memory_without_disk_writes() {
         stack.chain_summary(&id),
         "Original → Upscaled · Kandinsky → Logo Removed"
     );
+    assert!(stack.original().buffer.cache_path().is_none());
+    let files: Vec<_> = stack
+        .candidates()
+        .iter()
+        .skip(1)
+        .map(|c| c.buffer.cache_path().unwrap().to_owned())
+        .collect();
+    assert_eq!(files.len(), 2);
+    assert!(files
+        .iter()
+        .all(|p| p.is_file()
+            && p.parent() == Some(crate::edit::staging::staged_cache_dir().as_path())));
+    drop(stack);
+    assert!(files.iter().all(|p| !p.exists()));
     let library_files = count_files_recursively(&library);
     let vault_files = count_files_recursively(&vault_dir);
     let unchanged = std::fs::read(&src).unwrap() == original_bytes;
@@ -223,17 +237,19 @@ fn workflow_folder_routing_uses_in_app_sharpr_library_picker() {
     let recent = roots[0].join("Nature/Alps");
     let picker = FolderPickerModel::new(
         vec![
-            roots[0].join("Wallpapers/Landscapes"),
-            disabled[0].clone(),
-            recent.clone(),
+            (roots[0].join("Wallpapers/Landscapes"), 2),
+            (disabled[0].clone(), 1),
+            (recent.clone(), 2),
         ],
         vec![disabled[0].join("Secret"), recent.clone()],
         &roots,
         &disabled,
-        None,
+        Some(&roots[0].join("Wallpapers/Landscapes")),
     );
     let all = picker.search("");
-    assert_eq!(all.len(), 2);
+    assert_eq!(all.len(), 3);
+    assert!(all[1].is_current && all[1].depth == 2);
+    assert_eq!(all[2].path, recent);
     assert_eq!(all[0].path, recent);
     assert!(all[0].is_recent);
     assert_eq!(picker.search("wall land")[0].name, "Landscapes");

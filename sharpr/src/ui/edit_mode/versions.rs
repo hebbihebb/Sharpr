@@ -694,8 +694,8 @@ impl Edit {
                         ));
                         continue;
                     }
-                    let buffer = StagedBuffer::from_bytes(
-                        std::fs::read(&card.base).map_err(|e| e.to_string())?,
+                    let buffer = StagedBuffer::from_existing_file(
+                        &card.base,
                         crate::ui::compare_item::compare_asset_format(&card.base),
                     )?;
                     let provenance = if card.shown == Shown::Original {

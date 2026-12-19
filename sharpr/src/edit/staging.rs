@@ -1,4 +1,4 @@
-//! In-memory Edit takes. Only explicit routing or a vault save publishes pixels.
+//! Cache-backed Edit takes. Only explicit routing or a vault save publishes pixels.
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -149,41 +149,188 @@ pub fn infer_for_paths(paths: &[PathBuf]) -> Vec<Provenance> {
         .collect()
 }
 
+pub fn staged_cache_dir() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("sharpr/staged")
+}
+
+#[derive(Debug)]
+struct CacheFileGuard {
+    path: PathBuf,
+}
+
+impl Drop for CacheFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn process_token() -> &'static str {
+    static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TOKEN.get_or_init(|| format!("{:016x}", comfy::client::random_u64()))
+}
+
+fn cache_file(bytes: &[u8], hash: &str) -> std::io::Result<CacheFileGuard> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = staged_cache_dir();
+    std::fs::create_dir_all(&dir)?;
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!(
+        "stage-{}-{}-{seq}-{}.png",
+        std::process::id(),
+        process_token(),
+        &hash[..12]
+    ));
+    let partial = path.with_extension("part");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&partial)?;
+    let temp = CacheFileGuard { path: partial };
+    file.write_all(bytes)?;
+    // Publish only complete files, without overwriting even on PID reuse.
+    std::fs::hard_link(&temp.path, &path)?;
+    Ok(CacheFileGuard { path })
+}
+
+pub fn sweep_stale_staged_cache() {
+    sweep_stale_staged_cache_in(&staged_cache_dir());
+}
+
+fn sweep_stale_staged_cache_in(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let my_pid = std::process::id() as i32;
+    let my_token = process_token();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some((stem, "png" | "part")) = name.rsplit_once('.') else {
+            continue;
+        };
+        let parts: Vec<&str> = stem.split('-').collect();
+        let (pid, token, seq, hash) = match parts.as_slice() {
+            ["stage", pid, token, seq, hash]
+                if token.len() == 16 && token.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                (*pid, Some(*token), *seq, *hash)
+            }
+            ["stage", pid, seq, hash] => (*pid, None, *seq, *hash),
+            _ => continue,
+        };
+        let Ok(pid) = pid.parse::<i32>() else {
+            continue;
+        };
+        if pid <= 0
+            || seq.parse::<u64>().is_err()
+            || hash.len() != 12
+            || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            continue;
+        }
+        // In Flatpak PID namespaces, a new launch often reuses the same PID
+        // (e.g. 2). A matching PID with a different (or missing) process token
+        // is guaranteed stale from an earlier run.
+        let stale = if pid == my_pid {
+            token != Some(my_token)
+        } else {
+            (unsafe { libc::kill(pid, 0) }) == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        };
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum StagePayload {
+    CacheFile(Arc<CacheFileGuard>),
+    ReadOnlyFile(PathBuf),
+    Memory(Arc<Vec<u8>>),
+}
+
 #[derive(Clone, Debug)]
 pub struct StagedBuffer {
-    pub bytes: Arc<Vec<u8>>,
+    payload: StagePayload,
+    byte_len: usize,
     pub dimensions: (u32, u32),
     pub format: String,
     pub hash: String,
 }
 impl StagedBuffer {
     pub fn from_bytes(bytes: Vec<u8>, format: impl Into<String>) -> Result<Self, String> {
+        Self::validated(bytes, format.into(), None)
+    }
+    pub fn from_existing_file(path: &Path, format: impl Into<String>) -> Result<Self, String> {
+        Self::validated(
+            std::fs::read(path).map_err(|e| e.to_string())?,
+            format.into(),
+            Some(path),
+        )
+    }
+    fn validated(bytes: Vec<u8>, format: String, source: Option<&Path>) -> Result<Self, String> {
         let image = format::decode(&bytes)?;
         let dimensions = (image.width(), image.height());
         drop(image);
+        let hash = hash_bytes(&bytes);
+        let byte_len = bytes.len();
+        let payload = match source {
+            Some(path) => StagePayload::ReadOnlyFile(path.to_owned()),
+            None => match cache_file(&bytes, &hash) {
+                Ok(file) => StagePayload::CacheFile(Arc::new(file)),
+                Err(_) => StagePayload::Memory(Arc::new(bytes)),
+            },
+        };
         Ok(Self {
-            hash: hash_bytes(&bytes),
-            bytes: Arc::new(bytes),
+            payload,
+            byte_len,
+            hash,
             dimensions,
-            format: format.into(),
+            format,
         })
     }
     pub fn byte_len(&self) -> usize {
-        self.bytes.len()
+        self.byte_len
+    }
+    pub fn cache_path(&self) -> Option<&Path> {
+        match &self.payload {
+            StagePayload::CacheFile(file) => Some(&file.path),
+            _ => None,
+        }
+    }
+    /// Worker only. Neither a changed original nor a damaged take may be published.
+    pub fn read_bytes(&self) -> Result<Cow<'_, [u8]>, String> {
+        let path = match &self.payload {
+            StagePayload::Memory(bytes) => return Ok(Cow::Borrowed(bytes)),
+            StagePayload::ReadOnlyFile(path) => path,
+            StagePayload::CacheFile(_) => self.cache_path().unwrap(),
+        };
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if bytes.len() != self.byte_len || hash_bytes(&bytes) != self.hash {
+            return Err("Picture changed while editing".into());
+        }
+        Ok(Cow::Owned(bytes))
     }
 
     pub(crate) fn png(&self, recipe: &Recipe) -> Result<Cow<'_, [u8]>, String> {
-        let bytes = self.bytes.as_slice();
+        let bytes = self.read_bytes()?;
         if recipe.is_identity() && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            return Ok(Cow::Borrowed(bytes));
+            return Ok(bytes);
         }
-        let image = format::decode(bytes)?;
+        let image = format::decode(&bytes)?;
         let image = if recipe.is_identity() {
             image
         } else {
             recipe.render(&image)?
         };
-        format::png_like(bytes, &image).map(Cow::Owned)
+        format::png_like(&bytes, &image).map(Cow::Owned)
     }
 }
 
@@ -276,6 +423,15 @@ impl StagingStack {
         self.active_id = id.into();
         true
     }
+    // The first Save replaces the library path. Remaining takes still refer
+    // to the same bytes, now kept by the vault.
+    pub(crate) fn original_kept(&mut self, hash: &str, path: PathBuf) {
+        let original = &mut self.candidates[0].buffer;
+        if original.hash == hash {
+            original.payload = StagePayload::ReadOnlyFile(path);
+        }
+    }
+
     pub fn original(&self) -> &StagedCandidate {
         &self.candidates[0]
     }
@@ -483,7 +639,7 @@ mod tests {
             &server.url,
             &preset,
             "x.png",
-            &buffer().bytes,
+            &buffer().read_bytes().unwrap(),
             None,
             Some(&path),
             &guard,
@@ -546,7 +702,7 @@ mod tests {
         assert_eq!(stack.active().buffer.dimensions, (96, 64));
         use image::ImageDecoder;
         let mut decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(
-            stack.active().buffer.bytes.as_slice(),
+            stack.active().buffer.read_bytes().unwrap(),
         ))
         .unwrap();
         assert_eq!(
@@ -625,22 +781,65 @@ mod tests {
     }
 
     #[test]
+    fn sweep_preserves_live_files_and_unrelated_names() {
+        let tmp = Temp::new();
+        let dead = tmp
+            .0
+            .join("stage-2147483647-0000000000000001-1-abcdef123456.png");
+        let reused_pid = tmp.0.join(format!(
+            "stage-{}-0000000000000000-1-abcdef123456.png",
+            std::process::id()
+        ));
+        let legacy_reused_pid = tmp
+            .0
+            .join(format!("stage-{}-2-abcdef123456.png", std::process::id()));
+        let live = tmp.0.join(format!(
+            "stage-{}-{}-1-abcdef123456.png",
+            std::process::id(),
+            process_token()
+        ));
+        let other = tmp.0.join("stage-2147483647-not-a-take.png");
+        for path in [&dead, &reused_pid, &legacy_reused_pid, &live, &other] {
+            fs::write(path, b"test").unwrap();
+        }
+        sweep_stale_staged_cache_in(&tmp.0);
+        assert!(
+            !dead.exists()
+                && !reused_pid.exists()
+                && !legacy_reused_pid.exists()
+                && live.exists()
+                && other.exists()
+        );
+        let bytes = png(&pixels(48, 32));
+        fs::write(&live, &bytes).unwrap();
+        let original = StagedBuffer::from_existing_file(&live, "PNG").unwrap();
+        assert!(original.cache_path().is_none());
+        fs::write(&live, vec![0; bytes.len()]).unwrap();
+        assert!(original.read_bytes().is_err());
+    }
+
+    #[test]
     fn discard_releases_pixels_and_reparents_children() {
         let mut stack = StagingStack::new("x.png".into(), buffer());
         let a = stack.stage(ORIGINAL, Provenance::ShapeEdit, buffer());
-        let first = Arc::downgrade(&stack.active().buffer.bytes);
+        let first = stack.active().buffer.cache_path().unwrap().to_owned();
         let b = stack.stage(&a, Provenance::ShapeEdit, buffer());
-        let second = Arc::downgrade(&stack.active().buffer.bytes);
+        let second = stack.active().buffer.cache_path().unwrap().to_owned();
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&first).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         assert!(!stack.discard(ORIGINAL));
         assert_eq!(stack.staged_count(), 2);
         assert!(stack.select(&a));
         assert!(stack.discard(&a));
-        assert!(first.upgrade().is_none());
+        assert!(!first.exists());
         assert_eq!(stack.active_id(), ORIGINAL);
         assert_eq!(stack.previous_of(&b).unwrap().id, ORIGINAL);
         assert!(stack.select(&b));
         assert_eq!(stack.discard_all_staged(), 1);
-        assert!(second.upgrade().is_none());
+        assert!(!second.exists());
         assert_eq!(stack.candidates().len(), 1);
         assert!(!stack.has_staged());
         assert_eq!(stack.active_id(), ORIGINAL);
@@ -654,7 +853,10 @@ mod tests {
         let stack = StagingStack::new(path.clone(), buffer());
         let mut candidate = stack.active().clone();
         let out = route_staged_to_folder(&path, &candidate, &tmp.0, &|| Ok(())).unwrap();
-        assert_eq!(fs::read(&out).unwrap(), *candidate.buffer.bytes);
+        assert_eq!(
+            fs::read(&out).unwrap(),
+            candidate.buffer.read_bytes().unwrap().as_ref()
+        );
         assert_eq!(
             fs::metadata(&out).unwrap().len() as usize,
             candidate.buffer.byte_len()
@@ -694,7 +896,7 @@ mod tests {
             .save_staged_bytes(
                 &path,
                 &hash_bytes(&original),
-                &staged.bytes,
+                &staged.read_bytes().unwrap(),
                 Some(&recipe),
                 "Upscaled",
             )
@@ -707,7 +909,13 @@ mod tests {
             original
         );
         assert!(matches!(
-            vault.save_staged_bytes(&path, &hash_bytes(&original), &staged.bytes, None, "stale"),
+            vault.save_staged_bytes(
+                &path,
+                &hash_bytes(&original),
+                &staged.read_bytes().unwrap(),
+                None,
+                "stale"
+            ),
             Err(SaveError::Changed)
         ));
         vault

@@ -872,7 +872,7 @@ fn decode_source(
         CompareSource::File(path) => crate::export::decode_oriented(path)
             .map_err(|error| format!("Could not load {}: {error}", path.display()))?,
         CompareSource::Staged { candidate, .. } => {
-            let image = crate::edit::format::decode(&candidate.buffer.bytes)?;
+            let image = crate::edit::format::decode(&candidate.buffer.read_bytes()?)?;
             if candidate.recipe.is_identity() {
                 image
             } else {

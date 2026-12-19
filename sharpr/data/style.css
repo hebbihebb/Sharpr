@@ -722,6 +722,13 @@ window.sharpr .transfer-cut { opacity: 0.55; }
 window.sharpr row:drop(active) { outline: 2px solid var(--sharpr-accent); outline-offset: -2px; }
 .transfer-label { padding: 6px 10px; color: var(--sharpr-text); background-color: var(--sharpr-surface); border-radius: var(--sharpr-radius); }
 
+window.sharpr .sharpr-folder-section {
+  color: var(--sharpr-text-3);
+  font-family: var(--sharpr-mono);
+  font-size: 11px;
+  padding: 6px 10px 3px;
+}
+window.sharpr .sharpr-folder-current,
 window.sharpr .sharpr-folder-recent {
   font-family: var(--sharpr-mono);
   font-size: 0.85em;
@@ -729,6 +736,10 @@ window.sharpr .sharpr-folder-recent {
   background-color: color-mix(in srgb, var(--sharpr-accent-bg) 16%, transparent);
   border-radius: var(--sharpr-radius-sm);
   padding: 0 5px;
+}
+window.sharpr .sharpr-folder-current {
+  color: var(--sharpr-text-3);
+  background-color: var(--sharpr-hover);
 }
 window.sharpr .sharpr-folder-picker-foot { padding: 8px 10px; }
 window.sharpr .sharpr-folder-picker .sharpr-keys-footnote { font-family: var(--sharpr-mono); }

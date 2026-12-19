@@ -71,8 +71,8 @@ impl Edit {
                     .ok_or("Preset unavailable")?;
                 let read = |p: &Path| {
                     guard.check_not_disabled(p).map_err(|e| e.to_string())?;
-                    StagedBuffer::from_bytes(
-                        std::fs::read(p).map_err(|e| e.to_string())?,
+                    StagedBuffer::from_existing_file(
+                        p,
                         crate::ui::compare_item::compare_asset_format(p),
                     )
                 };
@@ -106,10 +106,13 @@ impl Edit {
                         },
                     )
                     .map_err(|e| e.to_string())?;
-                let pixels = preview(format::decode(&stack.active().buffer.bytes)?, PREVIEW_EDGE);
+                let pixels = preview(
+                    format::decode(&stack.active().buffer.read_bytes()?)?,
+                    PREVIEW_EDGE,
+                );
                 let original = first
                     .then(|| {
-                        format::decode(&stack.original().buffer.bytes)
+                        format::decode(&stack.original().buffer.read_bytes()?)
                             .map(|image| preview(image, PREVIEW_EDGE))
                     })
                     .transpose()?;
@@ -232,6 +235,7 @@ impl EditSession {
         let mut worker = edit.staging.borrow().clone().unwrap();
         let image = image::RgbImage::new(3000, 300);
         let bytes = crate::edit::format::tests::png(&image);
+        let pixels = preview(format::decode(&bytes).unwrap(), PREVIEW_EDGE);
         let buffer = StagedBuffer::from_bytes(bytes, "PNG").unwrap();
         let next = worker.stage("original", Provenance::ShapeEdit, buffer.clone());
         // Another take appeared after the worker took its snapshot.
@@ -244,7 +248,7 @@ impl EditSession {
         assert_ne!(id, other);
         assert_eq!(edit.staging.borrow().as_ref().unwrap().staged_count(), 3);
         edit.drop_stage(&other);
-        let pixels = preview(format::decode(&buffer.bytes).unwrap(), PREVIEW_EDGE);
+
         edit.previews
             .borrow_mut()
             .insert(id.clone(), texture(pixels).downcast().unwrap());

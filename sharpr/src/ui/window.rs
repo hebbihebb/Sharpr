@@ -706,25 +706,17 @@ impl SharprWindow {
             paths.extend(state.settings.webp_export.dir.clone());
             paths
         };
-        paths.extend(
-            self.recent_places()
-                .into_iter()
-                .filter_map(|place| match place {
-                    location::Place::Folder(path) => Some(path),
-                    location::Place::Bench(_) => None,
-                }),
-        );
         let mut seen = std::collections::HashSet::new();
         paths.retain(|path| seen.insert(path.clone()));
         paths
     }
 
-    pub(crate) fn listed_routing_folders(&self) -> Vec<PathBuf> {
+    pub(crate) fn listed_routing_folders_with_depth(&self) -> Vec<(PathBuf, u32)> {
         self.imp()
             .sidebar
             .borrow()
             .as_ref()
-            .map(SidebarPane::listed_folders)
+            .map(SidebarPane::listed_folders_with_depth)
             .unwrap_or_default()
     }
 
@@ -1606,6 +1598,7 @@ impl SharprWindow {
     }
 
     fn setup(&self) {
+        std::thread::spawn(crate::edit::staging::sweep_stale_staged_cache);
         self.set_title(Some("Image Library"));
         let (ww, wh) = {
             let st = self.imp().state.borrow();

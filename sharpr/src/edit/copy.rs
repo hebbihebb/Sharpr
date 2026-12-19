@@ -71,7 +71,9 @@ pub fn write_stage(
         let bytes = buffer.png(copy.recipe)?;
         return publish(copy, check, &bytes, buffer.dimensions);
     }
-    let image = copy.recipe.render(&format::decode(&buffer.bytes)?)?;
+    let image = copy
+        .recipe
+        .render(&format::decode(&buffer.read_bytes()?)?)?;
     let size = (image.width(), image.height());
     let encoded = copy
         .format

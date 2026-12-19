@@ -881,10 +881,13 @@ fn connect_canvas(edit: &Rc<Edit>) {
         let gesture = gtk4::GestureDrag::new();
         gesture.set_button(button);
         let weak = Rc::downgrade(edit);
-        gesture.connect_drag_begin(move |_, x, y| {
+        gesture.connect_drag_begin(move |gesture, x, y| {
             if let Some(edit) = weak.upgrade() {
                 edit.root.grab_focus();
                 edit.drag_begin((x, y), anywhere);
+                if edit.drag.get().is_some() {
+                    gesture.set_state(gtk4::EventSequenceState::Claimed);
+                }
                 edit.cursor();
             }
         });
@@ -1128,6 +1131,14 @@ impl Edit {
             base,
             preview,
         } = read;
+        if let (Some(stack), Some(record)) =
+            (self.staging.borrow_mut().as_mut(), opened.record.as_ref())
+        {
+            stack.original_kept(
+                &record.original.hash,
+                self.vault.file(record, &record.original),
+            );
+        }
         self.want.replace(shown.clone());
         let unsaved = self
             .doc()
@@ -1529,9 +1540,12 @@ impl Edit {
         self.editable().filter(|_| self.paint.borrow().is_none())
     }
 
+    fn viewable(&self) -> Option<Rc<Doc>> {
+        self.doc().filter(|_| !self.closed.get())
+    }
+
     fn editable(&self) -> Option<Rc<Doc>> {
-        self.doc()
-            .filter(|_| !self.busy.get() && !self.closed.get())
+        self.viewable().filter(|_| !self.busy.get())
     }
 
     // Canvas
@@ -1577,16 +1591,18 @@ impl Edit {
     }
 
     fn drag_begin(&self, (px, py): (f64, f64), pan: bool) {
+        self.drag.set(None);
+        let Some(doc) = self.viewable() else { return };
         let pan = pan || self.panning() || px < self.offset();
         if !pan && self.near_split(px) {
             self.drag.set(Some(Drag::Divider(self.inspect.split.get())));
             return;
         }
+        let pan = pan || self.busy.get();
         if !pan && self.paint.borrow().is_some() {
             self.paint_begin((px, py));
             return;
         }
-        let Some(doc) = self.editable() else { return };
         let selection = doc.shape.get().rect.filter(|_| !pan);
         let drag = selection.and_then(|rect| {
             let (x, y, w, h) = self.on_canvas(&doc, rect);
@@ -1613,11 +1629,17 @@ impl Edit {
     }
 
     fn drag_update(&self, dx: f64, dy: f64) {
+        let Some(doc) = (match self.drag.get() {
+            Some(Drag::Pan(_) | Drag::Divider(_)) => self.viewable(),
+            Some(_) => self.editable(),
+            None => return,
+        }) else {
+            return;
+        };
         if let Some(Drag::Paint((x, y))) = self.drag.get() {
             self.paint_to((x + dx, y + dy));
             return;
         }
-        let Some(doc) = self.editable() else { return };
         let dims = doc.shape.get().dims(doc.base);
         let size = self.pane();
         let scale = self.view(&doc).scale(dims, size);
@@ -1789,7 +1811,7 @@ impl Edit {
         let request = self.request.load(Ordering::Acquire);
         let epoch = self.request.clone();
         enum Source {
-            Staged(Arc<Vec<u8>>),
+            Staged(StagedBuffer),
             Disk(PathBuf),
         }
         let source = match &shown {
@@ -1803,7 +1825,7 @@ impl Edit {
                 else {
                     return;
                 };
-                Source::Staged(c.buffer.bytes)
+                Source::Staged(c.buffer)
             }
             _ => Source::Disk(doc.opened.borrow().base.clone()),
         };
@@ -1811,7 +1833,10 @@ impl Edit {
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
             let image = match source {
-                Source::Staged(bytes) => crate::edit::format::decode(&bytes).ok(),
+                Source::Staged(buffer) => buffer
+                    .read_bytes()
+                    .and_then(|bytes| crate::edit::format::decode(&bytes))
+                    .ok(),
                 Source::Disk(path) => crate::export::decode_oriented(&path).ok(),
             };
             if let Some(image) = image {
@@ -1945,7 +1970,7 @@ impl Edit {
                 vault.save_staged_bytes(
                     path,
                     &expected,
-                    &c.buffer.bytes,
+                    &c.buffer.read_bytes()?,
                     Some(&recipe),
                     &c.provenance.badge(),
                 )
@@ -2026,6 +2051,12 @@ impl Edit {
 
     /// The picture on disk is now what the canvas shows.
     fn saved(self: &Rc<Self>, saved: Saved) {
+        if let Some(stack) = self.staging.borrow_mut().as_mut() {
+            stack.original_kept(
+                &saved.record.original.hash,
+                self.vault.file(&saved.record, &saved.record.original),
+            );
+        }
         if let Some(c) = self
             .active_stage()
             .filter(|c| c.buffer.hash == saved.record.head.base.hash)
@@ -2033,33 +2064,39 @@ impl Edit {
             self.drop_stage(&c.id);
         }
         let Some(doc) = self.doc() else { return };
+        let head = (
+            saved.record.head.base.hash.clone(),
+            saved.record.head.recipe.clone(),
+        );
+        doc.folder.replace(head);
+        {
+            let mut opened = doc.opened.borrow_mut();
+            opened.hash = saved.record.head.hash.clone();
+            opened.record = Some(saved.record.clone());
+        }
         doc.saved.set(doc.shape.get());
         if let Some(next) = self.finished_destination() {
+            if let Some(window) = self.window.upgrade() {
+                window.versions_changed();
+            }
             self.go(next);
             return;
         }
         if let Some(window) = self.window.upgrade() {
             window.versions_changed();
         }
-        let head = (
-            saved.record.head.base.hash.clone(),
-            saved.record.head.recipe.clone(),
-        );
         self.want.replace(Shown::Folder);
         doc.shown.replace(Shown::Folder);
-        doc.folder.replace(head);
         if doc.opened.borrow().base_hash != saved.record.head.base.hash {
             self.load(self.path(), Duration::ZERO);
             return;
         }
         {
             let mut opened = doc.opened.borrow_mut();
-            opened.hash = saved.record.head.hash.clone();
             opened.base = self.vault.file(&saved.record, &saved.record.head.base);
             opened.base_hash = saved.record.head.base.hash.clone();
             opened.recipe = saved.record.head.recipe.clone();
             opened.changed_outside = false;
-            opened.record = Some(saved.record);
         }
         let shape = Shape::from_recipe(&doc.opened.borrow().recipe, doc.base);
         doc.saved.set(shape);
@@ -2578,7 +2615,7 @@ impl Edit {
                 to.unwrap_or_default()
             )
         } else if self.staged_busy.borrow().is_some() {
-            "Running AI in memory. Cancel in the receipt line.".into()
+            "Running AI. Cancel in the receipt line.".into()
         } else if primary == Primary::Restore {
             format!("Puts the original back in {folder}.")
         } else if primary == Primary::Use {
@@ -2798,6 +2835,9 @@ impl EditSession {
             .window
             .upgrade()
             .and_then(|window| gtk4::prelude::GtkWindowExt::focus(&window));
+        if focus.as_ref().is_some_and(|f| f.is::<gtk4::Editable>()) {
+            return false;
+        }
         let on_scale = focus.as_ref().is_some_and(|f| f.is::<gtk4::Scale>());
         // A focused button keeps the keys that press it or move on from it.
         let on_button = focus.as_ref().is_some_and(|f| f.is::<gtk4::Button>());
@@ -3006,6 +3046,19 @@ impl EditSession {
         assert_eq!(before, e.view.get());
         e.show_original(false);
     }
+    pub fn check_first_pan(&self, busy: bool) {
+        let e = &self.0;
+        assert_eq!(e.busy.get(), busy);
+        e.root.grab_focus();
+        let (w, h) = canvas_size(&e.canvas);
+        let at = (w / 2., h / 2.);
+        assert!(self.key(gdk4::Key::_0, gdk4::ModifierType::empty()));
+        e.zoom(4., at);
+        let before = e.view.get().centre;
+        self.drag(at, (60., 35.));
+        assert_ne!(before, e.view.get().centre);
+    }
+
     pub fn check_paint_pan(&self) {
         let e = &self.0;
         let (w, h) = canvas_size(&e.canvas);

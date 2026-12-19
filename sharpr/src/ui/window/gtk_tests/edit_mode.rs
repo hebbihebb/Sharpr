@@ -753,6 +753,18 @@ fn a_batch_waits_in_the_review_until_it_is_saved() {
 
 #[test]
 #[ignore = "requires isolated GSettings/data directories and a graphical session"]
+fn edit_first_drag_pans_before_and_during_upscale() {
+    let f = fixture("first-pan");
+    let _server = ai_server(&f);
+    let edit = f.open(&f.paths[0]);
+    edit.check_first_pan(false);
+    edit.click("edit-ai-upscale");
+    edit.check_first_pan(true);
+    f.wait(&edit, || edit.primary() == Primary::Use);
+}
+
+#[test]
+#[ignore = "requires isolated GSettings/data directories and a graphical session"]
 fn workflow_end_to_end_edit_stage_pan_compare_and_route() {
     use crate::ui::image_menu::{edit_entries, EditEntry};
     use gdk4::{Key as K, ModifierType as Mod};
@@ -843,7 +855,8 @@ fn workflow_end_to_end_edit_stage_pan_compare_and_route() {
     picker.emit_by_name::<()>("row-activated", &[&first]);
     pump_until(|| {
         std::fs::read_dir(&dest).unwrap().any(|p| {
-            std::fs::read(p.unwrap().path()).ok().as_ref() == Some(winner.buffer.bytes.as_ref())
+            std::fs::read(p.unwrap().path())
+                .is_ok_and(|bytes| crate::edit::vault::hash_bytes(&bytes) == winner.buffer.hash)
         })
     });
     assert_eq!(std::fs::read(a).unwrap(), original);
@@ -928,5 +941,135 @@ fn edit_steps_clear_explicit_marks() {
     f.press(K::Page_Down);
     edit.click("edit-unsaved-discard");
     f.wait(&edit, || edit.path() == f.paths[3]);
+    f.window.close();
+}
+
+#[test]
+#[ignore = "requires isolated GSettings/data directories and a graphical session"]
+fn edit_folder_picker_preserves_tree_and_skips_section_headers() {
+    use super::super::location::Place;
+    let f = fixture("folder-picker");
+    let root = f.root.join("library");
+    let deep = root.join("Art/2024/Sketches");
+    for dir in [
+        deep.clone(),
+        root.join("Cars"),
+        root.join("Wallpapers/Abstract"),
+    ]
+    .into_iter()
+    .chain((0..53).map(|i| root.join(format!("Z{i:02}"))))
+    {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::hard_link(&f.paths[0], dir.join("a.png")).unwrap();
+    }
+    let window = &f.window;
+    let sidebar = window.imp().sidebar.borrow().clone().unwrap();
+    sidebar.rescan_folders(window.app_state());
+    pump_until(|| sidebar.listed_folders().contains(&deep));
+    window.go_to(&Place::Folder(deep.clone()));
+    pump_until(|| {
+        window
+            .recent_places()
+            .contains(&Place::Folder(root.clone()))
+    });
+    assert!(!window.recent_routing_folders().contains(&root));
+    window.record_recent_folder(&root.join("Cars"));
+    window.prompt_folder_for("Save to Folder…", "Save Here", Some(deep), |_| {});
+    settle(350);
+    let picker = find_widgets::<gtk4::ListBox>(window.upcast_ref())
+        .into_iter()
+        .find(|l| l.has_css_class("sharpr-folder-picker"))
+        .unwrap();
+    assert!(picker.row_at_index(50).is_some());
+    for i in [0, 1] {
+        let row = picker.row_at_index(i).unwrap();
+        assert!(row.is_selectable() && row.header().is_some());
+    }
+    assert_eq!(
+        picker
+            .row_at_index(4)
+            .unwrap()
+            .child()
+            .unwrap()
+            .margin_start(),
+        36
+    );
+    for (width, height) in [(1440, 900), (1024, 600)] {
+        window.set_default_size(width, height);
+        settle(400);
+        screenshot(
+            window,
+            &f.root
+                .parent()
+                .unwrap()
+                .join(format!("folder-picker-{width}.png")),
+        );
+    }
+    use glib::translate::IntoGlib;
+    let sheet = active_sheet(window).unwrap();
+    let entry = find_widgets::<gtk4::SearchEntry>(sheet.upcast_ref()).remove(0);
+    let controllers = entry.observe_controllers();
+    let keys = (0..controllers.n_items())
+        .filter_map(|i| {
+            controllers
+                .item(i)
+                .and_downcast::<gtk4::EventControllerKey>()
+        })
+        .find(|c| c.name().as_deref() == Some("folder-picker-navigation"))
+        .unwrap();
+    use gdk4::Key as K;
+    for (key, index) in [
+        (K::Down, 1),
+        (K::Up, 0),
+        (K::Page_Down, 10),
+        (K::Page_Up, 0),
+    ] {
+        assert!(keys.emit_by_name::<bool>(
+            "key-pressed",
+            &[&key.into_glib(), &0u32, &gdk4::ModifierType::empty()]
+        ));
+        assert_eq!(picker.selected_row().unwrap().index(), index);
+    }
+    entry.set_text("cars");
+    assert!(picker.row_at_index(1).is_none());
+    assert!(picker.row_at_index(0).unwrap().header().is_none());
+    window.close();
+}
+
+#[test]
+#[ignore = "requires isolated GSettings/data directories and a graphical session"]
+fn edit_save_then_switch_sibling_take_keeps_original_and_hash_fresh() {
+    let f = fixture("edit-sibling-save-switch");
+    let _server = ai_server(&f);
+    let a = &f.paths[0];
+    let original = std::fs::read(a).unwrap();
+    let edit = f.open(a);
+
+    // Stage two sibling takes on a never-saved picture: A (first) and B (second).
+    edit.click("edit-ai-upscale");
+    f.wait(&edit, || edit.primary() == Primary::Use);
+    f.press(gdk4::Key::v);
+    f.wait(&edit, || edit.primary() == Primary::Nothing);
+    edit.click("edit-ai-upscale");
+    f.wait(&edit, || edit.primary() == Primary::Use);
+
+    // Edit the active staged take (B), switch back to sibling staged take (A) via Shift+V,
+    // and click Save in the unsaved bar.
+    f.press(gdk4::Key::h);
+    f.key(gdk4::Key::v, gdk4::ModifierType::SHIFT_MASK);
+    assert!(edit.asking(), "switching away from edited take must ask");
+    edit.click("edit-unsaved-save");
+    f.wait(&edit, || {
+        !edit.asking() && edit.primary() == Primary::Use && std::fs::read(a).unwrap() != original
+    });
+
+    // Saving sibling take A next must succeed immediately (fresh opened.hash,
+    // and original still readable from the vault).
+    f.ctrl(gdk4::Key::s);
+    f.wait(&edit, || edit.primary() == Primary::Nothing);
+    assert_eq!(size(a), (1280, 960));
+    edit.click("edit-restore");
+    f.wait(&edit, || std::fs::read(a).unwrap() == original);
+    f.press(gdk4::Key::Escape);
     f.window.close();
 }

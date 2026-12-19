@@ -1,4 +1,4 @@
-//! Destination picker. Search only the in-memory sidebar and recent places.
+//! Destination picker. Search only the in-memory sidebar and routing destinations.
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -10,7 +10,6 @@ use gtk4::gio;
 use gtk4::prelude::*;
 
 pub const NAME: &str = "folder-picker";
-const SHOWN: usize = 50;
 
 #[derive(Debug)]
 pub struct FolderEntry {
@@ -18,6 +17,8 @@ pub struct FolderEntry {
     pub name: String,
     pub trail: String,
     pub is_recent: bool,
+    pub is_current: bool,
+    pub depth: u32,
     name_key: String,
     key: String,
 }
@@ -26,7 +27,7 @@ pub struct FolderPickerModel(Vec<FolderEntry>);
 
 impl FolderPickerModel {
     pub fn new(
-        indexed_folders: Vec<PathBuf>,
+        indexed_folders: Vec<(PathBuf, u32)>,
         recent_folders: Vec<PathBuf>,
         library_roots: &[PathBuf],
         disabled_folders: &[PathBuf],
@@ -34,15 +35,16 @@ impl FolderPickerModel {
     ) -> Self {
         let mut seen = HashSet::new();
         let mut entries = Vec::new();
-        let mut current = None;
-        for (path, is_recent) in recent_folders
+        let mut recent_count = 0;
+        for (path, depth, is_recent) in recent_folders
             .into_iter()
-            .map(|p| (p, true))
-            .chain(indexed_folders.into_iter().map(|p| (p, false)))
+            .map(|p| (p, 0, true))
+            .chain(indexed_folders.into_iter().map(|(p, d)| (p, d, false)))
         {
-            if !library_roots.iter().any(|root| path.starts_with(root))
+            if (is_recent && recent_count >= 5)
+                || !library_roots.iter().any(|root| path.starts_with(root))
                 || disabled_folders.iter().any(|dir| path.starts_with(dir))
-                || !seen.insert(path.clone())
+                || !seen.insert((is_recent, path.clone()))
             {
                 continue;
             }
@@ -54,16 +56,14 @@ impl FolderPickerModel {
                 key: format!("{trail} {name}").to_lowercase(),
                 name,
                 trail,
+                is_current: Some(path.as_path()) == current_folder,
+                depth,
                 path,
                 is_recent,
             };
-            if !is_recent && Some(entry.path.as_path()) == current_folder {
-                current = Some(entry);
-            } else {
-                entries.push(entry);
-            }
+            recent_count += usize::from(is_recent);
+            entries.push(entry);
         }
-        entries.extend(current);
         Self(entries)
     }
 
@@ -80,11 +80,15 @@ impl FolderPickerModel {
             .split(|c: char| c.is_whitespace() || matches!(c, '/' | '›' | '>'))
             .filter(|word| !word.is_empty())
             .collect();
-        if words.is_empty() {
+        if query.is_empty() {
             return self.0.iter().collect();
         }
         let mut ranked = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let mut seen = HashSet::new();
         for entry in &self.0 {
+            if !seen.insert(&entry.path) {
+                continue;
+            }
             let rank = if entry.name_key == query {
                 0
             } else if entry.name_key.starts_with(&query) {
@@ -122,9 +126,33 @@ impl Finder {
         while let Some(row) = self.list.row_at_index(0) {
             self.list.remove(&row);
         }
+        let tree = self.entry.text().trim().is_empty();
+        let recent = found.iter().take_while(|e| e.is_recent).count();
         let mut paths = Vec::new();
-        for entry in found.iter().take(SHOWN) {
-            self.list.append(&row(entry));
+        // GTK headers have no row index, so arrows and page keys always land on folders.
+        self.list.set_header_func(move |item, _| {
+            let index = item.index() as usize;
+            if tree && recent > 0 && (index == 0 || index == recent) {
+                let label = gtk4::Label::new(Some(if index == 0 {
+                    "RECENT"
+                } else {
+                    "LIBRARY FOLDERS"
+                }));
+                label.set_xalign(0.);
+                label.add_css_class("sharpr-folder-section");
+                item.set_header(Some(&label));
+            } else {
+                item.set_header(None::<&gtk4::Widget>);
+            }
+        });
+        const SEARCH_SHOWN: usize = 200;
+        let shown_slice = if tree || found.len() <= SEARCH_SHOWN {
+            found.as_slice()
+        } else {
+            &found[..SEARCH_SHOWN]
+        };
+        for entry in shown_slice {
+            self.list.append(&row(entry, tree));
             paths.push(entry.path.clone());
         }
         self.shown.replace(paths);
@@ -132,11 +160,13 @@ impl Finder {
         self.scroll.vadjustment().set_value(0.0);
         self.accept.set_sensitive(!found.is_empty());
         let recent = found.iter().filter(|e| e.is_recent).count();
-        let total = found.len();
-        let count = match total {
-            1 => "1 folder".to_owned(),
-            n if n > SHOWN => format!("{SHOWN} of {n} folders"),
-            n => format!("{n} folders"),
+        let total = found.iter().map(|e| &e.path).collect::<HashSet<_>>().len();
+        let count = if !tree && total > SEARCH_SHOWN {
+            format!("{SEARCH_SHOWN} of {total} folders · type to narrow")
+        } else if total == 1 {
+            "1 folder".to_owned()
+        } else {
+            format!("{total} folders")
         };
         self.note.set_text(&format!("{count} · {recent} recent"));
     }
@@ -166,12 +196,15 @@ impl Finder {
             return;
         }
         let at = self.list.selected_row().map_or(-1, |row| row.index());
-        let Some(row) = self.list.row_at_index((at + step).clamp(0, last)) else {
+        let target = (at + step).clamp(0, last);
+        let Some(row) = self.list.row_at_index(target) else {
             return;
         };
         self.list.select_row(Some(&row));
         // The entry keeps the focus, so the list is scrolled by hand.
-        if let Some(bounds) = row.compute_bounds(&self.list) {
+        if target == 0 {
+            self.scroll.vadjustment().set_value(0.0);
+        } else if let Some(bounds) = row.compute_bounds(&self.list) {
             let adjustment = self.scroll.vadjustment();
             let top = f64::from(bounds.y());
             adjustment.clamp_page(top, top + f64::from(bounds.height()));
@@ -186,8 +219,11 @@ fn row_text(row: &gtk4::ListBoxRow) -> String {
     row.tooltip_text().unwrap_or_default().to_string()
 }
 
-fn row(candidate: &FolderEntry) -> gtk4::ListBoxRow {
+fn row(candidate: &FolderEntry, tree: bool) -> gtk4::ListBoxRow {
     let line = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    if tree {
+        line.set_margin_start(candidate.depth as i32 * 12);
+    }
     let icon = gtk4::Image::from_icon_name("folder-symbolic");
     icon.set_pixel_size(14);
     line.append(&icon);
@@ -198,6 +234,11 @@ fn row(candidate: &FolderEntry) -> gtk4::ListBoxRow {
     if candidate.is_recent {
         let badge = gtk4::Label::new(Some("Recent"));
         badge.add_css_class("sharpr-folder-recent");
+        line.append(&badge);
+    }
+    if candidate.is_current && !candidate.is_recent {
+        let badge = gtk4::Label::new(Some("Current"));
+        badge.add_css_class("sharpr-folder-current");
         line.append(&badge);
     }
     let place = gtk4::Label::new(Some(&candidate.trail));
@@ -228,7 +269,7 @@ pub fn present(
     current_folder: Option<PathBuf>,
     on_pick: impl FnOnce(PathBuf) + 'static,
 ) {
-    let indexed = window.listed_routing_folders();
+    let indexed = window.listed_routing_folders_with_depth();
     let recent = window.recent_routing_folders();
     let model = {
         let state = window.app_state();
@@ -380,6 +421,7 @@ pub fn present(
     }
     {
         let keys = gtk4::EventControllerKey::new();
+        keys.set_name(Some("folder-picker-navigation"));
         keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
         let finder = Rc::downgrade(&finder);
         keys.connect_key_pressed(move |_, key, _, modifiers| {
@@ -433,7 +475,13 @@ mod tests {
 
     fn model(indexed: &[&str], recent: &[&str]) -> FolderPickerModel {
         FolderPickerModel::new(
-            paths(indexed),
+            paths(indexed)
+                .into_iter()
+                .map(|p| {
+                    let depth = p.components().count() as u32 - 2;
+                    (p, depth)
+                })
+                .collect(),
             paths(recent),
             &paths(&["/Pictures"]),
             &paths(&["/Pictures/Hidden"]),
@@ -442,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn recents_keep_priority_and_current_goes_last_unless_recent() {
+    fn recents_leave_the_complete_sidebar_tree_in_place() {
         let indexed = [
             "/Pictures/Here",
             "/Pictures/B",
@@ -457,8 +505,17 @@ mod tests {
                 .iter()
                 .map(|e| (e.name.as_str(), e.is_recent))
                 .collect::<Vec<_>>(),
-            [("A", true), ("B", true), ("C", false), ("Here", false)]
+            [
+                ("A", true),
+                ("B", true),
+                ("Here", false),
+                ("B", false),
+                ("A", false),
+                ("C", false)
+            ]
         );
+        assert!(picker.search("")[2].is_current);
+        assert_eq!(picker.search("a").len(), 1);
         assert_eq!(picker.search("here")[0].name, "Here");
         assert_eq!(
             model(&indexed, &["/Pictures/Here"]).search("")[0].name,

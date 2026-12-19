@@ -345,7 +345,7 @@ impl SharprWindow {
                             vault.save_staged_bytes(
                                 path,
                                 &hash,
-                                &candidate.buffer.bytes,
+                                &candidate.buffer.read_bytes()?,
                                 Some(&candidate.recipe),
                                 &candidate.provenance.badge(),
                             )

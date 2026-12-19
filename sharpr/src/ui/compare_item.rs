@@ -426,12 +426,11 @@ mod tests {
         assert_eq!(c[1].badge(), "Logo Removed");
         let stack = crate::edit::staging::StagingStack::new(
             "x.png".into(),
-            crate::edit::staging::StagedBuffer {
-                bytes: Default::default(),
-                dimensions: (1, 1),
-                format: "PNG".into(),
-                hash: "hash".into(),
-            },
+            crate::edit::staging::StagedBuffer::from_bytes(
+                crate::edit::format::tests::png(&image::RgbImage::new(1, 1)),
+                "PNG",
+            )
+            .unwrap(),
         );
         let c = CompareCandidate::from_staged(Path::new("x.png"), stack.candidates());
         assert!(c[0].source.file_path().is_none());

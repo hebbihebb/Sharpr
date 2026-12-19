@@ -728,11 +728,23 @@ impl SidebarPane {
     /// Every enabled folder found under the library roots, in tree order,
     /// whether or not its row shows.
     pub(crate) fn listed_folders(&self) -> Vec<PathBuf> {
-        fn collect(nodes: &[FolderNode], ignored: &[PathBuf], out: &mut Vec<PathBuf>) {
+        self.listed_folders_with_depth()
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect()
+    }
+
+    pub(crate) fn listed_folders_with_depth(&self) -> Vec<(PathBuf, u32)> {
+        fn collect(
+            nodes: &[FolderNode],
+            ignored: &[PathBuf],
+            depth: u32,
+            out: &mut Vec<(PathBuf, u32)>,
+        ) {
             for node in nodes {
                 if !row_is_ignored(&node.path, ignored) {
-                    out.push(node.path.clone());
-                    collect(&node.children, ignored, out);
+                    out.push((node.path.clone(), depth));
+                    collect(&node.children, ignored, depth + 1, out);
                 }
             }
         }
@@ -740,6 +752,7 @@ impl SidebarPane {
         collect(
             &self.imp().folder_tree.borrow(),
             &self.imp().ignored_folders.borrow(),
+            0,
             &mut out,
         );
         out
