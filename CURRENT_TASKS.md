@@ -6,6 +6,7 @@ Work Order item 58. On that date the user keeps the sliders or they are removed 
 
 ## Recently accepted on `main`
 
+- **December 19:** Edit, Compare & Library Routing workflow redesign: unified Edit Mode AI tools with cache-backed staging (`~/.cache/sharpr/staged/`, RAII cleanup + startup orphan sweep), inline Split/Side-by-Side compare and discoverable zoomed panning (`Space`+drag, `Pan` toggle, middle-drag), seamless Edit/filmstrip-to-Compare transitions, 3-up/4-up synchronized Compare grid with scannable provenance badges, and the in-app sidebar-ordered Library Folder Picker (`RECENT` + fuzzy search + `Browse filesystem…`). Verified on `gigabyte` (528/528 `./check.sh`, 24/24 off-screen GTK4 tests) and reviewed twice by Claude Opus 5.5 Medium.
 - **December 18:** Edit redesign steps two to five (D69, D70; items 55–58): versions, batch upscaling with Review, virtual benches, saved searches, and the sliders above. How they work: `docs/reference/benches.md`. No second model reviewed the code: T3 refused every `delegate_task`.
 - **December 18:** Edit redesign step one (D69): crop, safe Save, Restore original, kept originals.
 - **December 18:** Crop presets and Crop for Phone (D68); Add as Edit of… (D67); Edit Workspaces (D66). D66 and D67 are superseded by steps two to four.
